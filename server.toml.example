@@ -1,0 +1,232 @@
+# RustMC 服务端示例配置文件（支持 Minecraft 1.8.9 - 26.4+ / 协议 47..=778+）
+# 请将此文件复制为 `server.toml` 后按需修改。
+
+[network]
+# TCP 监听绑定地址（IP:端口）。
+bind_address = "0.0.0.0:25565"
+
+# 服务器列表 Ping 显示及进服校验的最大在线人数上限。
+max_players = 100
+
+# 多人游戏列表显示的服务端标语 MOTD（支持 § 传统颜色与格式代码）。
+motd = "§a§lRustMC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"
+
+# 是否启用 Mojang 正版会话验证与 AES/CFB8 流量加密。
+# 部署在 BungeeCord / Waterfall 代理后端时必须设为 `false`。
+online_mode = true
+
+# 数据包压缩阈值（单位：字节，Protocol 47 Set Compression）。
+# 超过或等于此阈值的数据包将使用 Zlib 压缩；设为 -1 表示禁用压缩。
+compression_threshold = 256
+
+# 服务器图标路径（64x64 PNG），用于多人游戏列表显示（取消注释以启用）。
+# favicon_path = "server-icon.png"
+
+# 空闲连接读取超时时间（秒），超时无响应将断开连接。
+read_timeout_secs = 30
+
+[bungeecord]
+# 是否启用 BungeeCord / Waterfall 握手 IP 与皮肤属性转发。
+# 启用时需将 `network.online_mode` 设为 `false`，由代理端完成正版验证。
+enabled = false
+
+# 允许传递 BungeeCord 转发数据的可信代理 CIDR 网段（或单个 IP）。
+# 来自未受信任地址的转发连接将被直接拒绝，防止伪造身份。
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+# 是否转发 BungeeCord 握手载荷中的 Forge / FML 标记。
+forward_forge_fml = false
+
+[world]
+# 主世界存档目录名称（存放 Anvil 区块文件与 level.dat）。
+level_name = "world"
+
+# 世界生成器类型：可选 "flat"（超平坦）、"default"（默认地形）或 "empty"（虚空世界）。
+level_type = "flat"
+
+# 世界生成种子。
+seed = 0
+
+# 新玩家默认游戏模式："survival"、"creative"、"adventure" 或 "spectator"。
+gamemode = "survival"
+
+# 世界难度："peaceful"、"easy"、"normal" 或 "hard"。
+difficulty = "normal"
+
+# 发送给客户端的视距半径（2..=16，原版默认为 10）。
+view_distance = 10
+
+# 默认出生点坐标。
+spawn_x = 0
+spawn_y = 64
+spawn_z = 0
+
+# 是否允许玩家之间 PvP 战斗。
+pvp = true
+
+# 是否启用极限模式（死亡后旁观/封禁）。
+hardcore = false
+
+# 是否生成村庄、要塞等结构（取决于所选生成器）。
+generate_structures = false
+
+# 自动保存脏区块与玩家数据的间隔时间（秒，0 表示禁用自动保存）。
+auto_save_interval_secs = 300
+
+# 多世界模式下可选的默认大厅世界名称（取消注释即可启用主城大厅 `bw_lobby`）。
+# lobby_world = "bw_lobby"
+
+# 存放小游戏与竞技场地图模板的目录路径。
+maps_dir = "maps"
+
+[plugins]
+# 是否启用动态原生插件加载（.so / .dylib / .dll）。
+enabled = true
+
+# 扫描并加载动态插件的目录路径。
+directory = "plugins"
+
+# 可选：指定优先按顺序加载的插件名称列表，其余插件随后加载。
+load_order = []
+
+[performance]
+# 服务器目标 Tick 速率（每秒 Tick 数，20 TPS = 每 Tick 50ms）。
+tps = 20
+
+# Tokio 异步工作线程数（0 = 自动匹配 CPU 核心数）。
+worker_threads = 0
+
+# 用于区块加载与生成的阻塞线程池工作线程数。
+chunk_load_threads = 2
+
+# 每 Tick 最多向单个玩家发送的区块数量，避免阻塞发送缓冲。
+max_chunks_per_tick = 8
+
+# 玩家周围保持实体活跃的最大方块半径。
+entity_activation_range = 32.0
+
+[multiversion]
+# 是否启用核心层多版本协议转换引擎（支持 1.8.9 至 26.4+）。
+enabled = true
+
+# 允许连接的最低客户端协议版本号（47 = Minecraft 1.8.9）。
+min_protocol = 47
+
+# 显式建模支持的最高客户端协议版本号（778 = Minecraft 26.4）。
+max_protocol = 778
+
+# 是否允许高于 max_protocol 的未来版本客户端通过最新世代转换器接入。
+allow_future_protocols = true
+
+# 是否为 1.9+ 客户端注入 1.8.9 手感战斗属性（高 generic.attack_speed）。
+legacy_pvp_1_8 = true
+
+[anticheat]
+# 是否启用核心层商业级反作弊引擎。
+enabled = true
+
+# 接收实时反作弊工作人员警报所需的权限节点。
+alert_permission = "rustmc.anticheat.alerts"
+
+# 完全豁免反作弊检测的权限节点。
+bypass_permission = "rustmc.anticheat.bypass"
+
+# 违规等级（VL）衰减周期（秒）。
+vl_decay_interval_secs = 30
+
+# 每个衰减周期内各检测项扣除的 VL 数值。
+vl_decay_amount = 1.0
+
+# 延迟补偿战斗检测所使用的历史碰撞箱（AABB）保留窗口（毫秒）。
+lag_compensation_ms = 500
+
+# 高延迟玩家阈值（毫秒）：Ping 高于此值时将放宽或跳过严格时序检测。
+max_ping_for_strict_checks_ms = 250
+
+# 当 punish_action = "kick" 的检测项达到 max_vl 时是否自动踢出玩家。
+auto_kick_enabled = true
+
+# 各检测项独立开关与阈值配置（punish_action 可选：alert / cancel / setback / kick / ban）
+[anticheat.checks.fly]
+enabled = true
+max_vl = 15.0
+setback_vl = 3.0
+punish_action = "kick"
+
+[anticheat.checks.speed]
+enabled = true
+max_vl = 20.0
+setback_vl = 4.0
+punish_action = "setback"
+
+[anticheat.checks.nofall]
+enabled = true
+max_vl = 15.0
+setback_vl = 3.0
+punish_action = "setback"
+
+[anticheat.checks.phase]
+enabled = true
+max_vl = 10.0
+setback_vl = 1.0
+punish_action = "setback"
+
+[anticheat.checks.timer]
+enabled = true
+max_vl = 15.0
+setback_vl = 5.0
+punish_action = "setback"
+
+[anticheat.checks.step]
+enabled = true
+max_vl = 12.0
+setback_vl = 2.0
+punish_action = "setback"
+
+[anticheat.checks.velocity]
+enabled = true
+max_vl = 15.0
+setback_vl = 5.0
+punish_action = "alert"
+
+[anticheat.checks.reach]
+enabled = true
+max_vl = 12.0
+setback_vl = 3.0
+punish_action = "cancel"
+
+[anticheat.checks.killaura]
+enabled = true
+max_vl = 12.0
+setback_vl = 3.0
+punish_action = "kick"
+
+[anticheat.checks.autoclicker]
+enabled = true
+max_vl = 20.0
+setback_vl = 6.0
+punish_action = "cancel"
+
+[anticheat.checks.scaffold]
+enabled = true
+max_vl = 12.0
+setback_vl = 3.0
+punish_action = "cancel"
+
+[anticheat.checks.fastbreak]
+enabled = true
+max_vl = 10.0
+setback_vl = 2.0
+punish_action = "cancel"
+
+[anticheat.checks.bedfucker]
+enabled = true
+max_vl = 6.0
+setback_vl = 1.0
+punish_action = "kick"
+
+[anticheat.checks.badpackets]
+enabled = true
+max_vl = 5.0
+setback_vl = 1.0
+punish_action = "kick"

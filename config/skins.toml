@@ -1,0 +1,27 @@
+# RustMC SkinsRestorer 风格皮肤修复与换肤插件配置文件
+# 默认路径：config/skins.toml（可通过 --skins-config <PATH> 覆盖）
+
+# 是否启用皮肤修复与 /skin 换肤功能
+enabled = true
+
+# 离线模式或无皮肤玩家进服时，是否自动拉取与用户名同名的正版皮肤
+restore_on_join = true
+
+# 当玩家进服时已携带正版或 BungeeCord 透传的 textures 皮肤属性（且无自定义 /skin 覆盖）时，
+# 是否仍强制覆盖。设为 false 可保护正版与代理透传原皮肤
+overwrite_existing_textures = false
+
+# 皮肤缓存有效期（秒），默认 21600 秒（6 小时）
+cache_ttl_secs = 21600
+
+# 普通玩家执行 /skin 换肤指令的冷却时间（秒），管理员（rustmc.skins.admin）不受限制
+command_cooldown_secs = 10
+
+# 请求 Mojang / 备用皮肤接口的 HTTP 超时时间（秒，范围 1..=30）
+http_timeout_secs = 5
+
+# 当 Mojang 接口返回 429 限流或网络异常时，是否自动回退到 Ashcon 备用接口
+fallback_api_enabled = true
+
+# 可选默认皮肤名：当未查询到玩家同名正版皮肤时使用的兜底皮肤用户名（留空表示不启用）
+default_skin = ""

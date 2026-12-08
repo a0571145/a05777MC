@@ -1,0 +1,435 @@
+//! Lobby plugin commands: `/lobby` (`/hub`, `/l`), `/npc`, and `/setlobby`.
+
+use crate::config::{LobbyConfig, LobbySpawnConfig};
+use crate::state::LobbyRuntime;
+use rustmc_bedwars_api::BedwarsApi;
+use rustmc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec, ServerHandle};
+use rustmc_types::{ChatColor, ChatComponent};
+use std::path::Path;
+use std::sync::Arc;
+use tracing::warn;
+
+/// `/lobby` (alias `/l`): leaves any active BedWars arena and returns to hub spawn.
+pub struct LobbyCommand {
+    pub runtime: Arc<LobbyRuntime>,
+}
+
+impl LobbyCommand {
+    fn send_to_lobby(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let CommandSender::Player { uuid, .. } = ctx.sender else {
+            ctx.reply(
+                ChatComponent::text("仅玩家可执行返回大厅指令。").color(ChatColor::Red),
+            );
+            return Ok(());
+        };
+
+        let lobby_world = self.runtime.world_name();
+        let was_in_lobby = ctx.server.player_world(uuid).as_deref() == Some(lobby_world.as_str());
+        let mut left_arena_to_lobby = false;
+        let mut handled_by_event = false;
+
+        if let Some(bw_api) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
+            if bw_api.player_arena(uuid).is_some() {
+                if !was_in_lobby {
+                    self.runtime.pending_lobby_transfers.write().insert(uuid);
+                }
+                let leave_ok = bw_api.leave_arena(uuid).is_ok();
+                if !was_in_lobby {
+                    handled_by_event = !self.runtime.pending_lobby_transfers.write().remove(&uuid);
+                }
+                if leave_ok
+                    && !was_in_lobby
+                    && ctx.server.player_world(uuid).as_deref() == Some(lobby_world.as_str())
+                {
+                    left_arena_to_lobby = true;
+                }
+            }
+        }
+
+        if left_arena_to_lobby {
+            if !handled_by_event {
+                self.runtime
+                    .apply_lobby_state(ctx.server.as_ref(), &ctx.services, uuid);
+            }
+        } else {
+            self.runtime
+                .send_player_to_lobby(ctx.server.as_ref(), &ctx.services, uuid);
+        }
+        ctx.reply(ChatComponent::text("已传送至起床战争主大厅！").color(ChatColor::Green));
+        Ok(())
+    }
+}
+
+impl CommandHandler for LobbyCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "lobby".to_string(),
+            aliases: vec!["l".to_string()],
+            description: "返回起床战争主大厅".to_string(),
+            usage: "/lobby".to_string(),
+            permission: None,
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        self.send_to_lobby(ctx)
+    }
+}
+
+/// Primary `/hub` handler registered alongside `/lobby` so BedWars hub takes precedence
+/// over `example-plugin`'s `/hub` regardless of plugin load order.
+pub struct LobbyHubCommand {
+    pub runtime: Arc<LobbyRuntime>,
+}
+
+impl CommandHandler for LobbyHubCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "hub".to_string(),
+            aliases: Vec::new(),
+            description: "返回起床战争主大厅".to_string(),
+            usage: "/hub".to_string(),
+            permission: None,
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        LobbyCommand {
+            runtime: Arc::clone(&self.runtime),
+        }
+        .send_to_lobby(ctx)
+    }
+}
+
+/// `/npc <list|reload|tp <id>>`: inspects, reloads, or teleports to configured lobby NPCs.
+pub struct NpcCommand {
+    pub runtime: Arc<LobbyRuntime>,
+}
+
+impl CommandHandler for NpcCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "npc".to_string(),
+            aliases: Vec::new(),
+            description: "管理起床战争主大厅 NPC".to_string(),
+            usage: "/npc <list|reload|tp <id>>".to_string(),
+            permission: Some("rustmc.lobby.admin".to_string()),
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let sub = ctx.args.first().map(|s| s.to_ascii_lowercase());
+        match sub.as_deref() {
+            Some("list") | None => {
+                let npcs = self.runtime.active_npcs();
+                if npcs.is_empty() {
+                    ctx.reply(
+                        ChatComponent::text("当前没有已加载的大厅 NPC。").color(ChatColor::Yellow),
+                    );
+                    return Ok(());
+                }
+                let mut lines = vec![format!("§e主大厅 NPC 列表 ({})：", npcs.len())];
+                for npc in npcs {
+                    lines.push(format!(
+                        "§7- §b{} §8(eid={}, action={}, pos={:.1},{:.1},{:.1})",
+                        npc.id,
+                        npc.entity_id,
+                        npc.action,
+                        npc.location.x,
+                        npc.location.y,
+                        npc.location.z
+                    ));
+                }
+                ctx.reply(ChatComponent::from_legacy_str(&lines.join("\n")));
+            }
+            Some("reload") => {
+                let count = {
+                    let _lifecycle_guard = self.runtime.npc_lifecycle_lock.lock();
+                    let path_opt = self.runtime.config_path.read().clone();
+                    if let Some(path) = path_opt {
+                        let loaded = LobbyConfig::load_or_default(&path)?;
+                        let prev_world_name = self.runtime.config.read().world_name.clone();
+                        let world_changed = loaded.world_name != prev_world_name;
+                        if !ctx
+                            .server
+                            .world_names()
+                            .iter()
+                            .any(|w| w == &loaded.world_name)
+                        {
+                            if !loaded.world_dir.trim().is_empty() {
+                                if let Err(err) = ctx.server.load_world_readonly(
+                                    &loaded.world_name,
+                                    Path::new(&loaded.world_dir),
+                                    "empty",
+                                ) {
+                                    warn!(
+                                        "Could not load lobby world '{}' from '{}': {err}",
+                                        loaded.world_name, loaded.world_dir
+                                    );
+                                }
+                            } else {
+                                warn!(
+                                    "Lobby world '{}' is not loaded and `world_dir` is empty; configure `world_dir` to auto-load it",
+                                    loaded.world_name
+                                );
+                            }
+                        }
+                        if world_changed {
+                            cleanup_old_lobby_world(
+                                &self.runtime,
+                                ctx.server.as_ref(),
+                                &prev_world_name,
+                            );
+                        }
+                        ctx.server.set_world_spawn_location(
+                            &loaded.world_name,
+                            loaded.spawn.to_location(),
+                        );
+                        *self.runtime.config.write() = loaded;
+                    }
+                    self.runtime
+                        .spawn_all_npcs_locked(ctx.server.as_ref(), &ctx.services);
+                    self.runtime.active_npcs().len()
+                };
+                ctx.reply(
+                    ChatComponent::text(format!("已重载大厅配置并重新生成 {count} 个 NPC。"))
+                        .color(ChatColor::Green),
+                );
+            }
+            Some("tp") => {
+                let Some(target_id) = ctx.args.get(1) else {
+                    ctx.reply(
+                        ChatComponent::text("用法: /npc tp <id>").color(ChatColor::Red),
+                    );
+                    return Ok(());
+                };
+                let CommandSender::Player { uuid, .. } = ctx.sender else {
+                    ctx.reply(
+                        ChatComponent::text("仅玩家可传送至大厅 NPC。").color(ChatColor::Red),
+                    );
+                    return Ok(());
+                };
+                let npc = self
+                    .runtime
+                    .active_npcs()
+                    .into_iter()
+                    .find(|n| n.id.eq_ignore_ascii_case(target_id));
+                let Some(npc) = npc else {
+                    ctx.reply(
+                        ChatComponent::text(format!("未找到编号为 '{target_id}' 的 NPC。"))
+                            .color(ChatColor::Red),
+                    );
+                    return Ok(());
+                };
+                if let Some(bw_api) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
+                    if bw_api.player_arena(uuid).is_some() {
+                        let _ = bw_api.leave_arena(uuid);
+                    }
+                }
+                let world_name = self.runtime.world_name();
+                ctx.server.anticheat_exempt_ticks(uuid, 40);
+                if ctx.server.player_world(uuid).as_deref() != Some(&world_name) {
+                    let _ = ctx.server.transfer_player_world(uuid, &world_name, npc.location);
+                } else {
+                    let _ = ctx.server.teleport_player(uuid, npc.location);
+                }
+                ctx.reply(
+                    ChatComponent::text(format!("已传送至 NPC '{}'。", npc.id))
+                        .color(ChatColor::Green),
+                );
+            }
+            Some(other) => {
+                ctx.reply(
+                    ChatComponent::text(format!(
+                        "未知子指令 '{other}'。用法: /npc <list|reload|tp <id>>"
+                    ))
+                    .color(ChatColor::Red),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
+        if ctx.args.len() <= 1 {
+            let prefix = ctx.args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            return ["list", "reload", "tp"]
+                .into_iter()
+                .filter(|s| s.starts_with(&prefix))
+                .map(str::to_string)
+                .collect();
+        }
+        if ctx.args.len() == 2 && ctx.args[0].eq_ignore_ascii_case("tp") {
+            let prefix = ctx.args[1].to_ascii_lowercase();
+            return self
+                .runtime
+                .active_npcs()
+                .into_iter()
+                .map(|n| n.id)
+                .filter(|id| id.to_ascii_lowercase().starts_with(&prefix))
+                .collect();
+        }
+        Vec::new()
+    }
+}
+
+/// `/setlobby`: updates the hub spawn point to the sender's current world & location.
+pub struct SetLobbyCommand {
+    pub runtime: Arc<LobbyRuntime>,
+}
+
+impl CommandHandler for SetLobbyCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "setlobby".to_string(),
+            aliases: Vec::new(),
+            description: "将起床战争主大厅出生点设置为当前位置".to_string(),
+            usage: "/setlobby".to_string(),
+            permission: Some("rustmc.lobby.admin".to_string()),
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let CommandSender::Player { uuid, .. } = ctx.sender else {
+            ctx.reply(
+                ChatComponent::text("仅玩家可执行 /setlobby。").color(ChatColor::Red),
+            );
+            return Ok(());
+        };
+        let Some(player) = ctx.server.get_player(uuid) else {
+            return Ok(());
+        };
+
+        if let Some(bw_api) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
+            let is_arena_world = bw_api.arenas().into_iter().any(|arena| {
+                bw_api.arena_world(&arena.id).as_deref() == Some(player.world.as_str())
+            });
+            if is_arena_world {
+                ctx.reply(
+                    ChatComponent::text(format!(
+                        "不能将起床战争地图世界 '{}' 设置为主大厅出生点！",
+                        player.world
+                    ))
+                    .color(ChatColor::Red),
+                );
+                return Ok(());
+            }
+        }
+
+        let void_y = self.runtime.config.read().void_y;
+        if player.location.y < void_y {
+            ctx.reply(
+                ChatComponent::text(format!(
+                    "当前位置 Y={:.1} 低于大厅虚空救援阈值 void_y={:.1}，无法设置主大厅出生点！",
+                    player.location.y, void_y
+                ))
+                .color(ChatColor::Red),
+            );
+            return Ok(());
+        }
+
+        let (prev_world_name, prev_world_dir, world_changed, cleared_mismatched_world_dir) = {
+            let _lifecycle_guard = self.runtime.npc_lifecycle_lock.lock();
+            let mut next_cfg = self.runtime.config.read().clone();
+            let prev_world_name = next_cfg.world_name.clone();
+            let prev_world_dir = next_cfg.world_dir.clone();
+            let world_changed = prev_world_name != player.world;
+            let mut cleared_mismatched_world_dir = false;
+
+            next_cfg.world_name = player.world.clone();
+            next_cfg.spawn = LobbySpawnConfig::from_location(player.location);
+
+            if world_changed && !prev_world_dir.trim().is_empty() {
+                let dir_leaf_matches = Path::new(&prev_world_dir)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|leaf| leaf == player.world);
+                if !dir_leaf_matches {
+                    next_cfg.world_dir.clear();
+                    cleared_mismatched_world_dir = true;
+                }
+            }
+
+            // Persist atomically to disk BEFORE mutating in-memory config, world spawn, or NPCs.
+            if let Some(path) = self.runtime.config_path.read().clone() {
+                next_cfg.save(&path)?;
+            }
+
+            if world_changed {
+                cleanup_old_lobby_world(&self.runtime, ctx.server.as_ref(), &prev_world_name);
+            }
+
+            *self.runtime.config.write() = next_cfg;
+            ctx.server
+                .set_world_spawn_location(&player.world, player.location);
+
+            if world_changed {
+                self.runtime
+                    .spawn_all_npcs_locked(ctx.server.as_ref(), &ctx.services);
+            }
+
+            (
+                prev_world_name,
+                prev_world_dir,
+                world_changed,
+                cleared_mismatched_world_dir,
+            )
+        };
+
+        ctx.reply(
+            ChatComponent::text(format!(
+                "已将世界 '{}' 的大厅出生点更新为 ({:.2}, {:.2}, {:.2})。",
+                player.world, player.location.x, player.location.y, player.location.z
+            ))
+            .color(ChatColor::Green),
+        );
+        if cleared_mismatched_world_dir {
+            warn!(
+                "Lobby world changed from '{}' to '{}'; cleared mismatched world_dir '{}' to prevent loading the old world directory on next startup",
+                prev_world_name, player.world, prev_world_dir
+            );
+            ctx.reply(
+                ChatComponent::text(format!(
+                    "注意：大厅世界已从 '{}' 切换为 '{}'，原 world_dir ('{}') 已清空以防止下次启动加载旧目录；若 '{}' 需要从磁盘加载，请在 lobby.toml 中手动配置 world_dir。",
+                    prev_world_name, player.world, prev_world_dir, player.world
+                ))
+                .color(ChatColor::Yellow),
+            );
+        } else if world_changed && prev_world_dir.trim().is_empty() {
+            ctx.reply(
+                ChatComponent::text(format!(
+                    "注意：大厅世界已切换为 '{}'，当前 world_dir 为空，请确认 lobby.toml 配置正确。",
+                    player.world
+                ))
+                .color(ChatColor::Yellow),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn cleanup_old_lobby_world(
+    runtime: &LobbyRuntime,
+    server: &dyn ServerHandle,
+    prev_world_name: &str,
+) {
+    let old_world_players: Vec<uuid::Uuid> = server
+        .online_players()
+        .into_iter()
+        .filter(|p| p.world == prev_world_name)
+        .map(|p| p.uuid)
+        .collect();
+    for pid in &old_world_players {
+        if runtime.open_selectors.write().remove(pid) {
+            server.close_window(*pid, crate::GAME_SELECTOR_WINDOW_ID);
+        }
+        server.clear_sidebar_scoreboard(*pid);
+        runtime.clear_visibility_pairs(server, *pid);
+    }
+    if !old_world_players.is_empty() {
+        let mut hidden = runtime.hidden_players.write();
+        for pid in &old_world_players {
+            hidden.remove(pid);
+        }
+    }
+}

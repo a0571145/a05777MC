@@ -1,0 +1,72 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustmc-types",
+    "crates/rustmc-nbt",
+    "crates/rustmc-protocol",
+    "crates/rustmc-world",
+    "crates/rustmc-plugin",
+    "crates/rustmc-server",
+    "crates/rustmc-example-plugin",
+    "crates/rustmc-integration-tests",
+    "crates/rustmc-anticheat",
+    "crates/rustmc-bedwars-api",
+    "crates/rustmc-bedwars",
+    "crates/rustmc-lobby",
+    "crates/rustmc-bwaddons",
+    "crates/rustmc-killtitle",
+    "crates/rustmc-owner-announcer",
+    "crates/rustmc-skins",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["RustMC Contributors"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+uuid = { version = "1", features = ["v3", "v4", "serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+flate2 = "1"
+aes = "0.8"
+cfb8 = "0.8"
+cipher = "0.4"
+rsa = "0.9"
+sha1 = "0.10"
+num-bigint = "0.4"
+rand = "0.8"
+dashmap = "6"
+parking_lot = "0.12"
+async-trait = "0.1"
+libloading = "0.8"
+clap = { version = "4", features = ["derive"] }
+ipnet = "2"
+tempfile = "3"
+chrono = { version = "0.4", features = ["serde"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+
+# Internal workspace crates
+rustmc-types = { path = "crates/rustmc-types" }
+rustmc-nbt = { path = "crates/rustmc-nbt" }
+rustmc-protocol = { path = "crates/rustmc-protocol" }
+rustmc-world = { path = "crates/rustmc-world" }
+rustmc-plugin = { path = "crates/rustmc-plugin" }
+rustmc-server = { path = "crates/rustmc-server" }
+rustmc-example-plugin = { path = "crates/rustmc-example-plugin" }
+rustmc-anticheat = { path = "crates/rustmc-anticheat" }
+rustmc-bedwars-api = { path = "crates/rustmc-bedwars-api" }
+rustmc-bedwars = { path = "crates/rustmc-bedwars" }
+rustmc-lobby = { path = "crates/rustmc-lobby" }
+rustmc-bwaddons = { path = "crates/rustmc-bwaddons" }
+rustmc-killtitle = { path = "crates/rustmc-killtitle" }
+rustmc-owner-announcer = { path = "crates/rustmc-owner-announcer" }
+rustmc-skins = { path = "crates/rustmc-skins" }

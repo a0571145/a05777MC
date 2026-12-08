@@ -1,0 +1,100 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "temple_quads"
+display_name = "古老神殿 (Temple)"
+mode = "quads"
+min_players = 4
+max_players = 16
+team_size = 4
+world_name = "arena_temple"
+world_dir = "maps/arenas/temple"
+void_y = 35.0
+
+[waiting_lobby]
+x = 0.5
+y = 103.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 96.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -100
+y = 35
+z = -100
+
+[bounds_max]
+x = 100
+y = 99
+z = 100
+
+[[teams]]
+color = "red"
+spawn = { x = -69.5, y = 63.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -60, y = 63, z = 0 }
+bed_head = { x = -59, y = 63, z = 0 }
+forge = { x = -74.5, y = 63.0, z = 0.5 }
+shop_npc = { x = -69.5, y = 63.0, z = -2.0, yaw = 0.0, pitch = 0.0 }
+upgrade_npc = { x = -70.5, y = 63.0, z = 4.5, yaw = -166.0, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 0.5, y = 63.0, z = -69.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 63, z = -60 }
+bed_head = { x = 0, y = 63, z = -59 }
+forge = { x = 0.5, y = 63.0, z = -74.5 }
+shop_npc = { x = 2.5, y = 63.0, z = -69.5, yaw = 90.0, pitch = 0.0 }
+upgrade_npc = { x = -3.5, y = 63.0, z = -70.5, yaw = -76.0, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 0.5, y = 63.0, z = 70.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 63, z = 60 }
+bed_head = { x = 0, y = 63, z = 59 }
+forge = { x = 0.5, y = 63.0, z = 74.5 }
+shop_npc = { x = -2.0, y = 63.0, z = 70.5, yaw = -90.0, pitch = 0.0 }
+upgrade_npc = { x = 4.5, y = 63.0, z = 69.5, yaw = 76.0, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 70.5, y = 63.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 60, y = 63, z = 0 }
+bed_head = { x = 59, y = 63, z = 0 }
+forge = { x = 74.5, y = 63.0, z = 0.5 }
+shop_npc = { x = 70.5, y = 63.0, z = 2.5, yaw = -180.0, pitch = 0.0 }
+upgrade_npc = { x = 69.5, y = 63.0, z = -3.5, yaw = -14.0, pitch = 0.0 }
+
+[[diamond_generators]]
+x = -41.5
+y = 59.0
+z = -41.5
+
+[[diamond_generators]]
+x = 42.5
+y = 59.0
+z = -41.5
+
+[[diamond_generators]]
+x = 42.5
+y = 59.0
+z = 42.5
+
+[[diamond_generators]]
+x = -41.5
+y = 59.0
+z = 42.5
+
+[[emerald_generators]]
+x = 9.5
+y = 60.0
+z = -8.5
+
+[[emerald_generators]]
+x = -8.5
+y = 60.0
+z = 9.5

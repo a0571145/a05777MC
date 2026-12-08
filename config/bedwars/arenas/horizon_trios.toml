@@ -1,0 +1,100 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "horizon_trios"
+display_name = "天际地平线 · 三人 (Horizon Trios)"
+mode = "trios"
+min_players = 6
+max_players = 12
+team_size = 3
+world_name = "arena_horizon_trios"
+world_dir = "maps/arenas/horizon"
+void_y = 5.0
+
+[waiting_lobby]
+x = 0.5
+y = 148.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 141.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -119
+y = 0
+z = -119
+
+[bounds_max]
+x = 119
+y = 144
+z = 119
+
+[[teams]]
+color = "red"
+spawn = { x = 0.5, y = 75.0, z = -88.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 75, z = -77 }
+bed_head = { x = 0, y = 75, z = -78 }
+forge = { x = 0.5, y = 75.0, z = -92.5 }
+shop_npc = { x = 6.5, y = 75.0, z = -88.5, yaw = 90.0, pitch = 0.0 }
+upgrade_npc = { x = -5.5, y = 75.0, z = -88.5, yaw = -90.0, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 89.5, y = 75.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 77, y = 75, z = 0 }
+bed_head = { x = 78, y = 75, z = 0 }
+forge = { x = 93.5, y = 75.0, z = 0.5 }
+shop_npc = { x = 89.5, y = 75.0, z = 6.5, yaw = -180.0, pitch = 0.0 }
+upgrade_npc = { x = 89.5, y = 75.0, z = -5.5, yaw = 0.0, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 0.5, y = 75.0, z = 89.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 75, z = 77 }
+bed_head = { x = 0, y = 75, z = 78 }
+forge = { x = 0.5, y = 75.0, z = 93.5 }
+shop_npc = { x = -5.5, y = 75.0, z = 89.5, yaw = -90.0, pitch = 0.0 }
+upgrade_npc = { x = 6.5, y = 75.0, z = 89.5, yaw = 90.0, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = -88.5, y = 75.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -77, y = 75, z = 0 }
+bed_head = { x = -78, y = 75, z = 0 }
+forge = { x = -92.5, y = 75.0, z = 0.5 }
+shop_npc = { x = -88.5, y = 75.0, z = -5.5, yaw = 0.0, pitch = 0.0 }
+upgrade_npc = { x = -88.5, y = 75.0, z = 6.5, yaw = -180.0, pitch = 0.0 }
+
+[[diamond_generators]]
+x = -65.5
+y = 73.0
+z = -65.5
+
+[[diamond_generators]]
+x = 65.5
+y = 74.0
+z = -64.5
+
+[[diamond_generators]]
+x = 66.5
+y = 73.0
+z = 66.5
+
+[[diamond_generators]]
+x = -64.5
+y = 74.0
+z = 65.5
+
+[[emerald_generators]]
+x = 17.5
+y = 81.0
+z = -16.5
+
+[[emerald_generators]]
+x = -16.5
+y = 81.0
+z = 17.5

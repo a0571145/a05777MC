@@ -1,0 +1,320 @@
+//! Core-layer bridge between `rustmc-server` and `rustmc-anticheat`.
+
+use crate::server::{ConnectedPlayer, ServerInner};
+use rustmc_anticheat::{BlockLookup, CheckViolation, ViolationAction};
+use rustmc_plugin::{
+    AnticheatPunishEvent, AnticheatViolationEvent, PermissionProvider, ServerHandle,
+};
+use rustmc_protocol::PlayClientbound;
+use rustmc_types::{BlockPos, BlockState, ChatComponent, Location};
+use rustmc_world::WorldManager;
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// [`BlockLookup`] adapter backed by a multi-world [`WorldManager`].
+pub struct WorldManagerBlockLookup(pub Arc<WorldManager>);
+
+impl BlockLookup for WorldManagerBlockLookup {
+    fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+        self.0
+            .get_world(world)
+            .and_then(|w| rustmc_world::World::get_block_if_loaded(&w, pos))
+            .unwrap_or(BlockState::AIR)
+    }
+
+    fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.0
+            .get_world(world)
+            .map(|w| rustmc_world::World::get_block_if_loaded(&w, pos).is_some())
+            .unwrap_or(false)
+    }
+}
+
+/// Aggregated result of processing one or more anticheat violations.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ViolationOutcome {
+    pub cancelled: bool,
+    pub setback_to: Option<Location>,
+    pub kicked: bool,
+}
+
+/// Synchronizes a player's anticheat exemption & default alert status from permissions.
+pub fn sync_player_anticheat_perms(server: &Arc<ServerInner>, uuid: Uuid) {
+    let ac_cfg = server.runtime_config.read().anticheat.clone();
+    let bypass = server
+        .permissions
+        .player_has_permission(uuid, &ac_cfg.bypass_permission);
+    server
+        .anticheat
+        .set_player_exempt(uuid, bypass || server.manual_exempt.contains(&uuid));
+
+    let has_alert = server
+        .permissions
+        .player_has_permission(uuid, &ac_cfg.alert_permission);
+    if has_alert && !server.alerts_muted.contains(&uuid) {
+        server.anticheat.set_alerts(uuid, true);
+    } else if !has_alert {
+        server.anticheat.set_alerts(uuid, false);
+    }
+}
+
+/// Processes [`CheckViolation`]s emitted by [`rustmc_anticheat::AnticheatEngine`]:
+/// fires plugin events, dispatches staff alerts, applies setbacks, and executes kicks.
+pub fn process_violations(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    violations: Vec<CheckViolation>,
+) -> ViolationOutcome {
+    process_violations_with_movement(server, player, violations, None)
+}
+
+/// Processes [`CheckViolation`]s emitted by [`rustmc_anticheat::AnticheatEngine`], optionally
+/// reverting `AnticheatEngine`'s internal setback position to `attempted_to` if every setback
+/// violation was cancelled by `AnticheatViolationEvent` listeners.
+pub fn process_violations_with_movement(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    violations: Vec<CheckViolation>,
+    attempted_to: Option<Location>,
+) -> ViolationOutcome {
+    let mut outcome = ViolationOutcome::default();
+    if violations.is_empty() {
+        return outcome;
+    }
+
+    let had_setback_violation = violations
+        .iter()
+        .any(|v| v.setback_to.is_some() || matches!(v.action, ViolationAction::Setback(_)));
+    let should_resync_blocks_on_setback = violations.iter().any(|v| {
+        matches!(
+            v.check,
+            rustmc_anticheat::CheckType::Fly
+                | rustmc_anticheat::CheckType::NoFall
+                | rustmc_anticheat::CheckType::Phase
+                | rustmc_anticheat::CheckType::Step
+        )
+    });
+
+    let tp_seq_before = player.teleport_seq.load(Ordering::Acquire);
+    let origin_world = player.world.read().clone();
+    let alert_perm = server.runtime_config.read().anticheat.alert_permission.clone();
+    let subscribers: HashSet<Uuid> = server.anticheat.alert_subscribers().into_iter().collect();
+
+    for v in violations {
+        let mut ev = AnticheatViolationEvent {
+            uuid: v.player_uuid,
+            username: v.player_name.clone(),
+            check_name: v.check.display_name_zh().to_string(),
+            vl: v.vl,
+            max_vl: v.max_vl,
+            detail: v.detail.clone(),
+            cancelled: false,
+        };
+        server.events.fire(&mut ev);
+        if ev.cancelled {
+            server
+                .anticheat
+                .refund_violation_vl(player.profile.uuid, v.check, v.added_vl);
+            continue;
+        }
+
+        let alert_msg = ChatComponent::from_legacy_str(&v.format_staff_alert());
+
+        tracing::warn!(
+            player = %v.player_name,
+            check = %v.check.display_name_zh(),
+            vl = v.vl,
+            max_vl = v.max_vl,
+            detail = %v.detail,
+            "触发反作弊检测"
+        );
+
+        for staff in server.all_players() {
+            let suuid = staff.profile.uuid;
+            let has_alert_perm = server.permissions.player_has_permission(suuid, &alert_perm);
+            if !has_alert_perm {
+                if subscribers.contains(&suuid) {
+                    server.anticheat.set_alerts(suuid, false);
+                }
+                continue;
+            }
+            if subscribers.contains(&suuid) || !server.alerts_muted.contains(&suuid) {
+                let _ = server.send_message(suuid, alert_msg.clone());
+            }
+        }
+
+        if v.cancelled {
+            outcome.cancelled = true;
+        }
+
+        match v.action {
+            ViolationAction::None | ViolationAction::Alert => {}
+            ViolationAction::Cancel => {
+                outcome.cancelled = true;
+            }
+            ViolationAction::Setback(safe_loc) => {
+                outcome.cancelled = true;
+                outcome.setback_to = Some(safe_loc);
+            }
+            ViolationAction::Kick(ref reason) | ViolationAction::Ban(ref reason) => {
+                let is_ban = matches!(v.action, ViolationAction::Ban(_));
+                let action_label = if is_ban { "ban" } else { "kick" };
+                let mut punish_ev = AnticheatPunishEvent {
+                    uuid: v.player_uuid,
+                    username: v.player_name.clone(),
+                    check_name: v.check.display_name_zh().to_string(),
+                    vl: v.vl,
+                    action: action_label.to_string(),
+                    cancelled: false,
+                };
+                server.events.fire(&mut punish_ev);
+                if !punish_ev.cancelled {
+                    outcome.cancelled = true;
+                    outcome.kicked = true;
+                    let kick_msg = if reason.contains("反作弊") {
+                        reason.clone()
+                    } else {
+                        format!(
+                            "§c[反作弊] 检测到异常行为（{}），已断开连接",
+                            v.check.display_name_zh()
+                        )
+                    };
+                    if is_ban {
+                        server.banned_uuids.insert(v.player_uuid, kick_msg.clone());
+                        server
+                            .banned_names
+                            .insert(v.player_name.to_ascii_lowercase(), kick_msg.clone());
+                    }
+                    player.kick(ChatComponent::from_legacy_str(&kick_msg));
+                    break;
+                } else if let Some(safe_loc) = v.setback_to {
+                    outcome.cancelled = true;
+                    outcome.setback_to = Some(safe_loc);
+                }
+            }
+        }
+    }
+
+    if !outcome.kicked {
+        let teleported_by_listener = player.teleport_seq.load(Ordering::Acquire) != tp_seq_before;
+        if let Some(safe_loc) = outcome.setback_to {
+            // Canonical lock order (`player.world` -> `player.state`): re-verify the player is
+            // still in `origin_world` and was not concurrently teleported before arming setback.
+            let applied = {
+                let world_guard = player.world.read();
+                let mut st = player.state.write();
+                if *world_guard != origin_world
+                    || player.teleport_seq.load(Ordering::Acquire) != tp_seq_before
+                {
+                    None
+                } else {
+                    let old_chunk = st.location.chunk_pos();
+                    let world_name = world_guard.clone();
+                    // Only reset fall distance when setting back onto server-verified solid ground;
+                    // mid-air setbacks must NEVER erase accumulated fall distance!
+                    let landed_on_ground = safe_loc.on_ground
+                        && server.worlds.get_world(&world_name).is_some_and(|w| {
+                            crate::play::handler::is_server_supported_on_ground(
+                                &w,
+                                safe_loc,
+                                player.protocol_version,
+                            )
+                        });
+                    if landed_on_ground {
+                        player.reset_fall();
+                    }
+                    *player.last_vy.lock() = 0.0;
+                    // Arm anticheat setback BEFORE releasing locks so a concurrent movement
+                    // packet cannot observe `st.location == safe_loc` without `pending_teleport`.
+                    server
+                        .anticheat
+                        .on_player_setback(player.profile.uuid, &world_name, safe_loc);
+                    player.teleport_seq.fetch_add(1, Ordering::Release);
+                    st.location = safe_loc;
+                    Some((world_name, old_chunk))
+                }
+            };
+            if let Some((world_name, old_chunk)) = applied {
+                if old_chunk != safe_loc.chunk_pos() {
+                    crate::play::handler::sync_chunks_around_current_state(server, player);
+                    server.sync_player_visibility_for_target(player);
+                }
+                // Self-heal any client ghost block / door / slab desync around the violation site
+                // so a stale client-predicted block cannot trigger a Fly/Phase setback loop.
+                if should_resync_blocks_on_setback {
+                    if let Some(w) = server.worlds.get_world(&world_name) {
+                        let center = attempted_to.unwrap_or(safe_loc);
+                        let cx = center.x.floor() as i32;
+                        let cy = center.y.floor() as i32;
+                        let cz = center.z.floor() as i32;
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                let by = cy + dy;
+                                if !(0..256).contains(&by) {
+                                    continue;
+                                }
+                                for dz in -1..=1 {
+                                    let bpos = BlockPos::new(cx + dx, by, cz + dz);
+                                    if let Some(bstate) = w.get_block_if_loaded(bpos) {
+                                        player.send(PlayClientbound::BlockChange {
+                                            location: bpos,
+                                            block_state: bstate,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Refresh setback grace right before sending PlayerPositionAndLook so chunk
+                // streaming duration does not consume grace ticks.
+                server
+                    .anticheat
+                    .on_player_setback(player.profile.uuid, &world_name, safe_loc);
+                player.send(PlayClientbound::PlayerPositionAndLook {
+                    x: safe_loc.x,
+                    y: safe_loc.y,
+                    z: safe_loc.z,
+                    yaw: safe_loc.yaw,
+                    pitch: safe_loc.pitch,
+                    flags: 0,
+                });
+                let (fx, fy, fz) = safe_loc.fixed_point_xyz();
+                let yaw_b = safe_loc.yaw_byte();
+                let pitch_b = safe_loc.pitch_byte();
+                server.broadcast_world_except(
+                    &world_name,
+                    player.profile.uuid,
+                    PlayClientbound::EntityTeleport {
+                        entity_id: player.entity_id,
+                        x: fx,
+                        y: fy,
+                        z: fz,
+                        yaw: yaw_b,
+                        pitch: pitch_b,
+                        on_ground: safe_loc.on_ground,
+                    },
+                );
+                server.broadcast_world_except(
+                    &world_name,
+                    player.profile.uuid,
+                    PlayClientbound::EntityHeadLook {
+                        entity_id: player.entity_id,
+                        head_yaw: yaw_b,
+                    },
+                );
+                server.sync_carried_passenger(player.profile.uuid, &world_name, safe_loc);
+            }
+        } else if had_setback_violation && !outcome.cancelled && !teleported_by_listener {
+            if let Some(original_to) = attempted_to {
+                server
+                    .anticheat
+                    .revert_cancelled_setback(player.profile.uuid, original_to);
+            }
+        }
+    }
+
+    outcome
+}

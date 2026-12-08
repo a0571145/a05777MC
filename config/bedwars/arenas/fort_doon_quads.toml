@@ -1,0 +1,100 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "fort_doon_quads"
+display_name = "杜恩要塞 (Fort Doon)"
+mode = "quads"
+min_players = 4
+max_players = 16
+team_size = 4
+world_name = "arena_fort_doon"
+world_dir = "maps/arenas/fort_doon"
+void_y = 48.0
+
+[waiting_lobby]
+x = 0.5
+y = 187.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 180.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -114
+y = 37
+z = -114
+
+[bounds_max]
+x = 114
+y = 183
+z = 114
+
+[[teams]]
+color = "red"
+spawn = { x = -86.5, y = 72.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -73, y = 72, z = 0 }
+bed_head = { x = -74, y = 72, z = 0 }
+forge = { x = -89.5, y = 72.0, z = 0.5 }
+shop_npc = { x = -86.5, y = 72.0, z = -5.5, yaw = 0.0, pitch = 0.0 }
+upgrade_npc = { x = -86.5, y = 72.0, z = 6.5, yaw = -180.0, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 0.5, y = 72.0, z = -86.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 72, z = -73 }
+bed_head = { x = 0, y = 72, z = -74 }
+forge = { x = 0.5, y = 72.0, z = -89.5 }
+shop_npc = { x = 6.5, y = 72.0, z = -86.5, yaw = 90.0, pitch = 0.0 }
+upgrade_npc = { x = -5.5, y = 72.0, z = -86.5, yaw = -90.0, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 0.5, y = 72.0, z = 87.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 72, z = 73 }
+bed_head = { x = 0, y = 72, z = 74 }
+forge = { x = 0.5, y = 72.0, z = 90.5 }
+shop_npc = { x = -5.5, y = 72.0, z = 87.5, yaw = -90.0, pitch = 0.0 }
+upgrade_npc = { x = 6.5, y = 72.0, z = 87.5, yaw = 90.0, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 87.5, y = 72.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 73, y = 72, z = 0 }
+bed_head = { x = 74, y = 72, z = 0 }
+forge = { x = 90.5, y = 72.0, z = 0.5 }
+shop_npc = { x = 87.5, y = 72.0, z = 6.5, yaw = -180.0, pitch = 0.0 }
+upgrade_npc = { x = 87.5, y = 72.0, z = -5.5, yaw = 0.0, pitch = 0.0 }
+
+[[diamond_generators]]
+x = -71.5
+y = 78.0
+z = -71.5
+
+[[diamond_generators]]
+x = 72.5
+y = 78.0
+z = -71.5
+
+[[diamond_generators]]
+x = 72.5
+y = 78.0
+z = 72.5
+
+[[diamond_generators]]
+x = -71.5
+y = 78.0
+z = 72.5
+
+[[emerald_generators]]
+x = -6.5
+y = 77.0
+z = -6.5
+
+[[emerald_generators]]
+x = 7.5
+y = 77.0
+z = 7.5

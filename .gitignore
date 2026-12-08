@@ -1,0 +1,11 @@
+/target
+/dist/
+world/
+data/*.json
+*.log
+.DS_Store
+plugins/*.so
+plugins/*.dylib
+plugins/*.dll
+maps/downloaded/
+

@@ -1,0 +1,72 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "cryptic_4v4"
+display_name = "秘境谜窟 · 4v4 (Cryptic 4v4)"
+mode = "4v4"
+min_players = 2
+max_players = 8
+team_size = 4
+world_name = "arena_cryptic"
+world_dir = "maps/arenas/cryptic"
+void_y = 36.0
+
+[waiting_lobby]
+x = 0.5
+y = 152.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 2.5
+y = 145.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -95
+y = 25
+z = -115
+
+[bounds_max]
+x = 95
+y = 148
+z = 115
+
+[[teams]]
+color = "red"
+spawn = { x = 2.5, y = 78.0, z = 86.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 2, y = 77, z = 73 }
+bed_head = { x = 2, y = 77, z = 74 }
+forge = { x = 2.5, y = 78.0, z = 90.5 }
+shop_npc = { x = -1.5, y = 78.0, z = 86.5, yaw = -90.0, pitch = 0.0 }
+upgrade_npc = { x = 6.5, y = 78.0, z = 86.5, yaw = 90.0, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 2.5, y = 78.0, z = -85.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 2, y = 77, z = -73 }
+bed_head = { x = 2, y = 77, z = -74 }
+forge = { x = 2.5, y = 78.0, z = -89.5 }
+shop_npc = { x = 6.5, y = 78.0, z = -85.5, yaw = 90.0, pitch = 0.0 }
+upgrade_npc = { x = -1.5, y = 78.0, z = -85.5, yaw = -90.0, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 70.5
+y = 74.0
+z = 0.5
+
+[[diamond_generators]]
+x = -69.5
+y = 79.0
+z = 0.5
+
+[[emerald_generators]]
+x = 21.5
+y = 69.0
+z = 0.5
+
+[[emerald_generators]]
+x = -24.5
+y = 82.0
+z = 0.5

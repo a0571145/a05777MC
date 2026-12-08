@@ -1,0 +1,32 @@
+# RustMC Commercial BedWars Global Configuration
+
+lobby_world = "bw_lobby"
+stats_file = "data/bedwars_stats.json"
+arenas_dir = "config/bedwars/arenas"
+
+countdown_seconds = 20
+fast_countdown_seconds = 5
+respawn_seconds = 5
+reconnect_grace_seconds = 120
+kill_credit_seconds = 10
+void_kill_y = 35.0
+
+[phase_schedule]
+diamond_ii_secs = 360
+emerald_ii_secs = 720
+diamond_iii_secs = 1080
+emerald_iii_secs = 1440
+bed_destruction_secs = 1800
+sudden_death_secs = 2160
+game_over_secs = 2520
+
+[rewards]
+win_coins = 100
+kill_coins = 15
+final_kill_coins = 30
+bed_break_coins = 50
+win_xp = 250
+kill_xp = 25
+final_kill_xp = 50
+bed_break_xp = 75
+participation_xp = 25

@@ -1,0 +1,25 @@
+[package]
+name = "rustmc-killtitle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kill-count rank title plugin (chat prefix, tablist teams, rank-up broadcasts) for RustMC"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rustmc-types = { workspace = true }
+rustmc-plugin = { workspace = true }
+rustmc-bedwars-api = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

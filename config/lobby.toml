@@ -1,0 +1,129 @@
+# RustMC 起床战争主大厅配置
+# 坐标已与 maps/bw_lobby/region/*.mca 严格校验
+
+world_name = "bw_lobby"
+world_dir = "maps/bw_lobby"
+void_y = 40.0
+protect_blocks = true
+disable_pvp = true
+scoreboard_title = "§e§l起床战争大厅"
+scoreboard_footer = "§etest.rustmc.dev"
+
+[spawn]
+x = 0.5
+y = 65.0
+z = 0.5
+yaw = 180.0
+pitch = 0.0
+
+[[npcs]]
+id = "bw_solo"
+name = "§a§l起床战争 · 单人"
+x = -9.5
+y = 66.0
+z = -10.5
+yaw = -42.0
+pitch = 0.0
+action = "join_solo"
+look_at_players = true
+hologram_lines = [
+  "§a§l起床战争 单人模式",
+  "§78 支队伍 • 每队 1 人",
+  "§e▸ 点击开始匹配！",
+]
+
+[[npcs]]
+id = "bw_doubles"
+name = "§b§l起床战争 · 双人"
+x = -5.5
+y = 66.0
+z = -12.5
+yaw = -23.0
+pitch = 0.0
+action = "join_doubles"
+look_at_players = true
+hologram_lines = [
+  "§b§l起床战争 双人模式",
+  "§78 支队伍 • 每队 2 人",
+  "§e▸ 点击开始匹配！",
+]
+
+[[npcs]]
+id = "bw_quads"
+name = "§e§l起床战争 · 四人"
+x = -1.5
+y = 66.0
+z = -13.5
+yaw = -8.0
+pitch = 0.0
+action = "join_quads"
+look_at_players = true
+hologram_lines = [
+  "§e§l起床战争 4v4v4v4",
+  "§74 支队伍 • 每队 4 人",
+  "§e▸ 点击开始匹配！",
+]
+
+[[npcs]]
+id = "bw_quick_join"
+name = "§6§l快速加入对局"
+x = 2.5
+y = 66.0
+z = -13.5
+yaw = 8.0
+pitch = 0.0
+action = "quick_join"
+look_at_players = true
+hologram_lines = [
+  "§6§l快速开始游戏",
+  "§7自动匹配最佳房间",
+  "§e▸ 点击立即加入！",
+]
+
+[[npcs]]
+id = "bw_stats"
+name = "§d§l战绩与排行榜"
+x = 6.5
+y = 66.0
+z = -12.5
+yaw = 23.0
+pitch = 0.0
+action = "stats"
+look_at_players = true
+hologram_lines = [
+  "§d§l个人战绩与排行",
+  "§7胜场 • 最终击杀 • 拆床",
+  "§e▸ 点击查看详情！",
+]
+
+[[npcs]]
+id = "bw_shop"
+name = "§c§l快捷购买与装饰"
+x = 10.5
+y = 66.0
+z = -10.5
+yaw = 42.0
+pitch = 0.0
+action = "quick_buy"
+look_at_players = true
+hologram_lines = [
+  "§c§l快捷购买配置",
+  "§7自定义商店快捷栏",
+  "§e▸ 点击打开配置！",
+]
+
+[[npcs]]
+id = "bw_rush"
+name = "§c§l极速起床"
+x = 0.5
+y = 65.0
+z = -5.5
+yaw = 0.0
+pitch = 0.0
+action = "join_rush"
+look_at_players = true
+hologram_lines = [
+  "§c§l极速起床模式",
+  "§7自动三层包床 • 满级熔炉 • 极速搭桥",
+  "§e▸ 点击开始匹配！",
+]

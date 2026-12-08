@@ -1,0 +1,11 @@
+# RustMC 特殊玩法扩展配置 (Rush / 快速存箱)
+
+quick_deposit_enabled = true
+
+rush = [
+  "rush_speedway",
+  "rush_lighthouse",
+]
+
+fast_bridge_max_blocks = 5
+fast_bridge_period_ticks = 2

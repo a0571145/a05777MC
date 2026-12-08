@@ -1,0 +1,146 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "glacier_doubles"
+display_name = "极地冰川 · 双人 (Glacier Doubles)"
+mode = "doubles"
+min_players = 4
+max_players = 16
+team_size = 2
+world_name = "arena_glacier_doubles"
+world_dir = "maps/arenas/glacier"
+void_y = 50.0
+
+[waiting_lobby]
+x = 0.5
+y = 118.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 111.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -109
+y = 39
+z = -109
+
+[bounds_max]
+x = 109
+y = 114
+z = 109
+
+[[teams]]
+color = "red"
+spawn = { x = -31.5, y = 81.0, z = -82.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = -32, y = 81, z = -65 }
+bed_head = { x = -32, y = 81, z = -66 }
+forge = { x = -31.5, y = 81.0, z = -85.5 }
+shop_npc = { x = -28.0, y = 81.0, z = -86.5, yaw = 41.2, pitch = 0.0 }
+upgrade_npc = { x = -35.0, y = 81.0, z = -86.5, yaw = -41.2, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 32.5, y = 81.0, z = -82.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 32, y = 81, z = -65 }
+bed_head = { x = 32, y = 81, z = -66 }
+forge = { x = 32.5, y = 81.0, z = -85.5 }
+shop_npc = { x = 36.0, y = 81.0, z = -86.5, yaw = 41.2, pitch = 0.0 }
+upgrade_npc = { x = 29.0, y = 81.0, z = -86.5, yaw = -41.2, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 83.5, y = 81.0, z = -31.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 65, y = 81, z = -32 }
+bed_head = { x = 66, y = 81, z = -32 }
+forge = { x = 86.5, y = 81.0, z = -31.5 }
+shop_npc = { x = 87.5, y = 81.0, z = -28.0, yaw = 131.2, pitch = 0.0 }
+upgrade_npc = { x = 87.5, y = 81.0, z = -35.0, yaw = 48.8, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 83.5, y = 81.0, z = 32.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 65, y = 81, z = 32 }
+bed_head = { x = 66, y = 81, z = 32 }
+forge = { x = 86.5, y = 81.0, z = 32.5 }
+shop_npc = { x = 87.5, y = 81.0, z = 36.0, yaw = 131.2, pitch = 0.0 }
+upgrade_npc = { x = 87.5, y = 81.0, z = 29.0, yaw = 48.8, pitch = 0.0 }
+
+[[teams]]
+color = "aqua"
+spawn = { x = 32.5, y = 81.0, z = 83.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 32, y = 81, z = 65 }
+bed_head = { x = 32, y = 81, z = 66 }
+forge = { x = 32.5, y = 81.0, z = 86.5 }
+shop_npc = { x = 29.0, y = 81.0, z = 87.5, yaw = -138.8, pitch = 0.0 }
+upgrade_npc = { x = 36.0, y = 81.0, z = 87.5, yaw = 138.8, pitch = 0.0 }
+
+[[teams]]
+color = "white"
+spawn = { x = -31.5, y = 81.0, z = 83.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = -32, y = 81, z = 65 }
+bed_head = { x = -32, y = 81, z = 66 }
+forge = { x = -31.5, y = 81.0, z = 86.5 }
+shop_npc = { x = -35.0, y = 81.0, z = 87.5, yaw = -138.8, pitch = 0.0 }
+upgrade_npc = { x = -28.0, y = 81.0, z = 87.5, yaw = 138.8, pitch = 0.0 }
+
+[[teams]]
+color = "pink"
+spawn = { x = -82.5, y = 81.0, z = 32.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -65, y = 81, z = 32 }
+bed_head = { x = -66, y = 81, z = 32 }
+forge = { x = -85.5, y = 81.0, z = 32.5 }
+shop_npc = { x = -86.5, y = 81.0, z = 29.0, yaw = -48.8, pitch = 0.0 }
+upgrade_npc = { x = -86.5, y = 81.0, z = 36.0, yaw = -131.2, pitch = 0.0 }
+
+[[teams]]
+color = "gray"
+spawn = { x = -82.5, y = 81.0, z = -31.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -65, y = 81, z = -32 }
+bed_head = { x = -66, y = 81, z = -32 }
+forge = { x = -85.5, y = 81.0, z = -31.5 }
+shop_npc = { x = -86.5, y = 81.0, z = -35.0, yaw = -48.8, pitch = 0.0 }
+upgrade_npc = { x = -86.5, y = 81.0, z = -28.0, yaw = -131.2, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 0.5
+y = 80.0
+z = -49.5
+
+[[diamond_generators]]
+x = 50.5
+y = 80.0
+z = 0.5
+
+[[diamond_generators]]
+x = 0.5
+y = 80.0
+z = 50.5
+
+[[diamond_generators]]
+x = -49.5
+y = 80.0
+z = 0.5
+
+[[emerald_generators]]
+x = -19.5
+y = 79.0
+z = -19.5
+
+[[emerald_generators]]
+x = 20.5
+y = 79.0
+z = -19.5
+
+[[emerald_generators]]
+x = 20.5
+y = 79.0
+z = 20.5
+
+[[emerald_generators]]
+x = -19.5
+y = 79.0
+z = 20.5

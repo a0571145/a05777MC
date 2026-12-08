@@ -1,0 +1,26 @@
+[package]
+name = "rustmc-skins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "SkinsRestorer-style live skin restoration and /skin command plugin for RustMC"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rustmc-types = { workspace = true }
+rustmc-plugin = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+parking_lot = { workspace = true }
+dashmap = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,306 @@
+//! Module A — Quick Deposit: left-click chests or ender chests with BedWars currencies
+//! (`Iron`, `Gold`, `Diamond`, `Emerald`) to deposit immediately.
+
+use crate::config::BwAddonsConfig;
+use crate::helpers::active_playing_player;
+use rustmc_bedwars_api::{BedwarsApi, TeamColor};
+use rustmc_plugin::{
+    Cancellable, EventPriority, PlayerInteractEvent, PluginContext, ServerHandle,
+};
+use rustmc_types::{BlockPos, ChatComponent, ItemStack, Location};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const MAX_DEPOSIT_REACH_SQ: f64 = 36.0; // 6.0 blocks
+
+fn currency_name(item_id: i16) -> Option<&'static str> {
+    match item_id {
+        265 => Some("铁锭"),
+        266 => Some("金锭"),
+        264 => Some("钻石"),
+        388 => Some("绿宝石"),
+        _ => None,
+    }
+}
+
+fn chest_location(pos: BlockPos) -> Location {
+    Location::new(
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+        0.0,
+        0.0,
+        true,
+    )
+}
+
+fn is_allowed_team_chest(
+    bw: &dyn BedwarsApi,
+    arena_id: &str,
+    my_team: TeamColor,
+    pos: BlockPos,
+) -> bool {
+    if let Some((min, max)) = bw.arena_bounds(arena_id) {
+        if pos.x < min.x
+            || pos.x > max.x
+            || pos.y < min.y
+            || pos.y > max.y
+            || pos.z < min.z
+            || pos.z > max.z
+        {
+            return false;
+        }
+    }
+    let spawns = bw.arena_team_spawns(arena_id);
+    if spawns.is_empty() {
+        return true;
+    }
+    let chest_loc = chest_location(pos);
+    let Some((_, my_spawn, my_forge)) = spawns.iter().find(|(t, _, _)| *t == my_team) else {
+        return false;
+    };
+    let my_dist_sq = chest_loc
+        .distance_squared(my_spawn)
+        .min(chest_loc.distance_squared(my_forge));
+    // Must be near own island base (<= 20 blocks) and closer to own base than any alive enemy team
+    if my_dist_sq > 400.0 {
+        return false;
+    }
+    let snap_opt = bw.get_arena(arena_id);
+    for (other_team, o_spawn, o_forge) in &spawns {
+        if *other_team == my_team {
+            continue;
+        }
+        let eliminated = snap_opt
+            .as_ref()
+            .and_then(|s| s.teams.iter().find(|t| t.color == *other_team))
+            .is_some_and(|t| t.eliminated);
+        if eliminated {
+            continue;
+        }
+        let enemy_dist_sq = chest_loc
+            .distance_squared(o_spawn)
+            .min(chest_loc.distance_squared(o_forge));
+        if enemy_dist_sq <= my_dist_sq {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_near_enemy_base(
+    bw: &dyn BedwarsApi,
+    arena_id: &str,
+    my_team: TeamColor,
+    pos: BlockPos,
+) -> bool {
+    let spawns = bw.arena_team_spawns(arena_id);
+    if spawns.is_empty() {
+        return false;
+    }
+    let chest_loc = chest_location(pos);
+    spawns.iter().any(|(other_team, o_spawn, o_forge)| {
+        *other_team != my_team
+            && chest_loc
+                .distance_squared(o_spawn)
+                .min(chest_loc.distance_squared(o_forge))
+                <= 400.0
+    })
+}
+
+fn refund_remainder(
+    server: &dyn ServerHandle,
+    uuid: Uuid,
+    world: &str,
+    loc: Location,
+    held_slot_idx: usize,
+    remainder: ItemStack,
+) {
+    if remainder.is_empty() {
+        return;
+    }
+    if let Err(unplaced) = server.give_item_preferring_slot(uuid, held_slot_idx, remainder) {
+        server.spawn_dropped_item(world, loc, unplaced);
+    }
+}
+
+/// Registers the global Quick Deposit listener for active BedWars players.
+pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn BedwarsApi>) {
+    if !config.quick_deposit_enabled {
+        return;
+    }
+
+    let server = Arc::clone(&ctx.server);
+    ctx.register_listener::<PlayerInteractEvent, _>(EventPriority::Normal, move |ev| {
+        if ev.is_cancelled() || ev.is_right_click {
+            return;
+        }
+        let Some(pos) = ev.clicked_block else {
+            return;
+        };
+        let Some(stack) = ev.item.as_ref() else {
+            return;
+        };
+        if stack.is_empty() {
+            return;
+        }
+        let Some(cname) = currency_name(stack.item_id) else {
+            return;
+        };
+        let Some((arena_id, snap)) = active_playing_player(&*bw, &*server, ev.uuid) else {
+            return;
+        };
+        let chest_center = chest_location(pos);
+        let dist_sq = snap.location.distance_squared(&chest_center);
+        if !dist_sq.is_finite() || dist_sq > MAX_DEPOSIT_REACH_SQ {
+            return;
+        }
+
+        let block_id = server.get_block_in(&snap.world, pos).block_id();
+        let (is_ender, container_name, full_msg) = match block_id {
+            130 => (true, "末影箱", "§c你的末影箱已满！"),
+            54 | 146 => {
+                let Some(my_team) = bw.player_team(ev.uuid) else {
+                    return;
+                };
+                if !is_allowed_team_chest(&*bw, &arena_id, my_team, pos) {
+                    if is_near_enemy_base(&*bw, &arena_id, my_team, pos) {
+                        let _ = server.send_message(
+                            ev.uuid,
+                            ChatComponent::from_legacy_str(
+                                "§c只能向自己队伍基地的箱子快捷存入资源！",
+                            ),
+                        );
+                        ev.set_cancelled(true);
+                    }
+                    return;
+                }
+                (false, "箱子", "§c该箱子已满！")
+            }
+            _ => return,
+        };
+
+        let held_slot_idx = 36usize + usize::from(snap.held_slot.min(8));
+        // Atomically deduct the matching currency from the held slot FIRST before depositing.
+        // Prevents forge-pickup clobber, hotbar-swap item destruction, and concurrent death duplication.
+        let Some(taken) = server.take_matching_slot(
+            snap.uuid,
+            held_slot_idx,
+            stack.item_id,
+            stack.damage,
+            stack.count,
+        ) else {
+            return;
+        };
+
+        // Re-verify player is still alive/playing in the same arena and world after atomic deduction.
+        let still_active = active_playing_player(&*bw, &*server, snap.uuid).is_some_and(
+            |(cur_arena, cur_snap)| cur_arena == arena_id && cur_snap.world == snap.world,
+        );
+        if !still_active {
+            return;
+        }
+
+        let taken_count = taken.count;
+        let res = if is_ender {
+            server.deposit_to_ender_chest(snap.uuid, taken)
+        } else {
+            server.deposit_to_chest(&snap.world, pos, taken)
+        };
+
+        match res {
+            Ok(()) => {
+                let _ = server.send_message(
+                    snap.uuid,
+                    ChatComponent::from_legacy_str(&format!(
+                        "§a已将 {} 个{}存入{}。",
+                        taken_count, cname, container_name
+                    )),
+                );
+                server.play_sound(snap.uuid, "random.chestclosed", snap.location, 1.0, 1.0);
+                ev.set_cancelled(true);
+            }
+            Err(remainder) => {
+                let deposited = taken_count.saturating_sub(remainder.count);
+                let can_refund = active_playing_player(&*bw, &*server, snap.uuid).is_some_and(
+                    |(cur_arena, cur_snap)| cur_arena == arena_id && cur_snap.world == snap.world,
+                );
+                if can_refund {
+                    refund_remainder(
+                        &*server,
+                        snap.uuid,
+                        &snap.world,
+                        snap.location,
+                        held_slot_idx,
+                        remainder,
+                    );
+                }
+                if deposited > 0 {
+                    let _ = server.send_message(
+                        snap.uuid,
+                        ChatComponent::from_legacy_str(&format!(
+                            "§a已将 {} 个{}存入{}。",
+                            deposited, cname, container_name
+                        )),
+                    );
+                    server.play_sound(snap.uuid, "random.chestclosed", snap.location, 1.0, 1.0);
+                }
+                let _ = server.send_message(snap.uuid, ChatComponent::from_legacy_str(full_msg));
+                ev.set_cancelled(true);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustmc_plugin::testing::MockServerHandle;
+    use rustmc_plugin::PlayerSnapshot;
+    use rustmc_types::EntityId;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+    fn test_player(mock: &MockServerHandle) -> (Uuid, Location) {
+        let uuid = Uuid::new_v4();
+        let loc = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            uuid,
+            "Tester",
+            loc,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 25565)),
+        ));
+        (uuid, loc)
+    }
+
+    #[test]
+    fn refund_remainder_preserves_swapped_slot_and_merges_matching_stack() {
+        let mock = MockServerHandle::new();
+        let (uuid, loc) = test_player(&mock);
+
+        // Case 1: Held slot was swapped to a sword -> must NOT overwrite sword, refund via give_item
+        mock.set_player_slot(uuid, 36, Some(ItemStack::new(268, 1, 0)));
+        refund_remainder(&mock, uuid, "world", loc, 36, ItemStack::new(265, 10, 0));
+        assert_eq!(mock.get_player_slot(uuid, 36).unwrap().item_id, 268);
+        assert_eq!(mock.get_player_slot(uuid, 37).unwrap().item_id, 265);
+        assert_eq!(mock.get_player_slot(uuid, 37).unwrap().count, 10);
+
+        // Case 2: Held slot has 60 matching iron -> merge 4 into held slot, overflow 6 to give_item
+        mock.clear_inventory(uuid);
+        mock.set_player_slot(uuid, 36, Some(ItemStack::new(265, 60, 0)));
+        refund_remainder(&mock, uuid, "world", loc, 36, ItemStack::new(265, 10, 0));
+        assert_eq!(mock.get_player_slot(uuid, 36).unwrap().count, 64);
+        assert_eq!(mock.get_player_slot(uuid, 37).unwrap().item_id, 265);
+        assert_eq!(mock.get_player_slot(uuid, 37).unwrap().count, 6);
+
+        // Case 3: Entire inventory full with unstackable items -> falls back to world drop
+        for slot in 9..45 {
+            mock.set_player_slot(uuid, slot, Some(ItemStack::new(268, 1, 0)));
+        }
+        refund_remainder(&mock, uuid, "world", loc, 36, ItemStack::new(264, 3, 0));
+        assert!(mock
+            .active_drops()
+            .values()
+            .any(|d| d.item.item_id == 264 && d.item.count == 3));
+    }
+}

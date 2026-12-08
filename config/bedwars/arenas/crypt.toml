@@ -1,0 +1,146 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "crypt"
+display_name = "幽暗地窖 (Crypt)"
+mode = "solo"
+min_players = 2
+max_players = 8
+team_size = 1
+world_name = "arena_crypt"
+world_dir = "maps/arenas/crypt"
+void_y = 43.0
+
+[waiting_lobby]
+x = 0.5
+y = 123.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 116.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -129
+y = 39
+z = -129
+
+[bounds_max]
+x = 129
+y = 119
+z = 129
+
+[[teams]]
+color = "red"
+spawn = { x = -42.5, y = 69.0, z = -75.5, yaw = -47.3, pitch = 0.0 }
+bed_foot = { x = -35, y = 70, z = -69 }
+bed_head = { x = -36, y = 70, z = -69 }
+forge = { x = -44.5, y = 69.0, z = -77.5 }
+shop_npc = { x = -40.5, y = 69.0, z = -78.5, yaw = 33.7, pitch = 0.0 }
+upgrade_npc = { x = -46.5, y = 69.0, z = -74.5, yaw = -104.0, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 43.5, y = 69.0, z = -75.5, yaw = 45.0, pitch = 0.0 }
+bed_foot = { x = 35, y = 70, z = -69 }
+bed_head = { x = 36, y = 70, z = -69 }
+forge = { x = 45.5, y = 69.0, z = -77.5 }
+shop_npc = { x = 47.5, y = 69.0, z = -74.5, yaw = 104.0, pitch = 0.0 }
+upgrade_npc = { x = 41.5, y = 69.0, z = -78.5, yaw = -33.7, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 76.5, y = 69.0, z = -42.5, yaw = 45.0, pitch = 0.0 }
+bed_foot = { x = 69, y = 70, z = -35 }
+bed_head = { x = 69, y = 70, z = -36 }
+forge = { x = 78.5, y = 69.0, z = -44.5 }
+shop_npc = { x = 79.5, y = 69.0, z = -40.5, yaw = 123.7, pitch = 0.0 }
+upgrade_npc = { x = 75.5, y = 69.0, z = -46.5, yaw = -14.0, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 76.5, y = 69.0, z = 43.5, yaw = 135.0, pitch = 0.0 }
+bed_foot = { x = 69, y = 70, z = 35 }
+bed_head = { x = 69, y = 70, z = 36 }
+forge = { x = 78.5, y = 69.0, z = 45.5 }
+shop_npc = { x = 75.5, y = 69.0, z = 47.5, yaw = -166.0, pitch = 0.0 }
+upgrade_npc = { x = 79.5, y = 69.0, z = 41.5, yaw = 56.3, pitch = 0.0 }
+
+[[teams]]
+color = "aqua"
+spawn = { x = 43.5, y = 69.0, z = 76.5, yaw = 135.0, pitch = 0.0 }
+bed_foot = { x = 35, y = 70, z = 69 }
+bed_head = { x = 36, y = 70, z = 69 }
+forge = { x = 45.5, y = 69.0, z = 78.5 }
+shop_npc = { x = 41.5, y = 69.0, z = 79.5, yaw = -146.3, pitch = 0.0 }
+upgrade_npc = { x = 47.5, y = 69.0, z = 75.5, yaw = 76.0, pitch = 0.0 }
+
+[[teams]]
+color = "white"
+spawn = { x = -42.5, y = 69.0, z = 76.5, yaw = -135.0, pitch = 0.0 }
+bed_foot = { x = -36, y = 70, z = 69 }
+bed_head = { x = -36, y = 70, z = 68 }
+forge = { x = -44.5, y = 69.0, z = 78.5 }
+shop_npc = { x = -46.5, y = 69.0, z = 75.5, yaw = -76.0, pitch = 0.0 }
+upgrade_npc = { x = -40.5, y = 69.0, z = 79.5, yaw = 146.3, pitch = 0.0 }
+
+[[teams]]
+color = "pink"
+spawn = { x = -75.5, y = 69.0, z = 43.5, yaw = -135.0, pitch = 0.0 }
+bed_foot = { x = -69, y = 70, z = 35 }
+bed_head = { x = -69, y = 70, z = 36 }
+forge = { x = -77.5, y = 69.0, z = 45.5 }
+shop_npc = { x = -78.5, y = 69.0, z = 41.5, yaw = -56.3, pitch = 0.0 }
+upgrade_npc = { x = -74.5, y = 69.0, z = 47.5, yaw = 166.0, pitch = 0.0 }
+
+[[teams]]
+color = "gray"
+spawn = { x = -75.5, y = 69.0, z = -41.5, yaw = -47.8, pitch = 0.0 }
+bed_foot = { x = -69, y = 70, z = -35 }
+bed_head = { x = -69, y = 70, z = -36 }
+forge = { x = -78.5, y = 69.0, z = -43.5 }
+shop_npc = { x = -74.5, y = 69.0, z = -46.5, yaw = 11.3, pitch = 0.0 }
+upgrade_npc = { x = -78.5, y = 69.0, z = -40.5, yaw = -108.4, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 0.5
+y = 69.0
+z = -91.5
+
+[[diamond_generators]]
+x = 92.5
+y = 69.0
+z = 0.5
+
+[[diamond_generators]]
+x = 0.5
+y = 69.0
+z = 92.5
+
+[[diamond_generators]]
+x = -91.5
+y = 69.0
+z = 0.5
+
+[[emerald_generators]]
+x = -15.5
+y = 67.0
+z = -15.5
+
+[[emerald_generators]]
+x = 16.5
+y = 67.0
+z = -15.5
+
+[[emerald_generators]]
+x = 16.5
+y = 67.0
+z = 16.5
+
+[[emerald_generators]]
+x = -15.5
+y = 67.0
+z = 16.5

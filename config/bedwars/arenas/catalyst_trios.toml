@@ -1,0 +1,100 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "catalyst_trios"
+display_name = "水晶反应堆 · 三人 (Catalyst Trios)"
+mode = "trios"
+min_players = 6
+max_players = 12
+team_size = 3
+world_name = "arena_catalyst_trios"
+world_dir = "maps/arenas/catalyst"
+void_y = 47.0
+
+[waiting_lobby]
+x = 0.5
+y = 149.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 142.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -125
+y = 36
+z = -125
+
+[bounds_max]
+x = 125
+y = 145
+z = 125
+
+[[teams]]
+color = "red"
+spawn = { x = -91.5, y = 79.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -80, y = 76, z = 0 }
+bed_head = { x = -81, y = 76, z = 0 }
+forge = { x = -94.5, y = 79.0, z = 0.5 }
+shop_npc = { x = -95.5, y = 79.0, z = -5.5, yaw = -33.7, pitch = 0.0 }
+upgrade_npc = { x = -95.5, y = 79.0, z = 6.5, yaw = -146.3, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 0.5, y = 79.0, z = -91.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 76, z = -80 }
+bed_head = { x = 0, y = 76, z = -81 }
+forge = { x = 0.5, y = 79.0, z = -94.5 }
+shop_npc = { x = 6.5, y = 79.0, z = -95.5, yaw = 56.3, pitch = 0.0 }
+upgrade_npc = { x = -5.5, y = 79.0, z = -95.5, yaw = -56.3, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 93.5, y = 79.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 80, y = 76, z = 0 }
+bed_head = { x = 81, y = 76, z = 0 }
+forge = { x = 96.5, y = 79.0, z = 0.5 }
+shop_npc = { x = 96.5, y = 79.0, z = 6.5, yaw = 153.4, pitch = 0.0 }
+upgrade_npc = { x = 96.5, y = 79.0, z = -5.5, yaw = 26.6, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 0.5, y = 79.0, z = 93.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 76, z = 80 }
+bed_head = { x = 0, y = 76, z = 81 }
+forge = { x = 0.5, y = 79.0, z = 96.5 }
+shop_npc = { x = -5.5, y = 79.0, z = 96.5, yaw = -116.6, pitch = 0.0 }
+upgrade_npc = { x = 6.5, y = 79.0, z = 96.5, yaw = 116.6, pitch = 0.0 }
+
+[[diamond_generators]]
+x = -37.5
+y = 81.0
+z = -37.5
+
+[[diamond_generators]]
+x = 38.5
+y = 81.0
+z = -37.5
+
+[[diamond_generators]]
+x = 38.5
+y = 81.0
+z = 38.5
+
+[[diamond_generators]]
+x = -37.5
+y = 81.0
+z = 38.5
+
+[[emerald_generators]]
+x = -11.5
+y = 84.0
+z = -11.5
+
+[[emerald_generators]]
+x = 12.5
+y = 84.0
+z = 12.5

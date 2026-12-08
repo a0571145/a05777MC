@@ -1,0 +1,146 @@
+# 自动导入并验证的 Hypixel 起床战争地图配置
+id = "sky_rise_doubles"
+display_name = "云端摩天 · 双人 (Sky Rise Doubles)"
+mode = "doubles"
+min_players = 4
+max_players = 16
+team_size = 2
+world_name = "arena_sky_rise_doubles"
+world_dir = "maps/arenas/sky_rise"
+void_y = 20.0
+
+[waiting_lobby]
+x = 0.5
+y = 150.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 143.0
+z = 0.5
+yaw = 0.0
+pitch = 20.0
+
+[bounds_min]
+x = -127
+y = 9
+z = -127
+
+[bounds_max]
+x = 127
+y = 146
+z = 127
+
+[[teams]]
+color = "red"
+spawn = { x = -89.5, y = 69.0, z = 36.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -81, y = 69, z = 36 }
+bed_head = { x = -82, y = 69, z = 36 }
+forge = { x = -96.5, y = 69.0, z = 36.5 }
+shop_npc = { x = -92.5, y = 69.0, z = 30.5, yaw = -26.6, pitch = 0.0 }
+upgrade_npc = { x = -92.5, y = 69.0, z = 42.5, yaw = -153.4, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = -89.5, y = 71.0, z = -35.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -81, y = 71, z = -36 }
+bed_head = { x = -82, y = 71, z = -36 }
+forge = { x = -96.5, y = 71.0, z = -35.5 }
+shop_npc = { x = -92.5, y = 71.0, z = -41.5, yaw = -26.6, pitch = 0.0 }
+upgrade_npc = { x = -92.5, y = 71.0, z = -29.5, yaw = -153.4, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = -35.5, y = 71.0, z = -89.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = -36, y = 71, z = -81 }
+bed_head = { x = -36, y = 71, z = -82 }
+forge = { x = -35.5, y = 71.0, z = -96.5 }
+shop_npc = { x = -29.5, y = 71.0, z = -92.5, yaw = 63.4, pitch = 0.0 }
+upgrade_npc = { x = -41.5, y = 71.0, z = -92.5, yaw = -63.4, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 36.5, y = 69.0, z = -89.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 36, y = 69, z = -81 }
+bed_head = { x = 36, y = 69, z = -82 }
+forge = { x = 36.5, y = 69.0, z = -96.5 }
+shop_npc = { x = 42.5, y = 69.0, z = -92.5, yaw = 63.4, pitch = 0.0 }
+upgrade_npc = { x = 30.5, y = 69.0, z = -92.5, yaw = -63.4, pitch = 0.0 }
+
+[[teams]]
+color = "aqua"
+spawn = { x = 90.5, y = 69.0, z = -35.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 81, y = 69, z = -36 }
+bed_head = { x = 82, y = 69, z = -36 }
+forge = { x = 97.5, y = 69.0, z = -35.5 }
+shop_npc = { x = 93.5, y = 69.0, z = -29.5, yaw = 153.4, pitch = 0.0 }
+upgrade_npc = { x = 93.5, y = 69.0, z = -41.5, yaw = 26.6, pitch = 0.0 }
+
+[[teams]]
+color = "white"
+spawn = { x = 90.5, y = 71.0, z = 36.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 81, y = 71, z = 36 }
+bed_head = { x = 82, y = 71, z = 36 }
+forge = { x = 97.5, y = 71.0, z = 36.5 }
+shop_npc = { x = 93.5, y = 71.0, z = 42.5, yaw = 153.4, pitch = 0.0 }
+upgrade_npc = { x = 93.5, y = 71.0, z = 30.5, yaw = 26.6, pitch = 0.0 }
+
+[[teams]]
+color = "pink"
+spawn = { x = 36.5, y = 71.0, z = 90.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 36, y = 71, z = 81 }
+bed_head = { x = 36, y = 71, z = 82 }
+forge = { x = 36.5, y = 71.0, z = 97.5 }
+shop_npc = { x = 30.5, y = 71.0, z = 93.5, yaw = -116.6, pitch = 0.0 }
+upgrade_npc = { x = 42.5, y = 71.0, z = 93.5, yaw = 116.6, pitch = 0.0 }
+
+[[teams]]
+color = "gray"
+spawn = { x = -35.5, y = 69.0, z = 90.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = -36, y = 69, z = 81 }
+bed_head = { x = -36, y = 69, z = 82 }
+forge = { x = -35.5, y = 69.0, z = 97.5 }
+shop_npc = { x = -41.5, y = 69.0, z = 93.5, yaw = -116.6, pitch = 0.0 }
+upgrade_npc = { x = -29.5, y = 69.0, z = 93.5, yaw = 116.6, pitch = 0.0 }
+
+[[diamond_generators]]
+x = -36.5
+y = 69.0
+z = -36.5
+
+[[diamond_generators]]
+x = 37.5
+y = 65.0
+z = -36.5
+
+[[diamond_generators]]
+x = 37.5
+y = 69.0
+z = 37.5
+
+[[diamond_generators]]
+x = -36.5
+y = 65.0
+z = 37.5
+
+[[emerald_generators]]
+x = -9.5
+y = 70.0
+z = -9.5
+
+[[emerald_generators]]
+x = 9.5
+y = 66.0
+z = -8.5
+
+[[emerald_generators]]
+x = 10.5
+y = 70.0
+z = 10.5
+
+[[emerald_generators]]
+x = -8.5
+y = 66.0
+z = 9.5

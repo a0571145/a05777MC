@@ -1,5 +1,7 @@
 # RustMC
 
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+
 RustMC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战争引擎。
 
 服务端内部统一按照 **Minecraft 1.8.9（Protocol 47）** 的方块、物品和实体状态模型运行，但并不局限于旧版客户端——我们在网络层直接内置了 **1.8.9–26.4+（Protocol 47–778+）** 的双向协议转换器，不需要架设 ViaVersion 代理即可同时接入各版本 Java 客户端。在此基础上，仓库还包含嵌入式反作弊、多世界 Anvil `.mca` 存储、BungeeCord/Waterfall 代理转发、支持动态库（`cdylib`）的插件 SDK，以及一套可以直接跑起来的大厅、70+ 实景地图和起床战争玩法插件。

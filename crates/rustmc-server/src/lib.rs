@@ -11,7 +11,7 @@ pub mod play;
 pub mod server;
 
 pub use auth::{
-    mojang_server_hash, OfflineSessionVerifier, RsaKeyPair, SessionVerifier,
-    UnconfiguredOnlineSessionVerifier,
+    mojang_server_hash, MojangSessionVerifier, OfflineSessionVerifier, RsaKeyPair, SessionVerifier,
+    UnconfiguredOnlineSessionVerifier, DEFAULT_MOJANG_HAS_JOINED_URL,
 };
 pub use server::{ConnectedPlayer, RunningServer, Server, ServerBuilder, ServerInner};

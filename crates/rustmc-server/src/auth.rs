@@ -8,9 +8,32 @@ use rand::rngs::OsRng;
 use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
-use rustmc_types::GameProfile;
+use rustmc_types::{parse_uuid_flexible, GameProfile, NetworkConfig, ProfileProperty};
+use serde::Deserialize;
 use sha1::{Digest, Sha1};
+use std::io::Read;
 use std::net::IpAddr;
+use std::time::Duration;
+
+/// Default official Mojang session verification (`hasJoined`) endpoint.
+pub const DEFAULT_MOJANG_HAS_JOINED_URL: &str =
+    "https://sessionserver.mojang.com/session/minecraft/hasJoined";
+
+/// Maximum accepted response payload size from a `hasJoined` session endpoint (64 KiB).
+const MAX_HAS_JOINED_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// RFC 8017 Section 9.2 ASN.1 DER `DigestInfo` prefix for SHA-1 (`1.3.14.3.2.26`).
+const SHA1_PKCS1_PREFIX: &[u8] = &[
+    0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+];
+
+/// Official Mojang `playerCertificateKeys` (RSA-4096 SubjectPublicKeyInfo DER, Base64)
+/// published at `https://api.minecraftservices.com/publickeys` for `1.19–1.19.2` `ProfilePublicKey`
+/// certificate validation.
+const MOJANG_PLAYER_CERTIFICATE_KEYS_B64: &[&str] = &[
+    "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAylB4B6m5lz7jwrcFz6Fd/fnfUhcvlxsTSn5kIK/2aGG1C3kMy4VjhwlxF6BFUSnfxhNswPjh3ZitkBxEAFY25uzkJFRwHwVA9mdwjashXILtR6OqdLXXFVyUPIURLOSWqGNBtb08EN5fMnG8iFLgEJIBMxs9BvF3s3/FhuHyPKiVTZmXY0WY4ZyYqvoKR+XjaTRPPvBsDa4WI2u1zxXMeHlodT3lnCzVvyOYBLXL6CJgByuOxccJ8hnXfF9yY4F0aeL080Jz/3+EBNG8RO4ByhtBf4Ny8NQ6stWsjfeUIvH7bU/4zCYcYOq4WrInXHqS8qruDmIl7P5XXGcabuzQstPf/h2CRAUpP/PlHXcMlvewjmGU6MfDK+lifScNYwjPxRo4nKTGFZf/0aqHCh/EAsQyLKrOIYRE0lDG3bzBh8ogIMLAugsAfBb6M3mqCqKaTMAf/VAjh5FFJnjS+7bE+bZEV0qwax1CEoPPJL1fIQjOS8zj086gjpGRCtSy9+bTPTfTR/SJ+VUB5G2IeCItkNHpJX2ygojFZ9n5Fnj7R9ZnOM+L8nyIjPu3aePvtcrXlyLhH/hvOfIOjPxOlqW+O5QwSFP4OEcyLAUgDdUgyW36Z5mB285uKW/ighzZsOTevVUG2QwDItObIV6i8RCxFbN2oDHyPaO5j1tTaBNyVt8CAwEAAQ==",
+    "MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAt4t9NPuu7cktclnaH7eZj0omkLcJHeLz5MKsyJEntHZ0INtuBjSSul3Pp3pBeJN8k3ADdcdBLUN90bcAi7WsQqTx3Ft363q3W7TbM8j2iTEdp/0uVspoRt/DP1tkaWFs/w2WwUv9jbVoBUzfUc4pSTIxRwdjmqjZQfvjwKNDbOx3IhP2H0WXodbISejPi1wBZqNW4m1rnZAXp/EpUguxA8mobCa4vUCBkyFDyXdl69/wUSJHyCPmgcMJ364OlAhIqtwVPShBZObvrK/f0BYk6ShJD3N7TFDatSYsIIdcTKRknaIm91s+EsMrdB9U4Yw+ZJ/pyCB4S3vk8zfDCnb0DWIxYH3/EMzaxl77djmTmMzi/JDITup5z3jfWtRZmrAhU2/+W5IO5hEpo3/bCS9PXIY5xb41Lmp2ZO8dXKtyD66Chchy0W129n8vPl2GIruOdrxsjZAHnneyAb9jm0uaGaphwnEnuecX/qgHY6ZMtayvLLsPst8PO6R1vufMy8WqjK+j7LnC1krL7CPDg0NEhyQTmw5l+NCNjSlvB1juM9V4PARg0bYCOkGXm7ydRCjSSH8CJXZpwnd5cBB5WKAX3KPzutRgMi/LFwNSMZzFuUyXaYOZPpD259yqph1LmGqegEdDriACVU+dVEONFMm8eIuBofe7ljmsAFKW9BINwK0CAwEAAQ==",
+];
 
 /// RFC 8017 Section 9.2 ASN.1 DER `DigestInfo` prefix for SHA-256 (`2.16.840.1.101.3.4.2.1`).
 const SHA256_PKCS1_PREFIX: &[u8] = &[
@@ -275,6 +298,400 @@ impl SessionVerifier for OfflineSessionVerifier {
     }
 }
 
+/// Verifies an `RSASSA-PKCS1-v1_5` SHA-1 signature against an already-decoded [`RsaPublicKey`].
+fn verify_pkcs1v15_sha1_key(pub_key: &RsaPublicKey, message: &[u8], signature: &[u8]) -> bool {
+    if signature.is_empty() || signature.len() > 512 {
+        return false;
+    }
+    let digest = Sha1::digest(message);
+    let scheme = Pkcs1v15Sign {
+        hash_len: Some(20),
+        prefix: SHA1_PKCS1_PREFIX.to_vec().into_boxed_slice(),
+    };
+    pub_key.verify(scheme, &digest, signature).is_ok()
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            continue;
+        }
+        if pad > 0 {
+            return Err("invalid base64 padding");
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("invalid base64 character"),
+        };
+        vals.push(v);
+    }
+    if pad > 2 || !(vals.len() + pad).is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6)
+            | (vals[i + 3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        i += 4;
+    }
+    let rem = vals.len() - i;
+    if rem == 2 {
+        let n = ((vals[i] as u32) << 18) | ((vals[i + 1] as u32) << 12);
+        out.push(((n >> 16) & 0xFF) as u8);
+    } else if rem == 3 {
+        let n = ((vals[i] as u32) << 18)
+            | ((vals[i + 1] as u32) << 12)
+            | ((vals[i + 2] as u32) << 6);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+    } else if rem != 0 {
+        return Err("invalid base64 remainder");
+    }
+    Ok(out)
+}
+
+fn base64_encode_mime_76(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut raw = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() {
+            bytes[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < bytes.len() {
+            bytes[i + 2] as u32
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        raw.push(TABLE[((n >> 18) & 0x3F) as usize]);
+        raw.push(TABLE[((n >> 12) & 0x3F) as usize]);
+        if i + 1 < bytes.len() {
+            raw.push(TABLE[((n >> 6) & 0x3F) as usize]);
+        } else {
+            raw.push(b'=');
+        }
+        if i + 2 < bytes.len() {
+            raw.push(TABLE[(n & 0x3F) as usize]);
+        } else {
+            raw.push(b'=');
+        }
+        i += 3;
+    }
+    let mut out = String::with_capacity(raw.len() + raw.len() / 76);
+    for (idx, chunk) in raw.chunks(76).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    out
+}
+
+fn percent_encode_query_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn default_mojang_certificate_keys() -> Vec<RsaPublicKey> {
+    MOJANG_PLAYER_CERTIFICATE_KEYS_B64
+        .iter()
+        .filter_map(|b64| base64_decode(b64).ok())
+        .filter_map(|der| RsaPublicKey::from_public_key_der(&der).ok())
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+struct HasJoinedResponse {
+    id: String,
+    name: String,
+    #[serde(default)]
+    properties: Vec<HasJoinedProperty>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HasJoinedProperty {
+    name: String,
+    value: String,
+    #[serde(default)]
+    signature: Option<String>,
+}
+
+/// Official Mojang (or compatible Yggdrasil) online-mode [`SessionVerifier`].
+///
+/// Queries `https://sessionserver.mojang.com/session/minecraft/hasJoined` (or a configured
+/// custom Yggdrasil `hasJoined` endpoint) over TLS via `ureq` inside `tokio::task::spawn_blocking`
+/// and validates `1.19–1.19.2` `ProfilePublicKey` certificates against Mojang's Yggdrasil
+/// `playerCertificateKeys`.
+#[derive(Clone)]
+pub struct MojangSessionVerifier {
+    has_joined_url: String,
+    prevent_proxy_connections: bool,
+    agent: ureq::Agent,
+    certificate_keys: Vec<RsaPublicKey>,
+}
+
+impl std::fmt::Debug for MojangSessionVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MojangSessionVerifier")
+            .field("has_joined_url", &self.has_joined_url)
+            .field("prevent_proxy_connections", &self.prevent_proxy_connections)
+            .field("certificate_keys_count", &self.certificate_keys.len())
+            .finish()
+    }
+}
+
+impl Default for MojangSessionVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MojangSessionVerifier {
+    /// Creates a [`MojangSessionVerifier`] targeting Mojang's official `hasJoined` endpoint
+    /// with `prevent_proxy_connections = false`.
+    pub fn new() -> Self {
+        Self::with_endpoint(DEFAULT_MOJANG_HAS_JOINED_URL, false)
+    }
+
+    /// Creates a [`MojangSessionVerifier`] from [`NetworkConfig`].
+    pub fn from_network_config(cfg: &NetworkConfig) -> Self {
+        let url = cfg
+            .session_server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_MOJANG_HAS_JOINED_URL);
+        Self::with_endpoint(url, cfg.prevent_proxy_connections)
+    }
+
+    /// Creates a [`MojangSessionVerifier`] targeting a custom `hasJoined` URL.
+    pub fn with_endpoint(
+        has_joined_url: impl Into<String>,
+        prevent_proxy_connections: bool,
+    ) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
+            .user_agent("RustMC/0.1.0")
+            .build();
+        Self {
+            has_joined_url: has_joined_url.into(),
+            prevent_proxy_connections,
+            agent,
+            certificate_keys: default_mojang_certificate_keys(),
+        }
+    }
+
+    /// Overrides the Yggdrasil root certificate keys used to validate `1.19–1.19.2`
+    /// `ProfilePublicKey` signatures (useful for custom Yggdrasil providers and tests).
+    pub fn with_certificate_keys(mut self, keys: Vec<RsaPublicKey>) -> Self {
+        self.certificate_keys = keys;
+        self
+    }
+
+    /// Returns the configured `hasJoined` endpoint URL.
+    pub fn has_joined_url(&self) -> &str {
+        &self.has_joined_url
+    }
+
+    /// Returns whether client IP verification (`&ip=...`) is appended to `hasJoined` queries.
+    pub fn prevent_proxy_connections(&self) -> bool {
+        self.prevent_proxy_connections
+    }
+
+    fn build_request_url(
+        &self,
+        username: &str,
+        server_hash: &str,
+        client_ip: Option<IpAddr>,
+    ) -> String {
+        let sep = if self.has_joined_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let mut url = format!(
+            "{}{sep}username={}&serverId={}",
+            self.has_joined_url,
+            percent_encode_query_value(username),
+            percent_encode_query_value(server_hash)
+        );
+        if self.prevent_proxy_connections {
+            if let Some(raw_ip) = client_ip {
+                let ip = match raw_ip {
+                    IpAddr::V6(v6) => v6
+                        .to_ipv4_mapped()
+                        .map(IpAddr::V4)
+                        .unwrap_or(IpAddr::V6(v6)),
+                    other => other,
+                };
+                if !ip.is_unspecified() {
+                    url.push_str("&ip=");
+                    url.push_str(&percent_encode_query_value(&ip.to_string()));
+                }
+            }
+        }
+        url
+    }
+}
+
+#[async_trait]
+impl SessionVerifier for MojangSessionVerifier {
+    fn should_authenticate(&self) -> bool {
+        true
+    }
+
+    fn verify_profile_public_key(
+        &self,
+        protocol_version: i32,
+        client_uuid: Option<uuid::Uuid>,
+        pk: &rustmc_protocol::ProfilePublicKey,
+    ) -> bool {
+        if self.certificate_keys.is_empty()
+            || pk.public_key.is_empty()
+            || pk.public_key.len() > MAX_PROFILE_RSA_KEY_DER_LEN
+            || pk.signature.is_empty()
+            || pk.signature.len() > 512
+        {
+            return false;
+        }
+
+        let signed_payload = if protocol_version == 759 {
+            // Minecraft 1.19.0 (V1): UTF-8 "{timestamp}-----BEGIN RSA PUBLIC KEY-----\n{mime76}\n-----END RSA PUBLIC KEY-----\n"
+            let pem = format!(
+                "{}-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----\n",
+                pk.timestamp,
+                base64_encode_mime_76(&pk.public_key)
+            );
+            pem.into_bytes()
+        } else if protocol_version >= 760 {
+            // Minecraft 1.19.1 - 1.19.2 (V2): uuid(16 BE) || timestamp(8 BE) || public_key_der
+            let Some(uuid) = client_uuid else {
+                return false;
+            };
+            let mut buf = Vec::with_capacity(16 + 8 + pk.public_key.len());
+            buf.extend_from_slice(uuid.as_bytes());
+            buf.extend_from_slice(&pk.timestamp.to_be_bytes());
+            buf.extend_from_slice(&pk.public_key);
+            buf
+        } else {
+            return false;
+        };
+
+        self.certificate_keys
+            .iter()
+            .any(|root_key| verify_pkcs1v15_sha1_key(root_key, &signed_payload, &pk.signature))
+    }
+
+    async fn verify_session(
+        &self,
+        username: &str,
+        server_hash: &str,
+        client_ip: Option<IpAddr>,
+    ) -> anyhow::Result<GameProfile> {
+        let url = self.build_request_url(username, server_hash, client_ip);
+        let expected_username = username.to_string();
+        let agent = self.agent.clone();
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<GameProfile> {
+            let response = match agent.get(&url).call() {
+                Ok(resp) => resp,
+                Err(ureq::Error::Status(204, _)) => {
+                    return Err(anyhow!("未通过 Mojang 正版会话校验（请确认使用正版账号登录）"));
+                }
+                Err(ureq::Error::Status(code, _)) => {
+                    return Err(anyhow!("Mojang 会话服务器返回异常状态码 HTTP {code}"));
+                }
+                Err(ureq::Error::Transport(err)) => {
+                    return Err(anyhow!("无法连接 Mojang 会话服务器：{err}"));
+                }
+            };
+
+            let status = response.status();
+            if status == 204 {
+                return Err(anyhow!("未通过 Mojang 正版会话校验（请确认使用正版账号登录）"));
+            }
+            if status != 200 {
+                return Err(anyhow!("Mojang 会话服务器返回异常状态码 HTTP {status}"));
+            }
+
+            let mut body = Vec::new();
+            response
+                .into_reader()
+                .take(MAX_HAS_JOINED_RESPONSE_BYTES + 1)
+                .read_to_end(&mut body)
+                .context("读取 Mojang 会话响应失败")?;
+            if (body.len() as u64) > MAX_HAS_JOINED_RESPONSE_BYTES {
+                return Err(anyhow!("Mojang 会话响应体过大"));
+            }
+
+            let parsed: HasJoinedResponse =
+                serde_json::from_slice(&body).context("解析 Mojang 会话响应 JSON 失败")?;
+            let uuid = parse_uuid_flexible(&parsed.id)
+                .map_err(|e| anyhow!("Mojang 返回的玩家 UUID 无效：{e}"))?;
+
+            if parsed.name.is_empty()
+                || parsed.name.len() > 16
+                || !parsed
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(anyhow!("Mojang 返回的玩家用户名格式无效"));
+            }
+            if !parsed.name.eq_ignore_ascii_case(&expected_username) {
+                return Err(anyhow!("Mojang 返回的用户名与登录请求不匹配"));
+            }
+
+            let properties = parsed
+                .properties
+                .into_iter()
+                .map(|p| ProfileProperty {
+                    name: p.name,
+                    value: p.value,
+                    signature: p.signature,
+                })
+                .collect();
+
+            Ok(GameProfile {
+                uuid,
+                name: parsed.name,
+                properties,
+            })
+        })
+        .await
+        .map_err(|e| anyhow!("会话验证任务异常中断：{e}"))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +839,183 @@ mod tests {
             b"msg",
             &huge_sig
         ));
+    }
+
+    #[test]
+    fn mojang_bundled_certificate_keys_and_1_19_v1_v2_verification() {
+        let default_verifier = MojangSessionVerifier::new();
+        assert_eq!(default_verifier.has_joined_url(), DEFAULT_MOJANG_HAS_JOINED_URL);
+        assert!(!default_verifier.prevent_proxy_connections());
+        assert!(default_verifier.should_authenticate());
+        assert_eq!(
+            default_verifier.certificate_keys.len(),
+            2,
+            "both official Mojang playerCertificateKeys must decode cleanly"
+        );
+        for k in &default_verifier.certificate_keys {
+            assert_eq!(k.size() * 8, 4096);
+        }
+
+        // Test V1 (1.19.0 / 759) and V2 (1.19.1-1.19.2 / 760) ProfilePublicKey signature verification
+        let root_kp = RsaKeyPair::generate().unwrap();
+        let player_kp = RsaKeyPair::generate().unwrap();
+        let verifier = MojangSessionVerifier::new().with_certificate_keys(vec![root_kp.public_key]);
+        let timestamp: i64 = 1_800_000_000_000;
+        let scheme = || Pkcs1v15Sign {
+            hash_len: Some(20),
+            prefix: SHA1_PKCS1_PREFIX.to_vec().into_boxed_slice(),
+        };
+
+        // V1 (protocol 759)
+        let v1_msg = format!(
+            "{}-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----\n",
+            timestamp,
+            base64_encode_mime_76(player_kp.public_key_der())
+        );
+        let v1_sig = root_kp
+            .private_key
+            .sign(scheme(), &Sha1::digest(v1_msg.as_bytes()))
+            .unwrap();
+        let pk_v1 = rustmc_protocol::ProfilePublicKey {
+            timestamp,
+            public_key: player_kp.public_key_der().to_vec(),
+            signature: v1_sig,
+        };
+        assert!(verifier.verify_profile_public_key(759, None, &pk_v1));
+        let mut tampered_v1 = pk_v1.clone();
+        tampered_v1.timestamp += 1;
+        assert!(!verifier.verify_profile_public_key(759, None, &tampered_v1));
+
+        // V2 (protocol 760)
+        let player_uuid = uuid::Uuid::parse_str("069a79f4-44e9-4726-a5be-fca90e38aaf5").unwrap();
+        let mut v2_msg = Vec::new();
+        v2_msg.extend_from_slice(player_uuid.as_bytes());
+        v2_msg.extend_from_slice(&timestamp.to_be_bytes());
+        v2_msg.extend_from_slice(player_kp.public_key_der());
+        let v2_sig = root_kp
+            .private_key
+            .sign(scheme(), &Sha1::digest(&v2_msg))
+            .unwrap();
+        let pk_v2 = rustmc_protocol::ProfilePublicKey {
+            timestamp,
+            public_key: player_kp.public_key_der().to_vec(),
+            signature: v2_sig,
+        };
+        assert!(verifier.verify_profile_public_key(760, Some(player_uuid), &pk_v2));
+        assert!(!verifier.verify_profile_public_key(760, None, &pk_v2));
+        let other_uuid = uuid::Uuid::new_v4();
+        assert!(!verifier.verify_profile_public_key(760, Some(other_uuid), &pk_v2));
+    }
+
+    #[tokio::test]
+    async fn mojang_session_verifier_http_has_joined_cases() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured_paths);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                // Drain headers
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                captured_bg.lock().unwrap().push(path.clone());
+
+                let (status, body) = if path.contains("username=notch") && path.contains("serverId=-abc123") {
+                    (
+                        "200 OK",
+                        r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch","properties":[{"name":"textures","value":"dGVzdA==","signature":"c2ln"}]}"#,
+                    )
+                } else if path.contains("username=SpoofMe") {
+                    (
+                        "200 OK",
+                        r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"SomeoneElse","properties":[]}"#,
+                    )
+                } else if path.contains("username=ServerErr") {
+                    ("503 Service Unavailable", r#"{"error":"maintenance"}"#)
+                } else {
+                    ("204 No Content", "")
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let endpoint = format!("http://{addr}/session/minecraft/hasJoined");
+
+        // 1. Valid 200 OK (case-insensitive username canonicalized, textures preserved, no &ip= when disabled)
+        let verifier = MojangSessionVerifier::with_endpoint(endpoint.clone(), false);
+        let prof = verifier
+            .verify_session("notch", "-abc123", Some("203.0.113.9".parse().unwrap()))
+            .await
+            .expect("valid hasJoined response must succeed");
+        assert_eq!(prof.name, "Notch");
+        assert_eq!(
+            prof.uuid,
+            uuid::Uuid::parse_str("069a79f4-44e9-4726-a5be-fca90e38aaf5").unwrap()
+        );
+        assert_eq!(prof.properties.len(), 1);
+        assert_eq!(prof.properties[0].name, "textures");
+        assert_eq!(prof.properties[0].value, "dGVzdA==");
+        assert_eq!(prof.properties[0].signature.as_deref(), Some("c2ln"));
+
+        // 2. prevent_proxy_connections = true appends &ip=
+        let strict_verifier = MojangSessionVerifier::with_endpoint(endpoint.clone(), true);
+        let prof2 = strict_verifier
+            .verify_session("notch", "-abc123", Some("203.0.113.9".parse().unwrap()))
+            .await
+            .expect("valid hasJoined with ip must succeed");
+        assert_eq!(prof2.name, "Notch");
+
+        // 3. HTTP 204 No Content -> rejected
+        let err_204 = verifier
+            .verify_session("CrackedPlayer", "badhash", None)
+            .await
+            .expect_err("HTTP 204 must reject login");
+        assert!(err_204.to_string().contains("正版会话校验"));
+
+        // 4. Mismatched username in response -> rejected
+        let err_mismatch = verifier
+            .verify_session("SpoofMe", "any", None)
+            .await
+            .expect_err("mismatched username must be rejected");
+        assert!(err_mismatch.to_string().contains("不匹配"));
+
+        // 5. HTTP 503 -> rejected with status code
+        let err_503 = verifier
+            .verify_session("ServerErr", "any", None)
+            .await
+            .expect_err("HTTP 503 must be rejected");
+        assert!(err_503.to_string().contains("503"));
+
+        handle.join().unwrap();
+
+        let paths = captured_paths.lock().unwrap();
+        assert!(!paths[0].contains("&ip="), "prevent_proxy_connections=false must omit ip: {}", paths[0]);
+        assert!(paths[1].contains("&ip=203.0.113.9"), "prevent_proxy_connections=true must include ip: {}", paths[1]);
     }
 }

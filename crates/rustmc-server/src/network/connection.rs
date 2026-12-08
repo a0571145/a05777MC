@@ -3051,4 +3051,203 @@ mod tests {
         running.shutdown();
         running.wait_stopped().await;
     }
+
+    #[tokio::test]
+    async fn mojang_session_verifier_end_to_end_encrypted_login_and_204_reject() {
+        use crate::auth::{mojang_server_hash, MojangSessionVerifier};
+        use crate::server::ServerBuilder;
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+        use rustmc_types::ServerConfig;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let mock_http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_http.local_addr().unwrap();
+        let expected_hash: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let expected_hash_bg = Arc::clone(&expected_hash);
+
+        let http_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = mock_http.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let expected = expected_hash_bg.lock().unwrap().clone().unwrap_or_default();
+                let (status, body) = if path.contains("username=PremiumAlex")
+                    && !expected.is_empty()
+                    && path.contains(&format!("serverId={expected}"))
+                {
+                    (
+                        "200 OK",
+                        r#"{"id":"ec561538f3fd461daff5086b22154bce","name":"PremiumAlex","properties":[{"name":"textures","value":"c2tpbg==","signature":"c2ln"}]}"#,
+                    )
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = true;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        let verifier = MojangSessionVerifier::with_endpoint(
+            format!("http://{mock_addr}/session/minecraft/hasJoined"),
+            false,
+        );
+        let running = ServerBuilder::new(cfg)
+            .with_auth_provider(Arc::new(verifier))
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+
+        // 1. Authenticated online-mode client (1.21.4 / protocol 769) succeeds and receives Mojang UUID + textures
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 769,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("PremiumAlex");
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let server_id = r.read_string().unwrap();
+            let pub_der = r.read_byte_array().unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+            assert!(r.read_bool().unwrap());
+
+            let shared_secret = [0x3Cu8; 16];
+            let hash = mojang_server_hash(&server_id, &shared_secret, &pub_der);
+            *expected_hash.lock().unwrap() = Some(hash);
+
+            let server_pub = RsaPublicKey::from_public_key_der(&pub_der).unwrap();
+            let enc_secret = server_pub
+                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &shared_secret)
+                .unwrap();
+            let enc_token = server_pub
+                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &verify_token)
+                .unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_byte_array(&enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (succ_id, succ_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(succ_id, 0x02, "authenticated player must receive LoginSuccess");
+            let mut sr = PacketReader::new(&succ_payload);
+            let returned_uuid = sr.read_uuid().unwrap();
+            let returned_name = sr.read_string().unwrap();
+            let prop_count = sr.read_varint().unwrap();
+            assert_eq!(
+                returned_uuid,
+                Uuid::parse_str("ec561538-f3fd-461d-aff5-086b22154bce").unwrap()
+            );
+            assert_eq!(returned_name, "PremiumAlex");
+            assert_eq!(prop_count, 1);
+            assert_eq!(sr.read_string().unwrap(), "textures");
+            assert_eq!(sr.read_string().unwrap(), "c2tpbg==");
+            assert!(sr.read_bool().unwrap());
+            assert_eq!(sr.read_string().unwrap(), "c2ln");
+        }
+
+        // 2. Unauthenticated client (HTTP 204 from mock Mojang) gets LoginDisconnect
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 769,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("CrackedBob");
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let pub_der = r.read_byte_array().unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+            let _should_auth = r.read_bool().unwrap();
+
+            let shared_secret = [0x7Du8; 16];
+            let server_pub = RsaPublicKey::from_public_key_der(&pub_der).unwrap();
+            let enc_secret = server_pub
+                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &shared_secret)
+                .unwrap();
+            let enc_token = server_pub
+                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &verify_token)
+                .unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_byte_array(&enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (disc_id, disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(disc_id, 0x00, "unauthenticated player must receive LoginDisconnect");
+            let mut dr = PacketReader::new(&disc_payload);
+            let reason = dr.read_string().unwrap();
+            assert!(
+                reason.contains("正版会话验证失败"),
+                "disconnect reason should explain online auth failure, got: {reason}"
+            );
+        }
+
+        http_thread.join().unwrap();
+        running.shutdown();
+        running.wait_stopped().await;
+    }
 }

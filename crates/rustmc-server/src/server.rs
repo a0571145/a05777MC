@@ -6124,9 +6124,9 @@ impl ServerBuilder {
         let cached_favicon = load_cached_favicon(self.config.network.favicon_path.as_deref());
         let session_verifier: Arc<dyn SessionVerifier> = match self.auth_provider {
             Some(provider) => provider,
-            None if self.config.network.online_mode => {
+            None if self.config.network.online_mode && !self.config.bungeecord.enabled => {
                 tracing::error!(
-                    "online_mode = true 未配置 SessionVerifier；已启用 fail-closed 策略拒绝未验证登录。请调用 .with_auth_provider(...) 或将 online_mode 设为 false / 启用 BungeeCord。"
+                    "online_mode = true 未配置 SessionVerifier；已启用 fail-closed 策略拒绝未验证登录。请调用 .with_auth_provider(Arc::new(MojangSessionVerifier::new())) 或将 online_mode 设为 false / 启用 BungeeCord。"
                 );
                 Arc::new(UnconfiguredOnlineSessionVerifier)
             }

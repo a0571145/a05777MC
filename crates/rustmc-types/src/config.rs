@@ -106,6 +106,11 @@ impl ServerConfig {
                         cfg.network.online_mode = b;
                     }
                 }
+                "prevent-proxy-connections" => {
+                    if let Ok(b) = val.parse::<bool>() {
+                        cfg.network.prevent_proxy_connections = b;
+                    }
+                }
                 "network-compression-threshold" => {
                     if let Ok(t) = val.parse::<i32>() {
                         cfg.network.compression_threshold = t;
@@ -174,6 +179,16 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.network.bind_address.trim().is_empty() {
             return Err("network.bind_address must not be empty".to_string());
+        }
+        if let Some(url) = &self.network.session_server_url {
+            let trimmed = url.trim();
+            if trimmed.is_empty()
+                || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+            {
+                return Err(format!(
+                    "network.session_server_url must start with http:// or https://: '{url}'"
+                ));
+            }
         }
         for entry in &self.bungeecord.trusted_proxies {
             let trimmed = entry.trim();
@@ -249,6 +264,8 @@ pub struct NetworkConfig {
     pub max_players: u32,
     pub motd: String,
     pub online_mode: bool,
+    pub prevent_proxy_connections: bool,
+    pub session_server_url: Option<String>,
     pub compression_threshold: i32,
     pub favicon_path: Option<String>,
     pub read_timeout_secs: u64,
@@ -261,6 +278,8 @@ impl Default for NetworkConfig {
             max_players: 100,
             motd: "§a§lRustMC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)".to_string(),
             online_mode: true,
+            prevent_proxy_connections: false,
+            session_server_url: None,
             compression_threshold: 256,
             favicon_path: None,
             read_timeout_secs: 30,

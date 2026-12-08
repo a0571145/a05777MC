@@ -8,7 +8,7 @@ use rustmc_killtitle::KillTitlePlugin;
 use rustmc_lobby::LobbyPlugin;
 use rustmc_owner_announcer::OwnerAnnouncerPlugin;
 use rustmc_plugin::{BungeeApi, CommandSender};
-use rustmc_server::ServerBuilder;
+use rustmc_server::{MojangSessionVerifier, ServerBuilder};
 use rustmc_skins::SkinsPlugin;
 use rustmc_types::ServerConfig;
 use std::io::{self, BufRead};
@@ -177,6 +177,19 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
     }
 
     let mut builder = ServerBuilder::new(config.clone()).with_config_path(cli.config.clone());
+    if config.network.online_mode && config.bungeecord.enabled {
+        tracing::warn!(
+            "同时启用了 network.online_mode = true 与 bungeecord.enabled = true；代理转发模式下将由 BungeeCord 负责正版校验，建议把 server.toml 中 network.online_mode 设为 false。"
+        );
+    } else if config.network.online_mode {
+        let verifier = MojangSessionVerifier::from_network_config(&config.network);
+        tracing::info!(
+            endpoint = %verifier.has_joined_url(),
+            prevent_proxy_connections = verifier.prevent_proxy_connections(),
+            "已启用 Mojang 正版会话验证器 (online_mode = true)"
+        );
+        builder = builder.with_auth_provider(Arc::new(verifier));
+    }
     if let Some(world_dir) = cli.world_dir {
         builder = builder.with_level_world_dir(world_dir);
     }

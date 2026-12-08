@@ -16,6 +16,8 @@ RustMC 的配置分为两部分：位于根目录的主配置 `server.toml`（�
 | `max_players` | `u32` | `100` | Server List Ping 展示的人数上限，同时限制实际可接入的在线人数。 |
 | `motd` | `String` | `"§a§lRustMC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | 多人列表显示的服务器标语（支持 `§` 颜色与格式代码）。 |
 | `online_mode` | `bool` | `true` | 是否启用 Mojang 正版会话校验与 AES-128/CFB8 加密。本地离线测试或运行在 BungeeCord 后端时请设为 `false`。 |
+| `prevent_proxy_connections` | `bool` | `false` | 开启 `online_mode` 时是否将玩家 IP 附加到 `hasJoined` 查询（对应原版 `prevent-proxy-connections`）。 |
+| `session_server_url` | `Option<String>` | `None`（默认 Mojang 官方） | 可选的自定义 Yggdrasil `hasJoined` 接口地址（如外置登录）；未填写时默认请求 `https://sessionserver.mojang.com/session/minecraft/hasJoined`。 |
 | `compression_threshold` | `i32` | `256` | Zlib 压缩阈值（字节）。单包长度 `>= threshold` 时压缩；设为 `-1`（任意负数）关闭压缩。 |
 | `favicon_path` | `Option<String>` | `None`（注释状态） | 可选的 64×64 PNG 图标路径（例如 `"server-icon.png"`），在服务器列表 Ping 中返回。 |
 | `read_timeout_secs` | `u64` | `30` | 连接读取超时秒数，超期无数据交互会断开连接。 |

@@ -35,7 +35,9 @@ dashmap.workspace = true
 parking_lot.workspace = true
 clap.workspace = true
 async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

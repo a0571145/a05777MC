@@ -15,6 +15,13 @@ motd = "§a§lRustMC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"
 # 部署在 BungeeCord / Waterfall 代理后端时必须设为 `false`。
 online_mode = false
 
+# 正版校验时是否将客户端 IP 附加到 Mojang `hasJoined` 请求（对应原版 prevent-proxy-connections）。
+# 局域网 / NAT 环境下建议保持 `false`。
+prevent_proxy_connections = false
+
+# 可选：自定义 Yggdrasil / 外置登录的 `hasJoined` 接口地址（注释时默认使用 Mojang 官方地址）。
+# session_server_url = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
+
 # 数据包压缩阈值（单位：字节，Protocol 47 Set Compression）。
 # 超过或等于此阈值的数据包将使用 Zlib 压缩；设为 -1 表示禁用压缩。
 compression_threshold = 256

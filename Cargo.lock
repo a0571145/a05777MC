@@ -1272,6 +1272,7 @@ dependencies = [
  "rustmc-skins",
  "rustmc-types",
  "rustmc-world",
+ "serde",
  "serde_json",
  "sha1",
  "tempfile",
@@ -1279,6 +1280,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
 ]
 

@@ -1,8 +1,8 @@
-# RustMC
+# a05777MC
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 
-RustMC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战争引擎。
+a05777MC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战争引擎。
 
 服务端内部统一按照 **Minecraft 1.8.9（Protocol 47）** 的方块、物品和实体状态模型运行，但并不局限于旧版客户端——我们在网络层直接内置了 **1.8.9–26.4+（Protocol 47–778+）** 的双向协议转换器，不需要架设 ViaVersion 代理即可同时接入各版本 Java 客户端。在此基础上，仓库还包含嵌入式反作弊、多世界 Anvil `.mca` 存储、BungeeCord/Waterfall 代理转发、支持动态库（`cdylib`）的插件 SDK，以及一套可以直接跑起来的大厅、70+ 实景地图和起床战争玩法插件。
 
@@ -15,19 +15,13 @@ RustMC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战争�
 - **跨版本直连（`1.8.9`–`26.4+` / Protocol `47`–`778+`）**
   `rustmc-protocol` 中的 `VersionTranslator` 覆盖了 30 个协议纪元并支持前瞻兼容更高协议号。对于 1.8.9 客户端直接走原生帧编解码；对于新版本客户端则自动处理 `1.20.2+`（`>= 764`）Configuration 阶段、24 截面 `ChunkDataAndUpdateLight`（`y = -64..319`）、`1.20.3+` 匿名 Network NBT 文本组件、`1.20.5+` Data Components 物品格式以及方块/物品扁平化映射。给 `1.9+` 客户端发 `JoinGame` 时，会自动附带 `generic.attack_speed = 1024.0`，还原 1.8.9 的无冷却挥刀节奏。
 
-- **内核级反作弊（`rustmc-anticheat`）**
-  直接挂在服务端数据包解码与 Tick 管线里，包含 14 项可独立开关与调参的检测：`Fly`、`Speed`、`NoFall`、`Phase`、`Timer`、`Step`、`Velocity`、`Reach`、`KillAura`、`AutoClicker`、`Scaffold`、`FastBreak`、`BedFucker` 和 [`BadPackets`](./docs/ANTICHEAT.md)（已兼容 `1.21.11` / `774` 新增的 `dig_status::STAB = 7`）。内置 1000ms 历史位置 AABB 延迟补偿、3D DDA 隔墙挖床射线校验、中文 `[反作弊]` 实时警报以及 `/ac` 管理指令。
+- **基础的反作弊（`rustmc-anticheat`）**
+  自带一个很基础的反作弊，即使抓作弊者的性能不太好
 
 - **多竞技场起床战争与主大厅（`rustmc-bedwars` + `rustmc-lobby`）**
   - 仓库收录并校准了 **70 张真实 Hypixel 1.8.9 BedWars `.mca` 地图**（36 张单/双人图、30 张三/四人图、4 张 Dreams 4v4 / Capture 图）与原创 `Invasion`，总计 **71 个竞技场世界、139 份房间配置**（含 2 份极速起床配置）；另带 [bw_lobby](maps/bw_lobby) 主大厅，内设 **7 个中文实时人数 NPC** 与东侧 11 阶螺旋跑酷（`y = 65..=75` + 顶层 3×3 观景台）。
   - 支持 `Solo`、`Doubles`、`Trios`、`Quads`、`4v4` 以及特殊玩法 `rush`（极速起床）。所有竞技场世界均在首个玩家进入时按需惰性加载，空闲房间跳过完整 Tick，赛后通过差异表执行 $O(\Delta)$ 方块回滚，不需要重载 `.mca` 文件。
   - 局内完整提供 8 分类中文商店与可持久化快捷购买、4 阶可降级工具与永久护甲、团队升级与 3 槽 FIFO 陷阱队列，以及火球、TNT、搭路蛋、紧凑防御塔、床虱、梦境守护者、魔法牛奶、海绵、隐身药水、金苹果等 10 种战术道具。
-
-- **四个内置特色与运营插件**
-  - **[`rustmc-bwaddons`](docs/SPECIAL_PLUGINS.md)**：提供局内左键箱子/末影箱的**快速存箱**，以及**极速起床**（开局三层自动包床、4 级满熔炉、左键空气开关极速搭桥）。相比常见的 Java 同类插件，这里刻意砍掉了 QQ 群机器人提醒，避免服务端引入外部 IM 协议和阻塞风险。
-  - **[`rustmc-killtitle`](docs/SPECIAL_PLUGINS.md)**：持久化 4 阶击杀段位称号（`[新兵]` / `[悍将]` / `[精锐]` / `[战神]`）、防重复聊天前缀、Tablist 排序团队（进入起床战争对局时自动让位给队伍前缀）与升级全服播报。
-  - **[`rustmc-owner-announcer`](docs/SPECIAL_PLUGINS.md)**：按配置为服主或特邀玩家定制进服全服横幅。
-  - **[`rustmc-skins`](docs/SPECIAL_PLUGINS.md)**：SkinsRestorer 风格的离线皮肤修复与实时 `/skin` 换肤，使用纯 Rust TLS（`ureq` + `rustls`），缓存命中直接在登录前注入，未命中走后台异步拉取并支持 `1.8.9–26.4+` 实时刷新。
 
 - **跨 `cdylib` 插件系统与 `BedwarsApi`**
   Rust 跨动态库加载时，`TypeId` 会受 Cargo feature unification 影响而失配。`rustmc-plugin` 中的 `EventBus` 与 `ServiceRegistry` 改用 `(type_name, size, align)` 结合 ABI 指纹解析类型，因此外部编译的 `.so`/`.dylib`/`.dll` 也能与主程序安全共享 26 类系统事件、17 类 BedWars 事件，以及 `Arc<dyn BedwarsApi>` 扩展接口。
@@ -202,6 +196,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## 许可证
 
-RustMC 源代码采用 **GNU Affero General Public License v3.0（`AGPL-3.0-only`）** 发布，完整条款见根目录 [LICENSE](LICENSE)。
+a05777MC 源代码采用 **GNU Affero General Public License v3.0（`AGPL-3.0-only`）** 发布，完整条款见根目录 [LICENSE](LICENSE)。
 
 > **第三方地图资产说明**：`maps/` 目录下收录的第三方地图遵循各自原作者的许可协议与出处声明（例如 NetherGames 资产采用 CC BY 4.0，详见 [maps/SOURCES.md](maps/SOURCES.md)），不自动并入本项目的 AGPL-3.0 源码授权范围。

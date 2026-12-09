@@ -5,7 +5,7 @@ use crate::arena::{
     ExtensionHooks, InventoryClickPlan, PendingGeneratorSpawn, PickupPlan, ShopPurchaseCommitPlan,
 };
 use crate::shop::{
-    build_shop_categories, default_quick_buy_slots, give_currency_chunks,
+    build_shop_categories_localized, default_quick_buy_slots, give_currency_chunks,
     grant_spawn_kit_with_upgrades, handle_quick_buy_editor_click, is_locked_bedwars_item,
     open_quick_buy_editor_gui_state, play_shop_feedback_sound, OpenShopView, PlayerGearState,
     QUICK_BUY_EDITOR_WINDOW_ID, QUICK_BUY_SLOTS,
@@ -25,7 +25,9 @@ use rustmc_bedwars_api::{
     SpecialItemHandler, SpecialItemKind, StatsStorageBackend, TeamColor, TeamUpgradeHandler,
 };
 use rustmc_plugin::{Cancellable, DamageCause, EventBus, ServerHandle};
-use rustmc_types::{BlockPos, BlockState, ChatComponent, Direction, EntityId, ItemStack, Location};
+use rustmc_types::{
+    BlockPos, BlockState, ChatComponent, Direction, EntityId, ItemStack, Location, ServerLanguage,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -701,7 +703,10 @@ impl BedwarsManager {
             if !within_reach {
                 let _ = self.server.send_message(
                     uuid,
-                    ChatComponent::from_legacy_str("§c距离商人过远，请靠近后再交互！"),
+                    ChatComponent::from_legacy_str(self.language().tr(
+                        "§c距离商人过远，请靠近后再交互！",
+                        "§cYou are too far from the shopkeeper! Move closer.",
+                    )),
                 );
                 return true;
             }
@@ -1122,13 +1127,14 @@ impl BedwarsManager {
                             .unwrap_or_else(|_| BedwarsPlayerStats::new(uuid, &name));
                         (st, g.shop_items.clone(), g.shop_categories.clone())
                     };
-                    let cats = build_shop_categories(
+                    let cats = build_shop_categories_localized(
                         uuid,
                         TeamColor::Red,
                         &PlayerGearState::default(),
                         &stats,
                         &extra_items,
                         &extra_cats,
+                        self.language(),
                     );
                     let (next_view, modified) = handle_quick_buy_editor_click(
                         uuid,
@@ -1308,6 +1314,7 @@ impl BedwarsManager {
                 }
                 stats.quick_buy_customized = true;
 
+                let lang = self.language();
                 if category_id == "quick_buy" {
                     stats.quick_buy.remove(&slot_idx);
                     let updated_qb = stats.quick_buy.clone();
@@ -1318,9 +1325,11 @@ impl BedwarsManager {
                     play_shop_feedback_sound(self.server.as_ref(), uuid, true);
                     let _ = self.server.send_message(
                         uuid,
-                        ChatComponent::from_legacy_str(&format!(
-                            "§e已从快捷购买槽位 #{slot_idx} 移除「{display_name}」。"
-                        )),
+                        ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!("§eRemoved '{display_name}' from Quick Buy slot #{slot_idx}.")
+                        } else {
+                            format!("§e已从快捷购买槽位 #{slot_idx} 移除「{display_name}」。")
+                        }),
                     );
                     arena_arc
                         .lock()
@@ -1338,9 +1347,11 @@ impl BedwarsManager {
                     play_shop_feedback_sound(self.server.as_ref(), uuid, true);
                     let _ = self.server.send_message(
                         uuid,
-                        ChatComponent::from_legacy_str(&format!(
-                            "§a已将「{display_name}」快捷绑定至槽位 #{free_slot}！"
-                        )),
+                        ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!("§aAdded '{display_name}' to Quick Buy slot #{free_slot}!")
+                        } else {
+                            format!("§a已将「{display_name}」快捷绑定至槽位 #{free_slot}！")
+                        }),
                     );
                     arena_arc
                         .lock()
@@ -1355,9 +1366,11 @@ impl BedwarsManager {
                     );
                     let _ = self.server.send_message(
                         uuid,
-                        ChatComponent::from_legacy_str(&format!(
-                            "§e快捷购买槽位已满，请点击任意槽位替换为「{display_name}」！"
-                        )),
+                        ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!("§eQuick Buy is full! Click any slot to replace with '{display_name}'.")
+                        } else {
+                            format!("§e快捷购买槽位已满，请点击任意槽位替换为「{display_name}」！")
+                        }),
                     );
                 }
                 true
@@ -1435,13 +1448,14 @@ impl BedwarsManager {
                 let mut stats = storage
                     .load_stats(uuid, &username)
                     .unwrap_or_else(|_| BedwarsPlayerStats::new(uuid, &username));
-                let cats = build_shop_categories(
+                let cats = build_shop_categories_localized(
                     uuid,
                     team,
                     &gear,
                     &stats,
                     &extra_items,
                     &extra_cats,
+                    self.language(),
                 );
                 let (next_view, modified) = handle_quick_buy_editor_click(
                     uuid,
@@ -1531,33 +1545,51 @@ impl BedwarsManager {
         Some((arena.config.world_name.clone(), loc))
     }
 
-    /// Broadcasts a `[全图喊话]` message within the sender's arena (60s cooldown, sanitized `§`).
+    /// Returns the active server localization language (`Zh` or `En`).
+    pub fn language(&self) -> ServerLanguage {
+        self.server.language()
+    }
+
+    /// Broadcasts a `[全图喊话]` / `[SHOUT]` message within the sender's arena (60s cooldown, sanitized `§`).
     pub fn shout(&self, uuid: Uuid, text: &str) -> anyhow::Result<()> {
+        let lang = self.language();
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
-            bail!("你当前不在任何起床战争房间中");
+            bail!(
+                "{}",
+                lang.tr("你当前不在任何起床战争房间中", "You are not currently in a BedWars arena.")
+            );
         };
         let name = self.resolve_player_name(uuid);
         let mut arena = arena_arc.lock();
         if !arena.contains_player(uuid) {
-            bail!("你当前不在任何起床战争房间中");
+            bail!(
+                "{}",
+                lang.tr("你当前不在任何起床战争房间中", "You are not currently in a BedWars arena.")
+            );
         }
         if arena.is_spectator(uuid) {
-            bail!("观战者不能使用全图喊话");
+            bail!(
+                "{}",
+                lang.tr("观战者不能使用全图喊话", "Spectators cannot use /bw shout.")
+            );
         }
         if let Err(secs_left) = arena.check_and_record_shout_cooldown(uuid) {
+            if lang.is_en() {
+                bail!("Shout is on cooldown. Wait {secs_left}s before shouting again.");
+            }
             bail!("全图喊话冷却中，请等待 {secs_left} 秒后再试");
         }
         let clean_text = text.replace('§', "");
         let team_tag = arena
             .player_team(uuid)
-            .map(|t| format!("{}[{}] ", t.color_code(), t.short_code()))
+            .map(|t| format!("{}[{}] ", t.color_code(), t.localized_short_code(lang)))
             .unwrap_or_default();
-        arena.broadcast_arena_chat(
-            self.server.as_ref(),
-            ChatComponent::from_legacy_str(&format!(
-                "§6[全图喊话] {team_tag}§f{name}：{clean_text}"
-            )),
-        );
+        let msg = if lang.is_en() {
+            format!("§6[SHOUT] {team_tag}§f{name}: {clean_text}")
+        } else {
+            format!("§6[全图喊话] {team_tag}§f{name}：{clean_text}")
+        };
+        arena.broadcast_arena_chat(self.server.as_ref(), ChatComponent::from_legacy_str(&msg));
         Ok(())
     }
 
@@ -1567,6 +1599,7 @@ impl BedwarsManager {
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
             return false;
         };
+        let lang = self.language();
         let name = self.resolve_player_name(uuid);
         let clean_msg = message.replace('§', "");
         let arena = arena_arc.lock();
@@ -1575,23 +1608,29 @@ impl BedwarsManager {
         }
         if arena.state == ArenaState::Playing {
             if arena.is_spectator(uuid) {
-                let msg =
-                    ChatComponent::from_legacy_str(&format!("§7[观战] {name}：§f{clean_msg}"));
+                let msg = ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§7[SPECTATOR] {name}: §f{clean_msg}")
+                } else {
+                    format!("§7[观战] {name}：§f{clean_msg}")
+                });
                 arena.broadcast_spectator_chat(self.server.as_ref(), msg);
                 return true;
             }
             if let Some(team) = arena.player_team(uuid) {
-                let msg = ChatComponent::from_legacy_str(&format!(
-                    "{}[队伍] {}：§f{}",
-                    team.color_code(),
-                    name,
-                    clean_msg
-                ));
+                let msg = ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("{}[TEAM] {}: §f{}", team.color_code(), name, clean_msg)
+                } else {
+                    format!("{}[队伍] {}：§f{}", team.color_code(), name, clean_msg)
+                });
                 arena.broadcast_team_chat(self.server.as_ref(), team, msg);
                 return true;
             }
         }
-        let msg = ChatComponent::from_legacy_str(&format!("§7[房间] §f{name}：{clean_msg}"));
+        let msg = ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§7[LOBBY] §f{name}: {clean_msg}")
+        } else {
+            format!("§7[房间] §f{name}：{clean_msg}")
+        });
         arena.broadcast_arena_chat(self.server.as_ref(), msg);
         true
     }
@@ -1616,7 +1655,7 @@ impl BedwarsManager {
         let stats = self.get_stats(player_uuid)?;
         match placeholder {
             "bw_level" => Some(stats.level.to_string()),
-            "bw_prestige" => Some(stats.prestige),
+            "bw_prestige" => Some(stats.localized_prestige(self.language()).to_string()),
             "bw_wins" => Some(stats.wins.to_string()),
             "bw_kills" => Some(stats.kills.to_string()),
             "bw_final_kills" => Some(stats.final_kills.to_string()),
@@ -1630,9 +1669,14 @@ impl BedwarsManager {
     /// Sets an arena's enabled flag (`true`/`false`), evacuating waiting/starting players &
     /// spectators and cancelling countdowns when disabling, returning error if not found.
     pub fn set_arena_enabled(&self, arena_id: &str, enabled: bool) -> anyhow::Result<()> {
-        let arena_arc = self
-            .get_arena_arc(arena_id)
-            .ok_or_else(|| anyhow::anyhow!("未知地图 '{arena_id}'"))?;
+        let lang = self.language();
+        let arena_arc = self.get_arena_arc(arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
         let global = self.global.read().clone();
         let effects = {
             let _guard = self.membership_lock.lock();
@@ -1701,16 +1745,27 @@ impl BedwarsManager {
 
 impl BedwarsApi for BedwarsManager {
     fn join_arena(&self, player_uuid: Uuid, arena_id: &str) -> anyhow::Result<()> {
+        let lang = self.language();
         if self.server.get_player(player_uuid).is_none() {
+            if lang.is_en() {
+                bail!("Player is offline and cannot join arena '{arena_id}'");
+            }
             bail!("玩家已离线，无法加入地图 '{arena_id}'");
         }
         if self.player_arena(player_uuid).as_deref() == Some(arena_id) {
-            bail!("你已经在该起床战争房间中");
+            bail!(
+                "{}",
+                lang.tr("你已经在该起床战争房间中", "You are already in this BedWars arena.")
+            );
         }
         let name = self.resolve_player_name(player_uuid);
-        let arena_arc = self
-            .get_arena_arc(arena_id)
-            .ok_or_else(|| anyhow::anyhow!("未知地图 '{arena_id}'"))?;
+        let arena_arc = self.get_arena_arc(arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
         let config_root = self.config_root.read().clone();
 
         // Phase 1: check availability and lazily load target arena BEFORE leaving previous arena
@@ -1728,7 +1783,10 @@ impl BedwarsApi for BedwarsManager {
         };
         self.events.fire(&mut ev);
         if ev.is_cancelled() {
-            bail!("加入请求已被插件拦截取消");
+            bail!(
+                "{}",
+                lang.tr("加入请求已被插件拦截取消", "Join request was cancelled by a plugin.")
+            );
         }
 
         // Phase 3: serialize membership transition under `membership_lock` (never held across effects)
@@ -1737,9 +1795,22 @@ impl BedwarsApi for BedwarsManager {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
             if self.server.get_player(player_uuid).is_none() {
-                (None, Err(anyhow::anyhow!("玩家已离线，无法加入地图 '{arena_id}'")))
+                (
+                    None,
+                    Err(if lang.is_en() {
+                        anyhow::anyhow!("Player is offline and cannot join arena '{arena_id}'")
+                    } else {
+                        anyhow::anyhow!("玩家已离线，无法加入地图 '{arena_id}'")
+                    }),
+                )
             } else if self.player_arena(player_uuid).as_deref() == Some(arena_id) {
-                (None, Err(anyhow::anyhow!("你已经在该起床战争房间中")))
+                (
+                    None,
+                    Err(anyhow::anyhow!(lang.tr(
+                        "你已经在该起床战争房间中",
+                        "You are already in this BedWars arena.",
+                    ))),
+                )
             } else {
                 let prev_effects = self.leave_current_arena_locked(player_uuid, false, &global);
                 let mut arena = arena_arc.lock();
@@ -1769,7 +1840,11 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn join_mode(&self, player_uuid: Uuid, mode: BedwarsMode) -> anyhow::Result<ArenaId> {
+        let lang = self.language();
         let Some(arena_id) = self.pick_best_arena(Some(&mode)) else {
+            if lang.is_en() {
+                bail!("No available {} arenas right now.", mode.localized_display_name(lang));
+            }
             bail!("当前没有可用的 {} 房间", mode.display_name());
         };
         self.join_arena(player_uuid, &arena_id)?;
@@ -1778,7 +1853,11 @@ impl BedwarsApi for BedwarsManager {
 
     fn quick_join(&self, player_uuid: Uuid) -> anyhow::Result<ArenaId> {
         let Some(arena_id) = self.pick_best_arena(None) else {
-            bail!("当前没有可加入的起床战争房间");
+            bail!(
+                "{}",
+                self.language()
+                    .tr("当前没有可加入的起床战争房间", "No joinable BedWars arenas available right now.")
+            );
         };
         self.join_arena(player_uuid, &arena_id)?;
         Ok(arena_id)
@@ -1791,30 +1870,44 @@ impl BedwarsApi for BedwarsManager {
             self.leave_current_arena_locked(player_uuid, false, &global)
         };
         let Some(effects) = effects else {
-            bail!("你当前不在任何起床战争房间中");
+            bail!(
+                "{}",
+                self.language()
+                    .tr("你当前不在任何起床战争房间中", "You are not currently in a BedWars arena.")
+            );
         };
         self.execute_effects(effects);
         Ok(())
     }
 
     fn rejoin_arena(&self, player_uuid: Uuid) -> anyhow::Result<ArenaId> {
+        let lang = self.language();
         if self.server.get_player(player_uuid).is_none() {
-            bail!("玩家已离线，无法重连对局");
+            bail!(
+                "{}",
+                lang.tr("玩家已离线，无法重连对局", "Player is offline and cannot rejoin the match.")
+            );
         }
         let arena_id = self
             .reconnect_index
             .read()
             .get(&player_uuid)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("未找到可重连的对局"))?;
-        let arena_arc = self
-            .get_arena_arc(&arena_id)
-            .ok_or_else(|| anyhow::anyhow!("未知地图 '{arena_id}'"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(lang.tr("未找到可重连的对局", "No match available to rejoin."))
+            })?;
+        let arena_arc = self.get_arena_arc(&arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
         let name = self.resolve_player_name(player_uuid);
 
         let team = {
             let arena = arena_arc.lock();
-            arena.prepare_rejoin(player_uuid)?
+            arena.prepare_rejoin(player_uuid, lang)?
         };
 
         let mut ev = BedwarsReconnectEvent {
@@ -1825,7 +1918,10 @@ impl BedwarsApi for BedwarsManager {
         };
         self.events.fire(&mut ev);
         if ev.is_cancelled() {
-            bail!("重连请求已被插件拦截取消");
+            bail!(
+                "{}",
+                lang.tr("重连请求已被插件拦截取消", "Rejoin request was cancelled by a plugin.")
+            );
         }
 
         let global = self.global.read().clone();
@@ -1833,7 +1929,14 @@ impl BedwarsApi for BedwarsManager {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
             if self.server.get_player(player_uuid).is_none() {
-                (None, Err(anyhow::anyhow!("玩家已离线，无法重连地图 '{arena_id}'")))
+                (
+                    None,
+                    Err(if lang.is_en() {
+                        anyhow::anyhow!("Player is offline and cannot rejoin arena '{arena_id}'")
+                    } else {
+                        anyhow::anyhow!("玩家已离线，无法重连地图 '{arena_id}'")
+                    }),
+                )
             } else {
                 let prev_effects = self.leave_current_arena_locked(player_uuid, false, &global);
                 let mut arena = arena_arc.lock();
@@ -1868,12 +1971,20 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn spectate_arena(&self, player_uuid: Uuid, arena_id: &str) -> anyhow::Result<()> {
+        let lang = self.language();
         if self.server.get_player(player_uuid).is_none() {
+            if lang.is_en() {
+                bail!("Player is offline and cannot spectate arena '{arena_id}'");
+            }
             bail!("玩家已离线，无法观战地图 '{arena_id}'");
         }
-        let arena_arc = self
-            .get_arena_arc(arena_id)
-            .ok_or_else(|| anyhow::anyhow!("未知地图 '{arena_id}'"))?;
+        let arena_arc = self.get_arena_arc(arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
         let config_root = self.config_root.read().clone();
         let global = self.global.read().clone();
 
@@ -1923,9 +2034,14 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn force_start(&self, arena_id: &str) -> anyhow::Result<()> {
-        let arena_arc = self
-            .get_arena_arc(arena_id)
-            .ok_or_else(|| anyhow::anyhow!("未知地图 '{arena_id}'"))?;
+        let lang = self.language();
+        let arena_arc = self.get_arena_arc(arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
         let config_root = self.config_root.read().clone();
         let global = self.global.read().clone();
         let effects = {
@@ -1938,9 +2054,14 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn force_stop(&self, arena_id: &str) -> anyhow::Result<()> {
-        let arena_arc = self
-            .get_arena_arc(arena_id)
-            .ok_or_else(|| anyhow::anyhow!("未知地图 '{arena_id}'"))?;
+        let lang = self.language();
+        let arena_arc = self.get_arena_arc(arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
         let global = self.global.read().clone();
         let effects = {
             let mut arena = arena_arc.lock();
@@ -2017,7 +2138,13 @@ impl BedwarsApi for BedwarsManager {
         });
         match res {
             Some(inner) => inner,
-            None => bail!("你必须先加入起床战争房间才能打开物品商店"),
+            None => bail!(
+                "{}",
+                self.language().tr(
+                    "你必须先加入起床战争房间才能打开物品商店",
+                    "You must be in a BedWars arena to open the Item Shop.",
+                )
+            ),
         }
     }
 
@@ -2027,7 +2154,13 @@ impl BedwarsApi for BedwarsManager {
         });
         match res {
             Some(inner) => inner,
-            None => bail!("你必须先加入起床战争房间才能打开团队升级"),
+            None => bail!(
+                "{}",
+                self.language().tr(
+                    "你必须先加入起床战争房间才能打开团队升级",
+                    "You must be in a BedWars arena to open Team Upgrades.",
+                )
+            ),
         }
     }
 
@@ -2047,13 +2180,14 @@ impl BedwarsApi for BedwarsManager {
                 .unwrap_or_else(|_| BedwarsPlayerStats::new(player_uuid, &name));
             (st, g.shop_items.clone(), g.shop_categories.clone())
         };
-        let cats = build_shop_categories(
+        let cats = build_shop_categories_localized(
             player_uuid,
             TeamColor::Red,
             &PlayerGearState::default(),
             &stats,
             &extra_items,
             &extra_cats,
+            self.language(),
         );
         open_quick_buy_editor_gui_state(self.server.as_ref(), player_uuid, &stats, &cats, None, 0);
         self.lobby_quick_buy_views.write().insert(
@@ -2108,7 +2242,11 @@ impl BedwarsApi for BedwarsManager {
 
     fn register_arena(&self, config: ArenaConfig) -> anyhow::Result<()> {
         if config.id.trim().is_empty() {
-            bail!("竞技场 ID 不能为空");
+            bail!(
+                "{}",
+                self.language()
+                    .tr("竞技场 ID 不能为空", "Arena ID must not be empty.")
+            );
         }
         let id = config.id.clone();
         let global = self.global.read().clone();
@@ -2297,7 +2435,11 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn join_by_prefix(&self, player_uuid: Uuid, prefix: &str) -> anyhow::Result<ArenaId> {
+        let lang = self.language();
         let Some(arena_id) = self.pick_best_arena_by_prefix(prefix) else {
+            if lang.is_en() {
+                bail!("No available BedWars arena found matching prefix '{prefix}'.");
+            }
             bail!("未找到前缀为 '{prefix}' 的可用起床战争房间");
         };
         self.join_arena(player_uuid, &arena_id)?;

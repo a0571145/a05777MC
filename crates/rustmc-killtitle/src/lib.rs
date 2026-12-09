@@ -12,7 +12,7 @@ use rustmc_plugin::{
     PlayerQuitEvent, PlayerRespawnEvent, PlayerWorldChangeEvent, Plugin, PluginContext,
     PluginMetadata, ServerHandle, ServiceRegistry, PLUGIN_API_VERSION,
 };
-use rustmc_types::{ChatColor, ChatComponent};
+use rustmc_types::{ChatColor, ChatComponent, ServerLanguage};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -77,9 +77,28 @@ impl KillTitleTier {
         }
     }
 
+    /// Language-aware legacy-formatted chat & tablist prefix for this tier.
+    pub const fn localized_prefix(self, lang: ServerLanguage) -> &'static str {
+        if lang.is_en() {
+            match self {
+                Self::Newbie => "§7[Recruit]",
+                Self::Warrior => "§a[Fighter]",
+                Self::Elite => "§b[Elite]",
+                Self::God => "§e§l[Warlord]",
+            }
+        } else {
+            self.prefix()
+        }
+    }
+
     /// Display name used in rank-up broadcasts.
     pub const fn display_name(self) -> &'static str {
         self.prefix()
+    }
+
+    /// Language-aware display name used in rank-up broadcasts.
+    pub const fn localized_display_name(self, lang: ServerLanguage) -> &'static str {
+        self.localized_prefix(lang)
     }
 
     /// Scoreboard team identifier (`kt_01_god..kt_04_newbie`) controlling tablist sort & prefix.
@@ -109,6 +128,16 @@ impl KillTitleTier {
             Self::Warrior => "[悍将]",
             Self::Elite => "[精锐]",
             Self::God => "[战神]",
+        }
+    }
+
+    /// English plain text tag name without `§` color codes (for duplicate prefix detection).
+    const fn plain_tag_en(self) -> &'static str {
+        match self {
+            Self::Newbie => "[Recruit]",
+            Self::Warrior => "[Fighter]",
+            Self::Elite => "[Elite]",
+            Self::God => "[Warlord]",
         }
     }
 }
@@ -778,13 +807,14 @@ impl Plugin for KillTitlePlugin {
         // 5. PlayerChatEvent: prepend tier prefix if not cancelled & not already prefixed
         {
             let state = Arc::clone(&self.state);
+            let server = Arc::clone(&ctx.server);
 
             ctx.register_listener::<PlayerChatEvent, _>(EventPriority::High, move |ev| {
                 if ev.is_cancelled() {
                     return;
                 }
                 let tier = state.get_tier(ev.uuid);
-                let prefix = tier.prefix();
+                let prefix = tier.localized_prefix(server.language());
                 match ev.formatted.take() {
                     Some(existing) => {
                         let plain = existing.to_plain_text();
@@ -892,10 +922,19 @@ fn handle_recorded_kill(
             .unwrap_or_else(|| killer_uuid.to_string());
         let loc = online.as_ref().map(|p| p.location).unwrap_or_default();
 
-        server.broadcast(ChatComponent::from_legacy_str(&format!(
-            "§6§l[升级] §f祝贺玩家 §e{killer_name} §f总击杀达到 §a{new_kills}§f，自动晋升为 {}§f！",
-            new_tier.display_name()
-        )));
+        let lang = server.language();
+        let rank_up_msg = if lang.is_en() {
+            format!(
+                "§6§l[RANK UP] §fCongratulations §e{killer_name} §fon reaching §a{new_kills} §fkills and unlocking {}§f!",
+                new_tier.localized_display_name(lang)
+            )
+        } else {
+            format!(
+                "§6§l[升级] §f祝贺玩家 §e{killer_name} §f总击杀达到 §a{new_kills}§f，自动晋升为 {}§f！",
+                new_tier.display_name()
+            )
+        };
+        server.broadcast(ChatComponent::from_legacy_str(&rank_up_msg));
         server.play_sound(killer_uuid, "random.levelup", loc, 1.0, 1.0);
     }
 }
@@ -936,7 +975,7 @@ fn has_killtitle_prefix(plain: &str, username: &str, message: &str) -> bool {
         KillTitleTier::God,
     ]
     .iter()
-    .any(|t| prefix_region.contains(t.plain_tag()))
+    .any(|t| prefix_region.contains(t.plain_tag()) || prefix_region.contains(t.plain_tag_en()))
 }
 
 fn is_lobby_world(world: &str) -> bool {
@@ -1028,9 +1067,10 @@ fn resync_unsynced_players(
         return;
     }
 
+    let lang = server.language();
     for &target_idx in &needs_sync {
         let (target, tier) = unsuppressed[target_idx];
-        let prefix = format!("{} ", tier.prefix());
+        let prefix = format!("{} ", tier.localized_prefix(lang));
         for &(viewer, _) in &unsuppressed {
             apply_team_for_pair(
                 viewer.uuid,
@@ -1045,7 +1085,7 @@ fn resync_unsynced_players(
     }
 
     for &(other, other_tier) in &unsuppressed {
-        let prefix = format!("{} ", other_tier.prefix());
+        let prefix = format!("{} ", other_tier.localized_prefix(lang));
         for &viewer_idx in &needs_sync {
             let (viewer, _) = unsuppressed[viewer_idx];
             apply_team_for_pair(
@@ -1079,9 +1119,10 @@ fn sync_player_and_viewers(
     let Some(target) = server.get_player(uuid) else {
         return;
     };
+    let lang = server.language();
     let online = server.online_players();
     let tier = state.get_tier(uuid);
-    let prefix = format!("{} ", tier.prefix());
+    let prefix = format!("{} ", tier.localized_prefix(lang));
 
     for other in &online {
         if is_in_active_bedwars_match(other.uuid, services) {
@@ -1098,7 +1139,7 @@ fn sync_player_and_viewers(
         );
         if other.uuid != uuid {
             let other_tier = state.get_tier(other.uuid);
-            let other_prefix = format!("{} ", other_tier.prefix());
+            let other_prefix = format!("{} ", other_tier.localized_prefix(lang));
             apply_team_for_pair(
                 uuid,
                 other.uuid,
@@ -1127,7 +1168,7 @@ fn refresh_player_team(
         return;
     }
     let tier = state.get_tier(target_uuid);
-    let prefix = format!("{} ", tier.prefix());
+    let prefix = format!("{} ", tier.localized_prefix(server.language()));
 
     for viewer in server.online_players() {
         if is_in_active_bedwars_match(viewer.uuid, services) {
@@ -2723,6 +2764,83 @@ mod tests {
             "unsynced FastStarter must receive LobbyViewer's kt_* team on subsequent resync_unsynced_players"
         );
         assert!(state.fully_synced.contains_key(&fast_starter));
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn english_mode_rank_prefixes_tablist_and_rankup_broadcast_have_zero_cjk() {
+        fn has_cjk(s: &str) -> bool {
+            s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        }
+
+        assert_eq!(KillTitleTier::Newbie.localized_prefix(ServerLanguage::En), "§7[Recruit]");
+        assert_eq!(KillTitleTier::Warrior.localized_prefix(ServerLanguage::En), "§a[Fighter]");
+        assert_eq!(KillTitleTier::Elite.localized_prefix(ServerLanguage::En), "§b[Elite]");
+        assert_eq!(KillTitleTier::God.localized_prefix(ServerLanguage::En), "§e§l[Warlord]");
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("kt_en.json");
+        let server = Arc::new(MockServerHandle::with_language(ServerLanguage::En));
+        let mut manager = PluginManager::new();
+        let plugin = KillTitlePlugin::with_data_path(data_path);
+        let state = Arc::clone(&plugin.state);
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let p = Uuid::new_v4();
+        server.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            p,
+            "EnglishKnight",
+            Location::default(),
+            sock(),
+        ));
+        manager.events().fire(&mut PlayerJoinEvent {
+            uuid: p,
+            username: "EnglishKnight".to_string(),
+            join_message: None,
+        });
+        manager.scheduler().tick(20, server.as_ref());
+
+        // TabList team prefix uses English [Recruit]
+        assert!(server.tablist_teams().iter().any(|(_, team, target, prefix, _, _)| {
+            team == "kt_04_newbie" && target == "EnglishKnight" && prefix.contains("[Recruit]")
+        }));
+
+        // Chat prefix uses English [Recruit]
+        let mut chat = PlayerChatEvent {
+            uuid: p,
+            username: "EnglishKnight".to_string(),
+            message: "gg".to_string(),
+            formatted: None,
+            cancelled: false,
+        };
+        manager.events().fire(&mut chat);
+        let formatted_plain = chat.formatted.unwrap().to_plain_text();
+        assert!(formatted_plain.contains("[Recruit]"), "chat: {formatted_plain}");
+        assert!(!has_cjk(&formatted_plain), "chat has CJK: {formatted_plain}");
+
+        // Push to 99 kills, then record 100th kill -> English [RANK UP] broadcast with [Fighter]
+        for _ in 0..99 {
+            state.increment_kill(p);
+        }
+        server.clear_recorded();
+        handle_recorded_kill(p, Some("EnglishKnight"), server.as_ref(), manager.services(), &state);
+        let broadcasts: Vec<String> = server
+            .broadcasts()
+            .into_iter()
+            .map(|c| c.to_plain_text())
+            .collect();
+        assert!(
+            broadcasts
+                .iter()
+                .any(|m| m.contains("[RANK UP]") && m.contains("[Fighter]") && m.contains("100")),
+            "broadcasts: {broadcasts:?}"
+        );
+        assert!(broadcasts.iter().all(|m| !has_cjk(m)));
 
         manager.disable_all();
     }

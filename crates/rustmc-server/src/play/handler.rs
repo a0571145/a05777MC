@@ -775,7 +775,10 @@ pub fn handle_play_packet(
                                     data: Vec::new(),
                                 }) {
                                     player.kick(ChatComponent::from_legacy_str(
-                                        "§c网络连接拥塞，区块同步超时。",
+                                        server.config.language.tr(
+                                            "§c网络连接拥塞，区块同步超时。",
+                                            "§cNetwork congested: chunk sync timed out.",
+                                        ),
                                     ));
                                     return;
                                 }
@@ -934,14 +937,19 @@ fn handle_chat_or_command(
     player: &Arc<ConnectedPlayer>,
     message: String,
 ) {
+    let lang = server.config.language;
     if message.encode_utf16().count() > 256 {
-        player.kick(ChatComponent::from_legacy_str(
+        player.kick(ChatComponent::from_legacy_str(lang.tr(
             "§c聊天或指令消息过长（最多 256 个字符）。",
-        ));
+            "§cChat or command message is too long (max 256 characters).",
+        )));
         return;
     }
     if message.chars().any(|c| c == '§' || c < ' ' || c == '\x7f') {
-        player.kick(ChatComponent::from_legacy_str("§c聊天消息包含非法字符。"));
+        player.kick(ChatComponent::from_legacy_str(lang.tr(
+            "§c聊天消息包含非法字符。",
+            "§cIllegal characters in chat.",
+        )));
         return;
     }
 
@@ -981,23 +989,31 @@ fn handle_chat_or_command(
             CommandDispatchResult::UnknownCommand(cmd) => {
                 let _ = server.send_message(
                     uuid,
-                    ChatComponent::from_legacy_str(&format!(
-                        "§c未知指令 \"{cmd}\"，请输入 /help 查看可用指令。"
-                    )),
+                    ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cUnknown command \"{cmd}\". Type /help for help.")
+                    } else {
+                        format!("§c未知指令 \"{cmd}\"，请输入 /help 查看可用指令。")
+                    }),
                 );
             }
             CommandDispatchResult::NoPermission(perm) => {
                 let _ = server.send_message(
                     uuid,
-                    ChatComponent::from_legacy_str(&format!(
-                        "§c你没有权限执行此指令（需要权限：{perm}）。"
-                    )),
+                    ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cYou don't have permission to run this command (requires: {perm}).")
+                    } else {
+                        format!("§c你没有权限执行此指令（需要权限：{perm}）。")
+                    }),
                 );
             }
             CommandDispatchResult::Error(err) => {
                 let _ = server.send_message(
                     uuid,
-                    ChatComponent::from_legacy_str(&format!("§c指令执行出错：{err}")),
+                    ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cCommand failed: {err}")
+                    } else {
+                        format!("§c指令执行出错：{err}")
+                    }),
                 );
             }
         }
@@ -1996,7 +2012,10 @@ pub(crate) fn sync_chunks_around_current_state(
         }
         if stalled {
             player.kick(ChatComponent::from_legacy_str(
-                "§c网络连接拥塞，区块同步超时。",
+                server.config.language.tr(
+                    "§c网络连接拥塞，区块同步超时。",
+                    "§cNetwork congested: chunk sync timed out.",
+                ),
             ));
             return;
         }

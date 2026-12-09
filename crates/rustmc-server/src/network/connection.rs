@@ -28,7 +28,7 @@ use rustmc_protocol::{
 };
 use rustmc_types::{
     format_uuid_hyphenated, ChatComponent, Dimension, GameProfile, MultiVersionConfig,
-    PlayerAbilities, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
+    PlayerAbilities, ServerLanguage, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
 };
 use rustmc_world::PlayerState;
 use std::collections::HashSet;
@@ -76,15 +76,27 @@ struct LoginReservation {
     name_lower: Option<String>,
 }
 
+const fn shutdown_disconnect_msg(lang: ServerLanguage) -> &'static str {
+    lang.tr(
+        "§c服务器正在关闭，请稍后重新连接。",
+        "§cServer is shutting down. Please reconnect shortly.",
+    )
+}
+
+const fn generic_disconnect_msg(lang: ServerLanguage) -> &'static str {
+    lang.tr("§c你已断开连接。", "§cDisconnected.")
+}
+
 impl LoginReservation {
     fn acquire(
         server: &Arc<ServerInner>,
         uuid: Uuid,
         name_lower: String,
     ) -> Result<Self, String> {
+        let lang = server.config.language;
         let _guard = server.login_lock.lock();
         if server.is_shutting_down() {
-            return Err("§c服务器正在关闭，请稍后重新连接。".to_string());
+            return Err(shutdown_disconnect_msg(lang).to_string());
         }
         if let Some(reason) = server.banned_uuids.get(&uuid) {
             return Err(reason.value().clone());
@@ -97,12 +109,21 @@ impl LoginReservation {
             || server.pending_uuids.contains(&uuid)
             || server.pending_names.contains(&name_lower)
         {
-            return Err("§c该玩家已在服务器中在线。".to_string());
+            return Err(lang
+                .tr(
+                    "§c该玩家已在服务器中在线。",
+                    "§cYou are already logged in on this server.",
+                )
+                .to_string());
         }
         let max_players = server.config.network.max_players as usize;
         let current = server.online_player_count() + server.pending_uuids.len();
         if current >= max_players {
-            return Err(format!("§c服务器人数已满（{current} / {max_players}）！"));
+            return Err(if lang.is_en() {
+                format!("§cThe server is full ({current} / {max_players})!")
+            } else {
+                format!("§c服务器人数已满（{current} / {max_players}）！")
+            });
         }
         server.pending_uuids.insert(uuid);
         server.pending_names.insert(name_lower.clone());
@@ -118,15 +139,21 @@ impl LoginReservation {
         player: Arc<ConnectedPlayer>,
         profile_name: &str,
     ) -> Result<(), String> {
+        let lang = self.server.config.language;
         let _guard = self.server.login_lock.lock();
         let Some(uuid) = self.uuid.take() else {
-            return Err("§c登录预留已失效，请重新连接。".to_string());
+            return Err(lang
+                .tr(
+                    "§c登录预留已失效，请重新连接。",
+                    "§cLogin session expired. Please reconnect.",
+                )
+                .to_string());
         };
         let reserved_name = self.name_lower.take();
         let profile_lower = profile_name.to_ascii_lowercase();
 
         let reject_reason = if self.server.is_shutting_down() {
-            Some("§c服务器正在关闭，请稍后重新连接。".to_string())
+            Some(shutdown_disconnect_msg(lang).to_string())
         } else if let Some(reason) = self.server.banned_uuids.get(&uuid) {
             Some(reason.value().clone())
         } else if let Some(reason) = self.server.banned_names.get(&profile_lower) {
@@ -223,9 +250,11 @@ impl PlayerSessionGuard {
             let mut quit_ev = PlayerQuitEvent {
                 uuid,
                 username: profile_name.clone(),
-                quit_message: Some(ChatComponent::from_legacy_str(&format!(
-                    "§e{profile_name} 离开了服务器"
-                ))),
+                quit_message: Some(ChatComponent::from_legacy_str(&if self.server.config.language.is_en() {
+                    format!("§e{profile_name} left the game")
+                } else {
+                    format!("§e{profile_name} 离开了服务器")
+                })),
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.server.events.fire(&mut quit_ev);
@@ -264,13 +293,29 @@ pub fn resolve_login_protocol(
     cfg: &MultiVersionConfig,
     protocol_version: i32,
 ) -> Result<ProtocolVersion, String> {
+    resolve_login_protocol_localized(cfg, protocol_version, ServerLanguage::Zh)
+}
+
+/// Resolves an incoming client protocol version against [`MultiVersionConfig`] policy
+/// with localized rejection messages.
+pub fn resolve_login_protocol_localized(
+    cfg: &MultiVersionConfig,
+    protocol_version: i32,
+    lang: ServerLanguage,
+) -> Result<ProtocolVersion, String> {
     if !cfg.enabled {
         if protocol_version == PROTOCOL_VERSION_1_8_9 {
             return Ok(ProtocolVersion::V1_8_9);
         }
-        return Err(format!(
-            "§c不支持的客户端版本（协议号 {protocol_version}），当前服务器仅支持 Minecraft {MC_VERSION_1_8_9}（协议 {PROTOCOL_VERSION_1_8_9}）。"
-        ));
+        return Err(if lang.is_en() {
+            format!(
+                "§cUnsupported client version (protocol {protocol_version}). This server only supports Minecraft {MC_VERSION_1_8_9} (protocol {PROTOCOL_VERSION_1_8_9})."
+            )
+        } else {
+            format!(
+                "§c不支持的客户端版本（协议号 {protocol_version}），当前服务器仅支持 Minecraft {MC_VERSION_1_8_9}（协议 {PROTOCOL_VERSION_1_8_9}）。"
+            )
+        });
     }
 
     ProtocolVersion::from_protocol_with_policy(
@@ -280,10 +325,17 @@ pub fn resolve_login_protocol(
         cfg.allow_future_protocols,
     )
     .ok_or_else(|| {
-        format!(
-            "§c不支持的客户端版本（协议号 {protocol_version}），服务器支持 Minecraft 1.8.9 - 26.4+（协议 {}..={}）。",
-            cfg.min_protocol, cfg.max_protocol
-        )
+        if lang.is_en() {
+            format!(
+                "§cUnsupported client version (protocol {protocol_version}). Supported versions: Minecraft 1.8.9 - 26.4+ (protocol {}..={}).",
+                cfg.min_protocol, cfg.max_protocol
+            )
+        } else {
+            format!(
+                "§c不支持的客户端版本（协议号 {protocol_version}），服务器支持 Minecraft 1.8.9 - 26.4+（协议 {}..={}）。",
+                cfg.min_protocol, cfg.max_protocol
+            )
+        }
     })
 }
 
@@ -338,7 +390,10 @@ pub async fn handle_connection(
                 send_login_disconnect(
                     &mut stream,
                     &tmp,
-                    "§cTransfer 握手仅支持 Minecraft 1.20.5 及以上版本。",
+                    server.config.language.tr(
+                        "§cTransfer 握手仅支持 Minecraft 1.20.5 及以上版本。",
+                        "§cTransfer handshakes require Minecraft 1.20.5 or newer.",
+                    ),
                 )
                 .await;
                 return Ok(());
@@ -424,9 +479,10 @@ async fn run_configuration_phase(
     version: ProtocolVersion,
     timeout: Duration,
 ) -> anyhow::Result<Option<ConfigPhaseResult>> {
+    let lang = server.config.language;
     let mut shutdown_rx = server.shutdown_rx.clone();
     if *shutdown_rx.borrow() {
-        send_login_disconnect(stream, translator, "§c服务器正在关闭，请稍后重新连接。").await;
+        send_login_disconnect(stream, translator, shutdown_disconnect_msg(lang)).await;
         return Ok(None);
     }
 
@@ -435,11 +491,15 @@ async fn run_configuration_phase(
 
     let (ack_id, ack_payload) = tokio::select! {
         _ = shutdown_rx.changed() => {
-            send_login_disconnect(stream, translator, "§c服务器正在关闭，请稍后重新连接。").await;
+            send_login_disconnect(stream, translator, shutdown_disconnect_msg(lang)).await;
             return Ok(None);
         }
         _ = tokio::time::sleep_until(ack_deadline) => {
-            send_login_disconnect(stream, translator, "§c等待 LoginAcknowledged 超时。").await;
+            send_login_disconnect(
+                stream,
+                translator,
+                lang.tr("§c等待 LoginAcknowledged 超时。", "§cTimed out waiting for LoginAcknowledged."),
+            ).await;
             return Ok(None);
         }
         read_res = stream.read_raw_packet() => {
@@ -454,7 +514,11 @@ async fn run_configuration_phase(
         send_login_disconnect(
             stream,
             translator,
-            &format!("§c无效的 LoginAcknowledged 数据包：{err}"),
+            &if lang.is_en() {
+                format!("§cInvalid LoginAcknowledged packet: {err}")
+            } else {
+                format!("§c无效的 LoginAcknowledged 数据包：{err}")
+            },
         )
         .await;
         return Ok(None);
@@ -487,11 +551,18 @@ async fn run_configuration_phase(
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
-                    send_config_disconnect(stream, version, "§c服务器正在关闭，请稍后重新连接。").await;
+                    send_config_disconnect(stream, version, shutdown_disconnect_msg(lang)).await;
                     return Ok(None);
                 }
                 _ = tokio::time::sleep_until(deadline.min(hard_deadline)) => {
-                    send_config_disconnect(stream, version, "§c配置阶段超时（等待 KnownPacks）。").await;
+                    send_config_disconnect(
+                        stream,
+                        version,
+                        lang.tr(
+                            "§c配置阶段超时（等待 KnownPacks）。",
+                            "§cConfiguration timed out (waiting for KnownPacks).",
+                        ),
+                    ).await;
                     return Ok(None);
                 }
                 _ = ka_interval.tick() => {
@@ -530,7 +601,10 @@ async fn run_configuration_phase(
                             send_config_disconnect(
                                 stream,
                                 version,
-                                "§c配置阶段协议顺序错误（未完成 KnownPacks 协商）。",
+                                lang.tr(
+                                    "§c配置阶段协议顺序错误（未完成 KnownPacks 协商）。",
+                                    "§cConfiguration protocol error (KnownPacks not acknowledged).",
+                                ),
                             )
                             .await;
                             return Ok(None);
@@ -540,7 +614,10 @@ async fn run_configuration_phase(
                                 send_config_disconnect(
                                     stream,
                                     version,
-                                    "§c无效的配置阶段心跳响应。",
+                                    lang.tr(
+                                        "§c无效的配置阶段心跳响应。",
+                                        "§cInvalid KeepAlive response during configuration.",
+                                    ),
                                 )
                                 .await;
                                 return Ok(None);
@@ -556,7 +633,11 @@ async fn run_configuration_phase(
                             send_config_disconnect(
                                 stream,
                                 version,
-                                &format!("§c配置阶段数据包格式错误 (id=0x{cid:02X})：{err}"),
+                                &if lang.is_en() {
+                                    format!("§cMalformed configuration packet (id=0x{cid:02X}): {err}")
+                                } else {
+                                    format!("§c配置阶段数据包格式错误 (id=0x{cid:02X})：{err}")
+                                },
                             )
                             .await;
                             return Ok(None);
@@ -582,11 +663,18 @@ async fn run_configuration_phase(
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
-                send_config_disconnect(stream, version, "§c服务器正在关闭，请稍后重新连接。").await;
+                send_config_disconnect(stream, version, shutdown_disconnect_msg(lang)).await;
                 return Ok(None);
             }
             _ = tokio::time::sleep_until(deadline.min(hard_deadline)) => {
-                send_config_disconnect(stream, version, "§c配置阶段超时（等待 FinishConfiguration 确认）。").await;
+                send_config_disconnect(
+                    stream,
+                    version,
+                    lang.tr(
+                        "§c配置阶段超时（等待 FinishConfiguration 确认）。",
+                        "§cConfiguration timed out (waiting for FinishConfiguration).",
+                    ),
+                ).await;
                 return Ok(None);
             }
             _ = ka_interval.tick() => {
@@ -626,7 +714,10 @@ async fn run_configuration_phase(
                             send_config_disconnect(
                                 stream,
                                 version,
-                                "§c无效的配置阶段心跳响应。",
+                                lang.tr(
+                                    "§c无效的配置阶段心跳响应。",
+                                    "§cInvalid KeepAlive response during configuration.",
+                                ),
                             )
                             .await;
                             return Ok(None);
@@ -643,7 +734,11 @@ async fn run_configuration_phase(
                         send_config_disconnect(
                             stream,
                             version,
-                            &format!("§c配置阶段数据包格式错误 (id=0x{cid:02X})：{err}"),
+                            &if lang.is_en() {
+                                format!("§cMalformed configuration packet (id=0x{cid:02X}): {err}")
+                            } else {
+                                format!("§c配置阶段数据包格式错误 (id=0x{cid:02X})：{err}")
+                            },
                         )
                         .await;
                         return Ok(None);
@@ -900,8 +995,13 @@ async fn handle_login_and_play(
     server_address: String,
     timeout: Duration,
 ) -> anyhow::Result<()> {
+    let lang = server.config.language;
     let mut shutdown_rx = server.shutdown_rx.clone();
-    let version = match resolve_login_protocol(&server.config.multiversion, protocol_version) {
+    let version = match resolve_login_protocol_localized(
+        &server.config.multiversion,
+        protocol_version,
+        lang,
+    ) {
         Ok(v) => v,
         Err(reason) => {
             let tmp = VersionTranslator::new(ProtocolVersion::V1_8_9);
@@ -920,7 +1020,7 @@ async fn handle_login_and_play(
     }
 
     if *shutdown_rx.borrow() {
-        send_login_disconnect(&mut stream, &translator, "§c服务器正在关闭，请稍后重新连接。").await;
+        send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
         return Ok(());
     }
 
@@ -932,14 +1032,14 @@ async fn handle_login_and_play(
     ) {
         Ok(id) => id,
         Err(reason) => {
-            send_login_disconnect(&mut stream, &translator, &reason.to_string()).await;
+            send_login_disconnect(&mut stream, &translator, reason.localized_message(lang)).await;
             return Ok(());
         }
     };
 
     let (login_pkt_id, login_payload) = tokio::select! {
         _ = shutdown_rx.changed() => {
-            send_login_disconnect(&mut stream, &translator, "§c服务器正在关闭，请稍后重新连接。").await;
+            send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
             return Ok(());
         }
         res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
@@ -947,7 +1047,11 @@ async fn handle_login_and_play(
                 Ok(Ok(pkt)) => pkt,
                 Ok(Err(err)) => return Err(err.into()),
                 Err(_) => {
-                    send_login_disconnect(&mut stream, &translator, "§c登录握手超时。").await;
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        lang.tr("§c登录握手超时。", "§cLogin handshake timed out."),
+                    ).await;
                     return Ok(());
                 }
             }
@@ -960,7 +1064,11 @@ async fn handle_login_and_play(
                 send_login_disconnect(
                     &mut stream,
                     &translator,
-                    &format!("§c无效的 LoginStart 数据包：{err}"),
+                    &if lang.is_en() {
+                        format!("§cInvalid LoginStart packet: {err}")
+                    } else {
+                        format!("§c无效的 LoginStart 数据包：{err}")
+                    },
                 )
                 .await;
                 return Ok(());
@@ -976,7 +1084,10 @@ async fn handle_login_and_play(
         send_login_disconnect(
             &mut stream,
             &translator,
-            "§c无效的游戏用户名（仅支持 1~16 位字母、数字或下划线）。",
+            lang.tr(
+                "§c无效的游戏用户名（仅支持 1~16 位字母、数字或下划线）。",
+                "§cInvalid username (must be 1-16 alphanumeric or underscore characters).",
+            ),
         )
         .await;
         return Ok(());
@@ -1001,12 +1112,23 @@ async fn handle_login_and_play(
                 .unwrap_or_default()
                 .as_millis() as i64;
             if pk.timestamp <= 0 || pk.timestamp < now_ms {
-                send_login_disconnect(&mut stream, &translator, "§c玩家公钥已过期。").await;
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr("§c玩家公钥已过期。", "§cPlayer public key has expired."),
+                ).await;
                 return Ok(());
             }
             if pk.public_key.len() > MAX_PROFILE_RSA_KEY_DER_LEN || pk.signature.len() > 512 {
-                send_login_disconnect(&mut stream, &translator, "§c玩家公钥尺寸超出安全限制。")
-                    .await;
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr(
+                        "§c玩家公钥尺寸超出安全限制。",
+                        "§cPlayer public key exceeds size limits.",
+                    ),
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -1025,7 +1147,7 @@ async fn handle_login_and_play(
 
         let (resp_id, resp_payload) = tokio::select! {
             _ = shutdown_rx.changed() => {
-                send_login_disconnect(&mut stream, &translator, "§c服务器正在关闭，请稍后重新连接。").await;
+                send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                 return Ok(());
             }
             res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
@@ -1033,7 +1155,11 @@ async fn handle_login_and_play(
                     Ok(Ok(pkt)) => pkt,
                     Ok(Err(err)) => return Err(err.into()),
                     Err(_) => {
-                        send_login_disconnect(&mut stream, &translator, "§c加密握手超时。").await;
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            lang.tr("§c加密握手超时。", "§cEncryption handshake timed out."),
+                        ).await;
                         return Ok(());
                     }
                 }
@@ -1046,7 +1172,11 @@ async fn handle_login_and_play(
                     send_login_disconnect(
                         &mut stream,
                         &translator,
-                        &format!("§c加密响应无效：{err}"),
+                        &if lang.is_en() {
+                            format!("§cInvalid encryption response: {err}")
+                        } else {
+                            format!("§c加密响应无效：{err}")
+                        },
                     )
                     .await;
                     return Ok(());
@@ -1055,14 +1185,21 @@ async fn handle_login_and_play(
 
         let _crypto_permit = tokio::select! {
             _ = shutdown_rx.changed() => {
-                send_login_disconnect(&mut stream, &translator, "§c服务器正在关闭，请稍后重新连接。").await;
+                send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                 return Ok(());
             }
             res = tokio::time::timeout(timeout, Arc::clone(&server.crypto_semaphore).acquire_owned()) => {
                 match res {
                     Ok(Ok(p)) => p,
                     _ => {
-                        send_login_disconnect(&mut stream, &translator, "§c认证队列繁忙，请稍后重试。").await;
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            lang.tr(
+                                "§c认证队列繁忙，请稍后重试。",
+                                "§cAuthentication queue is busy. Please try again shortly.",
+                            ),
+                        ).await;
                         return Ok(());
                     }
                 }
@@ -1080,14 +1217,24 @@ async fn handle_login_and_play(
                         send_login_disconnect(
                             &mut stream,
                             &translator,
-                            "§c加密校验令牌解密失败。",
+                            lang.tr(
+                                "§c加密校验令牌解密失败。",
+                                "§cFailed to decrypt encryption verify token.",
+                            ),
                         )
                         .await;
                         return Ok(());
                     }
                 };
                 if decrypted_token.as_slice() != verify_token {
-                    send_login_disconnect(&mut stream, &translator, "§c加密校验令牌不匹配。").await;
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        lang.tr(
+                            "§c加密校验令牌不匹配。",
+                            "§cEncryption verify token mismatch.",
+                        ),
+                    ).await;
                     return Ok(());
                 }
             }
@@ -1096,7 +1243,10 @@ async fn handle_login_and_play(
                     send_login_disconnect(
                         &mut stream,
                         &translator,
-                        "§c缺少用于验证签名盐值的玩家公钥。",
+                        lang.tr(
+                            "§c缺少用于验证签名盐值的玩家公钥。",
+                            "§cMissing player public key required to verify signed salt.",
+                        ),
                     )
                     .await;
                     return Ok(());
@@ -1106,12 +1256,23 @@ async fn handle_login_and_play(
                     .unwrap_or_default()
                     .as_millis() as i64;
                 if pk.timestamp <= 0 || pk.timestamp < now_ms {
-                    send_login_disconnect(&mut stream, &translator, "§c玩家公钥已过期。").await;
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        lang.tr("§c玩家公钥已过期。", "§cPlayer public key has expired."),
+                    ).await;
                     return Ok(());
                 }
                 if pk.public_key.len() > MAX_PROFILE_RSA_KEY_DER_LEN || signature.len() > 512 {
-                    send_login_disconnect(&mut stream, &translator, "§c玩家公钥尺寸超出安全限制。")
-                        .await;
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        lang.tr(
+                            "§c玩家公钥尺寸超出安全限制。",
+                            "§cPlayer public key exceeds size limits.",
+                        ),
+                    )
+                    .await;
                     return Ok(());
                 }
                 if !server
@@ -1121,7 +1282,10 @@ async fn handle_login_and_play(
                     send_login_disconnect(
                         &mut stream,
                         &translator,
-                        "§c无法验证玩家公钥的 Mojang 签名证书。",
+                        lang.tr(
+                            "§c无法验证玩家公钥的 Mojang 签名证书。",
+                            "§cFailed to verify Mojang certificate for player public key.",
+                        ),
                     )
                     .await;
                     return Ok(());
@@ -1136,8 +1300,15 @@ async fn handle_login_and_play(
                 .await
                 .unwrap_or(false);
                 if !sig_ok {
-                    send_login_disconnect(&mut stream, &translator, "§c加密挑战签名校验失败。")
-                        .await;
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        lang.tr(
+                            "§c加密挑战签名校验失败。",
+                            "§cEncryption challenge signature verification failed.",
+                        ),
+                    )
+                    .await;
                     return Ok(());
                 }
             }
@@ -1147,14 +1318,22 @@ async fn handle_login_and_play(
         let decrypted_secret = match tokio::task::spawn_blocking(move || kp.decrypt_pkcs1(&shared_secret)).await {
             Ok(Ok(sec)) => sec,
             _ => {
-                send_login_disconnect(&mut stream, &translator, "§c共享密钥解密失败。").await;
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr("§c共享密钥解密失败。", "§cFailed to decrypt shared secret."),
+                ).await;
                 return Ok(());
             }
         };
         drop(_crypto_permit);
 
         let Ok(secret_16): Result<[u8; 16], _> = decrypted_secret.try_into() else {
-            send_login_disconnect(&mut stream, &translator, "§c无效的 AES 共享密钥长度。").await;
+            send_login_disconnect(
+                &mut stream,
+                &translator,
+                lang.tr("§c无效的 AES 共享密钥长度。", "§cInvalid AES shared secret length."),
+            ).await;
             return Ok(());
         };
 
@@ -1164,7 +1343,7 @@ async fn handle_login_and_play(
             mojang_server_hash("", &secret_16, server.rsa_keypair.public_key_der());
         let verified_profile = tokio::select! {
             _ = shutdown_rx.changed() => {
-                send_login_disconnect(&mut stream, &translator, "§c服务器正在关闭，请稍后重新连接。").await;
+                send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                 return Ok(());
             }
             res = tokio::time::timeout(
@@ -1177,7 +1356,11 @@ async fn handle_login_and_play(
                         send_login_disconnect(
                             &mut stream,
                             &translator,
-                            &format!("§c正版会话验证失败：{err}"),
+                            &if lang.is_en() {
+                                format!("§cSession verification failed: {err}")
+                            } else {
+                                format!("§c正版会话验证失败：{err}")
+                            },
                         )
                         .await;
                         return Ok(());
@@ -1186,7 +1369,10 @@ async fn handle_login_and_play(
                         send_login_disconnect(
                             &mut stream,
                             &translator,
-                            "§c正版会话验证超时，请稍后重试。",
+                            lang.tr(
+                                "§c正版会话验证超时，请稍后重试。",
+                                "§cSession verification timed out. Please try again shortly.",
+                            ),
                         )
                         .await;
                         return Ok(());
@@ -1209,9 +1395,12 @@ async fn handle_login_and_play(
     };
     server.events.fire(&mut pre_login);
     if pre_login.cancelled {
-        let reason = pre_login
-            .kick_reason
-            .unwrap_or_else(|| ChatComponent::from_legacy_str("§c你被禁止加入此服务器。"));
+        let reason = pre_login.kick_reason.unwrap_or_else(|| {
+            ChatComponent::from_legacy_str(lang.tr(
+                "§c你被禁止加入此服务器。",
+                "§cYou are not allowed to join this server.",
+            ))
+        });
         let (id, payload) = translator.encode_login_disconnect(&reason);
         let _ = write_raw_with_timeout(&mut stream, id, &payload, KICK_WRITE_TIMEOUT).await;
         return Ok(());
@@ -1517,14 +1706,20 @@ async fn handle_login_and_play(
         &mut stream,
         &mut translator,
         &PlayClientbound::PlayerListHeaderAndFooter {
-            header: ChatComponent::from_legacy_str("§e§lRustMC §f全版本服务器"),
-            footer: ChatComponent::from_legacy_str("§7支持 Minecraft 1.8.9 - 26.4+ • 祝你游戏愉快！"),
+            header: ChatComponent::from_legacy_str(lang.tr(
+                "§e§lRustMC §f全版本服务器",
+                "§e§la05777MC §fMulti-Version Server",
+            )),
+            footer: ChatComponent::from_legacy_str(lang.tr(
+                "§7支持 Minecraft 1.8.9 - 26.4+ • 祝你游戏愉快！",
+                "§7Minecraft 1.8.9 - 26.4+ • Have Fun!",
+            )),
         },
     )
     .await?;
 
     // Atomically promote login reservation into live player maps & register anticheat state
-    let (player_raw, mut outbound_rx) = ConnectedPlayer::new(
+    let (mut player_raw, mut outbound_rx) = ConnectedPlayer::new(
         entity_id,
         profile.clone(),
         version.protocol,
@@ -1532,6 +1727,7 @@ async fn handle_login_and_play(
         initial_world_name.clone(),
         player_state,
     );
+    player_raw.language = lang;
     let player_arc = Arc::new(player_raw);
     {
         let mut sent_tab = player_arc.sent_tab_players.lock();
@@ -1619,10 +1815,11 @@ async fn handle_login_and_play(
     let mut join_ev = PlayerJoinEvent {
         uuid: profile.uuid,
         username: profile.name.clone(),
-        join_message: Some(ChatComponent::from_legacy_str(&format!(
-            "§e{} 加入了服务器",
-            profile.name
-        ))),
+        join_message: Some(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§e{} joined the game", profile.name)
+        } else {
+            format!("§e{} 加入了服务器", profile.name)
+        })),
     };
     server.events.fire(&mut join_ev);
     if let Some(msg) = join_ev.join_message {
@@ -1637,9 +1834,9 @@ async fn handle_login_and_play(
     let mut initial_disconnect = false;
     if player_arc.disconnect_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
         let fallback = if *shutdown_rx.borrow() {
-            "§c服务器正在关闭，请稍后重新连接。"
+            shutdown_disconnect_msg(lang)
         } else {
-            "§c你已断开连接。"
+            generic_disconnect_msg(lang)
         };
         send_play_disconnect_immediate(&mut stream, &mut translator, &player_arc, fallback).await;
         initial_disconnect = true;
@@ -1647,9 +1844,9 @@ async fn handle_login_and_play(
         while let Ok(pkt) = outbound_rx.try_recv() {
             if player_arc.disconnect_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
                 let fallback = if *shutdown_rx.borrow() {
-                    "§c服务器正在关闭，请稍后重新连接。"
+                    shutdown_disconnect_msg(lang)
                 } else {
-                    "§c你已断开连接。"
+                    generic_disconnect_msg(lang)
                 };
                 send_play_disconnect_immediate(&mut stream, &mut translator, &player_arc, fallback)
                     .await;
@@ -1670,9 +1867,9 @@ async fn handle_login_and_play(
                 PlayWriteStatus::Ok => {}
                 PlayWriteStatus::CancelledForDisconnect => {
                     let fallback = if *shutdown_rx.borrow() {
-                        "§c服务器正在关闭，请稍后重新连接。"
+                        shutdown_disconnect_msg(lang)
                     } else {
-                        "§c你已断开连接。"
+                        generic_disconnect_msg(lang)
                     };
                     send_play_disconnect_immediate(
                         &mut stream,
@@ -1700,9 +1897,9 @@ async fn handle_login_and_play(
                 PlayWriteStatus::Ok => {}
                 PlayWriteStatus::CancelledForDisconnect => {
                     let fallback = if *shutdown_rx.borrow() {
-                        "§c服务器正在关闭，请稍后重新连接。"
+                        shutdown_disconnect_msg(lang)
                     } else {
-                        "§c你已断开连接。"
+                        generic_disconnect_msg(lang)
                     };
                     send_play_disconnect_immediate(
                         &mut stream,
@@ -1727,9 +1924,9 @@ async fn handle_login_and_play(
         }
         if player_arc.disconnect_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
             let fallback = if *shutdown_rx.borrow() {
-                "§c服务器正在关闭，请稍后重新连接。"
+                shutdown_disconnect_msg(lang)
             } else {
-                "§c你已断开连接。"
+                generic_disconnect_msg(lang)
             };
             send_play_disconnect_immediate(&mut stream, &mut translator, &player_arc, fallback).await;
             break;
@@ -1742,7 +1939,7 @@ async fn handle_login_and_play(
                     &mut stream,
                     &mut translator,
                     &player_arc,
-                    "§c你已断开连接。",
+                    generic_disconnect_msg(lang),
                 )
                 .await;
                 break;
@@ -1753,7 +1950,7 @@ async fn handle_login_and_play(
                         &mut stream,
                         &mut translator,
                         &player_arc,
-                        "§c服务器正在关闭，请稍后重新连接。",
+                        shutdown_disconnect_msg(lang),
                     )
                     .await;
                     break;
@@ -1775,9 +1972,9 @@ async fn handle_login_and_play(
                             PlayWriteStatus::Ok => {}
                             PlayWriteStatus::CancelledForDisconnect => {
                                 let fallback = if *shutdown_rx.borrow() {
-                                    "§c服务器正在关闭，请稍后重新连接。"
+                                    shutdown_disconnect_msg(lang)
                                 } else {
-                                    "§c你已断开连接。"
+                                    generic_disconnect_msg(lang)
                                 };
                                 send_play_disconnect_immediate(
                                     &mut stream,
@@ -1803,9 +2000,9 @@ async fn handle_login_and_play(
                             drained += 1;
                             if player_arc.disconnect_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
                                 let fallback = if *shutdown_rx.borrow() {
-                                    "§c服务器正在关闭，请稍后重新连接。"
+                                    shutdown_disconnect_msg(lang)
                                 } else {
-                                    "§c你已断开连接。"
+                                    generic_disconnect_msg(lang)
                                 };
                                 send_play_disconnect_immediate(
                                     &mut stream,
@@ -1833,9 +2030,9 @@ async fn handle_login_and_play(
                                 PlayWriteStatus::Ok => {}
                                 PlayWriteStatus::CancelledForDisconnect => {
                                     let fallback = if *shutdown_rx.borrow() {
-                                        "§c服务器正在关闭，请稍后重新连接。"
+                                        shutdown_disconnect_msg(lang)
                                     } else {
-                                        "§c你已断开连接。"
+                                        generic_disconnect_msg(lang)
                                     };
                                     send_play_disconnect_immediate(
                                         &mut stream,
@@ -1867,9 +2064,9 @@ async fn handle_login_and_play(
                                 PlayWriteStatus::Ok => {}
                                 PlayWriteStatus::CancelledForDisconnect => {
                                     let fallback = if *shutdown_rx.borrow() {
-                                        "§c服务器正在关闭，请稍后重新连接。"
+                                        shutdown_disconnect_msg(lang)
                                     } else {
-                                        "§c你已断开连接。"
+                                        generic_disconnect_msg(lang)
                                     };
                                     send_play_disconnect_immediate(
                                         &mut stream,

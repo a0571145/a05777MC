@@ -5828,3 +5828,215 @@ fn give_currency_chunks_overflow_drops_and_stats_concurrent_reads() {
     assert_eq!(top.len(), 4);
     assert!(top.iter().all(|e| e.value == 10));
 }
+
+#[test]
+fn english_mode_all_139_arena_names_scoreboards_shop_and_upgrades_have_zero_cjk() {
+    use rustmc_types::ServerLanguage;
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    // 1. Verify EVERY real arena config in `config/bedwars/arenas/*.toml` has a clean English name
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let arenas_dir = repo_root.join("config/bedwars/arenas");
+    let mut arena_count = 0usize;
+    for entry in std::fs::read_dir(&arenas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let cfg: ArenaConfig = toml::from_str(&raw)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+        let en_name = cfg.localized_display_name(ServerLanguage::En);
+        assert!(
+            !en_name.is_empty() && !has_cjk(&en_name),
+            "Arena '{}' ({}) produced invalid English display name: '{en_name}'",
+            cfg.id,
+            cfg.display_name
+        );
+        arena_count += 1;
+    }
+    assert!(
+        arena_count >= 139,
+        "Expected at least 139 arena configs, found {arena_count}"
+    );
+
+    // 2. Spin up BedwarsPlugin on an English MockServerHandle and verify Waiting, 4-team, and 8-team scoreboards
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockServerHandle::with_language(ServerLanguage::En));
+    let mut pm = PluginManager::new();
+    mock.attach_event_bus(Arc::clone(pm.events()));
+    pm.register_static(Box::new(BedwarsPlugin::with_config_root(tmp.path())))
+        .unwrap();
+    pm.enable_all(
+        &tmp.path().join("plugins_data"),
+        Arc::clone(&mock) as Arc<dyn ServerHandle>,
+    )
+    .unwrap();
+    let bw = pm.services().get::<Arc<dyn BedwarsApi>>().unwrap();
+
+    // 2a. 2-team (<= 4 teams) arena with bilingual display_name
+    let mut arena2 = test_arena_config("acropolis_en");
+    arena2.display_name = "空岛遗迹 (Acropolis)".to_string();
+    arena2.mode = BedwarsMode::Quads;
+    seed_arena_world(&mock, &arena2);
+    bw.register_arena(arena2.clone()).unwrap();
+
+    let p1 = add_test_player(&mock, 1, "Alice");
+    let p2 = add_test_player(&mock, 2, "Bob");
+    bw.join_arena(p1, "acropolis_en").unwrap();
+
+    // Advance 20 ticks so Waiting scoreboard renders
+    let mut tick = 0u64;
+    for _ in 0..20 {
+        tick += 1;
+        pm.scheduler().tick(tick, mock.as_ref());
+    }
+    let (wait_title, wait_lines) = mock
+        .sidebar_scoreboard(p1)
+        .expect("English Waiting scoreboard rendered");
+    assert_eq!(wait_title, "§e§lBED WARS");
+    assert!(wait_lines.len() <= 15);
+    assert_eq!(
+        wait_lines.get(wait_lines.len() - 2).map(String::as_str),
+        Some("§etest.rustmc.dev")
+    );
+    assert_eq!(wait_lines.last().map(String::as_str), Some("§7by a05777"));
+    let wait_joined = wait_lines.join("\n");
+    assert!(wait_joined.contains("Map: §aAcropolis"), "wait_joined:\n{wait_joined}");
+    assert!(wait_joined.contains("Mode: §aQuads"), "wait_joined:\n{wait_joined}");
+    assert!(wait_joined.contains("Waiting..."), "wait_joined:\n{wait_joined}");
+    assert!(!has_cjk(&wait_joined), "English Waiting scoreboard has CJK:\n{wait_joined}");
+
+    // Start 2-team match -> verify Playing <= 4 teams scoreboard + NPCs + Shop + Upgrades
+    bw.join_arena(p2, "acropolis_en").unwrap();
+    bw.force_start("acropolis_en").unwrap();
+    for _ in 0..20 {
+        tick += 1;
+        pm.scheduler().tick(tick, mock.as_ref());
+    }
+    let (play2_title, play2_lines) = mock
+        .sidebar_scoreboard(p1)
+        .expect("English 2-team Playing scoreboard rendered");
+    assert_eq!(play2_title, "§e§lBED WARS");
+    assert!(play2_lines.len() <= 15);
+    assert_eq!(
+        play2_lines.get(play2_lines.len() - 2).map(String::as_str),
+        Some("§etest.rustmc.dev")
+    );
+    assert_eq!(play2_lines.last().map(String::as_str), Some("§7by a05777"));
+    let play2_joined = play2_lines.join("\n");
+    assert!(play2_joined.contains("(YOU)"), "play2_joined:\n{play2_joined}");
+    assert!(play2_joined.contains("Diamond II:"), "play2_joined:\n{play2_joined}");
+    assert!(play2_joined.contains("Final Kills:"), "play2_joined:\n{play2_joined}");
+    assert!(!has_cjk(&play2_joined), "English 2-team scoreboard has CJK:\n{play2_joined}");
+
+    // Verify Shop & Upgrades GUIs have zero CJK
+    mock.clear_recorded();
+    bw.open_item_shop(p1).unwrap();
+    let shop_gui = mock
+        .opened_guis()
+        .pop()
+        .expect("English Item Shop opened");
+    let shop_title = shop_gui.title.to_plain_text();
+    assert!(!has_cjk(&shop_title), "English shop title has CJK: {shop_title}");
+    assert!(shop_title.contains("Quick Buy"), "shop_title: {shop_title}");
+    for (_, item) in &shop_gui.items {
+        if let Some(name) = item.display_name() {
+            assert!(!has_cjk(&name), "English shop item name has CJK: {name}");
+        }
+        for l in item.lore() {
+            assert!(!has_cjk(&l), "English shop item lore has CJK: {l}");
+        }
+    }
+
+    mock.clear_recorded();
+    bw.open_upgrades_shop(p1).unwrap();
+    let upg_gui = mock
+        .opened_guis()
+        .pop()
+        .expect("English Upgrades GUI opened");
+    let upg_title = upg_gui.title.to_plain_text();
+    assert!(!has_cjk(&upg_title), "English upgrades title has CJK: {upg_title}");
+    assert!(upg_title.contains("Upgrades"), "upg_title: {upg_title}");
+    for (_, item) in &upg_gui.items {
+        if let Some(name) = item.display_name() {
+            assert!(!has_cjk(&name), "English upgrade item name has CJK: {name}");
+        }
+        for l in item.lore() {
+            assert!(!has_cjk(&l), "English upgrade item lore has CJK: {l}");
+        }
+    }
+
+    // 2b. 8-team compact scoreboard in English (strictly <= 15 lines, ends with §7by a05777, zero CJK!)
+    let mut arena8 = test_arena_config("solo_8team_en");
+    arena8.display_name = "灯塔 (Lighthouse)".to_string();
+    arena8.mode = BedwarsMode::Solo;
+    arena8.max_players = 8;
+    arena8.teams = [
+        TeamColor::Red,
+        TeamColor::Blue,
+        TeamColor::Green,
+        TeamColor::Yellow,
+        TeamColor::Aqua,
+        TeamColor::White,
+        TeamColor::Pink,
+        TeamColor::Gray,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, color)| {
+        let base_x = -60 + (i as i32) * 16;
+        TeamArenaConfig {
+            color,
+            spawn: LocConfig::new(f64::from(base_x) + 0.5, 65.0, 0.5, 0.0, 0.0),
+            bed_foot: Vec3Config::new(base_x, 65, 4),
+            bed_head: Vec3Config::new(base_x, 65, 5),
+            forge: LocConfig::new(f64::from(base_x) + 0.5, 65.0, -4.5, 0.0, 0.0),
+            shop_npc: LocConfig::new(f64::from(base_x) - 2.5, 65.0, 0.5, 0.0, 0.0),
+            upgrade_npc: LocConfig::new(f64::from(base_x) + 2.5, 65.0, 0.5, 0.0, 0.0),
+        }
+    })
+    .collect();
+    seed_arena_world(&mock, &arena8);
+    bw.register_arena(arena8).unwrap();
+
+    let p3 = add_test_player(&mock, 3, "SoloA");
+    let p4 = add_test_player(&mock, 4, "SoloB");
+    bw.join_arena(p3, "solo_8team_en").unwrap();
+    bw.join_arena(p4, "solo_8team_en").unwrap();
+    bw.force_start("solo_8team_en").unwrap();
+    for _ in 0..20 {
+        tick += 1;
+        pm.scheduler().tick(tick, mock.as_ref());
+    }
+
+    let (play8_title, play8_lines) = mock
+        .sidebar_scoreboard(p3)
+        .expect("English 8-team compact scoreboard rendered");
+    assert_eq!(play8_title, "§e§lBED WARS");
+    assert!(
+        play8_lines.len() <= 15,
+        "8-team compact English scoreboard exceeded 15 lines ({}): {play8_lines:#?}",
+        play8_lines.len()
+    );
+    assert_eq!(
+        play8_lines.get(play8_lines.len() - 2).map(String::as_str),
+        Some("§etest.rustmc.dev")
+    );
+    assert_eq!(play8_lines.last().map(String::as_str), Some("§7by a05777"));
+    let play8_joined = play8_lines.join("\n");
+    assert!(play8_joined.contains("Kills: §a0 §7| §fFinals: §a0"), "play8_joined:\n{play8_joined}");
+    assert!(play8_joined.contains("Beds Broken: §a0"), "play8_joined:\n{play8_joined}");
+    assert!(play8_joined.contains("(YOU)"), "play8_joined:\n{play8_joined}");
+    assert!(!has_cjk(&play8_joined), "English 8-team scoreboard has CJK:\n{play8_joined}");
+
+    pm.disable_all();
+}

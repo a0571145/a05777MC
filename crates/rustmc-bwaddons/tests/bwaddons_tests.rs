@@ -1592,3 +1592,126 @@ fn rush_mode_auto_detect_fb_command_placer_feet_replaceable_and_creative() {
 
     pm.disable_all();
 }
+
+#[test]
+fn english_mode_rush_fast_bridge_and_quick_deposit_have_zero_cjk() {
+    use rustmc_plugin::{
+        BungeeApi, CommandDispatchResult, CommandSender, DefaultPermissionManager,
+        PermissionProvider,
+    };
+    use rustmc_types::ServerLanguage;
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockServerHandle::with_language(ServerLanguage::En));
+    let server: Arc<dyn ServerHandle> = Arc::clone(&mock) as Arc<dyn ServerHandle>;
+    let mut pm = PluginManager::new();
+    mock.attach_event_bus(Arc::clone(pm.events()));
+
+    pm.register_static(Box::new(BwAddonsPlugin::with_config(BwAddonsConfig::default())))
+        .unwrap();
+    pm.register_static(Box::new(BedwarsPlugin::with_config_root(tmp.path())))
+        .unwrap();
+    pm.enable_all(&tmp.path().join("plugins_data"), Arc::clone(&server))
+        .unwrap();
+    let bw = pm.services().get::<Arc<dyn BedwarsApi>>().unwrap();
+
+    let arena_cfg = test_arena(
+        "rush_en_arena",
+        BedwarsMode::Custom("rush".into()),
+        "arena_rush_en",
+    );
+    seed_bed_and_floor(&mock, &arena_cfg);
+    bw.register_arena(arena_cfg).unwrap();
+
+    let p1 = add_player(&mock, 101, "RushEnA", 0.0, 0.0);
+    let p2 = add_player(&mock, 102, "RushEnB", 0.0, 0.0);
+    bw.join_arena(p1, "rush_en_arena").unwrap();
+    bw.join_arena(p2, "rush_en_arena").unwrap();
+    mock.clear_recorded();
+    bw.force_start("rush_en_arena").unwrap();
+
+    // 1. Rush start announcement & action bar in English
+    let start_msgs: Vec<String> = mock
+        .sent_messages()
+        .into_iter()
+        .filter(|(u, _)| *u == p1)
+        .map(|(_, m)| m.to_plain_text())
+        .collect();
+    assert!(
+        start_msgs
+            .iter()
+            .any(|m| m.contains("[Rush Mode]") && m.contains("Fast Bridge")),
+        "start_msgs: {start_msgs:?}"
+    );
+    assert!(start_msgs.iter().all(|m| !has_cjk(m)));
+    assert!(mock
+        .sent_action_bars()
+        .iter()
+        .filter(|(u, _)| *u == p1)
+        .all(|(_, m)| !has_cjk(&m.to_plain_text())));
+
+    // 2. `/fb on` & `/fb status` in English
+    let perms: Arc<dyn PermissionProvider> = Arc::new(DefaultPermissionManager::new());
+    let bungee = BungeeApi::new(Arc::clone(&server));
+    mock.clear_recorded();
+    assert_eq!(
+        pm.commands().dispatch_with_services(
+            CommandSender::Player {
+                uuid: p1,
+                name: "RushEnA".to_string(),
+            },
+            "fb on",
+            Arc::clone(&server),
+            Arc::clone(&perms),
+            bungee.clone(),
+            Arc::clone(pm.services()),
+        ),
+        CommandDispatchResult::Executed
+    );
+    assert!(mock
+        .sent_messages()
+        .iter()
+        .any(|(u, m)| *u == p1 && m.to_plain_text().contains("Fast Bridge: ENABLED")));
+    assert!(mock
+        .sent_messages()
+        .iter()
+        .all(|(_, m)| !has_cjk(&m.to_plain_text())));
+
+    // 3. Quick Deposit into Ender Chest in English
+    let p1_loc = mock.get_player(p1).unwrap().location;
+    let echest_pos = BlockPos::new(p1_loc.x.floor() as i32 + 1, p1_loc.y.floor() as i32, p1_loc.z.floor() as i32);
+    mock.set_block_in("arena_rush_en", echest_pos, BlockState::new(130, 0));
+    mock.clear_inventory(p1);
+    mock.set_player_slot(p1, 36, Some(ItemStack::new(265, 16, 0)));
+    mock.clear_recorded();
+
+    let mut interact = PlayerInteractEvent {
+        uuid: p1,
+        is_right_click: false,
+        clicked_block: Some(echest_pos),
+        face: Some(Direction::Up),
+        item: Some(ItemStack::new(265, 16, 0)),
+        cancelled: false,
+    };
+    pm.events().fire(&mut interact);
+    assert!(interact.is_cancelled());
+    let dep_msgs: Vec<String> = mock
+        .sent_messages()
+        .into_iter()
+        .filter(|(u, _)| *u == p1)
+        .map(|(_, m)| m.to_plain_text())
+        .collect();
+    assert!(
+        dep_msgs
+            .iter()
+            .any(|m| m.contains("Deposited 16 Iron into Ender Chest.")),
+        "dep_msgs: {dep_msgs:?}"
+    );
+    assert!(dep_msgs.iter().all(|m| !has_cjk(m)));
+
+    pm.disable_all();
+}

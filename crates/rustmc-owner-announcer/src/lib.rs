@@ -266,12 +266,17 @@ impl Plugin for OwnerAnnouncerPlugin {
         }
 
         let online_mode = ctx.server.config().network.online_mode;
+        let lang = ctx.server.language();
         {
             let cfg = self.config.read();
             if !online_mode && cfg.allow_offline_username_match && !cfg.announcements.is_empty() {
                 tracing::warn!(
                     entries = cfg.announcements.len(),
-                    "服务器处于离线模式且开启了 allow_offline_username_match，建议使用 announcements_by_uuid 防止用户名冒充"
+                    "{}",
+                    lang.tr(
+                        "服务器处于离线模式且开启了 allow_offline_username_match，建议使用 announcements_by_uuid 防止用户名冒充",
+                        "Server is in offline mode with allow_offline_username_match enabled; consider using announcements_by_uuid to prevent username spoofing",
+                    )
                 );
             }
         }

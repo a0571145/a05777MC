@@ -1,19 +1,19 @@
-# BungeeCord / Waterfall 部署与开发者指南
+# BungeeCord / Waterfall Deployment & Developer Guide
 
-RustMC 原生支持 **BungeeCord / Waterfall** 代理层的 IP 转发（IP Forwarding）、Mojang `textures` 皮肤属性透传，以及全部 14 个 `"BungeeCord"` 插件消息子通道（面对 `1.13+` 客户端由协议层自动映射到 `"bungeecord:main"`）。
+**English** | [简体中文](zh-CN/BUNGEECORD.md)
 
-> 相关源码：
-> - 握手解析与插件消息编解码：[crates/rustmc-protocol/src/bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)
-> - 信任代理 CIDR 校验与配置：[crates/rustmc-types/src/config.rs](../crates/rustmc-types/src/config.rs)
-> - 插件侧 `BungeeApi` 封装：[crates/rustmc-plugin/src/bungee_api.rs](../crates/rustmc-plugin/src/bungee_api.rs)
+a05777MC supports BungeeCord and Waterfall IP forwarding, Mojang `textures` property forwarding, and all 14 `"BungeeCord"` plugin message subchannels (mapped to `"bungeecord:main"` automatically for `1.13+` clients).
 
----
+> Source files:
+> - Handshake parser and plugin message codec: [bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)
+> - Trusted proxy CIDR matching and config: [config.rs](../crates/rustmc-types/src/config.rs)
+> - Plugin-side `BungeeApi`: [bungee_api.rs](../crates/rustmc-plugin/src/bungee_api.rs)
 
-## 1. 部署配置
+## 1. Deployment Configuration
 
 ### 1.1 BungeeCord / Waterfall `config.yml`
 
-代理端必须同时开启 `ip_forward`（把真实玩家 IP、UUID 和皮肤属性带给后端）和 `online_mode`（由代理统一完成正版验证）：
+Turn on both `ip_forward` (passes the real client IP, UUID, and skin properties to backends) and `online_mode` (authenticates players at the proxy):
 
 ```yaml
 ip_forward: true
@@ -21,14 +21,14 @@ online_mode: true
 
 servers:
   lobby:
-    motd: '&1RustMC Lobby Server'
+    motd: '&1a05777MC Lobby Server'
     address: 127.0.0.1:25566
     restricted: false
 ```
 
-### 1.2 RustMC `server.toml`
+### 1.2 Backend `server.toml`
 
-后端需要关闭自身的 `online_mode` 并开启 `[bungeecord]`：
+Set `network.online_mode = false` on the backend and enable `[bungeecord]`:
 
 ```toml
 [network]
@@ -42,131 +42,119 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 forward_forge_fml = false
 ```
 
-也可以直接用命令行参数一键切换，等价于开启 `bungeecord.enabled = true` 与 `network.online_mode = false`：
+You can also toggle both flags from the command line:
 
 ```bash
 cargo run -p rustmc-server -- --bind 127.0.0.1:25566 --bungeecord
 ```
 
-> 注意：`network.online_mode` 在代理后端**必须**为 `false`，因为 Mojang 加密握手已经由 BungeeCord 完成；`bungeecord.enabled = true` 后，RustMC 会在 Handshaking 阶段从 `server_address` 里提取代理拼接的真实客户端 IP、UUID 和皮肤属性。
+`network.online_mode` must stay `false` behind BungeeCord because Mojang authentication already happened on the proxy. With `bungeecord.enabled = true`, the backend extracts the client's real IP, UUID, and skin properties from the handshake's `server_address` field.
 
----
+## 2. `trusted_proxies` CIDR Allowlist and Firewall Checklist
 
-## 2. `trusted_proxies` CIDR 白名单与防火墙检查清单
+BungeeCord IP forwarding relies on an offline-mode backend trusting the UUID and IP injected into the handshake packet. **If the backend port is exposed to the public internet without a firewall and a tight allowlist, anyone can run a local proxy and log in using an operator's UUID.**
 
-BungeeCord IP 转发机制本质上是让处于离线模式的后端无条件信任握手包里声明的 UUID 和 IP。**如果后端端口裸露在公网，又没有配防火墙和信任代理白名单，任何人自己搭个本地代理就能伪造 OP 的 UUID 直接登录。** 这在多子服群组运维里是最常见、后果也最严重的事故之一，部署时一定不要偷懒。
+The connection handler checks every incoming TCP peer against `BungeeCordConfig::is_trusted_proxy(ip)`. Entries in `trusted_proxies` accept CIDR blocks (`"10.0.0.0/8"`, `"127.0.0.1/32"`, `"fd00::/8"`) or single IPs (`"192.168.1.50"`, matched as `/32` or `/128`). Connections from unlisted IPs — or without a valid forwarding header — are rejected before Play.
 
-RustMC 在连接层通过 `BungeeCordConfig::is_trusted_proxy(ip: IpAddr)` 对来源 TCP 地址做强制校验：
-- `trusted_proxies` 同时支持 **CIDR 网段**（如 `"10.0.0.0/8"`、`"127.0.0.1/32"`、`"fd00::/8"`）和**单个 IP**（如 `"192.168.1.50"`，自动按 `/32` 或 `/128` 匹配）。
-- 任何来自非白名单地址、或缺少合法转发头的 Login 连接都会在进入游戏前被直接断开。
+Pre-launch checklist:
 
-### 上线前安全检查清单
+- [ ] **Bind loopback on single-host setups**: Set `network.bind_address = "127.0.0.1:25566"` instead of `0.0.0.0` when the proxy and backend share a host.
+- [ ] **Restrict `trusted_proxies`**: Include only your proxy IPs or private subnet — never `0.0.0.0/0`.
+- [ ] **Firewall backend ports**: Across hosts, drop public traffic to the backend port (`25566`) in `ufw`, `iptables`, or cloud security groups and allow only the proxy host.
+- [ ] **Verify `online_mode: true` on the proxy**: Keep Mojang authentication enabled at the proxy edge.
+- [ ] **Leave `forward_forge_fml = false` unless needed**: Turn it on only if you intentionally accept Forge/FML clients.
 
-- [ ] **同机部署只绑回环地址**：代理和 RustMC 在同一台机器时，直接设 `network.bind_address = "127.0.0.1:25566"`，不要监听 `0.0.0.0`。
-- [ ] **收紧 `trusted_proxies`**：只填实际运行 BungeeCord/Waterfall 的主机 IP 或内网段，切勿图省事填 `0.0.0.0/0`。
-- [ ] **系统防火墙双保险**：跨主机部署时，通过 `ufw` / `iptables` / 云厂商安全组屏蔽后端端口（例如 `25566`）的公网入站，只放行代理机 IP。
-- [ ] **确认代理端 `online_mode: true`**：正版校验集中在代理入口完成，防止外部伪造离线名。
-- [ ] **按需开启 `forward_forge_fml`**：只有需要放行 Forge/FML 整合包客户端时再设为 `true`。
+## 3. BungeeCord Handshake Wire Format
 
----
+When connecting to a backend, BungeeCord appends client metadata to `0x00 Handshake`'s `server_address` using ASCII NUL (`\0`) delimiters. `parse_bungeecord_handshake` ([bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)) handles all three standard layouts.
 
-## 3. BungeeCord 握手线格式（`\0` 分隔载荷）
-
-代理连接后端时，会把客户端元信息用 ASCII NUL（`\0`）拼接在 `0x00 Handshake` 的 `server_address` 字段后面。`parse_bungeecord_handshake`（[crates/rustmc-protocol/src/bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)）兼容全部三种常见格式：
-
-### 3.1 3 段格式（不带皮肤属性）
+### 3.1 3-Part Format (No Profile Properties)
 
 ```text
 <server_host>\0<client_ip>\0<undashed_uuid>
 ```
 
-示例：
+Example:
 
 ```text
 test.rustmc.dev\0192.168.1.50\0b50ad385829d3141a2167e7d7539ba7f
 ```
 
-### 3.2 4 段格式（携带 Mojang 皮肤属性 JSON）
+### 3.2 4-Part Format (With Mojang Profile Properties JSON)
 
 ```text
 <server_host>\0<client_ip>\0<undashed_uuid>\0<properties_json>
 ```
 
-其中 `<properties_json>` 是 `Vec<ProfileProperty>` 的 JSON 数组：
+`<properties_json>` is a JSON array of `ProfileProperty`:
 
 ```json
 [{"name":"textures","value":"eyJ0ZXh0dXJlcyI6e319","signature":"sig123"}]
 ```
 
-`parse_uuid_flexible` 同时接受 **32 位无连字符 UUID** 和 **36 位标准连字符 UUID**。
+`parse_uuid_flexible` accepts both 32-character undashed and 36-character hyphenated UUIDs.
 
-### 3.3 Forge / FML 变体（`\0FML\0`）
+### 3.3 Forge / FML Variants (`\0FML\0`)
 
-Forge 客户端会在 `server_address` 后附加 `\0FML\0`，经过代理拼接后常见以下三种形态，解析器全部支持并会标记 `BungeeCordHandshake::is_fml = true`：
+Forge clients attach `\0FML\0` to `server_address`. The parser handles all three layouts produced after proxy rewriting and sets `BungeeCordHandshake::is_fml = true`:
 
 - `host\0FML\0\0ip\0uuid[ \0properties ]`
 - `host\0FML\0ip\0uuid[ \0properties ]`
 - `host\0ip\0uuid\0FML\0`
 
----
+## 4. `"BungeeCord"` Plugin Message Subchannels
 
-## 4. `"BungeeCord"` 插件消息子通道参考
+During `Play`, the proxy and backend exchange control messages over `PluginMessage` (S→C `0x3F`, C→S `0x17`, channel `BUNGEECORD_CHANNEL = "BungeeCord"`). Strings inside subchannel payloads use Java `DataOutputStream.writeUTF` framing: a 2-byte big-endian `u16` length followed by UTF-8 bytes.
 
-代理与后端在 Play 阶段借由 `PluginMessage` 数据包（S→C `0x3F` / C→S `0x17`，通道常量 `BUNGEECORD_CHANNEL = "BungeeCord"`）交换控制指令。
+Because BungeeCord has no separate control socket, every message rides on an online player's connection (`via_player: Uuid`). Backends with zero online players cannot send proxy messages.
 
-所有子通道负载都遵循 **Java `DataOutputStream.writeUTF` / `DataInputStream.readUTF`** 编码：每个字符串前带 **2 字节大端 `u16` 长度**（对应 `write_utf` / `read_utf`）。
-
-> 协议限制：BungeeCord 插件消息没有独立控制连接，必须借道**至少一名在线玩家的连接**（`via_player: Uuid`）收发；后端无人在线时发不出去。
-
-### 4.1 全部 14 个子通道汇总
-
-| 子通道 | 请求格式（后端 → 代理） | 响应格式（代理 → 后端） | `BungeeApi` 方法 / `BungeeResponse` 变体 |
-| --- | --- | --- | --- |
-| `Connect` | `UTF("Connect")`, `UTF(server)` | 无响应（代理切换该玩家子服） | `connect_player(player_uuid, server)` |
-| `ConnectOther` | `UTF("ConnectOther")`, `UTF(player)`, `UTF(server)` | 无响应 | `connect_other(via_player, target_player_name, server)` |
+| Subchannel | Request (Backend → Proxy) | Response (Proxy → Backend) | `BungeeApi` Method / `BungeeResponse` Variant |
+| :--- | :--- | :--- | :--- |
+| `Connect` | `UTF("Connect")`, `UTF(server)` | None (proxy transfers player) | `connect_player(player_uuid, server)` |
+| `ConnectOther` | `UTF("ConnectOther")`, `UTF(player)`, `UTF(server)` | None | `connect_other(via_player, target_player_name, server)` |
 | `IP` | `UTF("IP")` | `UTF("IP")`, `UTF(ip)`, `i32(port)` | `request_ip(player_uuid)` → `BungeeResponse::Ip { ip, port }` |
 | `PlayerCount` | `UTF("PlayerCount")`, `UTF(server\|"ALL")` | `UTF("PlayerCount")`, `UTF(server)`, `i32(count)` | `request_player_count(via_player, server)` → `BungeeResponse::PlayerCount { server, count }` |
 | `PlayerList` | `UTF("PlayerList")`, `UTF(server\|"ALL")` | `UTF("PlayerList")`, `UTF(server)`, `UTF("p1, p2")` | `request_player_list(via_player, server)` → `BungeeResponse::PlayerList { server, players }` |
 | `GetServers` | `UTF("GetServers")` | `UTF("GetServers")`, `UTF("s1, s2")` | `request_servers(via_player)` → `BungeeResponse::GetServers(Vec<String>)` |
 | `GetServer` | `UTF("GetServer")` | `UTF("GetServer")`, `UTF(server)` | `request_current_server(player_uuid)` → `BungeeResponse::GetServer(String)` |
-| `Message` | `UTF("Message")`, `UTF(player)`, `UTF(message)` | 无响应 | `send_proxy_message(via_player, target_player_name, message)` |
+| `Message` | `UTF("Message")`, `UTF(player)`, `UTF(message)` | None | `send_proxy_message(via_player, target_player_name, message)` |
 | `Forward` | `UTF("Forward")`, `UTF(server\|"ALL"\|"ONLINE")`, `UTF(subchannel)`, `i16(len)`, `bytes` | `UTF(subchannel)`, `u16(len)`, `bytes` | `forward(via_player, target_server, subchannel, payload)` → `BungeeResponse::Forwarded { subchannel, data }` |
 | `ForwardToPlayer` | `UTF("ForwardToPlayer")`, `UTF(player)`, `UTF(subchannel)`, `i16(len)`, `bytes` | `UTF(subchannel)`, `u16(len)`, `bytes` | `forward_to_player(via_player, target_player_name, subchannel, payload)` → `BungeeResponse::Forwarded { subchannel, data }` |
 | `UUID` | `UTF("UUID")` | `UTF("UUID")`, `UTF(undashed_uuid)` | `request_uuid(player_uuid)` → `BungeeResponse::Uuid(String)` |
 | `UUIDOther` | `UTF("UUIDOther")`, `UTF(player)` | `UTF("UUIDOther")`, `UTF(player)`, `UTF(undashed_uuid)` | `request_uuid_other(via_player, target_player_name)` → `BungeeResponse::UuidOther { player, uuid }` |
 | `ServerIP` | `UTF("ServerIP")`, `UTF(server)` | `UTF("ServerIP")`, `UTF(server)`, `UTF(ip)`, `u16(port)` | `request_server_ip(via_player, server)` → `BungeeResponse::ServerIp { server, ip, port }` |
-| `KickPlayer` | `UTF("KickPlayer")`, `UTF(player)`, `UTF(reason)` | 无响应 | `kick_proxy_player(via_player, target_player_name, reason)` |
+| `KickPlayer` | `UTF("KickPlayer")`, `UTF(player)`, `UTF(reason)` | None | `kick_proxy_player(via_player, target_player_name, reason)` |
 
-底层 `rustmc-protocol` 中的 `BungeeCordPluginMessage`（[crates/rustmc-protocol/src/bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)）另外暴露了 `encode()`、`decode_request()`、`decode_response()` 以及 `"MC|Brand"` 的 `encode_mc_brand` / `decode_mc_brand`，方便做协议测试或写代理模拟器。
+At the protocol layer, `BungeeCordPluginMessage` ([bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)) also provides `encode`, `decode_request`, `decode_response`, and `encode_mc_brand` / `decode_mc_brand` for `"MC|Brand"`.
 
----
+## 5. Plugin Examples (`BungeeApi`)
 
-## 5. 插件开发示例（`BungeeApi`）
+Plugins call proxy operations via `PluginContext::bungee` or `CommandContext::bungee` and handle responses by listening to `PluginMessageEvent`.
 
-在插件里可以通过 `PluginContext::bungee` 或 `CommandContext::bungee` 调用代理指令，并通过订阅 `PluginMessageEvent` 接收回包。
+### 5.1 Server-Switch Command
 
-### 5.1 跨服传送指令
+This example registers `/goto` (avoiding collisions with `rustmc-lobby`, which owns `/lobby` and `/hub` when enabled):
 
 ```rust
 use rustmc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
 use rustmc_types::{ChatColor, ChatComponent};
 
-struct HubCommand;
+struct GotoCommand;
 
-impl CommandHandler for HubCommand {
+impl CommandHandler for GotoCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
-            name: "hub".to_string(),
-            aliases: vec!["lobby".to_string()],
-            description: "连接到指定 BungeeCord 子服".to_string(),
-            usage: "/hub [server]".to_string(),
+            name: "goto".to_string(),
+            aliases: vec!["server".to_string()],
+            description: "Connect to another BungeeCord backend".to_string(),
+            usage: "/goto [server]".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         let CommandSender::Player { uuid, .. } = &ctx.sender else {
-            ctx.reply(ChatComponent::text("仅玩家可执行跨服指令。").color(ChatColor::Red));
+            ctx.reply(ChatComponent::text("Only players can switch servers.").color(ChatColor::Red));
             return Ok(());
         };
 
@@ -177,7 +165,7 @@ impl CommandHandler for HubCommand {
 }
 ```
 
-### 5.2 监听 `"BungeeCord"` 响应与自定义跨服消息
+### 5.2 Handling `"BungeeCord"` Replies and Forwarded Messages
 
 ```rust
 use rustmc_plugin::{
@@ -198,17 +186,17 @@ pub fn register_bungee_listeners(ctx: &PluginContext) {
         if let Some(resp) = parse_bungee_response(&ev.data) {
             match resp {
                 BungeeResponse::GetServer(name) => {
-                    let msg = ChatComponent::text(format!("当前所在子服: {name}"))
+                    let msg = ChatComponent::text(format!("Current server: {name}"))
                         .color(ChatColor::Aqua);
                     let _ = server.send_message(ev.uuid, msg);
                 }
                 BungeeResponse::PlayerCount { server: target, count } => {
-                    let msg = ChatComponent::text(format!("{target} 在线人数: {count}"))
+                    let msg = ChatComponent::text(format!("{target} online: {count}"))
                         .color(ChatColor::Green);
                     let _ = server.send_message(ev.uuid, msg);
                 }
                 BungeeResponse::Forwarded { subchannel, data } => {
-                    tracing::info!(%subchannel, len = data.len(), "收到其他子服转发的自定义消息");
+                    tracing::info!(%subchannel, len = data.len(), "Received forwarded proxy message");
                 }
                 _ => {}
             }
@@ -217,9 +205,9 @@ pub fn register_bungee_listeners(ctx: &PluginContext) {
 }
 ```
 
-### 5.3 向全部子服广播自定义消息（`Forward`）
+### 5.3 Broadcasting Across All Backends (`Forward`)
 
 ```rust
-// 借助任意在线玩家连接，向代理上的 ALL 子服广播自定义子通道 "MySync"
+// Broadcast custom subchannel "MySync" to ALL backend servers via an online player
 ctx.bungee.forward(player_uuid, "ALL", "MySync", b"sync_payload")?;
 ```

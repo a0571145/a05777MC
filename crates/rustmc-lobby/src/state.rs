@@ -8,7 +8,7 @@ use rustmc_bedwars_api::{BedwarsApi, BedwarsMode, BedwarsPlayerStats, Leaderboar
 use rustmc_plugin::{BungeeApi, ServerHandle, ServiceRegistry};
 use rustmc_types::{
     hide_flags, ChatColor, ChatComponent, EntityId, GameMode, HologramSpec, ItemStack, Location,
-    NpcSpec,
+    NpcSpec, ServerLanguage,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -59,55 +59,113 @@ pub const ITEM_BED: i16 = 355;
 pub const ITEM_FEATHER: i16 = 288;
 pub const ITEM_EYE_OF_ENDER: i16 = 381;
 
-/// Builds the lobby hotbar Game Selector compass item (slot 36).
+/// Builds the lobby hotbar Game Selector compass item (slot 36, Chinese default).
 pub fn lobby_hotbar_game_selector() -> ItemStack {
-    ItemStack::new(ITEM_COMPASS, 1, 0)
-        .with_display(
-            "§a§l游戏选择 §7(右键点击)",
-            [
-                "§7打开起床战争模式选择菜单",
-                "§7支持经典模式与极速起床玩法",
-            ],
-        )
-        .with_hide_flags(hide_flags::ALL)
+    lobby_hotbar_game_selector_localized(ServerLanguage::Zh)
 }
 
-/// Builds the lobby hotbar Quick Play Nether Star item (slot 37).
+/// Builds the localized lobby hotbar Game Selector compass item (slot 36).
+pub fn lobby_hotbar_game_selector_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_COMPASS, 1, 0)
+            .with_display(
+                "§a§l游戏选择 §7(右键点击)",
+                [
+                    "§7打开起床战争模式选择菜单",
+                    "§7支持经典模式与极速起床玩法",
+                ],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_COMPASS, 1, 0)
+            .with_display(
+                "§a§lGame Selector §7(Right Click)",
+                [
+                    "§7Open the BedWars mode selector",
+                    "§7Classic modes & Rush mode available",
+                ],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the lobby hotbar Quick Play Nether Star item (slot 37, Chinese default).
 pub fn lobby_hotbar_quick_play() -> ItemStack {
-    ItemStack::new(ITEM_NETHER_STAR, 1, 0)
-        .with_display(
-            "§b§l快速加入 §7(右键点击)",
-            ["§7一键匹配当前可加入的起床战争对局"],
-        )
-        .with_hide_flags(hide_flags::ALL)
+    lobby_hotbar_quick_play_localized(ServerLanguage::Zh)
 }
 
-/// Builds the lobby hotbar Personal Stats emerald item (slot 40).
+/// Builds the localized lobby hotbar Quick Play Nether Star item (slot 37).
+pub fn lobby_hotbar_quick_play_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_NETHER_STAR, 1, 0)
+            .with_display(
+                "§b§l快速加入 §7(右键点击)",
+                ["§7一键匹配当前可加入的起床战争对局"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_NETHER_STAR, 1, 0)
+            .with_display(
+                "§b§lQuick Play §7(Right Click)",
+                ["§7Instantly join the best available BedWars match"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the lobby hotbar Personal Stats emerald item (slot 40, Chinese default).
 pub fn lobby_hotbar_stats() -> ItemStack {
-    ItemStack::new(ITEM_EMERALD, 1, 0)
-        .with_display(
-            "§e§l个人战绩 §7(右键点击)",
-            ["§7查看你的起床战争生涯战绩与胜场排行榜"],
-        )
-        .with_hide_flags(hide_flags::ALL)
+    lobby_hotbar_stats_localized(ServerLanguage::Zh)
 }
 
-/// Builds the lobby hotbar Player Visibility toggle dye item (slot 44).
+/// Builds the localized lobby hotbar Personal Stats emerald item (slot 40).
+pub fn lobby_hotbar_stats_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_EMERALD, 1, 0)
+            .with_display(
+                "§e§l个人战绩 §7(右键点击)",
+                ["§7查看你的起床战争生涯战绩与胜场排行榜"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_EMERALD, 1, 0)
+            .with_display(
+                "§e§lMy Stats §7(Right Click)",
+                ["§7View your BedWars lifetime stats & leaderboard"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the lobby hotbar Player Visibility toggle dye item (slot 44, Chinese default).
 pub fn lobby_hotbar_visibility(hidden: bool) -> ItemStack {
-    if hidden {
-        ItemStack::new(ITEM_DYE, 1, 8)
+    lobby_hotbar_visibility_localized(hidden, ServerLanguage::Zh)
+}
+
+/// Builds the localized lobby hotbar Player Visibility toggle dye item (slot 44).
+pub fn lobby_hotbar_visibility_localized(hidden: bool, lang: ServerLanguage) -> ItemStack {
+    match (hidden, lang) {
+        (true, ServerLanguage::Zh) => ItemStack::new(ITEM_DYE, 1, 8)
             .with_display(
                 "§f玩家可见性：§c已隐藏 §7(右键切换)",
                 ["§7当前已隐藏大厅内的其他玩家", "§e右键点击重新显示其他玩家"],
             )
-            .with_hide_flags(hide_flags::ALL)
-    } else {
-        ItemStack::new(ITEM_DYE, 1, 10)
+            .with_hide_flags(hide_flags::ALL),
+        (false, ServerLanguage::Zh) => ItemStack::new(ITEM_DYE, 1, 10)
             .with_display(
                 "§f玩家可见性：§a已显示 §7(右键切换)",
                 ["§7当前可以看到大厅内的其他玩家", "§e右键点击隐藏其他玩家"],
             )
-            .with_hide_flags(hide_flags::ALL)
+            .with_hide_flags(hide_flags::ALL),
+        (true, ServerLanguage::En) => ItemStack::new(ITEM_DYE, 1, 8)
+            .with_display(
+                "§fPlayers: §cHidden §7(Right Click)",
+                ["§7Other lobby players are currently hidden", "§eRight-click to show players"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        (false, ServerLanguage::En) => ItemStack::new(ITEM_DYE, 1, 10)
+            .with_display(
+                "§fPlayers: §aVisible §7(Right Click)",
+                ["§7Other lobby players are currently visible", "§eRight-click to hide players"],
+            )
+            .with_hide_flags(hide_flags::ALL),
     }
 }
 
@@ -129,6 +187,7 @@ pub struct SpawnedLobbyNpc {
 pub struct LobbyRuntime {
     pub config: RwLock<LobbyConfig>,
     pub config_path: RwLock<Option<PathBuf>>,
+    pub language: RwLock<ServerLanguage>,
     pub npcs: RwLock<Vec<SpawnedLobbyNpc>>,
     pub hidden_players: RwLock<HashSet<Uuid>>,
     pub visibility_cooldowns: RwLock<HashMap<Uuid, Instant>>,
@@ -145,6 +204,7 @@ impl LobbyRuntime {
         Self {
             config: RwLock::new(config),
             config_path: RwLock::new(config_path),
+            language: RwLock::new(ServerLanguage::Zh),
             npcs: RwLock::new(Vec::new()),
             hidden_players: RwLock::new(HashSet::new()),
             visibility_cooldowns: RwLock::new(HashMap::new()),
@@ -153,6 +213,10 @@ impl LobbyRuntime {
             pending_lobby_transfers: RwLock::new(HashSet::new()),
             npc_lifecycle_lock: Mutex::new(()),
         }
+    }
+
+    pub fn language(&self) -> ServerLanguage {
+        *self.language.read()
     }
 
     pub fn world_name(&self) -> String {
@@ -188,13 +252,18 @@ impl LobbyRuntime {
         self.despawn_all_npcs_locked(server);
 
         let cfg = self.config.read().clone();
+        let lang = server.language();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
         let mut spawned = Vec::with_capacity(cfg.npcs.len());
 
         for npc_cfg in &cfg.npcs {
             let loc = npc_cfg.to_location();
-            let rendered_lines =
-                render_npc_hologram_lines(&npc_cfg.hologram_lines, &npc_cfg.action, bw_api.as_deref());
+            let rendered_lines = render_npc_hologram_lines(
+                &npc_cfg.hologram_lines,
+                &npc_cfg.action,
+                bw_api.as_deref(),
+                lang,
+            );
 
             let spec = NpcSpec {
                 id: npc_cfg.id.clone(),
@@ -250,6 +319,7 @@ impl LobbyRuntime {
 
     /// Updates live player-count lines on NPC holograms when counts change.
     pub fn refresh_holograms(&self, server: &dyn ServerHandle, services: &ServiceRegistry) {
+        let lang = server.language();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
         let mut npcs = self.npcs.write();
         for npc in npcs.iter_mut() {
@@ -260,6 +330,7 @@ impl LobbyRuntime {
                 &npc.base_hologram_lines,
                 &npc.action,
                 bw_api.as_deref(),
+                lang,
             );
             if new_lines != npc.last_rendered_lines {
                 server.update_hologram(&npc.hologram_entity_ids, &new_lines);
@@ -371,10 +442,14 @@ impl LobbyRuntime {
         self.equip_lobby_hotbar(server, uuid);
         self.update_player_scoreboard(server, services, uuid);
 
+        let lang = server.language();
         let footer = self.config.read().scoreboard_footer.clone();
         server.set_tablist_header_footer(
             uuid,
-            ChatComponent::from_legacy_str("§e§la05777MC §7• §b起床战争大厅"),
+            ChatComponent::from_legacy_str(lang.tr(
+                "§e§la05777MC §7• §b起床战争大厅",
+                "§e§la05777MC §7• §bBedWars Lobby",
+            )),
             ChatComponent::from_legacy_str(&footer),
         );
         self.sync_visibility_on_enter(server, uuid);
@@ -436,12 +511,25 @@ impl LobbyRuntime {
 
     /// Clears and equips the 4 standard BedWars lobby hotbar items.
     pub fn equip_lobby_hotbar(&self, server: &dyn ServerHandle, uuid: Uuid) {
+        let lang = server.language();
         server.clear_inventory(uuid);
         let hidden = self.is_player_hidden(uuid);
-        server.set_player_slot(uuid, SLOT_GAME_SELECTOR, Some(lobby_hotbar_game_selector()));
-        server.set_player_slot(uuid, SLOT_QUICK_PLAY, Some(lobby_hotbar_quick_play()));
-        server.set_player_slot(uuid, SLOT_STATS, Some(lobby_hotbar_stats()));
-        server.set_player_slot(uuid, SLOT_VISIBILITY, Some(lobby_hotbar_visibility(hidden)));
+        server.set_player_slot(
+            uuid,
+            SLOT_GAME_SELECTOR,
+            Some(lobby_hotbar_game_selector_localized(lang)),
+        );
+        server.set_player_slot(
+            uuid,
+            SLOT_QUICK_PLAY,
+            Some(lobby_hotbar_quick_play_localized(lang)),
+        );
+        server.set_player_slot(uuid, SLOT_STATS, Some(lobby_hotbar_stats_localized(lang)));
+        server.set_player_slot(
+            uuid,
+            SLOT_VISIBILITY,
+            Some(lobby_hotbar_visibility_localized(hidden, lang)),
+        );
     }
 
     /// Attempts to toggle player visibility preference for `uuid`, respecting the per-player
@@ -477,10 +565,11 @@ impl LobbyRuntime {
             }
         }
 
+        let lang = server.language();
         server.set_player_slot(
             uuid,
             SLOT_VISIBILITY,
-            Some(lobby_hotbar_visibility(now_hidden)),
+            Some(lobby_hotbar_visibility_localized(now_hidden, lang)),
         );
         let sound_loc = server
             .get_player(uuid)
@@ -494,9 +583,14 @@ impl LobbyRuntime {
             if now_hidden { 0.8 } else { 1.2 },
         );
         let msg = if now_hidden {
-            ChatComponent::text("已隐藏大厅玩家（再次右键染料可重新显示）。").color(ChatColor::Red)
+            ChatComponent::text(lang.tr(
+                "已隐藏大厅玩家（再次右键染料可重新显示）。",
+                "Lobby players are now hidden (right-click dye again to show).",
+            ))
+            .color(ChatColor::Red)
         } else {
-            ChatComponent::text("已显示大厅玩家。").color(ChatColor::Green)
+            ChatComponent::text(lang.tr("已显示大厅玩家。", "Lobby players are now visible."))
+                .color(ChatColor::Green)
         };
         let _ = server.send_message(uuid, msg);
         Some(now_hidden)
@@ -538,8 +632,9 @@ impl LobbyRuntime {
         };
 
         let lobby_world = self.world_name();
+        let lang = server.language();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
-        let items = build_game_selector_items(bw_api.as_deref());
+        let items = build_game_selector_items(bw_api.as_deref(), lang);
 
         let mut stale = Vec::new();
         for uuid in viewers {
@@ -578,11 +673,15 @@ impl LobbyRuntime {
         bw_api: Option<&dyn BedwarsApi>,
         uuid: Uuid,
     ) {
-        let items = build_game_selector_items(bw_api);
+        let lang = server.language();
+        let items = build_game_selector_items(bw_api, lang);
         if server.open_chest_gui(
             uuid,
             GAME_SELECTOR_WINDOW_ID,
-            ChatComponent::from_legacy_str("§8起床战争 · 模式选择"),
+            ChatComponent::from_legacy_str(lang.tr(
+                "§8起床战争 · 模式选择",
+                "§8BedWars • Mode Selector",
+            )),
             GAME_SELECTOR_ROWS,
             items,
         ) {
@@ -597,6 +696,7 @@ impl LobbyRuntime {
         services: &ServiceRegistry,
         uuid: Uuid,
     ) {
+        let lang = server.language();
         let cfg = self.config.read();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
         let stats = bw_api
@@ -607,23 +707,53 @@ impl LobbyRuntime {
         let total_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
         let date_str = Local::now().format("%m/%d/%y").to_string();
 
-        let lines = vec![
-            format!("§7{date_str} §8大厅-1"),
-            "§1".to_string(),
-            format!("等级: §b{}★ §7[{}]", stats.level, stats.prestige),
-            "§2".to_string(),
-            format!("硬币: §6{}", stats.coins),
-            format!("胜场: §a{}", stats.wins),
-            format!("最终击杀: §b{}", stats.final_kills),
-            format!("拆床数: §e{}", stats.beds_broken),
-            format!("连胜: §d{}", stats.winstreak),
-            "§3".to_string(),
-            format!("在线人数: §a{online_count} §7(游戏中: §e{total_playing}§7)"),
-            cfg.scoreboard_footer.clone(),
-            "§7by a05777".to_string(),
-        ];
+        let (title, lines) = match lang {
+            ServerLanguage::Zh => (
+                cfg.scoreboard_title.as_str(),
+                vec![
+                    format!("§7{date_str} §8大厅-1"),
+                    "§1".to_string(),
+                    format!("等级: §b{}★ §7[{}]", stats.level, stats.localized_prestige(lang)),
+                    "§2".to_string(),
+                    format!("硬币: §6{}", stats.coins),
+                    format!("胜场: §a{}", stats.wins),
+                    format!("最终击杀: §b{}", stats.final_kills),
+                    format!("拆床数: §e{}", stats.beds_broken),
+                    format!("连胜: §d{}", stats.winstreak),
+                    "§3".to_string(),
+                    format!("在线人数: §a{online_count} §7(游戏中: §e{total_playing}§7)"),
+                    cfg.scoreboard_footer.clone(),
+                    "§7by a05777".to_string(),
+                ],
+            ),
+            ServerLanguage::En => {
+                let title = if cfg.scoreboard_title == "§e§l起床战争大厅" {
+                    "§e§lBED WARS LOBBY"
+                } else {
+                    cfg.scoreboard_title.as_str()
+                };
+                (
+                    title,
+                    vec![
+                        format!("§7{date_str} §8Lobby-1"),
+                        "§1".to_string(),
+                        format!("Level: §b{}★ §7[{}]", stats.level, stats.localized_prestige(lang)),
+                        "§2".to_string(),
+                        format!("Coins: §6{}", stats.coins),
+                        format!("Wins: §a{}", stats.wins),
+                        format!("Final Kills: §b{}", stats.final_kills),
+                        format!("Beds Broken: §e{}", stats.beds_broken),
+                        format!("Winstreak: §d{}", stats.winstreak),
+                        "§3".to_string(),
+                        format!("Online: §a{online_count} §7(Playing: §e{total_playing}§7)"),
+                        cfg.scoreboard_footer.clone(),
+                        "§7by a05777".to_string(),
+                    ],
+                )
+            }
+        };
 
-        server.set_sidebar_scoreboard(uuid, &cfg.scoreboard_title, &lines);
+        server.set_sidebar_scoreboard(uuid, title, &lines);
     }
 
     /// Refreshes sidebar scoreboards for all players currently in the lobby world.
@@ -645,14 +775,19 @@ impl LobbyRuntime {
         uuid: Uuid,
         action: &str,
     ) {
+        let lang = server.language();
         let action = action.trim();
         if let Some(target_server) = action.strip_prefix("bungee:") {
             let target = target_server.trim();
             if let Err(err) = bungee.connect_player(uuid, target) {
                 let _ = server.send_message(
                     uuid,
-                    ChatComponent::text(format!("无法跨服传送至 {target}：{err}"))
-                        .color(ChatColor::Red),
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Failed to connect to server {target}: {err}")
+                    } else {
+                        format!("无法跨服传送至 {target}：{err}")
+                    })
+                    .color(ChatColor::Red),
                 );
             }
             return;
@@ -669,24 +804,39 @@ impl LobbyRuntime {
                 let Some(bw_api) = services.get::<Arc<dyn BedwarsApi>>() else {
                     let _ = server.send_message(
                         uuid,
-                        ChatComponent::text("起床战争服务当前暂不可用，请稍后再试。")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "起床战争服务当前暂不可用，请稍后再试。",
+                            "BedWars service is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return;
                 };
 
-                let result = if let Some((mode, label)) = mode_for_join_action(action) {
-                    bw_api
-                        .join_mode(uuid, mode)
-                        .map(|arena| format!("已加入{label}房间：{arena}！"))
+                let result = if let Some((mode, label)) = mode_for_join_action_localized(action, lang) {
+                    bw_api.join_mode(uuid, mode).map(|arena| {
+                        if lang.is_en() {
+                            format!("Joined {label} arena: {arena}!")
+                        } else {
+                            format!("已加入{label}房间：{arena}！")
+                        }
+                    })
                 } else if action == "quick_join" {
-                    bw_api
-                        .quick_join(uuid)
-                        .map(|arena| format!("已快速加入对局：{arena}！"))
+                    bw_api.quick_join(uuid).map(|arena| {
+                        if lang.is_en() {
+                            format!("Quick-joined BedWars arena: {arena}!")
+                        } else {
+                            format!("已快速加入对局：{arena}！")
+                        }
+                    })
                 } else {
-                    bw_api
-                        .open_quick_buy_editor(uuid)
-                        .map(|()| "已打开快捷购买配置界面。".to_string())
+                    bw_api.open_quick_buy_editor(uuid).map(|()| {
+                        lang.tr(
+                            "已打开快捷购买配置界面。",
+                            "Opened Quick Buy editor.",
+                        )
+                        .to_string()
+                    })
                 };
 
                 match result {
@@ -699,8 +849,12 @@ impl LobbyRuntime {
                     Err(err) => {
                         let _ = server.send_message(
                             uuid,
-                            ChatComponent::text(format!("操作失败：{err}"))
-                                .color(ChatColor::Red),
+                            ChatComponent::text(if lang.is_en() {
+                                format!("Action failed: {err}")
+                            } else {
+                                format!("操作失败：{err}")
+                            })
+                            .color(ChatColor::Red),
                         );
                     }
                 }
@@ -708,8 +862,12 @@ impl LobbyRuntime {
             other => {
                 let _ = server.send_message(
                     uuid,
-                    ChatComponent::text(format!("未知的大厅 NPC 动作：{other}"))
-                        .color(ChatColor::Red),
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Unknown lobby NPC action: {other}")
+                    } else {
+                        format!("未知的大厅 NPC 动作：{other}")
+                    })
+                    .color(ChatColor::Red),
                 );
             }
         }
@@ -722,30 +880,34 @@ impl LobbyRuntime {
         services: &ServiceRegistry,
         uuid: Uuid,
     ) {
+        let lang = server.language();
         let Some(bw_api) = services.get::<Arc<dyn BedwarsApi>>() else {
             let _ = server.send_message(
                 uuid,
-                ChatComponent::text("起床战争战绩服务当前暂不可用。")
-                    .color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "起床战争战绩服务当前暂不可用。",
+                    "BedWars stats service is currently unavailable.",
+                ))
+                .color(ChatColor::Red),
             );
             return;
         };
 
         let stats = bw_api
             .get_stats(uuid)
-            .unwrap_or_else(|| BedwarsPlayerStats::new(uuid, "玩家"));
+            .unwrap_or_else(|| BedwarsPlayerStats::new(uuid, lang.tr("玩家", "Player")));
         let top = bw_api.top_leaderboard(LeaderboardMetric::Wins, 5);
+        let prestige = stats.localized_prestige(lang);
 
-        let _ = server.send_message(
-            uuid,
-            ChatComponent::from_legacy_str(&format!(
-                "§e§l=== 你的起床战争战绩 ===\n\
-                 §7等级: §b{}★ [{}] §8| §7硬币: §6{}\n\
-                 §7胜场: §a{} §8| §7败场: §c{} §8| §7胜率(WLR): §e{:.2}\n\
-                 §7击杀: §f{} §8| §7最终击杀: §b{} §8| §7FKDR: §e{:.2}\n\
-                 §7拆床数: §e{} §8| §7连胜: §d{} §7(最高: {})",
+        let stats_msg = if lang.is_en() {
+            format!(
+                "§e§l=== Your BedWars Stats ===\n\
+                 §7Level: §b{}★ [{}] §8| §7Coins: §6{}\n\
+                 §7Wins: §a{} §8| §7Losses: §c{} §8| §7WLR: §e{:.2}\n\
+                 §7Kills: §f{} §8| §7Final Kills: §b{} §8| §7FKDR: §e{:.2}\n\
+                 §7Beds Broken: §e{} §8| §7Winstreak: §d{} §7(Best: {})",
                 stats.level,
-                stats.prestige,
+                prestige,
                 stats.coins,
                 stats.wins,
                 stats.losses,
@@ -756,18 +918,51 @@ impl LobbyRuntime {
                 stats.beds_broken,
                 stats.winstreak,
                 stats.best_winstreak
-            )),
-        );
+            )
+        } else {
+            format!(
+                "§e§l=== 你的起床战争战绩 ===\n\
+                 §7等级: §b{}★ [{}] §8| §7硬币: §6{}\n\
+                 §7胜场: §a{} §8| §7败场: §c{} §8| §7胜率(WLR): §e{:.2}\n\
+                 §7击杀: §f{} §8| §7最终击杀: §b{} §8| §7FKDR: §e{:.2}\n\
+                 §7拆床数: §e{} §8| §7连胜: §d{} §7(最高: {})",
+                stats.level,
+                prestige,
+                stats.coins,
+                stats.wins,
+                stats.losses,
+                stats.wlr(),
+                stats.kills,
+                stats.final_kills,
+                stats.fkdr(),
+                stats.beds_broken,
+                stats.winstreak,
+                stats.best_winstreak
+            )
+        };
+        let _ = server.send_message(uuid, ChatComponent::from_legacy_str(&stats_msg));
 
-        let mut lb_lines = vec!["§6§l=== 胜场排行榜 Top 5 ===".to_string()];
+        let mut lb_lines = vec![lang
+            .tr("§6§l=== 胜场排行榜 Top 5 ===", "§6§l=== Top 5 Wins Leaderboard ===")
+            .to_string()];
         if top.is_empty() {
-            lb_lines.push("§7暂无排行榜战绩记录。".to_string());
+            lb_lines.push(
+                lang.tr("§7暂无排行榜战绩记录。", "§7No leaderboard records yet.")
+                    .to_string(),
+            );
         } else {
             for entry in top {
-                lb_lines.push(format!(
-                    "§e#{} §b[{}★] §f{} §7- §a{} 胜",
-                    entry.rank, entry.level, entry.username, entry.value
-                ));
+                if lang.is_en() {
+                    lb_lines.push(format!(
+                        "§e#{} §b[{}★] §f{} §7- §a{} Wins",
+                        entry.rank, entry.level, entry.username, entry.value
+                    ));
+                } else {
+                    lb_lines.push(format!(
+                        "§e#{} §b[{}★] §f{} §7- §a{} 胜",
+                        entry.rank, entry.level, entry.username, entry.value
+                    ));
+                }
             }
         }
         let _ = server.send_message(uuid, ChatComponent::from_legacy_str(&lb_lines.join("\n")));
@@ -832,7 +1027,10 @@ impl LobbyRuntime {
 }
 
 /// Builds the 27-slot Game Selector GUI items enriched with live per-mode online counts.
-fn build_game_selector_items(bw_api: Option<&dyn BedwarsApi>) -> Vec<(usize, ItemStack)> {
+fn build_game_selector_items(
+    bw_api: Option<&dyn BedwarsApi>,
+    lang: ServerLanguage,
+) -> Vec<(usize, ItemStack)> {
     let rush_online = bw_api
         .map_or(0, |a| a.online_in_mode(BedwarsMode::Custom("rush".to_string())));
     let solo_online = bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Solo));
@@ -842,6 +1040,122 @@ fn build_game_selector_items(bw_api: Option<&dyn BedwarsApi>) -> Vec<(usize, Ite
     let four_v_four_online = bw_api
         .map_or(0, |a| a.online_in_mode(BedwarsMode::Custom("4v4".to_string())));
     let total_playing = bw_api.map_or(0, |a| a.total_playing());
+
+    if lang.is_en() {
+        return vec![
+            (
+                4,
+                ItemStack::new(ITEM_FEATHER, 1, 0)
+                    .with_display(
+                        "§b§lBedWars • Rush Mode",
+                        [
+                            "§7Auto Bed-Wrap • Max Forge • Fast Bridge".to_string(),
+                            format!("§7Currently Playing: §a{rush_online}"),
+                            String::new(),
+                            "§eClick to join Rush Mode!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                10,
+                ItemStack::new(ITEM_BED, 1, 14)
+                    .with_display(
+                        "§c§lBedWars • Solo",
+                        [
+                            "§78 Teams • 1 Player Each".to_string(),
+                            format!("§7Currently Playing: §a{solo_online}"),
+                            String::new(),
+                            "§eClick to join Solo!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                12,
+                ItemStack::new(ITEM_BED, 1, 3)
+                    .with_display(
+                        "§b§lBedWars • Doubles",
+                        [
+                            "§78 Teams • 2 Players Each".to_string(),
+                            format!("§7Currently Playing: §a{doubles_online}"),
+                            String::new(),
+                            "§eClick to join Doubles!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                14,
+                ItemStack::new(ITEM_BED, 1, 4)
+                    .with_display(
+                        "§e§lBedWars • 4v4v4v4",
+                        [
+                            "§74 Teams • 4 Players Each".to_string(),
+                            format!("§7Currently Playing: §a{quads_online}"),
+                            String::new(),
+                            "§eClick to join 4v4v4v4!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                16,
+                ItemStack::new(ITEM_EYE_OF_ENDER, 1, 0)
+                    .with_display(
+                        "§6§lQuick Join",
+                        [
+                            "§7Automatically join the fastest-starting arena".to_string(),
+                            format!("§7Total Playing: §a{total_playing}"),
+                            String::new(),
+                            "§eClick to Quick Join!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                20,
+                ItemStack::new(ITEM_BED, 1, 5)
+                    .with_display(
+                        "§a§lBedWars • 3v3v3v3",
+                        [
+                            "§74 Teams • 3 Players Each".to_string(),
+                            format!("§7Currently Playing: §a{trios_online}"),
+                            String::new(),
+                            "§eClick to join 3v3v3v3!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                22,
+                ItemStack::new(ITEM_EMERALD, 1, 0)
+                    .with_display(
+                        "§a§lStats & Leaderboard",
+                        [
+                            "§7View lifetime Wins, Kills, Beds & Top 5",
+                            "",
+                            "§eClick to view stats!",
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                24,
+                ItemStack::new(ITEM_BED, 1, 10)
+                    .with_display(
+                        "§d§lBedWars • 4v4 Duel",
+                        [
+                            "§72 Teams • 4 Players Each".to_string(),
+                            format!("§7Currently Playing: §a{four_v_four_online}"),
+                            String::new(),
+                            "§eClick to join 4v4!".to_string(),
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+        ];
+    }
 
     vec![
         (
@@ -960,13 +1274,35 @@ fn build_game_selector_items(bw_api: Option<&dyn BedwarsApi>) -> Vec<(usize, Ite
 
 /// Maps a lobby mode-join action to `(BedwarsMode, Chinese success label)`.
 pub fn mode_for_join_action(action: &str) -> Option<(BedwarsMode, &'static str)> {
-    match action {
-        "join_solo" => Some((BedwarsMode::Solo, "起床战争单人")),
-        "join_doubles" => Some((BedwarsMode::Doubles, "起床战争双人")),
-        "join_trios" => Some((BedwarsMode::Trios, "起床战争 3v3v3v3")),
-        "join_quads" => Some((BedwarsMode::Quads, "起床战争 4v4v4v4")),
-        "join_4v4" => Some((BedwarsMode::Custom("4v4".to_string()), "起床战争 4v4 对决")),
-        "join_rush" => Some((BedwarsMode::Custom("rush".to_string()), "极速起床")),
+    mode_for_join_action_localized(action, ServerLanguage::Zh)
+}
+
+/// Maps a lobby mode-join action to `(BedwarsMode, localized success label)`.
+pub fn mode_for_join_action_localized(
+    action: &str,
+    lang: ServerLanguage,
+) -> Option<(BedwarsMode, &'static str)> {
+    match (action, lang) {
+        ("join_solo", ServerLanguage::Zh) => Some((BedwarsMode::Solo, "起床战争单人")),
+        ("join_doubles", ServerLanguage::Zh) => Some((BedwarsMode::Doubles, "起床战争双人")),
+        ("join_trios", ServerLanguage::Zh) => Some((BedwarsMode::Trios, "起床战争 3v3v3v3")),
+        ("join_quads", ServerLanguage::Zh) => Some((BedwarsMode::Quads, "起床战争 4v4v4v4")),
+        ("join_4v4", ServerLanguage::Zh) => {
+            Some((BedwarsMode::Custom("4v4".to_string()), "起床战争 4v4 对决"))
+        }
+        ("join_rush", ServerLanguage::Zh) => {
+            Some((BedwarsMode::Custom("rush".to_string()), "极速起床"))
+        }
+        ("join_solo", ServerLanguage::En) => Some((BedwarsMode::Solo, "BedWars Solo")),
+        ("join_doubles", ServerLanguage::En) => Some((BedwarsMode::Doubles, "BedWars Doubles")),
+        ("join_trios", ServerLanguage::En) => Some((BedwarsMode::Trios, "BedWars 3v3v3v3")),
+        ("join_quads", ServerLanguage::En) => Some((BedwarsMode::Quads, "BedWars 4v4v4v4")),
+        ("join_4v4", ServerLanguage::En) => {
+            Some((BedwarsMode::Custom("4v4".to_string()), "BedWars 4v4"))
+        }
+        ("join_rush", ServerLanguage::En) => {
+            Some((BedwarsMode::Custom("rush".to_string()), "BedWars Rush"))
+        }
         _ => None,
     }
 }
@@ -990,23 +1326,22 @@ fn render_npc_hologram_lines(
     base: &[String],
     action: &str,
     bw_api: Option<&dyn BedwarsApi>,
+    lang: ServerLanguage,
 ) -> Vec<String> {
     let mut lines = base.to_vec();
-    let live_line = if let Some((mode, _)) = mode_for_join_action(action) {
-        Some(format!(
-            "§a{} 人正在游玩",
-            bw_api.map_or(0, |a| a.online_in_mode(mode))
-        ))
+    let count = if let Some((mode, _)) = mode_for_join_action(action) {
+        Some(bw_api.map_or(0, |a| a.online_in_mode(mode)))
     } else if action == "quick_join" {
-        Some(format!(
-            "§a{} 人正在游玩",
-            bw_api.map_or(0, |a| a.total_playing())
-        ))
+        Some(bw_api.map_or(0, |a| a.total_playing()))
     } else {
         None
     };
-    if let Some(live) = live_line {
-        lines.push(live);
+    if let Some(n) = count {
+        lines.push(if lang.is_en() {
+            format!("§a{n} Playing")
+        } else {
+            format!("§a{n} 人正在游玩")
+        });
     }
     lines
 }

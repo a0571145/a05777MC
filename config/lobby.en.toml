@@ -1,0 +1,129 @@
+# a05777MC (RustMC) BedWars Main Lobby Configuration (English)
+# Coordinates strictly verified against maps/bw_lobby/region/*.mca
+
+world_name = "bw_lobby"
+world_dir = "maps/bw_lobby"
+void_y = 40.0
+protect_blocks = true
+disable_pvp = true
+scoreboard_title = "§e§lBED WARS LOBBY"
+scoreboard_footer = "§etest.rustmc.dev"
+
+[spawn]
+x = 0.5
+y = 65.0
+z = 0.5
+yaw = 180.0
+pitch = 0.0
+
+[[npcs]]
+id = "bw_solo"
+name = "§a§lBedWars • Solo"
+x = -9.5
+y = 66.0
+z = -10.5
+yaw = -42.0
+pitch = 0.0
+action = "join_solo"
+look_at_players = true
+hologram_lines = [
+  "§a§lBED WARS SOLO",
+  "§78 Teams • 1 Player Each",
+  "§e▸ CLICK TO PLAY!",
+]
+
+[[npcs]]
+id = "bw_doubles"
+name = "§b§lBedWars • Doubles"
+x = -5.5
+y = 66.0
+z = -12.5
+yaw = -23.0
+pitch = 0.0
+action = "join_doubles"
+look_at_players = true
+hologram_lines = [
+  "§b§lBED WARS DOUBLES",
+  "§78 Teams • 2 Players Each",
+  "§e▸ CLICK TO PLAY!",
+]
+
+[[npcs]]
+id = "bw_quads"
+name = "§e§lBedWars • Quads"
+x = -1.5
+y = 66.0
+z = -13.5
+yaw = -8.0
+pitch = 0.0
+action = "join_quads"
+look_at_players = true
+hologram_lines = [
+  "§e§lBED WARS 4v4v4v4",
+  "§74 Teams • 4 Players Each",
+  "§e▸ CLICK TO PLAY!",
+]
+
+[[npcs]]
+id = "bw_quick_join"
+name = "§6§lQuick Join"
+x = 2.5
+y = 66.0
+z = -13.5
+yaw = 8.0
+pitch = 0.0
+action = "quick_join"
+look_at_players = true
+hologram_lines = [
+  "§6§lQUICK JOIN",
+  "§7Join Best Available Arena",
+  "§e▸ CLICK TO JOIN!",
+]
+
+[[npcs]]
+id = "bw_stats"
+name = "§d§lStats & Leaderboard"
+x = 6.5
+y = 66.0
+z = -12.5
+yaw = 23.0
+pitch = 0.0
+action = "stats"
+look_at_players = true
+hologram_lines = [
+  "§d§lSTATS & LEADERBOARD",
+  "§7Wins • Final Kills • Beds",
+  "§e▸ CLICK TO VIEW!",
+]
+
+[[npcs]]
+id = "bw_shop"
+name = "§c§lQuick Buy & Shop"
+x = 10.5
+y = 66.0
+z = -10.5
+yaw = 42.0
+pitch = 0.0
+action = "quick_buy"
+look_at_players = true
+hologram_lines = [
+  "§c§lQUICK BUY & SHOP",
+  "§7Customize Your Hotbar Shop",
+  "§e▸ CLICK TO CONFIGURE!",
+]
+
+[[npcs]]
+id = "bw_rush"
+name = "§c§lRush Mode"
+x = 0.5
+y = 65.0
+z = -5.5
+yaw = 0.0
+pitch = 0.0
+action = "join_rush"
+look_at_players = true
+hologram_lines = [
+  "§c§lBED WARS RUSH MODE",
+  "§7Auto Bed-Wrap • Max Forge • Fast Bridge",
+  "§e▸ CLICK TO PLAY!",
+]

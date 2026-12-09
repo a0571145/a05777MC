@@ -261,6 +261,7 @@ fn deliver_result(
         return;
     }
 
+    let lang = rt.server.language();
     match result {
         Ok(Some(tex)) => {
             if waiter.persist_override {
@@ -276,64 +277,96 @@ fn deliver_result(
 
             if let Some(ref sender) = waiter.notify_sender {
                 if !applied {
-                    send_to_sender(
-                        rt.server.as_ref(),
-                        sender,
-                        &format!("§c[皮肤] §f玩家 §e{} §f已离线，皮肤绑定已保存。", waiter.target_name),
-                    );
+                    let msg = if lang.is_en() {
+                        format!(
+                            "§c[Skins] §fPlayer §e{} §fwent offline; skin override was saved.",
+                            waiter.target_name
+                        )
+                    } else {
+                        format!(
+                            "§c[皮肤] §f玩家 §e{} §f已离线，皮肤绑定已保存。",
+                            waiter.target_name
+                        )
+                    };
+                    send_to_sender(rt.server.as_ref(), sender, &msg);
                 } else if waiter.is_admin_set {
-                    send_to_sender(
-                        rt.server.as_ref(),
-                        sender,
-                        &format!(
+                    let msg = if lang.is_en() {
+                        format!(
+                            "§a[Skins] §fSet §e{}§f's skin to §b{}§f.",
+                            waiter.target_name, waiter.requested_skin
+                        )
+                    } else {
+                        format!(
                             "§a[皮肤] §f已将玩家 §e{} §f的皮肤设置为 §b{}§f。",
                             waiter.target_name, waiter.requested_skin
-                        ),
-                    );
+                        )
+                    };
+                    send_to_sender(rt.server.as_ref(), sender, &msg);
                     if sender.uuid() != Some(waiter.target_uuid) {
-                        let _ = rt.server.send_message(
-                            waiter.target_uuid,
-                            ChatComponent::from_legacy_str(&format!(
+                        let notice = if lang.is_en() {
+                            format!(
+                                "§a[Skins] §fAn administrator changed your skin to §b{}§f.",
+                                waiter.requested_skin
+                            )
+                        } else {
+                            format!(
                                 "§a[皮肤] §f管理员已将你的皮肤更新为 §b{}§f。",
                                 waiter.requested_skin
-                            )),
+                            )
+                        };
+                        let _ = rt.server.send_message(
+                            waiter.target_uuid,
+                            ChatComponent::from_legacy_str(&notice),
                         );
                     }
                 } else if waiter.clear_if_not_found {
                     if sender.uuid() == Some(waiter.target_uuid) {
-                        send_to_sender(
-                            rt.server.as_ref(),
-                            sender,
-                            &format!(
+                        let msg = if lang.is_en() {
+                            format!(
+                                "§a[Skins] §fCleared custom skin and restored §b{}§f's skin!",
+                                waiter.requested_skin
+                            )
+                        } else {
+                            format!(
                                 "§a[皮肤] §f已清除自定义皮肤并恢复为 §b{} §f的正版皮肤！",
                                 waiter.requested_skin
-                            ),
-                        );
+                            )
+                        };
+                        send_to_sender(rt.server.as_ref(), sender, &msg);
                     } else {
-                        send_to_sender(
-                            rt.server.as_ref(),
-                            sender,
-                            &format!(
+                        let msg = if lang.is_en() {
+                            format!(
+                                "§a[Skins] §fCleared §e{}§f's skin override and restored their default skin.",
+                                waiter.target_name
+                            )
+                        } else {
+                            format!(
                                 "§a[皮肤] §f已清除玩家 §e{} §f的皮肤绑定并恢复其默认正版皮肤。",
                                 waiter.target_name
-                            ),
-                        );
+                            )
+                        };
+                        send_to_sender(rt.server.as_ref(), sender, &msg);
                         let _ = rt.server.send_message(
                             waiter.target_uuid,
-                            ChatComponent::from_legacy_str(
+                            ChatComponent::from_legacy_str(lang.tr(
                                 "§a[皮肤] §f管理员已重置你的皮肤绑定。",
-                            ),
+                                "§a[Skins] §fAn administrator reset your custom skin.",
+                            )),
                         );
                     }
                 } else {
-                    send_to_sender(
-                        rt.server.as_ref(),
-                        sender,
-                        &format!(
+                    let msg = if lang.is_en() {
+                        format!(
+                            "§a[Skins] §fYour skin has been updated to §b{}§f!",
+                            waiter.requested_skin
+                        )
+                    } else {
+                        format!(
                             "§a[皮肤] §f皮肤已成功更新为 §b{}§f！",
                             waiter.requested_skin
-                        ),
-                    );
+                        )
+                    };
+                    send_to_sender(rt.server.as_ref(), sender, &msg);
                 }
             }
         }
@@ -343,31 +376,46 @@ fn deliver_result(
                     && rt.server.clear_player_skin(waiter.target_uuid);
                 if let Some(ref sender) = waiter.notify_sender {
                     if !cleared {
-                        send_to_sender(
-                            rt.server.as_ref(),
-                            sender,
-                            &format!("§c[皮肤] §f玩家 §e{} §f已离线，皮肤绑定已清除。", waiter.target_name),
-                        );
+                        let msg = if lang.is_en() {
+                            format!(
+                                "§c[Skins] §fPlayer §e{} §fwent offline; skin override was cleared.",
+                                waiter.target_name
+                            )
+                        } else {
+                            format!(
+                                "§c[皮肤] §f玩家 §e{} §f已离线，皮肤绑定已清除。",
+                                waiter.target_name
+                            )
+                        };
+                        send_to_sender(rt.server.as_ref(), sender, &msg);
                     } else if sender.uuid() == Some(waiter.target_uuid) {
                         send_to_sender(
                             rt.server.as_ref(),
                             sender,
-                            "§a[皮肤] §f已重置为默认皮肤（未查询到同名正版皮肤）。",
+                            lang.tr(
+                                "§a[皮肤] §f已重置为默认皮肤（未查询到同名正版皮肤）。",
+                                "§a[Skins] §fReset to default skin (no matching Mojang skin found).",
+                            ),
                         );
                     } else {
-                        send_to_sender(
-                            rt.server.as_ref(),
-                            sender,
-                            &format!(
+                        let msg = if lang.is_en() {
+                            format!(
+                                "§a[Skins] §fReset §e{}§f's skin to default.",
+                                waiter.target_name
+                            )
+                        } else {
+                            format!(
                                 "§a[皮肤] §f已重置玩家 §e{} §f的皮肤为默认外观。",
                                 waiter.target_name
-                            ),
-                        );
+                            )
+                        };
+                        send_to_sender(rt.server.as_ref(), sender, &msg);
                         let _ = rt.server.send_message(
                             waiter.target_uuid,
-                            ChatComponent::from_legacy_str(
+                            ChatComponent::from_legacy_str(lang.tr(
                                 "§a[皮肤] §f管理员已将你的皮肤重置为默认外观。",
-                            ),
+                                "§a[Skins] §fAn administrator reset your skin to default.",
+                            )),
                         );
                     }
                 }
@@ -412,14 +460,18 @@ fn deliver_result(
             }
 
             if let Some(ref sender) = waiter.notify_sender {
-                send_to_sender(
-                    rt.server.as_ref(),
-                    sender,
-                    &format!(
+                let msg = if lang.is_en() {
+                    format!(
+                        "§c[Skins] §fCould not find a Minecraft skin for §e{}§f.",
+                        waiter.requested_skin
+                    )
+                } else {
+                    format!(
                         "§c[皮肤] §f未找到玩家 §e{} §f的正版皮肤。",
                         waiter.requested_skin
-                    ),
-                );
+                    )
+                };
+                send_to_sender(rt.server.as_ref(), sender, &msg);
             }
         }
         Err(err) => {
@@ -427,17 +479,21 @@ fn deliver_result(
                 skin = %waiter.requested_skin,
                 target = %waiter.target_name,
                 error = %err,
-                "远程拉取皮肤失败"
+                "remote skin fetch failed"
             );
             if let Some(ref sender) = waiter.notify_sender {
-                send_to_sender(
-                    rt.server.as_ref(),
-                    sender,
-                    &format!(
+                let msg = if lang.is_en() {
+                    format!(
+                        "§c[Skins] §fFailed to fetch skin §e{}§f. Please try again later.",
+                        waiter.requested_skin
+                    )
+                } else {
+                    format!(
                         "§c[皮肤] §f获取皮肤 §e{} §f失败，请稍后重试。",
                         waiter.requested_skin
-                    ),
-                );
+                    )
+                };
+                send_to_sender(rt.server.as_ref(), sender, &msg);
             }
         }
     }

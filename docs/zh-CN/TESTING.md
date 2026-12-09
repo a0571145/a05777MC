@@ -1,0 +1,113 @@
+# 测试与验证指南
+
+[English](../TESTING.md) | **简体中文**
+
+## 1. 全量测试与 Clippy 检查
+
+跑 `cargo test --workspace` 前有一件事容易漏：涉及动态库加载的测试会直接从 `target/debug/` 读取编译好的 7 个插件共享库。如果没先编这 7 个 `cdylib` 目标，动态加载用例会因为找不到 `.so`/`.dylib`/`.dll` 而失败：
+
+```bash
+# 定义全部 7 个双模式插件包名（数组写法兼容 bash 与 zsh）
+PLUGINS=(-p rustmc-example-plugin -p rustmc-bedwars -p rustmc-lobby -p rustmc-bwaddons -p rustmc-killtitle -p rustmc-owner-announcer -p rustmc-skins)
+
+# 1. 先编译全部 7 个插件共享库到 target/debug/
+cargo build --lib "${PLUGINS[@]}"
+
+# 2. 运行工作区全部单元、资产与真实 TCP 端到端测试
+cargo test --workspace
+
+# 3. 严格 Clippy 零警告检查
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### 按模块单独运行
+
+日常只改单个模块时，可以直接跑对应子集（需要先确保涉及动态库的插件已完成上面第 1 步编译）：
+
+```bash
+# 基础类型、NBT、跨版本协议栈与多世界
+cargo test -p rustmc-types -p rustmc-nbt -p rustmc-protocol -p rustmc-world
+
+# 单独跑资产巡检（71 个 .mca 世界、139 份房间 TOML、bw_lobby 7 NPC 与扩展配置）
+cargo test -p rustmc-world --test assets_integrity
+
+# 内置反作弊单元测试与物理防误报回归
+cargo test -p rustmc-anticheat
+
+# 插件 SDK、BedWars API 与全部 7 个官方插件
+cargo test -p rustmc-plugin -p rustmc-bedwars-api "${PLUGINS[@]}"
+
+# 服务端核心单元测试
+cargo test -p rustmc-server
+
+# 单独跑某个真实 TCP 端到端套件
+cargo test -p rustmc-integration-tests --test skins_e2e
+cargo test -p rustmc-integration-tests --test hypixel_maps_e2e
+cargo test -p rustmc-integration-tests --test special_plugins_e2e
+cargo test -p rustmc-integration-tests --test bilingual_english_e2e
+
+# 运行全部真实 TCP 端到端套件
+cargo test -p rustmc-integration-tests
+```
+
+## 2. 测试覆盖矩阵
+
+### 2.1 工作区 16 个 Crate 覆盖重点
+
+| Crate | 覆盖重点 |
+| :--- | :--- |
+| `rustmc-types` | `Position` 位打包、各版本 `ChatComponent` 序列化、离线 UUID、`BlockState`/`GameMode`、`ServerLanguage`、配置校验与默认值、BungeeCord CIDR 匹配 |
+| `rustmc-nbt` | 11 种 NBT 二进制往返、Modified UTF-8、Gzip/Zlib、SNBT、最大递归深度限制与畸形载荷拒绝 |
+| `rustmc-protocol` | Protocol 47 全包编解码、Zlib/AES-128-CFB8、Zip-bomb 防护、BungeeCord 协议、30 个协议纪元双向翻译与 1.20.2+ Configuration 阶段 |
+| `rustmc-world` | 1.8.9 非交错区块序列化、光照传播、`.mca` 区域锁、`Schematic` 导入、`WorldManager` 多世界隔离、`bw_lobby` 11 阶跑酷物理可达性，以及 `tests/assets_integrity.rs` 全仓地图与配置巡检 |
+| `rustmc-anticheat` | 14 项基础检测正/负样本、历史位置回溯、射线与硬度校验、双语管理员警报，以及 `tests/fly_physics_audit.rs` 针对半砖/楼梯/床弹跳/粘液块/击退/跑酷的物理防误报回归 |
+| `rustmc-plugin` | `EventBus` 优先级与重入、`ServiceRegistry` 跨库查找、通配权限、Tick 调度器、`BungeeApi`、ABI 指纹、跨库 panic 隔离、`DrainGate`、`ServerHandle::language()` 与 `MockServerHandle` |
+| `rustmc-example-plugin` | 静态加载、单 `.so` 与目录动态发现、`/hub` 冲突保护、`/bcinfo` 权限校验、基岩层保护与双语切换 |
+| `rustmc-bedwars-api` | 队伍颜色与模式枚举、声望/等级公式、配置往返及全部 17 类 BedWars 事件派发与取消 |
+| `rustmc-bedwars` | 139 份配置加载、惰性世界加载、中英双语界面与地图名、商店/升级/陷阱/10 种道具、Addon 钩子、防刷与容器清理、重连、无死锁回调与增量回滚 |
+| `rustmc-lobby` | `config/lobby.toml` 与 `config/lobby.en.toml` 加载、无 `BedwarsApi` 时正常回退默认战绩、`/setlobby` 原子写盘、玩家可见性冷却、NPC 距离校验与动态 `.so` 加载 |
+| `rustmc-bwaddons` | `bwaddons.toml` 解析、左键快速存箱与满箱余量保护、极速起床三层包床/4 级熔炉/极速搭桥与动态 `.so` 加载 |
+| `rustmc-killtitle` | 4 阶击杀门槛、双语称号前缀、晋升播报、BedWars 与原版死亡去重、Tablist 排序与延迟重同步、聊天防重、后台 JSON 落盘与动态 `.so` 加载 |
+| `rustmc-owner-announcer` | `config/owner_announcer.toml` 校验、UUID 优先与离线防冒充、大小写不敏感匹配与静态/动态加载 |
+| `rustmc-skins` | `config/skins.toml` 解析、Mojang/Ashcon 回退与 64 KiB 限制、PreLogin 缓存注入与后台去重拉取、`/skin` 双语指令/冷却/热重载与动态 `.so` 加载 |
+| `rustmc-server` | `MojangSessionVerifier` 与 fail-closed 策略、BungeeCord 转发、跨版本握手与 Configuration、多世界与虚拟实体、全内置指令、PvP 与摔伤、容器点击、`set_player_skin` 全版本刷新 |
+| `rustmc-integration-tests` | 跨版本编解码等价自检及真实本地回环 TCP 端到端回归套件 |
+
+### 2.2 真实 TCP 端到端测试套件
+
+`rustmc-integration-tests` 通过 [mock_client.rs](../../crates/rustmc-integration-tests/src/mock_client.rs) 与 [multiversion_codec.rs](../../crates/rustmc-integration-tests/src/multiversion_codec.rs) 在本地环回 TCP 端口上完整跑通登录、配置和游玩流程：
+
+- **编解码等价自检**（`src/multiversion_codec.rs`）：抽取 9 个代表版本（1.8.9 至 26.4），验证服务端 `VersionTranslator` 与独立客户端编解码器双向一致。
+- **基础协议栈**（`tests/e2e_tests.rs`）：覆盖 Ping、直连登录、BungeeCord 转发与子通道、多玩家可见性、动态 `cdylib` 加载与 Anvil `.mca` 存盘。
+- **跨版本混连**（`tests/multiversion_e2e.rs`）：9 版本并发 Ping/Login/Configuration/Play、跨版本聊天与实体同步、代理转发与协议区间策略。
+- **反作弊与防误报回归**（`anticheat_e2e.rs`、`anticheat_comprehensive_e2e.rs`、`fly_false_positive_audit_e2e.rs`）：真实 TCP 复现违规拦截与踢出、`/ac` 指令联调，以及跑酷和常规移动的防误报回归。
+- **大厅与起床战争**（`bedwars_and_lobby_e2e.rs`、`hypixel_maps_e2e.rs`、`in_game_resources_e2e.rs`、`in_game_resources_full_e2e.rs`）：验证 7 NPC 与模式选择 GUI、跨版本完整对局、139 房间启动不急加载且 2 秒内完成配置扫描、5 类模式实景地图按需加载与资源生成器流程。
+- **特色插件、皮肤与双语模式**（`special_plugins_e2e.rs`、`skins_e2e.rs`、`bilingual_english_e2e.rs`）：验证极速起床、快速存箱、击杀称号与服主横幅、1.8.9 与 1.21.4 双版本自动修肤和 `/skin` 实时换肤、英文模式无中文泄露以及外部 `.so` 动态加载。
+- **历史缺陷与安全回归**（`legacy_1_8_9_chunks_and_visibility_e2e.rs`、`phase3_regression_e2e.rs`、`bugfix_regressions_e2e.rs`、`audit_remediation_e2e.rs`、`gameplay_experience_e2e.rs`）：覆盖 1.8.9 区块与可见性、容器边界、战斗时序与安全审计修复项。
+
+## 3. 真实客户端与 BungeeCord 手工联调
+
+### 3.1 启动完整服务端并验收核心玩法
+
+1. 复制模板配置；离线客户端本地测试请将 `network.online_mode` 改为 `false`，正版直连保持 `true`；如需测试英文服务端可直接改用 `server.en.toml`：
+   ```bash
+   cp server.toml.example server.toml
+   cargo run -p rustmc-server -- --config server.toml
+   ```
+2. 用任意 Java 版客户端（1.8.9、1.12.2、1.16.5、1.20.4、1.21.4 直至 26.4）连接 `127.0.0.1:25565`。
+3. 进服后可顺手验收几项核心路径：
+   - 离线模式自动拉取同名正版皮肤，执行 `/skin Notch` 和 `/skin clear` 观察无切世界的实时换肤。
+   - 在 `bw_lobby` 检查 `a05777MC` Tab 标头、7 个实时人数 NPC、指南针模式选择器，并沿东主路试跳 11 阶螺旋跑酷到 `y = 75` 观景台。
+   - 用 `/bw list` 分页浏览 139 个房间，通过 `/bw join rush` 或 `/bw join airshow` 进入房间并 `/bw forcestart` 开局。
+   - 控制台执行 `op <玩家>` 后，用 `/ac status`、`/ac alerts`、`/ac violations <玩家>` 核对反作弊状态。
+
+如需以纯外部动态库模式验证全部 7 个 `.so`/`.dylib`/`.dll` 插件，按 [README.zh-CN.md](../../README.zh-CN.md#4-编译并加载全部-7-个动态插件) 的 Release 构建与启动命令操作即可。
+
+### 3.2 挂接 BungeeCord / Waterfall 联调
+
+1. 启动后端并开启 BungeeCord 转发模式：
+   ```bash
+   cargo run -p rustmc-server -- --bind 127.0.0.1:25566 --bungeecord
+   ```
+2. 在 BungeeCord/Waterfall 的 `config.yml` 中开启 `ip_forward: true`，把后端指向 `127.0.0.1:25566`（正版联调开 `online_mode: true`，本地离线测试改 `false`）。
+3. 用 1.8.9 或 1.20.4+ 客户端连上代理端口（默认 `25577`），进服后通过 `/bungee servers`、`/bcinfo` 或配置了 `action = "bungee:<server>"` 的大厅 NPC 验证跨服。

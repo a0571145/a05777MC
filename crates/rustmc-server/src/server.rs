@@ -30,7 +30,7 @@ use rustmc_protocol::{
 use rustmc_types::{
     BlockPos, BlockState, ChatComponent, ChunkPos, Dimension, EntityId, GameMode, GameProfile,
     HologramSpec, ItemStack, Location, NpcSpec, PlayerAbilities, ProfileProperty, ServerConfig,
-    Slot, MC_VERSION_1_8_9,
+    ServerLanguage, Slot, MC_VERSION_1_8_9,
 };
 use rustmc_world::entity::HOTBAR_START;
 use rustmc_world::{
@@ -113,6 +113,7 @@ pub struct ConnectedPlayer {
     pub profile: GameProfile,
     pub protocol_version: i32,
     pub version_name: String,
+    pub(crate) language: ServerLanguage,
     pub world: RwLock<String>,
     pub state: RwLock<PlayerState>,
     pub invisible: AtomicBool,
@@ -178,6 +179,7 @@ impl ConnectedPlayer {
             profile,
             protocol_version,
             version_name,
+            language: ServerLanguage::Zh,
             world: RwLock::new(world),
             state: RwLock::new(state),
             invisible: AtomicBool::new(false),
@@ -349,9 +351,10 @@ impl ConnectedPlayer {
                     player = %self.profile.name,
                     "outbound queue overflowed on critical state packet; disconnecting stalled client"
                 );
-                self.kick(ChatComponent::from_legacy_str(
+                self.kick(ChatComponent::from_legacy_str(self.language.tr(
                     "§c网络连接拥塞，状态同步超时。",
-                ));
+                    "§cNetwork congested: state sync timed out.",
+                )));
             } else {
                 tracing::debug!(
                     player = %self.profile.name,
@@ -380,9 +383,10 @@ impl ConnectedPlayer {
                 chunk_x: c.x,
                 chunk_z: c.z,
             }) {
-                self.kick(ChatComponent::from_legacy_str(
+                self.kick(ChatComponent::from_legacy_str(self.language.tr(
                     "§c网络连接拥塞，区块同步超时。",
-                ));
+                    "§cNetwork congested: chunk sync timed out.",
+                )));
                 return Vec::new();
             }
         }
@@ -397,9 +401,10 @@ impl ConnectedPlayer {
 
         if let Err(is_full) = self.try_send(PlayClientbound::ChunkBatchStart) {
             if is_full {
-                self.kick(ChatComponent::from_legacy_str(
+                self.kick(ChatComponent::from_legacy_str(self.language.tr(
                     "§c网络连接拥塞，区块同步超时。",
-                ));
+                    "§cNetwork congested: chunk sync timed out.",
+                )));
             }
             return Vec::new();
         }
@@ -424,9 +429,10 @@ impl ConnectedPlayer {
             stalled = true;
         }
         if stalled {
-            self.kick(ChatComponent::from_legacy_str(
+            self.kick(ChatComponent::from_legacy_str(self.language.tr(
                 "§c网络连接拥塞，区块同步超时。",
-            ));
+                "§cNetwork congested: chunk sync timed out.",
+            )));
         }
         loaded
     }
@@ -1840,7 +1846,7 @@ impl ServerInner {
         if !self.open_chest_gui(
             player_uuid,
             WINDOW_ID_ENDER_CHEST,
-            ChatComponent::text("末影箱"),
+            ChatComponent::text(self.config.language.tr("末影箱", "Ender Chest")),
             3,
             items,
         ) {
@@ -2477,7 +2483,13 @@ impl ServerInner {
             let attacker_name =
                 attacker.and_then(|u| self.player(u).map(|p| p.profile.name.clone()));
             let default_text = if let Some(killer) = attacker_name {
-                format!("§7{} 被 {} 击杀了。", player.profile.name, killer)
+                if self.config.language.is_en() {
+                    format!("§7{} was slain by {}.", player.profile.name, killer)
+                } else {
+                    format!("§7{} 被 {} 击杀了。", player.profile.name, killer)
+                }
+            } else if self.config.language.is_en() {
+                format!("§7{} died.", player.profile.name)
             } else {
                 format!("§7{} 阵亡了。", player.profile.name)
             };
@@ -2813,7 +2825,10 @@ impl ServerInner {
                         data: Vec::new(),
                     }) {
                         player.kick(ChatComponent::from_legacy_str(
-                            "§c网络连接拥塞，区块同步超时。",
+                            self.config.language.tr(
+                                "§c网络连接拥塞，区块同步超时。",
+                                "§cNetwork congested: chunk sync timed out.",
+                            ),
                         ));
                         return false;
                     }
@@ -3085,7 +3100,10 @@ impl ServerInner {
                         data: Vec::new(),
                     }) {
                         player.kick(ChatComponent::from_legacy_str(
-                            "§c网络连接拥塞，区块同步超时。",
+                            self.config.language.tr(
+                                "§c网络连接拥塞，区块同步超时。",
+                                "§cNetwork congested: chunk sync timed out.",
+                            ),
                         ));
                         return false;
                     }
@@ -3230,6 +3248,10 @@ impl ServerHandle for ServerInner {
         self.runtime_config.read().clone()
     }
 
+    fn language(&self) -> ServerLanguage {
+        self.config.language
+    }
+
     fn online_players(&self) -> Vec<PlayerSnapshot> {
         self.players
             .iter()
@@ -3248,7 +3270,13 @@ impl ServerHandle for ServerInner {
     fn send_message(&self, uuid: Uuid, message: ChatComponent) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         player.send(PlayClientbound::ChatMessage {
             message,
             position: ChatPosition::Chat,
@@ -3259,7 +3287,13 @@ impl ServerHandle for ServerInner {
     fn send_action_bar(&self, uuid: Uuid, message: ChatComponent) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         player.send(PlayClientbound::ChatMessage {
             message,
             position: ChatPosition::ActionBar,
@@ -3278,7 +3312,13 @@ impl ServerHandle for ServerInner {
     ) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         player.send(PlayClientbound::Title(TitleAction::SetTimes {
             fade_in,
             stay,
@@ -3296,7 +3336,7 @@ impl ServerHandle for ServerInner {
     fn broadcast(&self, message: ChatComponent) {
         let plain = message.to_plain_text();
         if !plain.is_empty() {
-            tracing::info!("[聊天] {plain}");
+            tracing::info!("[{}] {plain}", self.config.language.tr("聊天", "Chat"));
         }
         self.broadcast_packet(PlayClientbound::ChatMessage {
             message,
@@ -3307,7 +3347,13 @@ impl ServerHandle for ServerInner {
     fn kick_player(&self, uuid: Uuid, reason: ChatComponent) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         player.kick(reason);
         Ok(())
     }
@@ -3315,7 +3361,13 @@ impl ServerHandle for ServerInner {
     fn teleport_player(&self, uuid: Uuid, location: Location) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         if let Some(vehicle_uuid) = self.get_vehicle(uuid) {
             let _ = self.eject_passenger(vehicle_uuid);
         }
@@ -3414,7 +3466,13 @@ impl ServerHandle for ServerInner {
     fn set_gamemode(&self, uuid: Uuid, gamemode: GameMode) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         let abilities = PlayerAbilities::from_gamemode(gamemode);
         let prev_gamemode = {
             let mut st = player.state.write();
@@ -3461,7 +3519,13 @@ impl ServerHandle for ServerInner {
     fn send_plugin_message(&self, uuid: Uuid, channel: &str, data: &[u8]) -> anyhow::Result<()> {
         let player = self
             .player(uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家 {uuid} 当前不在线"))?;
+            .ok_or_else(|| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Player {uuid} is not online")
+                } else {
+                    anyhow::anyhow!("玩家 {uuid} 当前不在线")
+                }
+            })?;
         player.send(PlayClientbound::PluginMessage {
             channel: channel.to_string(),
             data: data.to_vec(),
@@ -3475,6 +3539,9 @@ impl ServerHandle for ServerInner {
 
     fn set_block(&self, pos: BlockPos, state: BlockState) -> anyhow::Result<()> {
         if !(0..256).contains(&pos.y) {
+            if self.config.language.is_en() {
+                anyhow::bail!("Block Y coordinate {} is out of valid range (0..256)", pos.y);
+            }
             anyhow::bail!("方块 Y 坐标 {} 超出合法范围 (0..256)", pos.y);
         }
         let _ = self.set_block_in(&self.default_world_name, pos, state);
@@ -3512,7 +3579,11 @@ impl ServerHandle for ServerInner {
     }
 
     fn send_console_message(&self, message: ChatComponent) {
-        tracing::info!("[控制台] {}", message.to_plain_text());
+        tracing::info!(
+            "[{}] {}",
+            self.config.language.tr("控制台", "Console"),
+            message.to_plain_text()
+        );
     }
 
     // ---- Multi-world APIs ----
@@ -5170,7 +5241,7 @@ impl ServerHandle for ServerInner {
         if !self.open_chest_gui(
             player_uuid,
             WINDOW_ID_WORLD_CHEST,
-            ChatComponent::text("箱子"),
+            ChatComponent::text(self.config.language.tr("箱子", "Chest")),
             3,
             items,
         ) {
@@ -5961,7 +6032,13 @@ impl ServerBuilder {
     pub fn build(self) -> anyhow::Result<Server> {
         self.config
             .validate()
-            .map_err(|e| anyhow::anyhow!("服务端配置校验失败：{e}"))?;
+            .map_err(|e| {
+                if self.config.language.is_en() {
+                    anyhow::anyhow!("Server config validation failed: {e}")
+                } else {
+                    anyhow::anyhow!("服务端配置校验失败：{e}")
+                }
+            })?;
         let default_world_name = self
             .config
             .world
@@ -6090,11 +6167,20 @@ impl ServerBuilder {
                         tracing::info!(
                             plugin_id = %meta.id,
                             version = %meta.version,
-                            "已加载动态插件"
+                            "{}",
+                            self.config
+                                .language
+                                .tr("已加载动态插件", "Loaded dynamic plugin")
                         );
                     }
                     Err(err) => {
-                        tracing::error!(error = %err, "加载动态插件失败");
+                        tracing::error!(
+                            error = %err,
+                            "{}",
+                            self.config
+                                .language
+                                .tr("加载动态插件失败", "Failed to load dynamic plugin")
+                        );
                     }
                 }
             }
@@ -6118,7 +6204,10 @@ impl ServerBuilder {
         let services = Arc::clone(plugin_manager.services());
         let loaded_plugins_cache = plugin_manager.loaded_metadata();
 
-        let anticheat = Arc::new(AnticheatEngine::new(self.config.anticheat.clone()));
+        let anticheat = Arc::new(AnticheatEngine::with_language(
+            self.config.anticheat.clone(),
+            self.config.language,
+        ));
         let rsa_keypair = RsaKeyPair::generate()?;
         let crypto_semaphore = Arc::new(Semaphore::new(16));
         let cached_favicon = load_cached_favicon(self.config.network.favicon_path.as_deref());
@@ -6221,6 +6310,7 @@ impl Server {
         let local_addr = std_listener.local_addr()?;
         let listener = tokio::net::TcpListener::from_std(std_listener)?;
 
+        let lang = self.inner.config.language;
         tracing::info!(
             bind = %local_addr,
             default_world = %self.inner.default_world_name,
@@ -6228,7 +6318,12 @@ impl Server {
             anticheat = self.inner.config.anticheat.enabled,
             bungeecord = self.inner.config.bungeecord.enabled,
             online_mode = self.inner.config.network.online_mode,
-            "RustMC 服务器开始监听连接（支持 Minecraft 1.8.9 - 26.4+）"
+            lang = %lang,
+            "{}",
+            lang.tr(
+                "RustMC 服务器开始监听连接（支持 Minecraft 1.8.9 - 26.4+）",
+                "a05777MC (RustMC) server listening for connections (Minecraft 1.8.9 - 26.4+)",
+            )
         );
 
         let accept_inner = Arc::clone(&self.inner);
@@ -6273,10 +6368,12 @@ impl Server {
             };
 
             // Kick all connected players cleanly before stopping loops.
+            let shutdown_kick = wait_inner.config.language.tr(
+                "§c服务器正在关闭，请稍后重新连接。",
+                "§cServer is shutting down. Please reconnect shortly.",
+            );
             for player in wait_inner.all_players() {
-                player.kick(ChatComponent::from_legacy_str(
-                    "§c服务器正在关闭，请稍后重新连接。",
-                ));
+                player.kick(ChatComponent::from_legacy_str(shutdown_kick));
             }
 
             let _ = accept_handle.await;
@@ -6310,8 +6407,22 @@ impl Server {
             }
             if wait_inner.persist_disk {
                 match wait_inner.worlds.save_all() {
-                    Ok(saved) => tracing::info!(saved_chunks = saved, "关闭时已保存世界区块"),
-                    Err(err) => tracing::error!(error = %err, "关闭时保存世界区块失败"),
+                    Ok(saved) => tracing::info!(
+                        saved_chunks = saved,
+                        "{}",
+                        wait_inner
+                            .config
+                            .language
+                            .tr("关闭时已保存世界区块", "Saved world chunks on shutdown")
+                    ),
+                    Err(err) => tracing::error!(
+                        error = %err,
+                        "{}",
+                        wait_inner.config.language.tr(
+                            "关闭时保存世界区块失败",
+                            "Failed to save world chunks on shutdown"
+                        )
+                    ),
                 }
             }
 
@@ -6571,7 +6682,10 @@ async fn run_tick_loop(server: Arc<ServerInner>) {
                             > Duration::from_secs(timeout_secs);
                         if timed_out {
                             player.kick(ChatComponent::from_legacy_str(
-                                "§c连接超时（心跳无响应），已断开连接。",
+                                server.config.language.tr(
+                                    "§c连接超时（心跳无响应），已断开连接。",
+                                    "§cTimed out (no KeepAlive response).",
+                                ),
                             ));
                             continue;
                         }

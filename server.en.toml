@@ -1,0 +1,244 @@
+# a05777MC (RustMC) Ready-to-Run English Server Configuration
+# Supports Minecraft 1.8.9 - 26.4+ (Protocol 47..=778+)
+
+# Server UI and log language: "en" (English) or "zh" (Simplified Chinese, default).
+# Can also be overridden on the command line via `--lang en` / `--lang zh`.
+language = "en"
+
+[network]
+# TCP bind address (IP:port).
+bind_address = "0.0.0.0:25565"
+
+# Maximum player count shown in Server List Ping and enforced on login.
+max_players = 100
+
+# Multiplayer server list MOTD (supports legacy § color & formatting codes).
+motd = "§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4+)"
+
+# Enable Mojang online-mode session verification and AES/CFB8 stream encryption.
+# Defaults to `false` for instant local/LAN play; set to `true` for Mojang online-mode.
+# Must be `false` when running behind a BungeeCord / Waterfall proxy.
+online_mode = false
+
+# Attach the client IP to Mojang `hasJoined` requests (vanilla `prevent-proxy-connections`).
+# Keep `false` on LAN / NAT networks.
+prevent_proxy_connections = false
+
+# Optional custom Yggdrasil / authlib-injector `hasJoined` endpoint (defaults to Mojang when commented).
+# session_server_url = "https://sessionserver.mojang.com/session/minecraft/hasJoined"
+
+# Packet compression threshold in bytes (Protocol 47 Set Compression).
+# Packets at or above this size are Zlib-compressed; set to -1 to disable compression.
+compression_threshold = 256
+
+# Optional path to a 64x64 PNG server icon displayed in the multiplayer server list.
+# favicon_path = "server-icon.png"
+
+# Idle connection read timeout in seconds before disconnecting unresponsive clients.
+read_timeout_secs = 30
+
+[bungeecord]
+# Enable BungeeCord / Waterfall handshake IP, UUID, and skin-property forwarding.
+# Requires `network.online_mode = false` since authentication is handled by the proxy.
+enabled = false
+
+# Trusted proxy CIDR ranges (or bare IPs) allowed to send BungeeCord forwarding data.
+# Forwarded handshakes from untrusted peers are rejected to prevent identity spoofing.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+# Preserve Forge / FML markers present in BungeeCord handshake payloads.
+forward_forge_fml = false
+
+[world]
+# Primary world save directory name (stores Anvil region files and level.dat).
+level_name = "world"
+
+# World generator type: "flat", "default", or "empty" (void world).
+level_type = "flat"
+
+# World generation seed.
+seed = 0
+
+# Default gamemode for joining players: "survival", "creative", "adventure", or "spectator".
+gamemode = "survival"
+
+# World difficulty: "peaceful", "easy", "normal", or "hard".
+difficulty = "normal"
+
+# Chunk view distance radius sent to clients (2..=16, vanilla default 10).
+view_distance = 10
+
+# Default world spawn coordinates.
+spawn_x = 0
+spawn_y = 64
+spawn_z = 0
+
+# Enable player-versus-player combat.
+pvp = true
+
+# Enable hardcore mode.
+hardcore = false
+
+# Enable structure generation (villages, strongholds, etc., depending on generator).
+generate_structures = false
+
+# Interval in seconds for auto-saving dirty chunks and player data (0 disables auto-save).
+auto_save_interval_secs = 300
+
+# Optional default lobby world name for multi-world setups (out-of-the-box BedWars lobby `bw_lobby`).
+lobby_world = "bw_lobby"
+
+# Directory containing minigame and BedWars arena map templates.
+maps_dir = "maps"
+
+[plugins]
+# Enable dynamic native plugin loading (.so / .dylib / .dll).
+enabled = true
+
+# Directory scanned for dynamic plugins.
+directory = "plugins"
+
+# Optional priority load order for plugins; remaining plugins are loaded afterward.
+load_order = []
+
+[performance]
+# Target server tick rate (20 TPS = 50ms per tick).
+tps = 20
+
+# Tokio async worker thread count (0 = match available CPU cores).
+worker_threads = 0
+
+# Blocking thread pool size for chunk loading and world generation.
+chunk_load_threads = 2
+
+# Maximum chunks streamed per player per tick to prevent send-buffer spikes.
+max_chunks_per_tick = 8
+
+# Maximum block radius around players within which entities remain active.
+entity_activation_range = 32.0
+
+[multiversion]
+# Enable the core multi-version protocol translation engine (Minecraft 1.8.9 through 26.4+).
+enabled = true
+
+# Minimum accepted client protocol version (47 = Minecraft 1.8.9).
+min_protocol = 47
+
+# Maximum explicitly modeled client protocol version (778 = Minecraft 26.4).
+max_protocol = 778
+
+# Allow future protocol versions above max_protocol via the latest-generation translator.
+allow_future_protocols = true
+
+# Inject 1.8.9-style combat attributes (high generic.attack_speed) for 1.9+ clients.
+legacy_pvp_1_8 = true
+
+[anticheat]
+# Enable the built-in commercial-grade anticheat engine.
+enabled = true
+
+# Permission node required to receive live staff anticheat alerts.
+alert_permission = "rustmc.anticheat.alerts"
+
+# Permission node that exempts a player from anticheat checks.
+bypass_permission = "rustmc.anticheat.bypass"
+
+# Violation Level (VL) decay interval in seconds.
+vl_decay_interval_secs = 30
+
+# VL subtracted per check at each decay interval.
+vl_decay_amount = 1.0
+
+# Historical bounding-box (AABB) window in milliseconds for lag-compensated combat checks.
+lag_compensation_ms = 500
+
+# High-ping threshold in milliseconds: strict timing checks relax above this ping.
+max_ping_for_strict_checks_ms = 250
+
+# Automatically kick players when a check with punish_action = "kick" reaches max_vl.
+auto_kick_enabled = true
+
+# Per-check toggles and thresholds (punish_action: alert / cancel / setback / kick / ban)
+[anticheat.checks.fly]
+enabled = true
+max_vl = 15.0
+setback_vl = 3.0
+punish_action = "kick"
+
+[anticheat.checks.speed]
+enabled = true
+max_vl = 20.0
+setback_vl = 4.0
+punish_action = "setback"
+
+[anticheat.checks.nofall]
+enabled = true
+max_vl = 15.0
+setback_vl = 3.0
+punish_action = "setback"
+
+[anticheat.checks.phase]
+enabled = true
+max_vl = 10.0
+setback_vl = 1.0
+punish_action = "setback"
+
+[anticheat.checks.timer]
+enabled = true
+max_vl = 15.0
+setback_vl = 5.0
+punish_action = "setback"
+
+[anticheat.checks.step]
+enabled = true
+max_vl = 12.0
+setback_vl = 2.0
+punish_action = "setback"
+
+[anticheat.checks.velocity]
+enabled = true
+max_vl = 15.0
+setback_vl = 5.0
+punish_action = "alert"
+
+[anticheat.checks.reach]
+enabled = true
+max_vl = 12.0
+setback_vl = 3.0
+punish_action = "cancel"
+
+[anticheat.checks.killaura]
+enabled = true
+max_vl = 12.0
+setback_vl = 3.0
+punish_action = "kick"
+
+[anticheat.checks.autoclicker]
+enabled = true
+max_vl = 20.0
+setback_vl = 6.0
+punish_action = "cancel"
+
+[anticheat.checks.scaffold]
+enabled = true
+max_vl = 12.0
+setback_vl = 3.0
+punish_action = "cancel"
+
+[anticheat.checks.fastbreak]
+enabled = true
+max_vl = 10.0
+setback_vl = 2.0
+punish_action = "cancel"
+
+[anticheat.checks.bedfucker]
+enabled = true
+max_vl = 6.0
+setback_vl = 1.0
+punish_action = "kick"
+
+[anticheat.checks.badpackets]
+enabled = true
+max_vl = 5.0
+setback_vl = 1.0
+punish_action = "kick"

@@ -15,7 +15,9 @@ use crate::player::{
 };
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
-use rustmc_types::{AnticheatConfig, BlockPos, BlockState, Direction, EntityId, GameMode, Location};
+use rustmc_types::{
+    AnticheatConfig, BlockPos, BlockState, Direction, EntityId, GameMode, Location, ServerLanguage,
+};
 use rustmc_world::block;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +39,7 @@ type RecentWorldBreaksMap = HashMap<String, HashMap<BlockPos, (BlockState, u64, 
 pub struct AnticheatEngine {
     players: DashMap<Uuid, Mutex<PlayerCheckData>>,
     config: RwLock<AnticheatConfig>,
+    language: RwLock<ServerLanguage>,
     recent_world_places: RwLock<RecentWorldPlacesMap>,
     recent_world_breaks: RwLock<RecentWorldBreaksMap>,
     started_at: Instant,
@@ -47,11 +50,17 @@ pub struct AnticheatEngine {
 }
 
 impl AnticheatEngine {
-    /// Creates a new [`AnticheatEngine`] from `config`.
+    /// Creates a new [`AnticheatEngine`] from `config` (defaulting to [`ServerLanguage::Zh`]).
     pub fn new(config: AnticheatConfig) -> Self {
+        Self::with_language(config, ServerLanguage::Zh)
+    }
+
+    /// Creates a new [`AnticheatEngine`] with an explicit [`ServerLanguage`].
+    pub fn with_language(config: AnticheatConfig, language: ServerLanguage) -> Self {
         Self {
             players: DashMap::new(),
             config: RwLock::new(config),
+            language: RwLock::new(language),
             recent_world_places: RwLock::new(HashMap::new()),
             recent_world_breaks: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
@@ -60,6 +69,21 @@ impl AnticheatEngine {
             last_recent_places_prune_ms: AtomicU64::new(0),
             last_recent_breaks_prune_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the active [`ServerLanguage`] for violation descriptions and punishment messages.
+    pub fn language(&self) -> ServerLanguage {
+        *self.language.read()
+    }
+
+    /// Updates the active [`ServerLanguage`] at runtime.
+    pub fn set_language(&self, language: ServerLanguage) {
+        *self.language.write() = language;
+    }
+
+    #[inline]
+    fn is_en(&self) -> bool {
+        self.language().is_en()
     }
 
     /// Returns elapsed milliseconds since engine initialization (convenient monotonic clock for servers).
@@ -387,7 +411,12 @@ impl AnticheatEngine {
                 CheckType::BadPackets,
                 2.0,
                 false,
-                "未获飞行许可却伪造飞行能力状态".to_string(),
+                self.language()
+                    .tr(
+                        "未获飞行许可却伪造飞行能力状态",
+                        "Spoofed flying ability without flight permission",
+                    )
+                    .to_string(),
             ) {
                 return vec![v];
             }
@@ -1495,10 +1524,17 @@ impl AnticheatEngine {
                 CheckType::BadPackets,
                 2.0,
                 true,
-                format!(
-                    "非法移动坐标或俯仰角 ({:.2}, {:.2}, {:.2}, pitch={:.2})",
-                    to.x, to.y, to.z, to.pitch
-                ),
+                if self.is_en() {
+                    format!(
+                        "Invalid movement coordinates or pitch ({:.2}, {:.2}, {:.2}, pitch={:.2})",
+                        to.x, to.y, to.z, to.pitch
+                    )
+                } else {
+                    format!(
+                        "非法移动坐标或俯仰角 ({:.2}, {:.2}, {:.2}, pitch={:.2})",
+                        to.x, to.y, to.z, to.pitch
+                    )
+                },
             ) {
                 v.cancelled = true;
                 if v.setback_to.is_some() {
@@ -1944,7 +1980,11 @@ impl AnticheatEngine {
                             CheckType::Timer,
                             1.5,
                             safe_supported && to_supported,
-                            format!("持续发包速率异常 (时间余额={bal:.1}ms)"),
+                            if self.is_en() {
+                                format!("Sustained abnormal packet rate (balance={bal:.1}ms)")
+                            } else {
+                                format!("持续发包速率异常 (时间余额={bal:.1}ms)")
+                            },
                         ) {
                             any_setback |= v.setback_to.is_some();
                             violations.push(v);
@@ -2047,10 +2087,17 @@ impl AnticheatEngine {
 
                 if kb.ticks_elapsed >= kb.max_wait_ticks {
                     velocity_flagged = true;
-                    kb_detail = format!(
-                        "未响应击退位移 预期=(水平={:.2}, vy={:.2}) 实际=(水平={:.2}, vy={:.2})",
-                        kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
-                    );
+                    kb_detail = if self.is_en() {
+                        format!(
+                            "Ignored knockback expected=(horiz={:.2}, vy={:.2}) actual=(horiz={:.2}, vy={:.2})",
+                            kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
+                        )
+                    } else {
+                        format!(
+                            "未响应击退位移 预期=(水平={:.2}, vy={:.2}) 实际=(水平={:.2}, vy={:.2})",
+                            kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
+                        )
+                    };
                 } else {
                     remaining.push_back(kb);
                 }
@@ -2113,9 +2160,13 @@ impl AnticheatEngine {
                 CheckType::Fly,
                 unloaded_vl,
                 true,
-                format!(
-                    "非法跨未加载区块移动 horiz={horiz_dist:.2} dy={dy:.2}"
-                ),
+                if self.is_en() {
+                    format!("Invalid movement into unloaded chunk horiz={horiz_dist:.2} dy={dy:.2}")
+                } else {
+                    format!(
+                        "非法跨未加载区块移动 horiz={horiz_dist:.2} dy={dy:.2}"
+                    )
+                },
             ) {
                 violations.push(v);
             }
@@ -2236,10 +2287,17 @@ impl AnticheatEngine {
                     CheckType::Phase,
                     2.0,
                     true,
-                    format!(
-                        "穿入实体方块 ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2})",
-                        prev.x, prev.y, prev.z, to.x, to.y, to.z
-                    ),
+                    if self.is_en() {
+                        format!(
+                            "Phased into solid block ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2})",
+                            prev.x, prev.y, prev.z, to.x, to.y, to.z
+                        )
+                    } else {
+                        format!(
+                            "穿入实体方块 ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2})",
+                            prev.x, prev.y, prev.z, to.x, to.y, to.z
+                        )
+                    },
                 ) {
                     any_setback |= v.setback_to.is_some();
                     violations.push(v);
@@ -2324,7 +2382,11 @@ impl AnticheatEngine {
                         CheckType::Step,
                         2.0,
                         true,
-                        format!("单Tick垂直跨步 dy={observed:.3} > 上限={max_step:.3}"),
+                        if self.is_en() {
+                            format!("Single-tick vertical step dy={observed:.3} > max={max_step:.3}")
+                        } else {
+                            format!("单Tick垂直跨步 dy={observed:.3} > 上限={max_step:.3}")
+                        },
                     ) {
                         any_setback |= v.setback_to.is_some();
                         violations.push(v);
@@ -2771,9 +2833,15 @@ impl AnticheatEngine {
                         CheckType::Fly,
                         2.0,
                         true,
-                        format!(
-                            "滞空重力异常 air_ticks={air_ticks} dy={dy:.3} 预期vy={expected_vy_for_log:.3}"
-                        ),
+                        if self.is_en() {
+                            format!(
+                                "Abnormal air gravity air_ticks={air_ticks} dy={dy:.3} expected_vy={expected_vy_for_log:.3}"
+                            )
+                        } else {
+                            format!(
+                                "滞空重力异常 air_ticks={air_ticks} dy={dy:.3} 预期vy={expected_vy_for_log:.3}"
+                            )
+                        },
                     ) {
                         any_setback |= v.setback_to.is_some();
                         violations.push(v);
@@ -2820,7 +2888,11 @@ impl AnticheatEngine {
                         CheckType::Fly,
                         2.0,
                         true,
-                        format!("介质内异常垂直弹射 dy={dy:.3} > 上限={exempt_max_up_dy:.3}"),
+                        if self.is_en() {
+                            format!("Abnormal upward boost in medium dy={dy:.3} > max={exempt_max_up_dy:.3}")
+                        } else {
+                            format!("介质内异常垂直弹射 dy={dy:.3} > 上限={exempt_max_up_dy:.3}")
+                        },
                     ) {
                         any_setback |= v.setback_to.is_some();
                         violations.push(v);
@@ -2922,7 +2994,11 @@ impl AnticheatEngine {
                             CheckType::Speed,
                             1.5,
                             true,
-                            format!("水平移速={horiz_dist:.3} > 上限={max_horiz:.3}"),
+                            if self.is_en() {
+                                format!("Horizontal speed={horiz_dist:.3} > max={max_horiz:.3}")
+                            } else {
+                                format!("水平移速={horiz_dist:.3} > 上限={max_horiz:.3}")
+                            },
                         ) {
                             any_setback |= v.setback_to.is_some();
                             violations.push(v);
@@ -2958,7 +3034,11 @@ impl AnticheatEngine {
                         CheckType::NoFall,
                         2.0,
                         allow_setback,
-                        format!("滞空伪造着地标志 air_ticks={air_ticks} dy={dy:.3}"),
+                        if self.is_en() {
+                            format!("Spoofed on-ground in midair air_ticks={air_ticks} dy={dy:.3}")
+                        } else {
+                            format!("滞空伪造着地标志 air_ticks={air_ticks} dy={dy:.3}")
+                        },
                     ) {
                         any_setback |= v.setback_to.is_some();
                         violations.push(v);
@@ -3010,7 +3090,11 @@ impl AnticheatEngine {
                         CheckType::NoFall,
                         2.0,
                         false,
-                        format!("落地瞬间伪造滞空状态 air_ticks={prev_air_ticks} dy={dy:.3}"),
+                        if self.is_en() {
+                            format!("Spoofed midair on landing air_ticks={prev_air_ticks} dy={dy:.3}")
+                        } else {
+                            format!("落地瞬间伪造滞空状态 air_ticks={prev_air_ticks} dy={dy:.3}")
+                        },
                     ) {
                         violations.push(v);
                     }
@@ -3039,7 +3123,11 @@ impl AnticheatEngine {
                             CheckType::NoFall,
                             2.0,
                             false,
-                            format!("地面持续伪造滞空状态 ticks={ticks}"),
+                            if self.is_en() {
+                                format!("Sustained midair spoof on ground ticks={ticks}")
+                            } else {
+                                format!("地面持续伪造滞空状态 ticks={ticks}")
+                            },
                         ) {
                             violations.push(v);
                         }
@@ -3250,7 +3338,7 @@ impl AnticheatEngine {
                 CheckType::BadPackets,
                 2.0,
                 false,
-                "尝试攻击自己".to_string(),
+                self.language().tr("尝试攻击自己", "Attempted to attack self").to_string(),
             ) {
                 violations.push(v);
             }
@@ -3327,7 +3415,11 @@ impl AnticheatEngine {
                     CheckType::AutoClicker,
                     1.5,
                     false,
-                    format!("点击频率过高 CPS={reported_cps}"),
+                    if self.is_en() {
+                        format!("Excessive click rate CPS={reported_cps}")
+                    } else {
+                        format!("点击频率过高 CPS={reported_cps}")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -3370,9 +3462,15 @@ impl AnticheatEngine {
                                 CheckType::AutoClicker,
                                 1.5,
                                 false,
-                                format!(
-                                    "点击间隔过于规律 均值={mean:.1}ms 标准差={std_dev:.2}ms"
-                                ),
+                                if self.is_en() {
+                                    format!(
+                                        "Suspiciously uniform click intervals mean={mean:.1}ms stddev={std_dev:.2}ms"
+                                    )
+                                } else {
+                                    format!(
+                                        "点击间隔过于规律 均值={mean:.1}ms 标准差={std_dev:.2}ms"
+                                    )
+                                },
                             ) {
                                 violations.push(v);
                             }
@@ -3412,7 +3510,11 @@ impl AnticheatEngine {
                     CheckType::KillAura,
                     2.5,
                     false,
-                    format!("单Tick攻击多个目标 ({count} 个实体，tick={current_tick})"),
+                    if self.is_en() {
+                        format!("Multi-target attack in single tick ({count} entities, tick={current_tick})")
+                    } else {
+                        format!("单Tick攻击多个目标 ({count} 个实体，tick={current_tick})")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -3511,7 +3613,11 @@ impl AnticheatEngine {
                     CheckType::Reach,
                     2.0,
                     false,
-                    format!("攻击距离={min_dist:.3} > 上限={max_reach:.3}"),
+                    if self.is_en() {
+                        format!("Attack reach={min_dist:.3} > max={max_reach:.3}")
+                    } else {
+                        format!("攻击距离={min_dist:.3} > 上限={max_reach:.3}")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -3601,7 +3707,11 @@ impl AnticheatEngine {
                     CheckType::KillAura,
                     fov_vl,
                     false,
-                    format!("视角偏差过大 FOV={best_angle_deg:.1}° > 75°"),
+                    if self.is_en() {
+                        format!("Excessive attack FOV={best_angle_deg:.1}° > 75°")
+                    } else {
+                        format!("视角偏差过大 FOV={best_angle_deg:.1}° > 75°")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -3652,7 +3762,11 @@ impl AnticheatEngine {
                             CheckType::KillAura,
                             1.5,
                             false,
-                            format!("瞬时转头锁敌 dyaw={dyaw:.1}° 误差={center_angle:.2}°"),
+                            if self.is_en() {
+                                format!("Instant head snap dyaw={dyaw:.1}° err={center_angle:.2}°")
+                            } else {
+                                format!("瞬时转头锁敌 dyaw={dyaw:.1}° 误差={center_angle:.2}°")
+                            },
                         ) {
                             violations.push(v);
                         }
@@ -3779,7 +3893,9 @@ impl AnticheatEngine {
                     CheckType::KillAura,
                     2.0,
                     false,
-                    "隔实体墙体攻击目标".to_string(),
+                    self.language()
+                        .tr("隔实体墙体攻击目标", "Attacked target through solid wall")
+                        .to_string(),
                 ) {
                     violations.push(v);
                 }
@@ -3861,7 +3977,11 @@ impl AnticheatEngine {
                 CheckType::BadPackets,
                 2.0,
                 false,
-                format!("非法挖掘包 status={status} face={face}"),
+                if self.is_en() {
+                    format!("Invalid digging packet status={status} face={face}")
+                } else {
+                    format!("非法挖掘包 status={status} face={face}")
+                },
             ) {
                 violations.push(v);
             }
@@ -3918,7 +4038,11 @@ impl AnticheatEngine {
                     CheckType::FastBreak,
                     2.5,
                     false,
-                    format!("创造模式超距挖掘方块 id={block_id} 距离={dig_aabb_dist:.2} > 7.50"),
+                    if self.is_en() {
+                        format!("Creative block break reach id={block_id} dist={dig_aabb_dist:.2} > 7.50")
+                    } else {
+                        format!("创造模式超距挖掘方块 id={block_id} 距离={dig_aabb_dist:.2} > 7.50")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -4013,7 +4137,11 @@ impl AnticheatEngine {
                 CheckType::FastBreak,
                 2.5,
                 false,
-                format!("超距挖掘方块 id={block_id} 距离={dig_aabb_dist:.2} > 6.20"),
+                if self.is_en() {
+                    format!("Block break reach id={block_id} dist={dig_aabb_dist:.2} > 6.20")
+                } else {
+                    format!("超距挖掘方块 id={block_id} 距离={dig_aabb_dist:.2} > 6.20")
+                },
             ) {
                 violations.push(v);
             }
@@ -4047,7 +4175,11 @@ impl AnticheatEngine {
                         CheckType::BedFucker,
                         2.5,
                         false,
-                        format!("无视线尝试挖掘床 ({},{},{})", pos.x, pos.y, pos.z),
+                        if self.is_en() {
+                            format!("Attempted to dig bed without line of sight ({},{},{})", pos.x, pos.y, pos.z)
+                        } else {
+                            format!("无视线尝试挖掘床 ({},{},{})", pos.x, pos.y, pos.z)
+                        },
                     ) {
                         violations.push(v);
                     }
@@ -4089,7 +4221,11 @@ impl AnticheatEngine {
                         CheckType::BedFucker,
                         2.5,
                         false,
-                        format!("隔墙挖破被包裹的床 ({},{},{})", pos.x, pos.y, pos.z),
+                        if self.is_en() {
+                            format!("Broke encased bed through wall ({},{},{})", pos.x, pos.y, pos.z)
+                        } else {
+                            format!("隔墙挖破被包裹的床 ({},{},{})", pos.x, pos.y, pos.z)
+                        },
                     ) {
                         violations.push(v);
                     }
@@ -4108,7 +4244,11 @@ impl AnticheatEngine {
                     CheckType::FastBreak,
                     2.5,
                     false,
-                    format!("尝试破坏不可破坏方块 id={block_id}"),
+                    if self.is_en() {
+                        format!("Attempted to break unbreakable block id={block_id}")
+                    } else {
+                        format!("尝试破坏不可破坏方块 id={block_id}")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -4206,7 +4346,11 @@ impl AnticheatEngine {
                     CheckType::FastBreak,
                     2.5,
                     false,
-                    format!("范围秒挖 单Tick破坏 {burst_n} 个方块 (tick={current_tick})"),
+                    if self.is_en() {
+                        format!("Nuker burst broke {burst_n} blocks in 1 tick (tick={current_tick})")
+                    } else {
+                        format!("范围秒挖 单Tick破坏 {burst_n} 个方块 (tick={current_tick})")
+                    },
                 ) {
                     violations.push(v);
                 }
@@ -4246,9 +4390,15 @@ impl AnticheatEngine {
                                     CheckType::FastBreak,
                                     2.0,
                                     false,
-                                    format!(
-                                        "破坏方块 id={block_id} 用时 {effective_elapsed}ms < 最短耗时={min_ms}ms"
-                                    ),
+                                    if self.is_en() {
+                                        format!(
+                                            "Broke block id={block_id} in {effective_elapsed}ms < min={min_ms}ms"
+                                        )
+                                    } else {
+                                        format!(
+                                            "破坏方块 id={block_id} 用时 {effective_elapsed}ms < 最短耗时={min_ms}ms"
+                                        )
+                                    },
                                 ) {
                                     violations.push(v);
                                 }
@@ -4264,9 +4414,15 @@ impl AnticheatEngine {
                                         CheckType::FastBreak,
                                         2.0,
                                         false,
-                                        format!(
-                                            "破坏方块 id={block_id} 用时 {effective_elapsed}ms < 最短耗时={min_ms}ms"
-                                        ),
+                                        if self.is_en() {
+                                            format!(
+                                                "Broke block id={block_id} in {effective_elapsed}ms < min={min_ms}ms"
+                                            )
+                                        } else {
+                                            format!(
+                                                "破坏方块 id={block_id} 用时 {effective_elapsed}ms < 最短耗时={min_ms}ms"
+                                            )
+                                        },
                                     ) {
                                         violations.push(v);
                                     }
@@ -4282,7 +4438,11 @@ impl AnticheatEngine {
                             CheckType::FastBreak,
                             2.0,
                             false,
-                            format!("未发送开始挖掘即破坏方块 id={block_id}"),
+                            if self.is_en() {
+                                format!("Broke block without sending START_DIGGING id={block_id}")
+                            } else {
+                                format!("未发送开始挖掘即破坏方块 id={block_id}")
+                            },
                         ) {
                             violations.push(v);
                         }
@@ -4356,7 +4516,11 @@ impl AnticheatEngine {
                 CheckType::BadPackets,
                 2.0,
                 false,
-                format!("非法放置朝向 face={face}"),
+                if self.is_en() {
+                    format!("Invalid block place face={face}")
+                } else {
+                    format!("非法放置朝向 face={face}")
+                },
             ) {
                 violations.push(v);
             }
@@ -4418,10 +4582,17 @@ impl AnticheatEngine {
                 CheckType::Scaffold,
                 2.5,
                 false,
-                format!(
-                    "凌空放置方块 ({},{},{}) 目标依附面无有效方块",
-                    placed_pos.x, placed_pos.y, placed_pos.z
-                ),
+                if self.is_en() {
+                    format!(
+                        "Air-placed block ({},{},{}) against non-solid support",
+                        placed_pos.x, placed_pos.y, placed_pos.z
+                    )
+                } else {
+                    format!(
+                        "凌空放置方块 ({},{},{}) 目标依附面无有效方块",
+                        placed_pos.x, placed_pos.y, placed_pos.z
+                    )
+                },
             ) {
                 violations.push(v);
             }
@@ -4497,7 +4668,11 @@ impl AnticheatEngine {
                 CheckType::Scaffold,
                 2.0,
                 false,
-                format!("放置方块距离={face_dist:.2} > 上限 5.8"),
+                if self.is_en() {
+                    format!("Block place reach={face_dist:.2} > max 5.8")
+                } else {
+                    format!("放置方块距离={face_dist:.2} > 上限 5.8")
+                },
             ) {
                 violations.push(v);
             }
@@ -4620,9 +4795,15 @@ impl AnticheatEngine {
                         CheckType::Scaffold,
                         2.0,
                         false,
-                        format!(
-                            "放置视角或朝向异常 dot={dot_best:.2} face_side={best_face_side:.2} pitch={pitch:.1}"
-                        ),
+                        if self.is_en() {
+                            format!(
+                                "Abnormal placement angle dot={dot_best:.2} face_side={best_face_side:.2} pitch={pitch:.1}"
+                            )
+                        } else {
+                            format!(
+                                "放置视角或朝向异常 dot={dot_best:.2} face_side={best_face_side:.2} pitch={pitch:.1}"
+                            )
+                        },
                     ) {
                         violations.push(v);
                     }
@@ -4664,7 +4845,11 @@ impl AnticheatEngine {
                 CheckType::BadPackets,
                 2.0,
                 false,
-                format!("非法快捷栏槽位 slot={slot}"),
+                if self.is_en() {
+                    format!("Invalid hotbar slot={slot}")
+                } else {
+                    format!("非法快捷栏槽位 slot={slot}")
+                },
             ) {
                 return vec![v];
             }
@@ -4694,14 +4879,23 @@ impl AnticheatEngine {
         let punish = check_cfg.punish_action.to_ascii_lowercase();
 
         let (action, cancelled, setback_to) = if new_vl >= check_cfg.max_vl {
+            let punish_msg = || match self.language() {
+                ServerLanguage::Zh => format!(
+                    "§c[反作弊] 检测到异常行为：{}（VL {:.1}/{:.1}）",
+                    check.display_name_zh(),
+                    new_vl,
+                    check_cfg.max_vl
+                ),
+                ServerLanguage::En => format!(
+                    "§c[AntiCheat] Unfair advantage detected: {} (VL {:.1}/{:.1})",
+                    check.display_name(),
+                    new_vl,
+                    check_cfg.max_vl
+                ),
+            };
             match punish.as_str() {
                 "ban" if cfg.auto_kick_enabled => (
-                    ViolationAction::Ban(format!(
-                        "§c[反作弊] 检测到异常行为：{}（VL {:.1}/{:.1}）",
-                        check.display_name_zh(),
-                        new_vl,
-                        check_cfg.max_vl
-                    )),
+                    ViolationAction::Ban(punish_msg()),
                     true,
                     if is_movement_check {
                         Some(safe_ground)
@@ -4717,12 +4911,7 @@ impl AnticheatEngine {
                     }
                 }
                 "kick" if cfg.auto_kick_enabled => (
-                    ViolationAction::Kick(format!(
-                        "§c[反作弊] 检测到异常行为：{}（VL {:.1}/{:.1}）",
-                        check.display_name_zh(),
-                        new_vl,
-                        check_cfg.max_vl
-                    )),
+                    ViolationAction::Kick(punish_msg()),
                     true,
                     if is_movement_check {
                         Some(safe_ground)

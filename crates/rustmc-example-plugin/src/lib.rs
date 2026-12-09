@@ -7,7 +7,7 @@ use rustmc_plugin::{
     Plugin, PluginContext, PluginMessageEvent, PluginMetadata, Uuid, BUNGEECORD_CHANNEL,
     PLUGIN_API_VERSION,
 };
-use rustmc_types::{ChatColor, ChatComponent, ClickEvent, HoverEvent};
+use rustmc_types::{ChatColor, ChatComponent, ClickEvent, HoverEvent, ServerLanguage};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,11 +89,14 @@ impl Plugin for ExamplePlugin {
     fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
         let server_join = Arc::clone(&ctx.server);
         ctx.register_listener::<PlayerJoinEvent, _>(EventPriority::Normal, move |ev| {
-            ev.join_message = Some(
-                ChatComponent::text(format!("{} 加入了服务器！", ev.username))
-                    .color(ChatColor::Yellow),
-            );
-            let welcome = ChatComponent::text("欢迎来到 ")
+            let lang = server_join.language();
+            let join_text = if lang.is_en() {
+                format!("{} joined the server!", ev.username)
+            } else {
+                format!("{} 加入了服务器！", ev.username)
+            };
+            ev.join_message = Some(ChatComponent::text(join_text).color(ChatColor::Yellow));
+            let welcome = ChatComponent::text(lang.tr("欢迎来到 ", "Welcome to "))
                 .color(ChatColor::Green)
                 .extra(
                     ChatComponent::text("RustMC")
@@ -101,15 +104,24 @@ impl Plugin for ExamplePlugin {
                         .bold(true),
                 )
                 .extra(
-                    ChatComponent::text(format!("，{}！", ev.username)).color(ChatColor::Green),
+                    ChatComponent::text(if lang.is_en() {
+                        format!(", {}!", ev.username)
+                    } else {
+                        format!("，{}！", ev.username)
+                    })
+                    .color(ChatColor::Green),
                 );
             let _ = server_join.send_message(ev.uuid, welcome);
 
-            let title = ChatComponent::text("欢迎光临！")
+            let title = ChatComponent::text(lang.tr("欢迎光临！", "Welcome!"))
                 .color(ChatColor::Gold)
                 .bold(true);
-            let subtitle = ChatComponent::text(format!("祝你游玩愉快，{}", ev.username))
-                .color(ChatColor::Aqua);
+            let subtitle = ChatComponent::text(if lang.is_en() {
+                format!("Have fun playing, {}!", ev.username)
+            } else {
+                format!("祝你游玩愉快，{}", ev.username)
+            })
+            .color(ChatColor::Aqua);
             let _ = server_join.send_title(ev.uuid, Some(title), Some(subtitle), 10, 60, 10);
         });
 
@@ -124,8 +136,11 @@ impl Plugin for ExamplePlugin {
                 && !permissions_break.player_has_permission(ev.uuid, PERM_BEDROCK_BYPASS)
             {
                 ev.set_cancelled(true);
-                let warning = ChatComponent::text("基岩层受保护，无法破坏！")
-                    .color(ChatColor::Red);
+                let warning = ChatComponent::text(server_break.language().tr(
+                    "基岩层受保护，无法破坏！",
+                    "Bedrock is protected and cannot be broken!",
+                ))
+                .color(ChatColor::Red);
                 let _ = server_break.send_message(ev.uuid, warning);
             }
         });
@@ -146,15 +161,20 @@ impl Plugin for ExamplePlugin {
                 }) else {
                     return;
                 };
+                let lang = server_pm.language();
                 let msg = match &resp {
-                    BungeeResponse::GetServer(name) => {
-                        ChatComponent::text(format!("当前 BungeeCord 子服：{name}"))
-                            .color(ChatColor::Aqua)
-                    }
-                    BungeeResponse::GetServers(servers) => {
-                        ChatComponent::text(format!("代理服务器列表：{}", servers.join(", ")))
-                            .color(ChatColor::Aqua)
-                    }
+                    BungeeResponse::GetServer(name) => ChatComponent::text(if lang.is_en() {
+                        format!("Current BungeeCord server: {name}")
+                    } else {
+                        format!("当前 BungeeCord 子服：{name}")
+                    })
+                    .color(ChatColor::Aqua),
+                    BungeeResponse::GetServers(servers) => ChatComponent::text(if lang.is_en() {
+                        format!("Proxy server list: {}", servers.join(", "))
+                    } else {
+                        format!("代理服务器列表：{}", servers.join(", "))
+                    })
+                    .color(ChatColor::Aqua),
                     _ => return,
                 };
                 let matched_target = {
@@ -180,6 +200,7 @@ impl Plugin for ExamplePlugin {
             }
         });
 
+        let lang = ctx.server.language();
         // Only claim `/hub` & `/lobby` when no existing command (or alias) owns either name.
         let hub_or_lobby_taken = ctx.commands.list_commands().iter().any(|c| {
             c.name.eq_ignore_ascii_case("lobby")
@@ -189,12 +210,13 @@ impl Plugin for ExamplePlugin {
                     .any(|a| a.eq_ignore_ascii_case("lobby") || a.eq_ignore_ascii_case("hub"))
         });
         if !hub_or_lobby_taken {
-            ctx.register_command(Arc::new(HubCommand));
+            ctx.register_command(Arc::new(HubCommand { language: lang }));
         }
         ctx.register_command(Arc::new(BcInfoCommand {
             pending_console_queries: Arc::clone(&self.pending_console_queries),
+            language: lang,
         }));
-        ctx.register_command(Arc::new(WelcomeCommand));
+        ctx.register_command(Arc::new(WelcomeCommand { language: lang }));
 
         let heartbeats = Arc::clone(&self.heartbeats);
         ctx.schedule_timer(20, 20, move |_server| {
@@ -217,24 +239,39 @@ impl Plugin for ExamplePlugin {
 
 declare_plugin!(ExamplePlugin);
 
-struct HubCommand;
+struct HubCommand {
+    language: ServerLanguage,
+}
 
 impl CommandHandler for HubCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "hub".to_string(),
             aliases: vec!["lobby".to_string()],
-            description: "连接到指定的 BungeeCord 大厅/子服".to_string(),
-            usage: "/hub [服务器名]".to_string(),
+            description: self
+                .language
+                .tr(
+                    "连接到指定的 BungeeCord 大厅/子服",
+                    "Connect to a BungeeCord lobby or backend server",
+                )
+                .to_string(),
+            usage: self
+                .language
+                .tr("/hub [服务器名]", "/hub [server]")
+                .to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let CommandSender::Player { uuid, .. } = &ctx.sender else {
             ctx.reply(
-                ChatComponent::text("只有玩家才能切换 BungeeCord 服务器。")
-                    .color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "只有玩家才能切换 BungeeCord 服务器。",
+                    "Only players can switch BungeeCord servers.",
+                ))
+                .color(ChatColor::Red),
             );
             return Ok(());
         };
@@ -250,21 +287,25 @@ impl CommandHandler for HubCommand {
             "lobby"
         } else {
             if !ctx.permissions.has_permission(&ctx.sender, PERM_BUNGEE) {
-                ctx.reply(
-                    ChatComponent::text(format!(
-                        "你没有权限切换到非大厅子服（需要权限：{PERM_BUNGEE}）。"
-                    ))
-                    .color(ChatColor::Red),
-                );
+                let err = if lang.is_en() {
+                    format!(
+                        "You do not have permission to switch to non-lobby servers (requires {PERM_BUNGEE})."
+                    )
+                } else {
+                    format!("你没有权限切换到非大厅子服（需要权限：{PERM_BUNGEE}）。")
+                };
+                ctx.reply(ChatComponent::text(err).color(ChatColor::Red));
                 return Ok(());
             }
             raw_target
         };
 
-        ctx.reply(
-            ChatComponent::text(format!("正在将你传送至服务器 '{target}'..."))
-                .color(ChatColor::Green),
-        );
+        let msg = if lang.is_en() {
+            format!("Connecting you to server '{target}'...")
+        } else {
+            format!("正在将你传送至服务器 '{target}'...")
+        };
+        ctx.reply(ChatComponent::text(msg).color(ChatColor::Green));
         ctx.bungee.connect_player(*uuid, target)
     }
 
@@ -290,6 +331,7 @@ impl CommandHandler for HubCommand {
 
 struct BcInfoCommand {
     pending_console_queries: Arc<Mutex<VecDeque<PendingConsoleQuery>>>,
+    language: ServerLanguage,
 }
 
 impl CommandHandler for BcInfoCommand {
@@ -297,13 +339,20 @@ impl CommandHandler for BcInfoCommand {
         CommandSpec {
             name: "bcinfo".to_string(),
             aliases: vec!["bungeeinfo".to_string()],
-            description: "向 BungeeCord 请求当前子服与服务器列表".to_string(),
+            description: self
+                .language
+                .tr(
+                    "向 BungeeCord 请求当前子服与服务器列表",
+                    "Query BungeeCord for the current server and server list",
+                )
+                .to_string(),
             usage: "/bcinfo".to_string(),
             permission: Some(PERM_BUNGEE.to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let is_console = ctx.sender.is_console();
         let via_uuid = match &ctx.sender {
             CommandSender::Player { uuid, .. } => *uuid,
@@ -311,9 +360,10 @@ impl CommandHandler for BcInfoCommand {
                 Some(player) => player.uuid,
                 None => {
                     ctx.reply(
-                        ChatComponent::text(
+                        ChatComponent::text(lang.tr(
                             "当前没有在线玩家可用于中继 BungeeCord 请求。",
-                        )
+                            "No online players are available to relay the BungeeCord request.",
+                        ))
                         .color(ChatColor::Red),
                     );
                     return Ok(());
@@ -392,29 +442,48 @@ impl CommandHandler for BcInfoCommand {
         }
 
         ctx.reply(
-            ChatComponent::text("已向 BungeeCord 请求当前子服与服务器列表信息。")
-                .color(ChatColor::Yellow),
+            ChatComponent::text(lang.tr(
+                "已向 BungeeCord 请求当前子服与服务器列表信息。",
+                "Requested current server and server list from BungeeCord.",
+            ))
+            .color(ChatColor::Yellow),
         );
         Ok(())
     }
 }
 
-struct WelcomeCommand;
+struct WelcomeCommand {
+    language: ServerLanguage,
+}
 
 impl CommandHandler for WelcomeCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "welcome".to_string(),
             aliases: Vec::new(),
-            description: "展示带有点击与悬停交互的欢迎横幅".to_string(),
-            usage: "/welcome [文本]".to_string(),
+            description: self
+                .language
+                .tr(
+                    "展示带有点击与悬停交互的欢迎横幅",
+                    "Display an interactive welcome banner with click and hover events",
+                )
+                .to_string(),
+            usage: self
+                .language
+                .tr("/welcome [文本]", "/welcome [message]")
+                .to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let custom_text = if ctx.args.is_empty() {
-            "欢迎来到 RustMC 全版本服务器！".to_string()
+            lang.tr(
+                "欢迎来到 RustMC 全版本服务器！",
+                "Welcome to the RustMC Multi-Version Server!",
+            )
+            .to_string()
         } else {
             ctx.args.join(" ")
         };
@@ -428,7 +497,11 @@ impl CommandHandler for WelcomeCommand {
                     .bold(false)
                     .click_event(ClickEvent::suggest_command("/hub lobby"))
                     .hover_event(HoverEvent::show_text(
-                        ChatComponent::text("点击自动填入 /hub lobby").color(ChatColor::Aqua),
+                        ChatComponent::text(lang.tr(
+                            "点击自动填入 /hub lobby",
+                            "Click to suggest /hub lobby",
+                        ))
+                        .color(ChatColor::Aqua),
                     )),
             );
         ctx.reply(banner);

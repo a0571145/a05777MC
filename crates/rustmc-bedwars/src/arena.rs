@@ -2,7 +2,7 @@
 //! map-block protection, O(changes) rollback, and live sidebar/tablist rendering.
 
 use crate::shop::{
-    build_shop_categories, check_permanent_gear_guard, consume_currency,
+    build_shop_categories_localized, check_permanent_gear_guard, consume_currency,
     count_currency_with_cursor, deliver_paid_shop_item, enchant_player_swords,
     equip_team_armor_with_prot, execute_approved_shop_purchase, give_currency_chunks,
     grant_spawn_kit_with_upgrades, is_category_tab_slot, is_locked_bedwars_item,
@@ -38,7 +38,7 @@ use rustmc_bedwars_api::{
 use rustmc_plugin::{DamageCause, ServerHandle};
 use rustmc_types::{
     BlockPos, BlockState, ChatColor, ChatComponent, Direction, EntityId, GameMode, HologramSpec,
-    ItemStack, Location, NpcSpec,
+    ItemStack, Location, NpcSpec, ServerLanguage,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -593,9 +593,15 @@ impl ArenaRuntime {
                 },
             );
 
+            let lang = server.language();
+            let shop_title = lang.tr("§e§l物品商店", "§e§lITEM SHOP");
+            let shop_subtitle = lang.tr("§7右键打开商店", "§7Right-click to open");
+            let upg_title = lang.tr("§b§l团队升级", "§b§lTEAM UPGRADES");
+            let upg_subtitle = lang.tr("§7右键打开升级与陷阱", "§7Right-click for upgrades");
+
             let shop_id = server.spawn_npc(NpcSpec::new(
                 format!("bw:{}:shop:{}", self.config.id, team_cfg.color.display_name()),
-                "§e§l物品商店",
+                shop_title,
                 &world,
                 shop_loc,
             ));
@@ -610,7 +616,7 @@ impl ArenaRuntime {
                 ),
                 &world,
                 shop_holo_loc,
-                vec!["§e§l物品商店".to_string(), "§7右键打开商店".to_string()],
+                vec![shop_title.to_string(), shop_subtitle.to_string()],
             ));
             if !shop_holo_ids.is_empty() {
                 self.npc_holograms.push(shop_holo_ids);
@@ -622,7 +628,7 @@ impl ArenaRuntime {
                     self.config.id,
                     team_cfg.color.display_name()
                 ),
-                "§b§l团队升级",
+                upg_title,
                 &world,
                 upg_loc,
             ));
@@ -637,18 +643,19 @@ impl ArenaRuntime {
                 ),
                 &world,
                 upg_holo_loc,
-                vec!["§b§l团队升级".to_string(), "§7右键打开升级与陷阱".to_string()],
+                vec![upg_title.to_string(), upg_subtitle.to_string()],
             ));
             if !upg_holo_ids.is_empty() {
                 self.npc_holograms.push(upg_holo_ids);
             }
         }
 
+        let lang = server.language();
         self.generators.clear();
         for (idx, d) in self.config.diamond_generators.iter().enumerate() {
             let init_tier = d.tier_override.unwrap_or(1).max(1);
             let countdown = generator_period_secs(GeneratorType::Diamond, init_tier);
-            let lines = generator_hologram_lines(GeneratorType::Diamond, init_tier, countdown);
+            let lines = generator_hologram_lines(GeneratorType::Diamond, init_tier, countdown, lang);
             let loc = d.to_location();
             let holo_loc = Location::new(loc.x, loc.y + 2.2, loc.z, 0.0, 0.0, false);
             let holo_ids = server.spawn_hologram(HologramSpec::new(
@@ -669,7 +676,7 @@ impl ArenaRuntime {
         for (idx, e) in self.config.emerald_generators.iter().enumerate() {
             let init_tier = e.tier_override.unwrap_or(1).max(1);
             let countdown = generator_period_secs(GeneratorType::Emerald, init_tier);
-            let lines = generator_hologram_lines(GeneratorType::Emerald, init_tier, countdown);
+            let lines = generator_hologram_lines(GeneratorType::Emerald, init_tier, countdown, lang);
             let loc = e.to_location();
             let holo_loc = Location::new(loc.x, loc.y + 2.2, loc.z, 0.0, 0.0, false);
             let holo_ids = server.spawn_hologram(HologramSpec::new(
@@ -939,10 +946,21 @@ impl ArenaRuntime {
         config_root: &Path,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if !matches!(self.state, ArenaState::Waiting | ArenaState::Starting) {
+            if lang.is_en() {
+                anyhow::bail!(
+                    "Arena '{}' is not joinable right now (state: {:?})",
+                    self.config.id,
+                    self.state
+                );
+            }
             anyhow::bail!("地图 '{}' 当前不可加入（状态：{:?}）", self.config.id, self.state);
         }
         if self.players.len() >= self.config.max_players {
+            if lang.is_en() {
+                anyhow::bail!("Arena '{}' is full", self.config.id);
+            }
             anyhow::bail!("地图 '{}' 人数已满", self.config.id);
         }
         self.ensure_world_ready(config_root, server)
@@ -956,16 +974,33 @@ impl ArenaRuntime {
         global: &BedwarsGlobalConfig,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if server.get_player(player_uuid).is_none() {
+            if lang.is_en() {
+                anyhow::bail!("Player is offline and cannot join arena '{}'", self.config.id);
+            }
             anyhow::bail!("玩家已离线，无法加入地图 '{}'", self.config.id);
         }
         if self.players.contains_key(&player_uuid) {
+            if lang.is_en() {
+                anyhow::bail!("You are already in this BedWars arena");
+            }
             anyhow::bail!("你已经在该起床战争房间中");
         }
         if !matches!(self.state, ArenaState::Waiting | ArenaState::Starting) {
+            if lang.is_en() {
+                anyhow::bail!(
+                    "Arena '{}' is not joinable right now (state: {:?})",
+                    self.config.id,
+                    self.state
+                );
+            }
             anyhow::bail!("地图 '{}' 当前不可加入（状态：{:?}）", self.config.id, self.state);
         }
         if self.players.len() >= self.config.max_players {
+            if lang.is_en() {
+                anyhow::bail!("Arena '{}' is full", self.config.id);
+            }
             anyhow::bail!("地图 '{}' 人数已满", self.config.id);
         }
 
@@ -1009,14 +1044,20 @@ impl ArenaRuntime {
             seq: 0,
         });
 
-        self.broadcast_arena_chat(
-            server,
-            ChatComponent::from_legacy_str(&format!(
+        let join_msg = if lang.is_en() {
+            format!(
+                "§e{player_name} has joined (§b{}/{}§e)!",
+                self.players.len(),
+                self.config.max_players
+            )
+        } else {
+            format!(
                 "§e{player_name} 加入了游戏（{}/{}）！",
                 self.players.len(),
                 self.config.max_players
-            )),
-        );
+            )
+        };
+        self.broadcast_arena_chat(server, ChatComponent::from_legacy_str(&join_msg));
 
         let min_req = self.config.min_players.max(2);
         let mut started_or_shortened = false;
@@ -1039,10 +1080,16 @@ impl ArenaRuntime {
         if started_or_shortened {
             if let Some(rem) = self.countdown_secs {
                 if rem <= 5 || rem == 10 || rem == 20 {
-                    self.broadcast_arena_chat(
-                        server,
-                        ChatComponent::from_legacy_str(&format!("§e游戏将在 §c{rem} §e秒后开始！")),
-                    );
+                    let cd_msg = if lang.is_en() {
+                        if rem == 1 {
+                            "§eThe game starts in §c1 §esecond!".to_string()
+                        } else {
+                            format!("§eThe game starts in §c{rem} §eseconds!")
+                        }
+                    } else {
+                        format!("§e游戏将在 §c{rem} §e秒后开始！")
+                    };
+                    self.broadcast_arena_chat(server, ChatComponent::from_legacy_str(&cd_msg));
                     let pitch = if rem <= 3 { 1.5 } else { 1.0 };
                     for &pid in self.players.keys() {
                         if let Some(snap) = server.get_player(pid) {
@@ -1063,10 +1110,20 @@ impl ArenaRuntime {
         config_root: &Path,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if server.get_player(player_uuid).is_none() {
+            if lang.is_en() {
+                anyhow::bail!("Player is offline and cannot spectate arena '{}'", self.config.id);
+            }
             anyhow::bail!("玩家已离线，无法观战地图 '{}'", self.config.id);
         }
         if self.disconnected.contains_key(&player_uuid) {
+            if lang.is_en() {
+                anyhow::bail!(
+                    "You have an active reconnect slot in arena '{}' (use /bw rejoin instead)",
+                    self.config.id
+                );
+            }
             anyhow::bail!(
                 "你在地图 '{}' 拥有重连保留席位，无法观战该对局（请使用 /bw rejoin 重连）",
                 self.config.id
@@ -1076,6 +1133,13 @@ impl ArenaRuntime {
             self.state,
             ArenaState::Disabled | ArenaState::Restarting | ArenaState::Waiting
         ) {
+            if lang.is_en() {
+                anyhow::bail!(
+                    "Arena '{}' cannot be spectated right now (state: {:?})",
+                    self.config.id,
+                    self.state
+                );
+            }
             anyhow::bail!(
                 "地图 '{}' 当前不可观战（状态：{:?}）",
                 self.config.id,
@@ -1349,7 +1413,7 @@ impl ArenaRuntime {
                         "{}+{} {}",
                         currency.color_code(),
                         rem,
-                        currency.display_name()
+                        currency.localized_display_name(server.language())
                     )),
                 );
             }
@@ -1458,6 +1522,7 @@ impl ArenaRuntime {
                         Some((kname.as_str(), kteam)),
                         KillCause::Disconnect,
                         is_final_quit,
+                        server.language(),
                     );
                     self.broadcast_arena_chat(server, ChatComponent::from_legacy_str(&msg));
                 }
@@ -1559,18 +1624,37 @@ impl ArenaRuntime {
     }
 
     /// Validates an active reconnect reservation before firing `BedwarsReconnectEvent`.
-    pub fn prepare_rejoin(&self, player_uuid: Uuid) -> anyhow::Result<TeamColor> {
+    pub fn prepare_rejoin(
+        &self,
+        player_uuid: Uuid,
+        lang: ServerLanguage,
+    ) -> anyhow::Result<TeamColor> {
         if self.state != ArenaState::Playing {
+            if lang.is_en() {
+                anyhow::bail!("Arena '{}' is not currently in progress", self.config.id);
+            }
             anyhow::bail!("地图 '{}' 当前未在进行游戏中", self.config.id);
         }
         let Some(reservation) = self.disconnected.get(&player_uuid) else {
-            anyhow::bail!("未找到有效的重连保留席位");
+            anyhow::bail!(
+                "{}",
+                lang.tr("未找到有效的重连保留席位", "No active reconnect slot found")
+            );
         };
         if self.tick_counter > reservation.expires_at_tick {
-            anyhow::bail!("重连保护时间已过期");
+            anyhow::bail!(
+                "{}",
+                lang.tr("重连保护时间已过期", "Your reconnect window has expired")
+            );
         }
         if !self.teams.get(&reservation.team).is_some_and(|t| t.bed_alive) {
-            anyhow::bail!("你的床已被摧毁，无法重连复活");
+            anyhow::bail!(
+                "{}",
+                lang.tr(
+                    "你的床已被摧毁，无法重连复活",
+                    "Your bed has been destroyed — you can no longer rejoin"
+                )
+            );
         }
         Ok(reservation.team)
     }
@@ -1585,26 +1669,45 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if server.get_player(player_uuid).is_none() {
+            if lang.is_en() {
+                anyhow::bail!("Player is offline and cannot rejoin arena '{}'", self.config.id);
+            }
             anyhow::bail!("玩家已离线，无法重连地图 '{}'", self.config.id);
         }
         if self.state != ArenaState::Playing {
+            if lang.is_en() {
+                anyhow::bail!("Arena '{}' is not currently in progress", self.config.id);
+            }
             anyhow::bail!("地图 '{}' 当前未在进行游戏中", self.config.id);
         }
         let Some(reservation) = self.disconnected.remove(&player_uuid) else {
-            anyhow::bail!("未找到有效的重连保留席位");
+            anyhow::bail!(
+                "{}",
+                lang.tr("未找到有效的重连保留席位", "No active reconnect slot found")
+            );
         };
         if self.tick_counter > reservation.expires_at_tick {
             let team = reservation.team;
             Self::evict_disconnected_player(player_uuid, reservation, hooks, server);
             self.check_team_elimination_and_victory(team, global, hooks, server);
-            anyhow::bail!("重连保护时间已过期");
+            anyhow::bail!(
+                "{}",
+                lang.tr("重连保护时间已过期", "Your reconnect window has expired")
+            );
         }
         if !self.teams.get(&reservation.team).is_some_and(|t| t.bed_alive) {
             let team = reservation.team;
             Self::evict_disconnected_player(player_uuid, reservation, hooks, server);
             self.check_team_elimination_and_victory(team, global, hooks, server);
-            anyhow::bail!("你的床已被摧毁，无法重连复活");
+            anyhow::bail!(
+                "{}",
+                lang.tr(
+                    "你的床已被摧毁，无法重连复活",
+                    "Your bed has been destroyed — you can no longer rejoin"
+                )
+            );
         }
 
         let spawn = self
@@ -1644,13 +1747,19 @@ impl ArenaRuntime {
             },
         );
         self.refresh_tablist(server);
+        let subtitle = if lang.is_en() {
+            format!("§eRespawning in §c{} §eseconds...", global.respawn_seconds)
+        } else {
+            format!("§e将在 §c{} §e秒后复活...", global.respawn_seconds)
+        };
         let _ = server.send_title(
             player_uuid,
-            Some(ChatComponent::text("重连成功！").color(ChatColor::Green).bold(true)),
-            Some(ChatComponent::from_legacy_str(&format!(
-                "§e将在 §c{} §e秒后复活...",
-                global.respawn_seconds
-            ))),
+            Some(
+                ChatComponent::text(lang.tr("重连成功！", "RECONNECTED!"))
+                    .color(ChatColor::Green)
+                    .bold(true),
+            ),
+            Some(ChatComponent::from_legacy_str(&subtitle)),
             5,
             30,
             5,
@@ -1681,10 +1790,14 @@ impl ArenaRuntime {
         if !matches!(self.state, ArenaState::Waiting | ArenaState::Starting) {
             return;
         }
+        let lang = server.language();
         self.countdown_secs = None;
         self.broadcast_arena_chat(
             server,
-            ChatComponent::from_legacy_str("§c该地图已被管理员禁用，已将你送回大厅。"),
+            ChatComponent::from_legacy_str(lang.tr(
+                "§c该地图已被管理员禁用，已将你送回大厅。",
+                "§cThis arena was disabled by an administrator. Returning you to the lobby.",
+            )),
         );
         self.transition_state(ArenaState::Disabled);
         let player_ids: Vec<Uuid> = self.players.keys().copied().collect();
@@ -1711,10 +1824,21 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if self.players.is_empty() {
+            if lang.is_en() {
+                anyhow::bail!("Cannot force-start empty arena '{}'", self.config.id);
+            }
             anyhow::bail!("无法强制开始空房间 '{}'", self.config.id);
         }
         if !matches!(self.state, ArenaState::Waiting | ArenaState::Starting) {
+            if lang.is_en() {
+                anyhow::bail!(
+                    "Arena '{}' is in state {:?} and cannot be started",
+                    self.config.id,
+                    self.state
+                );
+            }
             anyhow::bail!("地图 '{}' 当前状态为 {:?}，无法开始", self.config.id, self.state);
         }
         self.start_match(config_root, hooks, server)?;
@@ -1825,10 +1949,21 @@ impl ArenaRuntime {
                     seq: 0,
                 });
             }
+            let lang = server.language();
             let _ = server.send_title(
                 *pid,
-                Some(ChatComponent::text("游戏开始！").color(ChatColor::Green).bold(true)),
-                Some(ChatComponent::text("保护好你的床，摧毁敌人的床！").color(ChatColor::Gray)),
+                Some(
+                    ChatComponent::text(lang.tr("游戏开始！", "GAME STARTED!"))
+                        .color(ChatColor::Green)
+                        .bold(true),
+                ),
+                Some(
+                    ChatComponent::text(lang.tr(
+                        "保护好你的床，摧毁敌人的床！",
+                        "Protect your bed and destroy the enemy beds!",
+                    ))
+                    .color(ChatColor::Gray),
+                ),
                 5,
                 45,
                 10,
@@ -1836,7 +1971,10 @@ impl ArenaRuntime {
         }
         self.broadcast_arena_chat(
             server,
-            ChatComponent::from_legacy_str("§a§l游戏开始！ §7保护好你的床，摧毁敌人的床！"),
+            ChatComponent::from_legacy_str(server.language().tr(
+                "§a§l游戏开始！ §7保护好你的床，摧毁敌人的床！",
+                "§a§lGAME STARTED! §7Protect your bed and destroy the enemy beds!",
+            )),
         );
 
         self.refresh_tablist(server);
@@ -2006,12 +2144,24 @@ impl ArenaRuntime {
                 } else {
                     if (*rem).is_multiple_of(20) {
                         let secs = (*rem / 20).max(1);
+                        let lang = server.language();
+                        let subtitle = if lang.is_en() {
+                            if secs == 1 {
+                                "§eYou will respawn in §c1 §esecond!".to_string()
+                            } else {
+                                format!("§eYou will respawn in §c{secs} §eseconds!")
+                            }
+                        } else {
+                            format!("§e将在 §c{secs} §e秒后复活...")
+                        };
                         let _ = server.send_title(
                             p.uuid,
-                            Some(ChatComponent::text("你阵亡了！").color(ChatColor::Red).bold(true)),
-                            Some(ChatComponent::from_legacy_str(&format!(
-                                "§e将在 §c{secs} §e秒后复活..."
-                            ))),
+                            Some(
+                                ChatComponent::text(lang.tr("你阵亡了！", "YOU DIED!"))
+                                    .color(ChatColor::Red)
+                                    .bold(true),
+                            ),
+                            Some(ChatComponent::from_legacy_str(&subtitle)),
                             0,
                             25,
                             5,
@@ -2907,16 +3057,16 @@ impl ArenaRuntime {
         }
     }
 
-    fn format_mob_nametag(mob: &ActiveArenaMob) -> String {
+    fn format_mob_nametag(mob: &ActiveArenaMob, lang: ServerLanguage) -> String {
         let label = match mob.kind {
-            ArenaMobKind::Silverfish => "床虱",
-            ArenaMobKind::IronGolem => "梦境守护者",
+            ArenaMobKind::Silverfish => lang.tr("床虱", "Bedbug"),
+            ArenaMobKind::IronGolem => lang.tr("梦境守护者", "Dream Defender"),
         };
         let secs = mob.ticks_remaining.div_ceil(20);
         format!(
             "{}[{}] {} §c♥{:.0} §7({secs}s)",
             mob.team.color_code(),
-            mob.team.short_code(),
+            mob.team.localized_short_code(lang),
             label,
             mob.health.ceil().max(1.0)
         )
@@ -2948,7 +3098,7 @@ impl ArenaRuntime {
             attack_cooldown: 10,
             hurt_cooldown: 0,
         };
-        let tag = Self::format_mob_nametag(&mob);
+        let tag = Self::format_mob_nametag(&mob, server.language());
         let eid = server.spawn_mob(world, mob_type, loc, Some(tag));
         mob.entity_id = eid;
         self.active_mobs.push(mob);
@@ -3234,7 +3384,11 @@ impl ArenaRuntime {
             if mob.entity_id.0 != 0 {
                 server.move_entity(world, mob.entity_id, mob.pos, None);
                 if mob.ticks_remaining.is_multiple_of(20) {
-                    server.update_mob_name(world, mob.entity_id, Self::format_mob_nametag(&mob));
+                    server.update_mob_name(
+                        world,
+                        mob.entity_id,
+                        Self::format_mob_nametag(&mob, server.language()),
+                    );
                 }
             }
             remaining.push(mob);
@@ -3421,11 +3575,14 @@ impl ArenaRuntime {
                 if enemy_beds_gone || target_bed_gone {
                     let dist = ploc.distance_squared(eloc).sqrt().round() as u32;
                     let color = e_team.map(|t| t.color_code()).unwrap_or("§f");
+                    let tracking_msg = if server.language().is_en() {
+                        format!("§7Tracking: {color}§l{ename} §7- §a{dist}m")
+                    } else {
+                        format!("§7追踪：{color}§l{ename} §7- §a{dist}m")
+                    };
                     let _ = server.send_action_bar(
                         pid,
-                        ChatComponent::from_legacy_str(&format!(
-                            "§7追踪：{color}§l{ename} §7- §a{dist}m"
-                        )),
+                        ChatComponent::from_legacy_str(&tracking_msg),
                     );
                 }
             }
@@ -3601,7 +3758,7 @@ impl ArenaRuntime {
                 server.play_sound_world(&world, death_sound, death_pos, 1.0, 1.0);
                 self.active_mobs.remove(idx);
             } else if mob.entity_id.0 != 0 {
-                let tag = Self::format_mob_nametag(mob);
+                let tag = Self::format_mob_nametag(mob, server.language());
                 server.update_mob_name(&world, mob.entity_id, tag);
                 server.move_entity(&world, mob.entity_id, mob.pos, None);
             }
@@ -3717,11 +3874,18 @@ impl ArenaRuntime {
                         let next = rem - 1;
                         self.countdown_secs = Some(next);
                         if next <= 5 || next == 10 || next == 20 {
+                            let cd_msg = if server.language().is_en() {
+                                if next == 1 {
+                                    "§eThe game starts in §c1 §esecond!".to_string()
+                                } else {
+                                    format!("§eThe game starts in §c{next} §eseconds!")
+                                }
+                            } else {
+                                format!("§e游戏将在 §c{next} §e秒后开始！")
+                            };
                             self.broadcast_arena_chat(
                                 server,
-                                ChatComponent::from_legacy_str(&format!(
-                                    "§e游戏将在 §c{next} §e秒后开始！"
-                                )),
+                                ChatComponent::from_legacy_str(&cd_msg),
                             );
                             let pitch = if next <= 3 { 1.5 } else { 1.0 };
                             for &pid in self.players.keys() {
@@ -3790,6 +3954,7 @@ impl ArenaRuntime {
     ) {
         let sched = &global.phase_schedule;
         let t = self.match_elapsed_secs;
+        let lang = server.language();
 
         if self.phase < GamePhase::DiamondII && t >= sched.diamond_ii_secs {
             self.phase = GamePhase::DiamondII;
@@ -3797,7 +3962,11 @@ impl ArenaRuntime {
             self.upgrade_generators(GeneratorType::Diamond, 2, 23);
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("钻石生成点已升级至 II 级！").color(ChatColor::Aqua),
+                ChatComponent::text(lang.tr(
+                    "钻石生成点已升级至 II 级！",
+                    "Diamond Generators have been upgraded to Tier II!",
+                ))
+                .color(ChatColor::Aqua),
             );
         }
         if self.phase < GamePhase::EmeraldII && t >= sched.emerald_ii_secs {
@@ -3806,7 +3975,11 @@ impl ArenaRuntime {
             self.upgrade_generators(GeneratorType::Emerald, 2, 50);
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("绿宝石生成点已升级至 II 级！").color(ChatColor::DarkGreen),
+                ChatComponent::text(lang.tr(
+                    "绿宝石生成点已升级至 II 级！",
+                    "Emerald Generators have been upgraded to Tier II!",
+                ))
+                .color(ChatColor::DarkGreen),
             );
         }
         if self.phase < GamePhase::DiamondIII && t >= sched.diamond_iii_secs {
@@ -3815,7 +3988,11 @@ impl ArenaRuntime {
             self.upgrade_generators(GeneratorType::Diamond, 3, 12);
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("钻石生成点已升级至 III 级！").color(ChatColor::Aqua),
+                ChatComponent::text(lang.tr(
+                    "钻石生成点已升级至 III 级！",
+                    "Diamond Generators have been upgraded to Tier III!",
+                ))
+                .color(ChatColor::Aqua),
             );
         }
         if self.phase < GamePhase::EmeraldIII && t >= sched.emerald_iii_secs {
@@ -3824,7 +4001,11 @@ impl ArenaRuntime {
             self.upgrade_generators(GeneratorType::Emerald, 3, 35);
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("绿宝石生成点已升级至 III 级！").color(ChatColor::DarkGreen),
+                ChatComponent::text(lang.tr(
+                    "绿宝石生成点已升级至 III 级！",
+                    "Emerald Generators have been upgraded to Tier III!",
+                ))
+                .color(ChatColor::DarkGreen),
             );
         }
         if self.phase < GamePhase::BedDestruction && t >= sched.bed_destruction_secs {
@@ -3858,11 +4039,17 @@ impl ArenaRuntime {
                 let _ = server.send_title(
                     *pid,
                     Some(
-                        ChatComponent::text("全图床已自毁！")
+                        ChatComponent::text(lang.tr("全图床已自毁！", "ALL BEDS DESTROYED!"))
                             .color(ChatColor::Red)
                             .bold(true),
                     ),
-                    Some(ChatComponent::text("所有队伍的床已被摧毁！").color(ChatColor::White)),
+                    Some(
+                        ChatComponent::text(lang.tr(
+                            "所有队伍的床已被摧毁！",
+                            "All beds have been destroyed!",
+                        ))
+                        .color(ChatColor::White),
+                    ),
                     5,
                     50,
                     10,
@@ -3870,9 +4057,12 @@ impl ArenaRuntime {
             }
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("全图所有队伍的床已被系统摧毁！")
-                    .color(ChatColor::Red)
-                    .bold(true),
+                ChatComponent::text(lang.tr(
+                    "全图所有队伍的床已被系统摧毁！",
+                    "All beds have been destroyed! You will no longer respawn!",
+                ))
+                .color(ChatColor::Red)
+                .bold(true),
             );
             let mut any_eliminated = false;
             for team_color in destroyed_bed_teams {
@@ -3903,11 +4093,16 @@ impl ArenaRuntime {
                 if !team.eliminated {
                     let count = if team.upgrades.dragon_buff { 2 } else { 1 };
                     for idx in 0..count {
+                        let dragon_name = if lang.is_en() {
+                            format!("{} Dragon #{}", team.color.localized_display_name(lang), idx + 1)
+                        } else {
+                            format!("{} 末影龙 #{}", team.color.display_name(), idx + 1)
+                        };
                         let eid = server.spawn_mob(
                             &world,
                             63,
                             spawn_loc,
-                            Some(format!("{} 末影龙 #{}", team.color.display_name(), idx + 1)),
+                            Some(dragon_name),
                         );
                         if eid.0 != 0 {
                             self.active_dragons.push(ActiveDragon {
@@ -3926,18 +4121,24 @@ impl ArenaRuntime {
             }
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("绝杀时刻！末影龙已降临战场！")
-                    .color(ChatColor::DarkRed)
-                    .bold(true),
+                ChatComponent::text(lang.tr(
+                    "绝杀时刻！末影龙已降临战场！",
+                    "SUDDEN DEATH! Ender Dragons have been unleashed!",
+                ))
+                .color(ChatColor::DarkRed)
+                .bold(true),
             );
         }
         if self.phase < GamePhase::GameEnd && t >= sched.game_over_secs {
             self.phase = GamePhase::GameEnd;
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text("对局时间已耗尽，本场平局结束！")
-                    .color(ChatColor::Yellow)
-                    .bold(true),
+                ChatComponent::text(lang.tr(
+                    "对局时间已耗尽，本场平局结束！",
+                    "Time has run out! The game ended in a draw!",
+                ))
+                .color(ChatColor::Yellow)
+                .bold(true),
             );
             self.finish_match(None, global, hooks, server);
         }
@@ -4192,13 +4393,21 @@ impl ArenaRuntime {
                     });
                 }
                 gen_rt.countdown_secs = period;
-                let lines =
-                    generator_hologram_lines(gen_rt.gen_type, gen_rt.tier, gen_rt.countdown_secs);
+                let lines = generator_hologram_lines(
+                    gen_rt.gen_type,
+                    gen_rt.tier,
+                    gen_rt.countdown_secs,
+                    server.language(),
+                );
                 server.update_hologram(&gen_rt.hologram_ids, &lines);
             } else {
                 gen_rt.countdown_secs -= 1;
-                let lines =
-                    generator_hologram_lines(gen_rt.gen_type, gen_rt.tier, gen_rt.countdown_secs);
+                let lines = generator_hologram_lines(
+                    gen_rt.gen_type,
+                    gen_rt.tier,
+                    gen_rt.countdown_secs,
+                    server.language(),
+                );
                 server.update_hologram(&gen_rt.hologram_ids, &lines);
             }
         }
@@ -4267,9 +4476,11 @@ impl ArenaRuntime {
     /// Renders sidebar scoreboards outside `Mutex<ArenaRuntime>`.
     /// Keeps 8-team sidebars strictly `<= 15` lines to fit within Minecraft 1.8.9's sidebar limit.
     pub fn render_scoreboard_batch(batch: &ScoreboardRenderBatch, server: &dyn ServerHandle) {
+        let lang = server.language();
         let date_str = Utc::now().format("%m/%d/%y").to_string();
         let snap = &batch.snapshot;
         let compact = snap.teams.len() > 4;
+        let sb_title = lang.tr("§e§l起床战争", "§e§lBED WARS");
 
         for &(pid, p_team, kills, final_kills, beds_broken) in &batch.players {
             if batch.state == ArenaState::Playing {
@@ -4286,11 +4497,19 @@ impl ArenaRuntime {
                     continue;
                 }
 
-                let event_line = format!(
-                    "§f{}：§a{}",
-                    batch.phase.next_event_name(),
-                    format_mm_ss(snap.phase_remaining_secs)
-                );
+                let event_line = if lang.is_en() {
+                    format!(
+                        "§f{}: §a{}",
+                        batch.phase.localized_next_event_name(lang),
+                        format_mm_ss(snap.phase_remaining_secs)
+                    )
+                } else {
+                    format!(
+                        "§f{}：§a{}",
+                        batch.phase.next_event_name(),
+                        format_mm_ss(snap.phase_remaining_secs)
+                    )
+                };
                 let mut lines = if compact {
                     vec![
                         format!("§7{date_str}  §8{}", batch.arena_id),
@@ -4314,54 +4533,98 @@ impl ArenaRuntime {
                         format!("§e{}", ts.alive_players.len())
                     };
                     let you = if p_team == Some(ts.color) {
-                        " §7(你)"
+                        lang.tr(" §7(你)", " §7(YOU)")
                     } else {
                         ""
                     };
-                    lines.push(format!(
-                        "{}[{}] §f{}：{}{}",
-                        ts.color.color_code(),
-                        ts.color.short_code(),
-                        ts.color.display_name(),
-                        status,
-                        you
-                    ));
+                    let team_line = if lang.is_en() {
+                        format!(
+                            "{}[{}] §f{}: {}{}",
+                            ts.color.color_code(),
+                            ts.color.localized_short_code(lang),
+                            ts.color.localized_display_name(lang),
+                            status,
+                            you
+                        )
+                    } else {
+                        format!(
+                            "{}[{}] §f{}：{}{}",
+                            ts.color.color_code(),
+                            ts.color.short_code(),
+                            ts.color.display_name(),
+                            status,
+                            you
+                        )
+                    };
+                    lines.push(team_line);
                 }
 
                 if compact {
                     lines.push(" ".to_string());
-                    lines.push(format!("§f击杀数：§a{kills} §7| §f终杀：§a{final_kills}"));
-                    lines.push(format!("§f拆床数：§a{beds_broken}"));
+                    if lang.is_en() {
+                        lines.push(format!("§fKills: §a{kills} §7| §fFinals: §a{final_kills}"));
+                        lines.push(format!("§fBeds Broken: §a{beds_broken}"));
+                    } else {
+                        lines.push(format!("§f击杀数：§a{kills} §7| §f终杀：§a{final_kills}"));
+                        lines.push(format!("§f拆床数：§a{beds_broken}"));
+                    }
                     lines.push("§etest.rustmc.dev".to_string());
                     lines.push("§7by a05777".to_string());
                 } else {
                     lines.push("  ".to_string());
-                    lines.push(format!("§f击杀数：§a{kills}"));
-                    lines.push(format!("§f最终击杀：§a{final_kills}"));
-                    lines.push(format!("§f拆床数：§a{beds_broken}"));
+                    if lang.is_en() {
+                        lines.push(format!("§fKills: §a{kills}"));
+                        lines.push(format!("§fFinal Kills: §a{final_kills}"));
+                        lines.push(format!("§fBeds Broken: §a{beds_broken}"));
+                    } else {
+                        lines.push(format!("§f击杀数：§a{kills}"));
+                        lines.push(format!("§f最终击杀：§a{final_kills}"));
+                        lines.push(format!("§f拆床数：§a{beds_broken}"));
+                    }
                     lines.push("   ".to_string());
                     lines.push("§etest.rustmc.dev".to_string());
                     lines.push("§7by a05777".to_string());
                 }
-                server.set_sidebar_scoreboard(pid, "§e§l起床战争", &lines);
+                server.set_sidebar_scoreboard(pid, sb_title, &lines);
             } else {
                 let status_line = match (batch.state, snap.countdown_secs) {
-                    (ArenaState::Starting, Some(rem)) => format!("§f即将开始：§a{rem}秒"),
-                    _ => "§f状态：§a等待玩家中...".to_string(),
+                    (ArenaState::Starting, Some(rem)) => {
+                        if lang.is_en() {
+                            format!("§fStarting in: §a{rem}s")
+                        } else {
+                            format!("§f即将开始：§a{rem}秒")
+                        }
+                    }
+                    _ => lang.tr("§f状态：§a等待玩家中...", "§fWaiting...").to_string(),
                 };
-                let lines = vec![
-                    format!("§7{date_str}  §8{}", batch.arena_id),
-                    String::new(),
-                    format!("§f地图：§a{}", snap.display_name),
-                    format!("§f玩家：§a{}/{}", snap.player_count, snap.max_players),
-                    " ".to_string(),
-                    status_line,
-                    format!("§f模式：§a{}", snap.mode.display_name()),
-                    "  ".to_string(),
-                    "§etest.rustmc.dev".to_string(),
-                    "§7by a05777".to_string(),
-                ];
-                server.set_sidebar_scoreboard(pid, "§e§l起床战争", &lines);
+                let lines = if lang.is_en() {
+                    vec![
+                        format!("§7{date_str}  §8{}", batch.arena_id),
+                        String::new(),
+                        format!("§fMap: §a{}", snap.localized_display_name(lang)),
+                        format!("§fPlayers: §a{}/{}", snap.player_count, snap.max_players),
+                        " ".to_string(),
+                        status_line,
+                        format!("§fMode: §a{}", snap.mode.localized_display_name(lang)),
+                        "  ".to_string(),
+                        "§etest.rustmc.dev".to_string(),
+                        "§7by a05777".to_string(),
+                    ]
+                } else {
+                    vec![
+                        format!("§7{date_str}  §8{}", batch.arena_id),
+                        String::new(),
+                        format!("§f地图：§a{}", snap.display_name),
+                        format!("§f玩家：§a{}/{}", snap.player_count, snap.max_players),
+                        " ".to_string(),
+                        status_line,
+                        format!("§f模式：§a{}", snap.mode.display_name()),
+                        "  ".to_string(),
+                        "§etest.rustmc.dev".to_string(),
+                        "§7by a05777".to_string(),
+                    ]
+                };
+                server.set_sidebar_scoreboard(pid, sb_title, &lines);
             }
         }
     }
@@ -4401,10 +4664,15 @@ impl ArenaRuntime {
             .chain(self.spectators.iter())
             .copied()
             .collect();
+        let lang = server.language();
         for &viewer in &viewers {
             for p in self.players.values() {
                 if let Some(team) = p.team {
-                    let prefix = format!("{}[{}] ", team.color_code(), team.short_code());
+                    let prefix = format!(
+                        "{}[{}] ",
+                        team.color_code(),
+                        team.localized_short_code(lang)
+                    );
                     let team_key = Self::tablist_team_key(team);
                     server.set_tablist_team_ex(
                         viewer,
@@ -4446,11 +4714,16 @@ impl ArenaRuntime {
             .find(|t| t.bed_alive && (t.bed_foot == pos || t.bed_head == pos))
             .map(|t| t.color);
 
+        let lang = server.language();
         if let Some(bed_team) = hit_team {
             if Some(bed_team) == breaker.team {
                 let _ = server.send_message(
                     player_uuid,
-                    ChatComponent::text("不能破坏自己队伍的床！").color(ChatColor::Red),
+                    ChatComponent::text(lang.tr(
+                        "不能破坏自己队伍的床！",
+                        "You can't destroy your own bed!",
+                    ))
+                    .color(ChatColor::Red),
                 );
                 return BlockBreakPlan::Reject;
             }
@@ -4475,7 +4748,11 @@ impl ArenaRuntime {
 
         let _ = server.send_message(
             player_uuid,
-            ChatComponent::text("只能破坏玩家放置的方块！").color(ChatColor::Red),
+            ChatComponent::text(lang.tr(
+                "只能破坏玩家放置的方块！",
+                "You can only break blocks placed by a player!",
+            ))
+            .color(ChatColor::Red),
         );
         BlockBreakPlan::Reject
     }
@@ -4547,15 +4824,25 @@ impl ArenaRuntime {
             });
         }
 
-        self.broadcast_arena_chat(
-            server,
-            ChatComponent::text(format!(
+        let lang = server.language();
+        let bed_msg = if lang.is_en() {
+            format!(
+                "BED DESTRUCTION > {} Bed was destroyed by {}!",
+                bed_team.localized_display_name(lang),
+                breaker.username
+            )
+        } else {
+            format!(
                 "床已被摧毁 > {}的床被 {} 破坏了！",
                 bed_team.display_name(),
                 breaker.username
-            ))
-            .color(ChatColor::White)
-            .bold(true),
+            )
+        };
+        self.broadcast_arena_chat(
+            server,
+            ChatComponent::text(bed_msg)
+                .color(ChatColor::White)
+                .bold(true),
         );
 
         for pid in self.players.keys().chain(self.spectators.iter()) {
@@ -4570,11 +4857,17 @@ impl ArenaRuntime {
             let _ = server.send_title(
                 member.uuid,
                 Some(
-                    ChatComponent::text("床已被摧毁！")
+                    ChatComponent::text(lang.tr("床已被摧毁！", "BED DESTROYED!"))
                         .color(ChatColor::Red)
                         .bold(true),
                 ),
-                Some(ChatComponent::text("死亡后将无法复活！").color(ChatColor::White)),
+                Some(
+                    ChatComponent::text(lang.tr(
+                        "死亡后将无法复活！",
+                        "You will no longer respawn!",
+                    ))
+                    .color(ChatColor::White),
+                ),
                 5,
                 50,
                 10,
@@ -4609,10 +4902,15 @@ impl ArenaRuntime {
             return BlockPlaceOutcome::Rejected;
         }
 
+        let lang = server.language();
         if !self.is_within_bounds(pos) {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("不能在竞技场边界外放置方块！").color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "不能在竞技场边界外放置方块！",
+                    "You can't place blocks outside the arena bounds!",
+                ))
+                .color(ChatColor::Red),
             );
             return BlockPlaceOutcome::Rejected;
         }
@@ -4620,8 +4918,11 @@ impl ArenaRuntime {
         if self.is_in_protected_zone(pos) {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("不能在出生点、床或资源点附近放置方块！")
-                    .color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "不能在出生点、床或资源点附近放置方块！",
+                    "You can't place blocks near a spawn, bed, or generator!",
+                ))
+                .color(ChatColor::Red),
             );
             return BlockPlaceOutcome::Rejected;
         }
@@ -4965,8 +5266,11 @@ impl ArenaRuntime {
                 if !self.is_within_bounds(spawn_loc.block_pos()) {
                     let _ = server.send_message(
                         player_uuid,
-                        ChatComponent::text("不能在竞技场边界外召唤梦境守护者！")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(server.language().tr(
+                            "不能在竞技场边界外召唤梦境守护者！",
+                            "You can't spawn a Dream Defender outside the arena bounds!",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return true;
                 }
@@ -5090,8 +5394,11 @@ impl ArenaRuntime {
                 }
                 let _ = server.send_message(
                     player_uuid,
-                    ChatComponent::text("已饮用魔法牛奶！获得 30 秒陷阱免疫效果。")
-                        .color(ChatColor::Aqua),
+                    ChatComponent::text(server.language().tr(
+                        "已饮用魔法牛奶！获得 30 秒陷阱免疫效果。",
+                        "You drank Magic Milk! You won't trigger traps for 30 seconds.",
+                    ))
+                    .color(ChatColor::Aqua),
                 );
                 true
             }
@@ -5196,7 +5503,11 @@ impl ArenaRuntime {
         if blocked_enemy_chest {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("不能打开尚未被淘汰的敌方队伍箱子！").color(ChatColor::Red),
+                ChatComponent::text(server.language().tr(
+                    "不能打开尚未被淘汰的敌方队伍箱子！",
+                    "You can't open this chest until its team is eliminated!",
+                ))
+                .color(ChatColor::Red),
             );
             return true;
         }
@@ -5317,18 +5628,26 @@ impl ArenaRuntime {
         }
 
         let target_pos = clicked.offset(face_dir);
+        let lang = server.language();
         if target_pos.y <= 0 || target_pos.y >= 255 || !self.is_within_bounds(target_pos) {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("不能在竞技场边界外放置方块！").color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "不能在竞技场边界外放置方块！",
+                    "You can't place blocks outside the arena bounds!",
+                ))
+                .color(ChatColor::Red),
             );
             return true;
         }
         if self.is_in_protected_zone(target_pos) {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("不能在出生点、床或资源点附近放置方块！")
-                    .color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "不能在出生点、床或资源点附近放置方块！",
+                    "You can't place blocks near a spawn, bed, or generator!",
+                ))
+                .color(ChatColor::Red),
             );
             return true;
         }
@@ -5344,7 +5663,11 @@ impl ArenaRuntime {
         {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("背包已满，无法放置水桶！").color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "背包已满，无法放置水桶！",
+                    "Your inventory is full — cannot place water bucket!",
+                ))
+                .color(ChatColor::Red),
             );
             return true;
         }
@@ -5408,7 +5731,11 @@ impl ArenaRuntime {
         {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("背包已满，无法装水！").color(ChatColor::Red),
+                ChatComponent::text(server.language().tr(
+                    "背包已满，无法装水！",
+                    "Your inventory is full — cannot scoop up water!",
+                ))
+                .color(ChatColor::Red),
             );
             return true;
         }
@@ -5529,18 +5856,34 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if self.state != ArenaState::Playing {
-            anyhow::bail!("只有对局进行中才能使用物品商店");
+            anyhow::bail!(
+                "{}",
+                lang.tr(
+                    "只有对局进行中才能使用物品商店",
+                    "You can only use the Item Shop during an active match"
+                )
+            );
         }
         if self.spectators.contains(&player_uuid) {
-            anyhow::bail!("观战者无法使用物品商店");
+            anyhow::bail!(
+                "{}",
+                lang.tr("观战者无法使用物品商店", "Spectators cannot use the Item Shop")
+            );
         }
         let p = self
             .players
             .get(&player_uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家不在该房间中"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", lang.tr("玩家不在该房间中", "Player is not in this arena")))?;
         if p.spectator || !p.alive {
-            anyhow::bail!("阵亡或观战状态无法使用物品商店");
+            anyhow::bail!(
+                "{}",
+                lang.tr(
+                    "阵亡或观战状态无法使用物品商店",
+                    "You cannot use the Item Shop while dead or spectating"
+                )
+            );
         }
         let team = p.team.unwrap_or(TeamColor::Red);
         let hooks_guard = hooks.read();
@@ -5548,13 +5891,14 @@ impl ArenaRuntime {
             .stats_storage
             .load_stats(player_uuid, &p.username)
             .unwrap_or_else(|_| BedwarsPlayerStats::new(player_uuid, &p.username));
-        let cats = build_shop_categories(
+        let cats = build_shop_categories_localized(
             player_uuid,
             team,
             &p.gear,
             &stats,
             &hooks_guard.shop_items_for_arena(&self.config.id),
             &hooks_guard.shop_categories,
+            lang,
         );
         open_shop_gui(server, player_uuid, category_id, &p.gear, &cats);
         self.open_guis.insert(
@@ -5593,13 +5937,14 @@ impl ArenaRuntime {
             .stats_storage
             .load_stats(player_uuid, &p.username)
             .unwrap_or_else(|_| BedwarsPlayerStats::new(player_uuid, &p.username));
-        let cats = build_shop_categories(
+        let cats = build_shop_categories_localized(
             player_uuid,
             team,
             &p.gear,
             &stats,
             &hooks_guard.shop_items_for_arena(&self.config.id),
             &hooks_guard.shop_categories,
+            server.language(),
         );
         update_shop_gui(server, player_uuid, &category_id, &p.gear, &cats);
     }
@@ -5611,24 +5956,40 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if self.state != ArenaState::Playing {
-            anyhow::bail!("只有对局进行中才能打开团队升级");
+            anyhow::bail!(
+                "{}",
+                lang.tr(
+                    "只有对局进行中才能打开团队升级",
+                    "You can only open Team Upgrades during an active match"
+                )
+            );
         }
         if self.spectators.contains(&player_uuid) {
-            anyhow::bail!("观战者无法打开团队升级");
+            anyhow::bail!(
+                "{}",
+                lang.tr("观战者无法打开团队升级", "Spectators cannot open Team Upgrades")
+            );
         }
         let p = self
             .players
             .get(&player_uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家不在该房间中"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", lang.tr("玩家不在该房间中", "Player is not in this arena")))?;
         if p.spectator || !p.alive {
-            anyhow::bail!("阵亡或观战状态无法打开团队升级");
+            anyhow::bail!(
+                "{}",
+                lang.tr(
+                    "阵亡或观战状态无法打开团队升级",
+                    "You cannot open Team Upgrades while dead or spectating"
+                )
+            );
         }
         let team_color = p.team.unwrap_or(TeamColor::Red);
         let team_rt = self
             .teams
             .get(&team_color)
-            .ok_or_else(|| anyhow::anyhow!("未找到所属队伍"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", lang.tr("未找到所属队伍", "Could not find your team")))?;
         let hooks_guard = hooks.read();
         open_upgrades_gui(
             server,
@@ -5679,15 +6040,22 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        let lang = server.language();
         if self.spectators.contains(&player_uuid) {
-            anyhow::bail!("观战者无法编辑快捷购买");
+            anyhow::bail!(
+                "{}",
+                lang.tr("观战者无法编辑快捷购买", "Spectators cannot edit Quick Buy")
+            );
         }
         let p = self
             .players
             .get(&player_uuid)
-            .ok_or_else(|| anyhow::anyhow!("玩家不在该房间中"))?;
+            .ok_or_else(|| anyhow::anyhow!("{}", lang.tr("玩家不在该房间中", "Player is not in this arena")))?;
         if p.spectator {
-            anyhow::bail!("观战状态无法编辑快捷购买");
+            anyhow::bail!(
+                "{}",
+                lang.tr("观战状态无法编辑快捷购买", "You cannot edit Quick Buy while spectating")
+            );
         }
         let team = p.team.unwrap_or(TeamColor::Red);
         let hooks_guard = hooks.read();
@@ -5695,13 +6063,14 @@ impl ArenaRuntime {
             .stats_storage
             .load_stats(player_uuid, &p.username)
             .unwrap_or_else(|_| BedwarsPlayerStats::new(player_uuid, &p.username));
-        let cats = build_shop_categories(
+        let cats = build_shop_categories_localized(
             player_uuid,
             team,
             &p.gear,
             &stats,
             &hooks_guard.shop_items_for_arena(&self.config.id),
             &hooks_guard.shop_categories,
+            lang,
         );
         open_quick_buy_editor_gui_state(
             server,
@@ -5885,13 +6254,14 @@ impl ArenaRuntime {
                 let stats = storage
                     .load_stats(player_uuid, &player.username)
                     .unwrap_or_else(|_| BedwarsPlayerStats::new(player_uuid, &player.username));
-                let cats = build_shop_categories(
+                let cats = build_shop_categories_localized(
                     player_uuid,
                     team,
                     &player.gear,
                     &stats,
                     &extra_items,
                     &extra_cats,
+                    server.language(),
                 );
 
                 if is_category_tab_slot(slot_idx) {
@@ -6078,13 +6448,15 @@ impl ArenaRuntime {
         let stats = storage
             .load_stats(player_uuid, &player.username)
             .unwrap_or_else(|_| BedwarsPlayerStats::new(player_uuid, &player.username));
-        let cats = build_shop_categories(
+        let lang = server.language();
+        let cats = build_shop_categories_localized(
             player_uuid,
             team,
             &player.gear,
             &stats,
             &extra_items,
             &extra_cats,
+            lang,
         );
         let Some(def) = cats
             .iter()
@@ -6129,16 +6501,22 @@ impl ArenaRuntime {
             return ShopPurchaseCommitPlan::Completed(false);
         }
         if !consume_currency(server, player_uuid, charge_currency, charge_cost) {
-            let _ = server.send_message(
-                player_uuid,
-                ChatComponent::text(format!(
+            let err = if lang.is_en() {
+                format!(
+                    "You need {} {} to buy {}!",
+                    charge_cost,
+                    charge_currency.localized_display_name(lang),
+                    def.display_name
+                )
+            } else {
+                format!(
                     "购买 {} 需要 {} {}！",
                     def.display_name,
                     charge_cost,
                     charge_currency.display_name()
-                ))
-                .color(ChatColor::Red),
-            );
+                )
+            };
+            let _ = server.send_message(player_uuid, ChatComponent::text(err).color(ChatColor::Red));
             play_shop_feedback_sound(server, player_uuid, false);
             return ShopPurchaseCommitPlan::Completed(false);
         }
@@ -6760,6 +7138,7 @@ impl ArenaRuntime {
             killer_name.as_deref().map(|n| (n, killer_team)),
             cause,
             is_final_kill,
+            server.language(),
         );
         self.broadcast_arena_chat(server, ChatComponent::from_legacy_str(&msg_text));
 
@@ -6878,14 +7257,23 @@ impl ArenaRuntime {
             .filter(|t| !t.eliminated)
             .map(|t| t.color)
             .collect();
-        self.broadcast_arena_chat(
-            server,
-            ChatComponent::text(format!(
+        let lang = server.language();
+        let elim_msg = if lang.is_en() {
+            format!(
+                "TEAM ELIMINATED > {} Team has been eliminated!",
+                victim_team.localized_display_name(lang)
+            )
+        } else {
+            format!(
                 "队伍淘汰 > {}已被完全淘汰！",
                 victim_team.display_name()
-            ))
-            .color(ChatColor::Red)
-            .bold(true),
+            )
+        };
+        self.broadcast_arena_chat(
+            server,
+            ChatComponent::text(elim_msg)
+                .color(ChatColor::Red)
+                .bold(true),
         );
         self.pending_effects.push(DeferredEffect::TeamEliminated(
             BedwarsTeamEliminatedEvent {
@@ -6950,6 +7338,7 @@ impl ArenaRuntime {
             }
         }
 
+        let lang = server.language();
         {
             let hooks_guard = hooks.read();
             for &wid in &winners {
@@ -6969,43 +7358,61 @@ impl ArenaRuntime {
                         let gained =
                             st.add_xp(global.rewards.win_xp + global.rewards.participation_xp);
                         if gained > 0 {
-                            leveled_up = Some((st.level, st.prestige.clone()));
+                            leveled_up =
+                                Some((st.level, st.localized_prestige(lang).to_string()));
                         }
                     });
+                    let reward_sub = if lang.is_en() {
+                        format!(
+                            "+{} Coins, +{} BedWars XP",
+                            global.rewards.win_coins, global.rewards.win_xp
+                        )
+                    } else {
+                        format!(
+                            "+{} 硬币，+{} 经验",
+                            global.rewards.win_coins, global.rewards.win_xp
+                        )
+                    };
                     let _ = server.send_title(
                         wid,
                         Some(
-                            ChatComponent::text("胜利！")
+                            ChatComponent::text(lang.tr("胜利！", "VICTORY!"))
                                 .color(ChatColor::Gold)
                                 .bold(true),
                         ),
-                        Some(
-                            ChatComponent::text(format!(
-                                "+{} 硬币，+{} 经验",
-                                global.rewards.win_coins, global.rewards.win_xp
-                            ))
-                            .color(ChatColor::Green),
-                        ),
+                        Some(ChatComponent::text(reward_sub).color(ChatColor::Green)),
                         10,
                         80,
                         10,
                     );
                     if let Some((lvl, prestige)) = leveled_up {
-                        let _ = server.send_message(
-                            wid,
-                            ChatComponent::from_legacy_str(&format!(
+                        let lvl_msg = if lang.is_en() {
+                            format!(
+                                "§a§lLEVEL UP! §fYou reached §b{lvl}☆ §7({prestige})!"
+                            )
+                        } else {
+                            format!(
                                 "§a§l升级！ §f你已晋升至 §b{lvl}☆ §7（{prestige}）！"
-                            )),
-                        );
+                            )
+                        };
+                        let _ = server.send_message(wid, ChatComponent::from_legacy_str(&lvl_msg));
                     }
                 }
             }
         }
 
         if let Some(wt) = winning_team {
+            let win_msg = if lang.is_en() {
+                format!(
+                    "VICTORY! {} Team won the BedWars game!",
+                    wt.localized_display_name(lang)
+                )
+            } else {
+                format!("胜利！{}赢得了本场起床战争的胜利！", wt.display_name())
+            };
             self.broadcast_arena_chat(
                 server,
-                ChatComponent::text(format!("胜利！{}赢得了本场起床战争的胜利！", wt.display_name()))
+                ChatComponent::text(win_msg)
                     .color(ChatColor::Gold)
                     .bold(true),
             );
@@ -7130,11 +7537,16 @@ impl ArenaRuntime {
             team.forge_emerald_ticks = 0;
             team.trap_cooldown_ticks = 0;
         }
+        let lang = server.language();
         for gen_rt in &mut self.generators {
             gen_rt.tier = gen_rt.initial_tier;
             gen_rt.countdown_secs = generator_period_secs(gen_rt.gen_type, gen_rt.tier);
-            let lines =
-                generator_hologram_lines(gen_rt.gen_type, gen_rt.tier, gen_rt.countdown_secs);
+            let lines = generator_hologram_lines(
+                gen_rt.gen_type,
+                gen_rt.tier,
+                gen_rt.countdown_secs,
+                lang,
+            );
             server.update_hologram(&gen_rt.hologram_ids, &lines);
         }
         self.phase = GamePhase::Initial;
@@ -7240,10 +7652,11 @@ fn format_death_message(
     killer: Option<(&str, Option<TeamColor>)>,
     cause: KillCause,
     is_final_kill: bool,
+    lang: ServerLanguage,
 ) -> String {
     let v = format!("{}{}", victim_team.color_code(), victim_name);
     let suffix = if is_final_kill {
-        " §b§l最终击杀！"
+        lang.tr(" §b§l最终击杀！", " §b§lFINAL KILL!")
     } else {
         ""
     };
@@ -7254,26 +7667,52 @@ fn format_death_message(
                 kteam.map(|t| t.color_code()).unwrap_or("§f"),
                 kname
             );
-            let body = match cause {
-                KillCause::Void => format!("{v} §7被 {k} §7打入了虚空！"),
-                KillCause::Projectile => format!("{v} §7被 {k} §7一箭射杀！"),
-                KillCause::Explosion => format!("{v} §7被 {k} §7用 TNT 炸死了！"),
-                KillCause::Fire => format!("{v} §7被 {k} §7用火球炸死了！"),
-                KillCause::Fall => format!("{v} §7被 {k} §7摔落致死！"),
-                KillCause::Mob => format!("{v} §7被 {k} §7的召唤生物击杀了！"),
-                KillCause::Disconnect => format!("{v} §7在战斗中退出，击杀归属 {k}§7！"),
-                KillCause::Melee | KillCause::Custom => format!("{v} §7被 {k} §7击杀了！"),
+            let body = if lang.is_en() {
+                match cause {
+                    KillCause::Void => format!("{v} §7was knocked into the void by {k}§7."),
+                    KillCause::Projectile => format!("{v} §7was shot by {k}§7."),
+                    KillCause::Explosion => format!("{v} §7was blown up by {k}§7."),
+                    KillCause::Fire => format!("{v} §7was fireballed by {k}§7."),
+                    KillCause::Fall => format!("{v} §7was knocked off a cliff by {k}§7."),
+                    KillCause::Mob => format!("{v} §7was killed by {k}§7's mob."),
+                    KillCause::Disconnect => {
+                        format!("{v} §7disconnected during combat with {k}§7.")
+                    }
+                    KillCause::Melee | KillCause::Custom => format!("{v} §7was killed by {k}§7."),
+                }
+            } else {
+                match cause {
+                    KillCause::Void => format!("{v} §7被 {k} §7打入了虚空！"),
+                    KillCause::Projectile => format!("{v} §7被 {k} §7一箭射杀！"),
+                    KillCause::Explosion => format!("{v} §7被 {k} §7用 TNT 炸死了！"),
+                    KillCause::Fire => format!("{v} §7被 {k} §7用火球炸死了！"),
+                    KillCause::Fall => format!("{v} §7被 {k} §7摔落致死！"),
+                    KillCause::Mob => format!("{v} §7被 {k} §7的召唤生物击杀了！"),
+                    KillCause::Disconnect => format!("{v} §7在战斗中退出，击杀归属 {k}§7！"),
+                    KillCause::Melee | KillCause::Custom => format!("{v} §7被 {k} §7击杀了！"),
+                }
             };
             format!("{body}{suffix}")
         }
         None => {
-            let body = match cause {
-                KillCause::Void => format!("{v} §7坠入了虚空！"),
-                KillCause::Fall => format!("{v} §7摔死了！"),
-                KillCause::Explosion => format!("{v} §7被炸死了！"),
-                KillCause::Fire => format!("{v} §7被火球炸死了！"),
-                KillCause::Disconnect => format!("{v} §7断线阵亡了！"),
-                _ => format!("{v} §7阵亡了！"),
+            let body = if lang.is_en() {
+                match cause {
+                    KillCause::Void => format!("{v} §7fell into the void."),
+                    KillCause::Fall => format!("{v} §7fell to their death."),
+                    KillCause::Explosion => format!("{v} §7blew up."),
+                    KillCause::Fire => format!("{v} §7was blown up by a fireball."),
+                    KillCause::Disconnect => format!("{v} §7disconnected."),
+                    _ => format!("{v} §7died."),
+                }
+            } else {
+                match cause {
+                    KillCause::Void => format!("{v} §7坠入了虚空！"),
+                    KillCause::Fall => format!("{v} §7摔死了！"),
+                    KillCause::Explosion => format!("{v} §7被炸死了！"),
+                    KillCause::Fire => format!("{v} §7被火球炸死了！"),
+                    KillCause::Disconnect => format!("{v} §7断线阵亡了！"),
+                    _ => format!("{v} §7阵亡了！"),
+                }
             };
             format!("{body}{suffix}")
         }
@@ -7422,12 +7861,21 @@ fn generator_hologram_lines(
     gen_type: GeneratorType,
     tier: u8,
     countdown_secs: u64,
+    lang: ServerLanguage,
 ) -> [String; 2] {
-    let label = match gen_type {
-        GeneratorType::Diamond => format!("§b§l钻石 §e{} 级", roman_tier(tier)),
-        _ => format!("§2§l绿宝石 §e{} 级", roman_tier(tier)),
-    };
-    [label, format!("§e将在 §c{countdown_secs} §e秒后生成")]
+    if lang.is_en() {
+        let label = match gen_type {
+            GeneratorType::Diamond => format!("§b§lDiamond §eTier {}", roman_tier(tier)),
+            _ => format!("§2§lEmerald §eTier {}", roman_tier(tier)),
+        };
+        [label, format!("§7Spawns in §c{countdown_secs}s")]
+    } else {
+        let label = match gen_type {
+            GeneratorType::Diamond => format!("§b§l钻石 §e{} 级", roman_tier(tier)),
+            _ => format!("§2§l绿宝石 §e{} 级", roman_tier(tier)),
+        };
+        [label, format!("§e将在 §c{countdown_secs} §e秒后生成")]
+    }
 }
 
 fn mob_space_clear(

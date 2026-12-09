@@ -591,17 +591,18 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
     });
     let mut bw_score_pkts: Vec<PlayClientbound> = red_start_pkts.clone();
     if !has_playing_score {
-        let (_, extra_scores) = p_red
+        let (matched, extra_scores) = p_red
             .recv_until(Duration::from_secs(2), true, |p| match p {
                 PlayClientbound::UpdateScore { score_name, .. }
                     if score_name.contains("击杀数") || score_name.contains("红") =>
                 {
-                    Some(())
+                    Some(p.clone())
                 }
                 _ => None,
             })
             .await?;
         bw_score_pkts.extend(extra_scores);
+        bw_score_pkts.push(matched);
     }
     let has_bw_author_last_line = |pkts: &[PlayClientbound]| {
         pkts.iter().any(|p| {
@@ -616,17 +617,18 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
         })
     };
     if !has_bw_author_last_line(&bw_score_pkts) {
-        let (_, extra_author) = p_red
+        let (matched, extra_author) = p_red
             .recv_until(Duration::from_secs(2), true, |p| match p {
                 PlayClientbound::UpdateScore {
                     score_name,
                     value: Some(1),
                     ..
-                } if score_name == "§7by a05777" => Some(()),
+                } if score_name == "§7by a05777" => Some(p.clone()),
                 _ => None,
             })
             .await?;
         bw_score_pkts.extend(extra_author);
+        bw_score_pkts.push(matched);
     }
     assert!(
         bw_score_pkts.iter().any(|p| matches!(

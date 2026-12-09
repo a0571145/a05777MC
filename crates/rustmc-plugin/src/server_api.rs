@@ -4,7 +4,7 @@ use crate::event::DamageCause;
 use crate::plugin::PluginMetadata;
 use rustmc_types::{
     BlockPos, BlockState, ChatComponent, EntityId, GameMode, HologramSpec, ItemStack, Location,
-    NpcSpec, ServerConfig, Slot, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
+    NpcSpec, ServerConfig, ServerLanguage, Slot, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -67,6 +67,11 @@ pub trait ServerHandle: Send + Sync {
 
     /// Returns a clone of the active [`ServerConfig`].
     fn config(&self) -> ServerConfig;
+
+    /// Returns the active server language (`Zh` or `En`).
+    fn language(&self) -> ServerLanguage {
+        self.config().language
+    }
 
     /// Returns snapshots of all currently online players.
     fn online_players(&self) -> Vec<PlayerSnapshot>;
@@ -1235,6 +1240,18 @@ pub mod testing {
         /// Replaces the mock server configuration.
         pub fn set_config(&self, config: ServerConfig) {
             *self.config.write() = config;
+        }
+
+        /// Updates the active [`ServerLanguage`] in the mock server configuration.
+        pub fn set_language(&self, language: ServerLanguage) {
+            self.config.write().language = language;
+        }
+
+        /// Creates a new [`MockServerHandle`] configured for the given [`ServerLanguage`].
+        pub fn with_language(language: ServerLanguage) -> Self {
+            let mock = Self::new();
+            mock.set_config(ServerConfig::default_for_language(language));
+            mock
         }
 
         /// Registers or updates an online player snapshot (and ensures their inventory/world exist).
@@ -2554,7 +2571,8 @@ pub mod testing {
                 .enumerate()
                 .filter_map(|(i, slot)| slot.map(|s| (i, s)))
                 .collect();
-            self.open_chest_gui(player_uuid, 98, ChatComponent::text("箱子"), 3, items)
+            let title = self.language().tr("箱子", "Chest");
+            self.open_chest_gui(player_uuid, 98, ChatComponent::text(title), 3, items)
         }
 
         fn open_ender_chest(&self, player_uuid: Uuid) -> bool {
@@ -2564,7 +2582,8 @@ pub mod testing {
                 .enumerate()
                 .filter_map(|(i, slot)| slot.map(|s| (i, s)))
                 .collect();
-            self.open_chest_gui(player_uuid, 99, ChatComponent::text("末影箱"), 3, items)
+            let title = self.language().tr("末影箱", "Ender Chest");
+            self.open_chest_gui(player_uuid, 99, ChatComponent::text(title), 3, items)
         }
 
         fn clear_world_containers(&self, world: &str) {

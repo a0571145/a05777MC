@@ -8,7 +8,7 @@ use rand::rngs::OsRng;
 use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
-use rustmc_types::{parse_uuid_flexible, GameProfile, NetworkConfig, ProfileProperty};
+use rustmc_types::{parse_uuid_flexible, GameProfile, NetworkConfig, ProfileProperty, ServerConfig, ServerLanguage};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use std::io::Read;
@@ -456,6 +456,7 @@ pub struct MojangSessionVerifier {
     prevent_proxy_connections: bool,
     agent: ureq::Agent,
     certificate_keys: Vec<RsaPublicKey>,
+    language: ServerLanguage,
 }
 
 impl std::fmt::Debug for MojangSessionVerifier {
@@ -492,6 +493,17 @@ impl MojangSessionVerifier {
         Self::with_endpoint(url, cfg.prevent_proxy_connections)
     }
 
+    /// Creates a [`MojangSessionVerifier`] from [`ServerConfig`], inheriting `cfg.language`.
+    pub fn from_config(cfg: &ServerConfig) -> Self {
+        Self::from_network_config(&cfg.network).with_language(cfg.language)
+    }
+
+    /// Sets the [`ServerLanguage`] used for online-mode authentication error messages.
+    pub fn with_language(mut self, language: ServerLanguage) -> Self {
+        self.language = language;
+        self
+    }
+
     /// Creates a [`MojangSessionVerifier`] targeting a custom `hasJoined` URL.
     pub fn with_endpoint(
         has_joined_url: impl Into<String>,
@@ -507,6 +519,7 @@ impl MojangSessionVerifier {
             prevent_proxy_connections,
             agent,
             certificate_keys: default_mojang_certificate_keys(),
+            language: ServerLanguage::Zh,
         }
     }
 
@@ -620,27 +633,46 @@ impl SessionVerifier for MojangSessionVerifier {
         let url = self.build_request_url(username, server_hash, client_ip);
         let expected_username = username.to_string();
         let agent = self.agent.clone();
+        let lang = self.language;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<GameProfile> {
             let response = match agent.get(&url).call() {
                 Ok(resp) => resp,
                 Err(ureq::Error::Status(204, _)) => {
-                    return Err(anyhow!("未通过 Mojang 正版会话校验（请确认使用正版账号登录）"));
+                    return Err(anyhow!(lang.tr(
+                        "未通过 Mojang 正版会话校验（请确认使用正版账号登录）",
+                        "Failed to verify Mojang session (please log in with a valid Minecraft account)",
+                    )));
                 }
                 Err(ureq::Error::Status(code, _)) => {
-                    return Err(anyhow!("Mojang 会话服务器返回异常状态码 HTTP {code}"));
+                    return Err(anyhow!(if lang.is_en() {
+                        format!("Mojang session server returned unexpected HTTP status {code}")
+                    } else {
+                        format!("Mojang 会话服务器返回异常状态码 HTTP {code}")
+                    }));
                 }
                 Err(ureq::Error::Transport(err)) => {
-                    return Err(anyhow!("无法连接 Mojang 会话服务器：{err}"));
+                    return Err(anyhow!(if lang.is_en() {
+                        format!("Could not reach Mojang session server: {err}")
+                    } else {
+                        format!("无法连接 Mojang 会话服务器：{err}")
+                    }));
                 }
             };
 
             let status = response.status();
             if status == 204 {
-                return Err(anyhow!("未通过 Mojang 正版会话校验（请确认使用正版账号登录）"));
+                return Err(anyhow!(lang.tr(
+                    "未通过 Mojang 正版会话校验（请确认使用正版账号登录）",
+                    "Failed to verify Mojang session (please log in with a valid Minecraft account)",
+                )));
             }
             if status != 200 {
-                return Err(anyhow!("Mojang 会话服务器返回异常状态码 HTTP {status}"));
+                return Err(anyhow!(if lang.is_en() {
+                    format!("Mojang session server returned unexpected HTTP status {status}")
+                } else {
+                    format!("Mojang 会话服务器返回异常状态码 HTTP {status}")
+                }));
             }
 
             let mut body = Vec::new();
@@ -648,15 +680,28 @@ impl SessionVerifier for MojangSessionVerifier {
                 .into_reader()
                 .take(MAX_HAS_JOINED_RESPONSE_BYTES + 1)
                 .read_to_end(&mut body)
-                .context("读取 Mojang 会话响应失败")?;
+                .context(lang.tr(
+                    "读取 Mojang 会话响应失败",
+                    "Failed to read Mojang session response",
+                ))?;
             if (body.len() as u64) > MAX_HAS_JOINED_RESPONSE_BYTES {
-                return Err(anyhow!("Mojang 会话响应体过大"));
+                return Err(anyhow!(lang.tr(
+                    "Mojang 会话响应体过大",
+                    "Mojang session response body is too large",
+                )));
             }
 
-            let parsed: HasJoinedResponse =
-                serde_json::from_slice(&body).context("解析 Mojang 会话响应 JSON 失败")?;
-            let uuid = parse_uuid_flexible(&parsed.id)
-                .map_err(|e| anyhow!("Mojang 返回的玩家 UUID 无效：{e}"))?;
+            let parsed: HasJoinedResponse = serde_json::from_slice(&body).context(lang.tr(
+                "解析 Mojang 会话响应 JSON 失败",
+                "Failed to parse Mojang session response JSON",
+            ))?;
+            let uuid = parse_uuid_flexible(&parsed.id).map_err(|e| {
+                anyhow!(if lang.is_en() {
+                    format!("Mojang returned an invalid player UUID: {e}")
+                } else {
+                    format!("Mojang 返回的玩家 UUID 无效：{e}")
+                })
+            })?;
 
             if parsed.name.is_empty()
                 || parsed.name.len() > 16
@@ -665,10 +710,16 @@ impl SessionVerifier for MojangSessionVerifier {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
-                return Err(anyhow!("Mojang 返回的玩家用户名格式无效"));
+                return Err(anyhow!(lang.tr(
+                    "Mojang 返回的玩家用户名格式无效",
+                    "Mojang returned an invalid player username",
+                )));
             }
             if !parsed.name.eq_ignore_ascii_case(&expected_username) {
-                return Err(anyhow!("Mojang 返回的用户名与登录请求不匹配"));
+                return Err(anyhow!(lang.tr(
+                    "Mojang 返回的用户名与登录请求不匹配",
+                    "Mojang returned a username that does not match the login request",
+                )));
             }
 
             let properties = parsed
@@ -688,7 +739,13 @@ impl SessionVerifier for MojangSessionVerifier {
             })
         })
         .await
-        .map_err(|e| anyhow!("会话验证任务异常中断：{e}"))?
+        .map_err(|e| {
+            anyhow!(if lang.is_en() {
+                format!("Session verification task aborted unexpectedly: {e}")
+            } else {
+                format!("会话验证任务异常中断：{e}")
+            })
+        })?
     }
 }
 

@@ -8,7 +8,7 @@ use rustmc_bedwars_api::{
     TeamColor, TeamUpgradeHandler, TrapType,
 };
 use rustmc_plugin::{EventBus, ServerHandle};
-use rustmc_types::{hide_flags, ChatColor, ChatComponent, ItemStack, Location};
+use rustmc_types::{hide_flags, ChatColor, ChatComponent, ItemStack, Location, ServerLanguage};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -60,18 +60,33 @@ pub fn upgrade_id_for_slot(slot: usize) -> Option<&'static str> {
 
 /// Returns the localized Chinese display name for a built-in upgrade or trap ID.
 pub fn upgrade_display_name(id: &str) -> &str {
-    match id {
-        "sharpness" => "锋利附魔",
-        "reinforced_armor" => "护甲强化",
-        "maniac_miner" => "疯狂矿工",
-        "iron_forge" => "岛屿熔炉",
-        "heal_pool" => "治愈池",
-        "dragon_buff" => "末影龙增益",
-        "trap_its_a_trap" => "这是个陷阱！",
-        "trap_counter_offensive" => "反攻陷阱",
-        "trap_alarm" => "警报陷阱",
-        "trap_miner_fatigue" => "挖掘疲劳陷阱",
-        other => other,
+    upgrade_display_name_localized(id, ServerLanguage::Zh)
+}
+
+/// Returns the localized display name for a built-in upgrade or trap ID (`Zh` or `En`).
+pub fn upgrade_display_name_localized(id: &str, lang: ServerLanguage) -> &str {
+    match (id, lang) {
+        ("sharpness", ServerLanguage::Zh) => "锋利附魔",
+        ("reinforced_armor", ServerLanguage::Zh) => "护甲强化",
+        ("maniac_miner", ServerLanguage::Zh) => "疯狂矿工",
+        ("iron_forge", ServerLanguage::Zh) => "岛屿熔炉",
+        ("heal_pool", ServerLanguage::Zh) => "治愈池",
+        ("dragon_buff", ServerLanguage::Zh) => "末影龙增益",
+        ("trap_its_a_trap", ServerLanguage::Zh) => "这是个陷阱！",
+        ("trap_counter_offensive", ServerLanguage::Zh) => "反攻陷阱",
+        ("trap_alarm", ServerLanguage::Zh) => "警报陷阱",
+        ("trap_miner_fatigue", ServerLanguage::Zh) => "挖掘疲劳陷阱",
+        ("sharpness", ServerLanguage::En) => "Sharpened Swords",
+        ("reinforced_armor", ServerLanguage::En) => "Reinforced Armor",
+        ("maniac_miner", ServerLanguage::En) => "Maniac Miner",
+        ("iron_forge", ServerLanguage::En) => "Iron Forge",
+        ("heal_pool", ServerLanguage::En) => "Heal Pool",
+        ("dragon_buff", ServerLanguage::En) => "Dragon Buff",
+        ("trap_its_a_trap", ServerLanguage::En) => "It's a trap!",
+        ("trap_counter_offensive", ServerLanguage::En) => "Counter-Offensive Trap",
+        ("trap_alarm", ServerLanguage::En) => "Alarm Trap",
+        ("trap_miner_fatigue", ServerLanguage::En) => "Miner Fatigue Trap",
+        (other, _) => other,
     }
 }
 
@@ -95,6 +110,7 @@ fn ensure_lore_color(line: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decorate_upgrade_icon(
     mut icon: ItemStack,
     title: &str,
@@ -103,6 +119,7 @@ fn decorate_upgrade_icon(
     next_cost: Option<u8>,
     diamonds: usize,
     description: &[String],
+    lang: ServerLanguage,
 ) -> ItemStack {
     let maxed = current >= max || next_cost.is_none();
     let can_afford = next_cost.is_some_and(|c| diamonds >= usize::from(c));
@@ -118,15 +135,28 @@ fn decorate_upgrade_icon(
     let mut lore: Vec<String> = description.iter().map(|s| ensure_lore_color(s)).collect();
     lore.push(String::new());
     if let Some(cost) = next_cost.filter(|_| !maxed) {
-        lore.push(format!("§7价格：§b{cost} 钻石"));
-        if can_afford {
-            lore.push("§e点击购买升级！".to_string());
+        if lang.is_en() {
+            lore.push(format!("§7Cost: §b{cost} Diamonds"));
+            if can_afford {
+                lore.push("§eClick to purchase!".to_string());
+            } else {
+                let missing = usize::from(cost) - diamonds;
+                lore.push(format!("§cNot enough Diamonds! Need {missing} more."));
+            }
         } else {
-            let missing = usize::from(cost) - diamonds;
-            lore.push(format!("§c钻石不足！还差 {missing} 钻石"));
+            lore.push(format!("§7价格：§b{cost} 钻石"));
+            if can_afford {
+                lore.push("§e点击购买升级！".to_string());
+            } else {
+                let missing = usize::from(cost) - diamonds;
+                lore.push(format!("§c钻石不足！还差 {missing} 钻石"));
+            }
         }
     } else {
-        lore.push("§6✔ 已达到最高等级！".to_string());
+        lore.push(
+            lang.tr("§6✔ 已达到最高等级！", "§6✔ MAXED!")
+                .to_string(),
+        );
     }
     icon.count = icon.count.clamp(1, icon.max_stack_size());
     let mut stack = icon.with_display(name, lore).add_hide_flags(hide_flags::ALL);
@@ -142,6 +172,7 @@ fn decorate_trap_icon(
     next_trap_cost: Option<u8>,
     diamonds: usize,
     description: &[String],
+    lang: ServerLanguage,
 ) -> ItemStack {
     let can_afford = next_trap_cost.is_some_and(|c| diamonds >= usize::from(c));
     let color = if can_afford { "§a" } else { "§c" };
@@ -150,15 +181,28 @@ fn decorate_trap_icon(
     let mut lore: Vec<String> = description.iter().map(|s| ensure_lore_color(s)).collect();
     lore.push(String::new());
     if let Some(cost) = next_trap_cost {
-        lore.push(format!("§7价格：§b{cost} 钻石"));
-        if can_afford {
-            lore.push("§e点击部署陷阱！".to_string());
+        if lang.is_en() {
+            lore.push(format!("§7Cost: §b{cost} Diamonds"));
+            if can_afford {
+                lore.push("§eClick to queue trap!".to_string());
+            } else {
+                let missing = usize::from(cost) - diamonds;
+                lore.push(format!("§cNot enough Diamonds! Need {missing} more."));
+            }
         } else {
-            let missing = usize::from(cost) - diamonds;
-            lore.push(format!("§c钻石不足！还差 {missing} 钻石"));
+            lore.push(format!("§7价格：§b{cost} 钻石"));
+            if can_afford {
+                lore.push("§e点击部署陷阱！".to_string());
+            } else {
+                let missing = usize::from(cost) - diamonds;
+                lore.push(format!("§c钻石不足！还差 {missing} 钻石"));
+            }
         }
     } else {
-        lore.push("§c陷阱队列已满（3/3）".to_string());
+        lore.push(
+            lang.tr("§c陷阱队列已满（3/3）", "§cTrap queue is full (3/3)")
+                .to_string(),
+        );
     }
     icon.count = icon.count.clamp(1, icon.max_stack_size());
     icon.with_display(name, lore).add_hide_flags(hide_flags::ALL)
@@ -172,6 +216,7 @@ pub fn build_upgrades_gui_items(
     custom_upgrades: &[Arc<dyn TeamUpgradeHandler>],
     custom_traps: &[Arc<dyn CustomTrapHandler>],
 ) -> Vec<(usize, ItemStack)> {
+    let lang = server.language();
     let diamonds = count_currency(server, player_uuid, Currency::Diamond);
     let next_trap_cost = upgrades.next_trap_cost();
 
@@ -180,47 +225,65 @@ pub fn build_upgrades_gui_items(
             10,
             decorate_upgrade_icon(
                 ItemStack::new(267, 1, 0),
-                "锋利附魔",
+                upgrade_display_name_localized("sharpness", lang),
                 upgrades.sharpness,
                 1,
                 (upgrades.sharpness < 1).then_some(4),
                 diamonds,
-                &["全队所有剑永久获得锋利 I".to_string()],
+                &[lang
+                    .tr(
+                        "全队所有剑永久获得锋利 I",
+                        "Your team permanently gains Sharpness I on all swords!",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             11,
             decorate_upgrade_icon(
                 ItemStack::new(311, 1, 0),
-                "护甲强化",
+                upgrade_display_name_localized("reinforced_armor", lang),
                 upgrades.reinforced_armor,
                 4,
                 [2_u8, 4, 8, 16]
                     .get(usize::from(upgrades.reinforced_armor))
                     .copied(),
                 diamonds,
-                &["全队护甲永久获得保护 I - IV".to_string()],
+                &[lang
+                    .tr(
+                        "全队护甲永久获得保护 I - IV",
+                        "Your team permanently gains Protection I - IV on all armor!",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             12,
             decorate_upgrade_icon(
                 ItemStack::new(285, 1, 0),
-                "疯狂矿工",
+                upgrade_display_name_localized("maniac_miner", lang),
                 upgrades.maniac_miner,
                 2,
                 [2_u8, 4]
                     .get(usize::from(upgrades.maniac_miner))
                     .copied(),
                 diamonds,
-                &["全队永久获得急迫 I - II 挖掘加速".to_string()],
+                &[lang
+                    .tr(
+                        "全队永久获得急迫 I - II 挖掘加速",
+                        "All players on your team permanently gain Haste I - II.",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             13,
             decorate_upgrade_icon(
                 ItemStack::new(61, 1, 0),
-                "岛屿熔炉",
+                upgrade_display_name_localized("iron_forge", lang),
                 upgrades.iron_forge,
                 4,
                 [2_u8, 4, 8, 12]
@@ -228,73 +291,112 @@ pub fn build_upgrades_gui_items(
                     .copied(),
                 diamonds,
                 &[
-                    "提升基地资源生成速度".to_string(),
-                    "3 级起额外生成绿宝石".to_string(),
+                    lang.tr("提升基地资源生成速度", "Upgrade resource spawning on your island.")
+                        .to_string(),
+                    lang.tr("3 级起额外生成绿宝石", "Tier 3+ spawns Emeralds.")
+                        .to_string(),
                 ],
+                lang,
             ),
         ),
         (
             14,
             decorate_upgrade_icon(
                 ItemStack::new(138, 1, 0),
-                "治愈池",
+                upgrade_display_name_localized("heal_pool", lang),
                 u8::from(upgrades.heal_pool),
                 1,
                 (!upgrades.heal_pool).then_some(1),
                 diamonds,
-                &["基地附近为己方队友提供持续生命恢复".to_string()],
+                &[lang
+                    .tr(
+                        "基地附近为己方队友提供持续生命恢复",
+                        "Creates a Regeneration field around your base!",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             15,
             decorate_upgrade_icon(
                 ItemStack::new(122, 1, 0),
-                "末影龙增益",
+                upgrade_display_name_localized("dragon_buff", lang),
                 u8::from(upgrades.dragon_buff),
                 1,
                 (!upgrades.dragon_buff).then_some(5),
                 diamonds,
-                &["绝杀阶段为己方额外生成一条末影龙".to_string()],
+                &[lang
+                    .tr(
+                        "绝杀阶段为己方额外生成一条末影龙",
+                        "Spawns an extra Dragon for your team during Sudden Death!",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             28,
             decorate_trap_icon(
                 ItemStack::new(131, 1, 0),
-                "这是个陷阱！",
+                upgrade_display_name_localized("trap_its_a_trap", lang),
                 next_trap_cost,
                 diamonds,
-                &["敌人进入基地时获得失明与缓慢（8秒）".to_string()],
+                &[lang
+                    .tr(
+                        "敌人进入基地时获得失明与缓慢（8秒）",
+                        "Inflicts Blindness and Slowness for 8 seconds.",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             29,
             decorate_trap_icon(
                 ItemStack::new(288, 1, 0),
-                "反攻陷阱",
+                upgrade_display_name_localized("trap_counter_offensive", lang),
                 next_trap_cost,
                 diamonds,
-                &["敌人进入基地时己方获得速度 I 与跳跃提升 II（10秒）".to_string()],
+                &[lang
+                    .tr(
+                        "敌人进入基地时己方获得速度 I 与跳跃提升 II（10秒）",
+                        "Grants Speed I and Jump Boost II for 10s to allies near base.",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             30,
             decorate_trap_icon(
                 ItemStack::new(76, 1, 0),
-                "警报陷阱",
+                upgrade_display_name_localized("trap_alarm", lang),
                 next_trap_cost,
                 diamonds,
-                &["显形隐身敌人并向全队发出警报".to_string()],
+                &[lang
+                    .tr(
+                        "显形隐身敌人并向全队发出警报",
+                        "Reveals invisible players and alerts your team!",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
         (
             31,
             decorate_trap_icon(
                 ItemStack::new(257, 1, 0),
-                "挖掘疲劳陷阱",
+                upgrade_display_name_localized("trap_miner_fatigue", lang),
                 next_trap_cost,
                 diamonds,
-                &["敌人进入基地时获得挖掘疲劳 I（10秒）".to_string()],
+                &[lang
+                    .tr(
+                        "敌人进入基地时获得挖掘疲劳 I（10秒）",
+                        "Inflicts Mining Fatigue I for 10 seconds.",
+                    )
+                    .to_string()],
+                lang,
             ),
         ),
     ];
@@ -317,6 +419,7 @@ pub fn build_upgrades_gui_items(
                 next_cost,
                 diamonds,
                 &def.description,
+                lang,
             );
             items.push((def.slot, stack));
         }
@@ -330,6 +433,7 @@ pub fn build_upgrades_gui_items(
                 next_trap_cost,
                 diamonds,
                 &trap.description(),
+                lang,
             );
             items.push((slot, stack));
         }
@@ -342,7 +446,10 @@ pub fn build_upgrades_gui_items(
                 slot,
                 ItemStack::new(160, 1, 7).with_display(
                     "§8 ",
-                    ["§7下方展示当前已部署的陷阱队列（最多 3 个）"],
+                    [lang.tr(
+                        "§7下方展示当前已部署的陷阱队列（最多 3 个）",
+                        "§7Queued base traps shown below (max 3)",
+                    )],
                 ),
             ));
         }
@@ -356,30 +463,48 @@ pub fn build_upgrades_gui_items(
                     .iter()
                     .find(|t| t.id() == cid)
                     .map(|t| t.display_name())
-                    .unwrap_or_else(|| trap.display_name()),
-                _ => trap.display_name(),
+                    .unwrap_or_else(|| trap.localized_display_name(lang)),
+                _ => trap.localized_display_name(lang),
             };
             ItemStack::new(351, 1, 10)
                 .with_display(
-                    format!("§a§l陷阱槽位 #{}：§f{trap_name}", idx + 1),
+                    if lang.is_en() {
+                        format!("§a§lTrap #{}: §f{trap_name}", idx + 1)
+                    } else {
+                        format!("§a§l陷阱槽位 #{}：§f{trap_name}", idx + 1)
+                    },
                     [
-                        "§7已部署在基地中",
-                        "§7敌人入侵基地时将按先进先出顺序触发",
+                        lang.tr("§7已部署在基地中", "§7Active in your base"),
+                        lang.tr(
+                            "§7敌人入侵基地时将按先进先出顺序触发",
+                            "§7Triggers in FIFO order when enemies enter",
+                        ),
                     ],
                 )
                 .add_hide_flags(hide_flags::ALL)
         } else {
             let cost_line = match next_trap_cost {
+                Some(cost) if lang.is_en() => format!("§7Next Trap Cost: §b{cost} Diamonds"),
                 Some(cost) => format!("§7下一个陷阱费用：§b{cost} 钻石"),
-                None => "§c陷阱队列已满（3/3）".to_string(),
+                None => lang
+                    .tr("§c陷阱队列已满（3/3）", "§cTrap queue is full (3/3)")
+                    .to_string(),
             };
             ItemStack::new(160, 1, 7)
                 .with_display(
-                    format!("§7陷阱槽位 #{}：§8未部署", idx + 1),
+                    if lang.is_en() {
+                        format!("§7Trap #{}: §8Empty", idx + 1)
+                    } else {
+                        format!("§7陷阱槽位 #{}：§8未部署", idx + 1)
+                    },
                     vec![
-                        "§7尚未部署陷阱".to_string(),
+                        lang.tr("§7尚未部署陷阱", "§7No trap queued").to_string(),
                         cost_line,
-                        "§e点击上方陷阱图标即可部署！".to_string(),
+                        lang.tr(
+                            "§e点击上方陷阱图标即可部署！",
+                            "§eClick a trap above to queue one!",
+                        )
+                        .to_string(),
                     ],
                 )
                 .add_hide_flags(hide_flags::ALL)
@@ -402,7 +527,12 @@ pub fn open_upgrades_gui(
     server.open_chest_gui(
         player_uuid,
         UPGRADES_WINDOW_ID,
-        ChatComponent::text("团队升级与陷阱").color(ChatColor::DarkGray),
+        ChatComponent::text(
+            server
+                .language()
+                .tr("团队升级与陷阱", "Team Upgrades & Traps"),
+        )
+        .color(ChatColor::DarkGray),
         6,
         items,
     )
@@ -448,7 +578,12 @@ pub fn prepare_team_upgrade(
         if current >= def.max_level {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("该升级已达到最高等级！").color(ChatColor::Red),
+                ChatComponent::text(
+                    server
+                        .language()
+                        .tr("该升级已达到最高等级！", "This upgrade is already maxed!"),
+                )
+                .color(ChatColor::Red),
             );
             play_shop_feedback_sound(server, player_uuid, false);
             return None;
@@ -469,7 +604,11 @@ pub fn prepare_team_upgrade(
         let Some(cost) = upgrades.next_trap_cost() else {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("陷阱队列已满（最多 3 个）！").color(ChatColor::Red),
+                ChatComponent::text(server.language().tr(
+                    "陷阱队列已满（最多 3 个）！",
+                    "Trap queue is full (max 3 traps)!",
+                ))
+                .color(ChatColor::Red),
             );
             play_shop_feedback_sound(server, player_uuid, false);
             return None;
@@ -571,7 +710,11 @@ pub fn prepare_team_upgrade(
                 let Some(cost) = upgrades.next_trap_cost() else {
                     let _ = server.send_message(
                         player_uuid,
-                        ChatComponent::text("陷阱队列已满（最多 3 个）！").color(ChatColor::Red),
+                        ChatComponent::text(server.language().tr(
+                            "陷阱队列已满（最多 3 个）！",
+                            "Trap queue is full (max 3 traps)!",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     play_shop_feedback_sound(server, player_uuid, false);
                     return None;
@@ -589,6 +732,7 @@ pub fn prepare_team_upgrade(
     };
 
     if count_currency(server, player_uuid, Currency::Diamond) < usize::from(plan.cost) {
+        let lang = server.language();
         let disp = custom_upgrades
             .iter()
             .find(|h| h.definition().id == upgrade_id)
@@ -599,12 +743,13 @@ pub fn prepare_team_upgrade(
                     .find(|t| t.id() == upgrade_id)
                     .map(|t| t.display_name().to_string())
             })
-            .unwrap_or_else(|| upgrade_display_name(upgrade_id).to_string());
-        let _ = server.send_message(
-            player_uuid,
-            ChatComponent::text(format!("购买「{disp}」需要 {} 颗钻石！", plan.cost))
-                .color(ChatColor::Red),
-        );
+            .unwrap_or_else(|| upgrade_display_name_localized(upgrade_id, lang).to_string());
+        let msg = if lang.is_en() {
+            format!("You need {} Diamonds to buy {disp}!", plan.cost)
+        } else {
+            format!("购买「{disp}」需要 {} 颗钻石！", plan.cost)
+        };
+        let _ = server.send_message(player_uuid, ChatComponent::text(msg).color(ChatColor::Red));
         play_shop_feedback_sound(server, player_uuid, false);
         return None;
     }
@@ -669,13 +814,15 @@ pub fn commit_prepared_upgrade(
         upgrades
             .custom_levels
             .insert(plan.upgrade_id.clone(), next);
+        let lang = server.language();
         for &mate in notify_team_players {
             play_shop_feedback_sound(server, mate, true);
-            let _ = server.send_message(
-                mate,
-                ChatComponent::text(format!("队友购买了升级：{}", def.display_name))
-                    .color(ChatColor::Green),
-            );
+            let msg = if lang.is_en() {
+                format!("Teammate purchased upgrade: {}", def.display_name)
+            } else {
+                format!("队友购买了升级：{}", def.display_name)
+            };
+            let _ = server.send_message(mate, ChatComponent::text(msg).color(ChatColor::Green));
         }
         return Some(Some((Arc::clone(handler), next)));
     }
@@ -764,6 +911,7 @@ pub fn commit_prepared_upgrade(
         }
     }
 
+    let lang = server.language();
     let display = custom_upgrades
         .iter()
         .find(|h| h.definition().id == plan.upgrade_id)
@@ -774,15 +922,17 @@ pub fn commit_prepared_upgrade(
                 .find(|t| t.id() == plan.upgrade_id)
                 .map(|t| t.display_name().to_string())
         })
-        .unwrap_or_else(|| upgrade_display_name(&plan.upgrade_id).to_string());
+        .unwrap_or_else(|| upgrade_display_name_localized(&plan.upgrade_id, lang).to_string());
 
     let _ = team;
     for &mate in notify_team_players {
         play_shop_feedback_sound(server, mate, true);
-        let _ = server.send_message(
-            mate,
-            ChatComponent::text(format!("队友购买了升级：{display}")).color(ChatColor::Green),
-        );
+        let msg = if lang.is_en() {
+            format!("Teammate purchased upgrade: {display}")
+        } else {
+            format!("队友购买了升级：{display}")
+        };
+        let _ = server.send_message(mate, ChatComponent::text(msg).color(ChatColor::Green));
     }
     Some(None)
 }
@@ -811,7 +961,12 @@ pub fn purchase_team_upgrade(
         if current >= def.max_level {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("该升级已达到最高等级！").color(ChatColor::Red),
+                ChatComponent::text(
+                    server
+                        .language()
+                        .tr("该升级已达到最高等级！", "This upgrade is already maxed!"),
+                )
+                .color(ChatColor::Red),
             );
             return Ok(false);
         }
@@ -844,7 +999,11 @@ pub fn purchase_team_upgrade(
         let Some(cost) = upgrades.next_trap_cost() else {
             let _ = server.send_message(
                 player_uuid,
-                ChatComponent::text("陷阱队列已满（最多 3 个）！").color(ChatColor::Red),
+                ChatComponent::text(server.language().tr(
+                    "陷阱队列已满（最多 3 个）！",
+                    "Trap queue is full (max 3 traps)!",
+                ))
+                .color(ChatColor::Red),
             );
             return Ok(false);
         };
@@ -967,7 +1126,11 @@ pub fn purchase_team_upgrade(
             let Some(cost) = upgrades.next_trap_cost() else {
                 let _ = server.send_message(
                     player_uuid,
-                    ChatComponent::text("陷阱队列已满（最多 3 个）！").color(ChatColor::Red),
+                    ChatComponent::text(server.language().tr(
+                        "陷阱队列已满（最多 3 个）！",
+                        "Trap queue is full (max 3 traps)!",
+                    ))
+                    .color(ChatColor::Red),
                 );
                 return Ok(false);
             };
@@ -994,6 +1157,7 @@ pub fn purchase_team_upgrade(
         _ => return Ok(false),
     }
 
+    let lang = server.language();
     let display = custom_upgrades
         .iter()
         .find(|h| h.definition().id == upgrade_id)
@@ -1004,13 +1168,15 @@ pub fn purchase_team_upgrade(
                 .find(|t| t.id() == upgrade_id)
                 .map(|t| t.display_name().to_string())
         })
-        .unwrap_or_else(|| upgrade_display_name(upgrade_id).to_string());
+        .unwrap_or_else(|| upgrade_display_name_localized(upgrade_id, lang).to_string());
 
     for &mate in team_players {
-        let _ = server.send_message(
-            mate,
-            ChatComponent::text(format!("队友购买了升级：{display}")).color(ChatColor::Green),
-        );
+        let msg = if lang.is_en() {
+            format!("Teammate purchased upgrade: {display}")
+        } else {
+            format!("队友购买了升级：{display}")
+        };
+        let _ = server.send_message(mate, ChatComponent::text(msg).color(ChatColor::Green));
     }
     Ok(true)
 }
@@ -1027,14 +1193,14 @@ fn charge_diamonds(
     server: &dyn ServerHandle,
 ) -> bool {
     if count_currency(server, player_uuid, Currency::Diamond) < usize::from(cost) {
-        let _ = server.send_message(
-            player_uuid,
-            ChatComponent::text(format!(
-                "购买「{}」需要 {cost} 颗钻石！",
-                upgrade_display_name(upgrade_id)
-            ))
-            .color(ChatColor::Red),
-        );
+        let lang = server.language();
+        let name = upgrade_display_name_localized(upgrade_id, lang);
+        let msg = if lang.is_en() {
+            format!("You need {cost} Diamonds to buy {name}!")
+        } else {
+            format!("购买「{name}」需要 {cost} 颗钻石！")
+        };
+        let _ = server.send_message(player_uuid, ChatComponent::text(msg).color(ChatColor::Red));
         return false;
     }
 
@@ -1112,21 +1278,44 @@ pub fn commit_trap_trigger(
             .cloned(),
     };
 
+    let lang = server.language();
     let (subtitle, chat_msg) = match &trap {
         TrapType::Alarm => {
             let intruder_label = match candidate.intruder_team {
-                Some(t) => format!("{}[{}] {}", t.color_code(), t.short_code(), candidate.intruder_name),
+                Some(t) => format!(
+                    "{}[{}] {}",
+                    t.color_code(),
+                    t.localized_short_code(lang),
+                    candidate.intruder_name
+                ),
                 None => format!("§f{}", candidate.intruder_name),
             };
-            (
-                format!("{intruder_label} §e闯入了你的基地！"),
-                format!("§c§l警报陷阱触发！ {intruder_label} §e闯入了你的基地！"),
-            )
+            if lang.is_en() {
+                (
+                    format!("{intruder_label} §eentered your base!"),
+                    format!("§c§lALARM TRAP! {intruder_label} §eentered your base!"),
+                )
+            } else {
+                (
+                    format!("{intruder_label} §e闯入了你的基地！"),
+                    format!("§c§l警报陷阱触发！ {intruder_label} §e闯入了你的基地！"),
+                )
+            }
         }
-        _ => (
-            format!("§e「{}」已被敌方触发！", trap.display_name()),
-            format!("§c基地触发了「{}」！", trap.display_name()),
-        ),
+        _ => {
+            let trap_name = trap.localized_display_name(lang);
+            if lang.is_en() {
+                (
+                    format!("§e{trap_name} was triggered!"),
+                    format!("§cYour {trap_name} was triggered!"),
+                )
+            } else {
+                (
+                    format!("§e「{trap_name}」已被敌方触发！"),
+                    format!("§c基地触发了「{trap_name}」！"),
+                )
+            }
+        }
     };
 
     for &mate in notify_defenders {
@@ -1137,7 +1326,11 @@ pub fn commit_trap_trigger(
         server.play_sound(mate, "mob.enderdragon.growl", sound_loc, 1.0, 1.5);
         let _ = server.send_title(
             mate,
-            Some(ChatComponent::text("陷阱已触发！").color(ChatColor::Red).bold(true)),
+            Some(
+                ChatComponent::text(lang.tr("陷阱已触发！", "TRAP TRIGGERED!"))
+                    .color(ChatColor::Red)
+                    .bold(true),
+            ),
             Some(ChatComponent::from_legacy_str(&subtitle)),
             5,
             40,
@@ -1211,26 +1404,50 @@ pub fn check_and_trigger_trap(
         }
     }
 
+    let lang = server.language();
     let intruder_name = server
         .get_player(intruder_uuid)
         .map(|s| s.username)
-        .unwrap_or_else(|| "敌人".to_string());
+        .unwrap_or_else(|| lang.tr("敌人", "An enemy").to_string());
     let (subtitle, chat_msg) = match &trap {
-        TrapType::Alarm => (
-            format!("§f{intruder_name} §e闯入了你的基地！"),
-            format!("§c§l警报陷阱触发！ §f{intruder_name} §e闯入了你的基地！"),
-        ),
-        _ => (
-            format!("§e「{}」已被敌方触发！", trap.display_name()),
-            format!("§c基地触发了「{}」！", trap.display_name()),
-        ),
+        TrapType::Alarm => {
+            if lang.is_en() {
+                (
+                    format!("§f{intruder_name} §eentered your base!"),
+                    format!("§c§lALARM TRAP! §f{intruder_name} §eentered your base!"),
+                )
+            } else {
+                (
+                    format!("§f{intruder_name} §e闯入了你的基地！"),
+                    format!("§c§l警报陷阱触发！ §f{intruder_name} §e闯入了你的基地！"),
+                )
+            }
+        }
+        _ => {
+            let trap_name = trap.localized_display_name(lang);
+            if lang.is_en() {
+                (
+                    format!("§e{trap_name} was triggered!"),
+                    format!("§cYour {trap_name} was triggered!"),
+                )
+            } else {
+                (
+                    format!("§e「{trap_name}」已被敌方触发！"),
+                    format!("§c基地触发了「{trap_name}」！"),
+                )
+            }
+        }
     };
     for &mate in defenders {
         let sound_loc = server.get_player(mate).map(|s| s.location).unwrap_or(bed_loc);
         server.play_sound(mate, "mob.enderdragon.growl", sound_loc, 1.0, 1.5);
         let _ = server.send_title(
             mate,
-            Some(ChatComponent::text("陷阱已触发！").color(ChatColor::Red).bold(true)),
+            Some(
+                ChatComponent::text(lang.tr("陷阱已触发！", "TRAP TRIGGERED!"))
+                    .color(ChatColor::Red)
+                    .bold(true),
+            ),
             Some(ChatComponent::from_legacy_str(&subtitle)),
             5,
             40,

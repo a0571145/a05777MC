@@ -2,6 +2,7 @@
 //! and BungeeCord CIDR trusted proxy matching.
 
 use crate::game::{Difficulty, GameMode};
+use crate::i18n::ServerLanguage;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -9,14 +10,21 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 
+/// Default Simplified Chinese server MOTD.
+pub const DEFAULT_MOTD_ZH: &str = "§a§lRustMC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)";
+
+/// Default English server MOTD.
+pub const DEFAULT_MOTD_EN: &str =
+    "§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4+)";
+
 /// Errors returned while loading or saving [`ServerConfig`].
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("I/O 错误：{0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("解析 TOML 配置失败：{0}")]
+    #[error("failed to parse TOML config: {0}")]
     TomlDe(#[from] toml::de::Error),
-    #[error("序列化 TOML 配置失败：{0}")]
+    #[error("failed to serialize TOML config: {0}")]
     TomlSer(#[from] toml::ser::Error),
 }
 
@@ -24,6 +32,9 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    /// Active server localization language (`"zh"` or `"en"`).
+    #[serde(default)]
+    pub language: ServerLanguage,
     pub network: NetworkConfig,
     pub bungeecord: BungeeCordConfig,
     pub world: WorldConfig,
@@ -36,6 +47,17 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Creates a default [`ServerConfig`] pre-configured for the given [`ServerLanguage`].
+    pub fn default_for_language(lang: ServerLanguage) -> Self {
+        let mut cfg = Self {
+            language: lang,
+            ..Self::default()
+        };
+        if lang.is_en() {
+            cfg.network.motd = DEFAULT_MOTD_EN.to_string();
+        }
+        cfg
+    }
     /// Loads configuration from `path`, or writes and returns `ServerConfig::default()` if the file
     /// does not yet exist.
     pub fn load_or_create(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -72,6 +94,7 @@ impl ServerConfig {
         let mut cfg = Self::default();
         let mut server_ip = String::from("0.0.0.0");
         let mut server_port: u16 = 25565;
+        let mut motd_overridden = false;
 
         for raw_line in s.lines() {
             let line = raw_line.trim();
@@ -85,6 +108,11 @@ impl ServerConfig {
             let val = v.trim();
 
             match key {
+                "language" => {
+                    if let Some(lang) = ServerLanguage::parse_str(val) {
+                        cfg.language = lang;
+                    }
+                }
                 "server-ip" => {
                     if !val.is_empty() {
                         server_ip = val.to_string();
@@ -100,7 +128,10 @@ impl ServerConfig {
                         cfg.network.max_players = n;
                     }
                 }
-                "motd" => cfg.network.motd = val.to_string(),
+                "motd" => {
+                    cfg.network.motd = val.to_string();
+                    motd_overridden = true;
+                }
                 "online-mode" => {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.network.online_mode = b;
@@ -170,6 +201,10 @@ impl ServerConfig {
         } else {
             format!("{server_ip}:{server_port}")
         };
+
+        if cfg.language.is_en() && !motd_overridden {
+            cfg.network.motd = DEFAULT_MOTD_EN.to_string();
+        }
 
         cfg
     }
@@ -276,7 +311,7 @@ impl Default for NetworkConfig {
         Self {
             bind_address: "0.0.0.0:25565".to_string(),
             max_players: 100,
-            motd: "§a§lRustMC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)".to_string(),
+            motd: DEFAULT_MOTD_ZH.to_string(),
             online_mode: true,
             prevent_proxy_connections: false,
             session_server_url: None,
@@ -725,6 +760,30 @@ generate-structures=true
         let example = include_str!("../../../server.toml.example");
         let parsed = ServerConfig::from_toml_str(example).unwrap();
         assert_eq!(parsed, ServerConfig::default());
+    }
+
+    #[test]
+    fn default_for_language_and_server_en_toml() {
+        let zh_cfg = ServerConfig::default_for_language(ServerLanguage::Zh);
+        assert_eq!(zh_cfg.language, ServerLanguage::Zh);
+        assert_eq!(zh_cfg.network.motd, DEFAULT_MOTD_ZH);
+
+        let en_cfg = ServerConfig::default_for_language(ServerLanguage::En);
+        assert_eq!(en_cfg.language, ServerLanguage::En);
+        assert_eq!(en_cfg.network.motd, DEFAULT_MOTD_EN);
+
+        let en_toml = include_str!("../../../server.en.toml");
+        let parsed = ServerConfig::from_toml_str(en_toml).unwrap();
+        assert_eq!(parsed.language, ServerLanguage::En);
+        assert_eq!(parsed.network.motd, DEFAULT_MOTD_EN);
+        assert!(!parsed.network.online_mode);
+        assert_eq!(parsed.world.lobby_world.as_deref(), Some("bw_lobby"));
+        assert!(parsed.validate().is_ok());
+
+        let props_en = ServerConfig::from_server_properties_str("language=en\nmax-players=50\n");
+        assert_eq!(props_en.language, ServerLanguage::En);
+        assert_eq!(props_en.network.motd, DEFAULT_MOTD_EN);
+        assert_eq!(props_en.network.max_players, 50);
     }
 
     #[test]

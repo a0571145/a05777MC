@@ -92,7 +92,15 @@ impl Plugin for BwAddonsPlugin {
         let bw = ctx
             .services
             .get::<Arc<dyn BedwarsApi>>()
-            .ok_or_else(|| anyhow::anyhow!("未找到依赖服务 BedwarsApi，无法启用 rustmc-bwaddons"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}",
+                    ctx.server.language().tr(
+                        "未找到依赖服务 BedwarsApi，无法启用 rustmc-bwaddons",
+                        "Required BedwarsApi service not found; cannot enable rustmc-bwaddons",
+                    )
+                )
+            })?;
 
         let cfg = self.config.read().clone().sanitized();
         *self.config.write() = cfg.clone();

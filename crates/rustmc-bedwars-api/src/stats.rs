@@ -1,7 +1,10 @@
 //! Live arena/team snapshots, player statistics, leveling, and leaderboards.
 
-use crate::models::{ArenaId, ArenaState, BedwarsMode, GamePhase, TeamColor, TrapType};
+use crate::models::{
+    extract_english_arena_name, ArenaId, ArenaState, BedwarsMode, GamePhase, TeamColor, TrapType,
+};
 use chrono::{DateTime, Utc};
+use rustmc_types::ServerLanguage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -37,6 +40,16 @@ pub struct ArenaSnapshot {
     pub max_players: usize,
     pub spectator_count: usize,
     pub teams: Vec<TeamSnapshot>,
+}
+
+impl ArenaSnapshot {
+    /// Returns the arena's display name localized for `lang`.
+    pub fn localized_display_name(&self, lang: ServerLanguage) -> String {
+        match lang {
+            ServerLanguage::Zh => self.display_name.clone(),
+            ServerLanguage::En => extract_english_arena_name(&self.id, &self.display_name),
+        }
+    }
 }
 
 /// Persistent lifetime BedWars statistics and Quick Buy layout for a player.
@@ -150,22 +163,47 @@ impl BedwarsPlayerStats {
             self.wins as f64 / self.losses as f64
         }
     }
+
+    /// Returns the prestige tier name for this player's level in `lang`.
+    pub fn localized_prestige(&self, lang: ServerLanguage) -> &'static str {
+        prestige_for_level_localized(self.level, lang)
+    }
 }
 
-/// Returns the prestige tier name for a given BedWars star level.
+/// Returns the prestige tier name for a given BedWars star level (Simplified Chinese).
 pub fn prestige_for_level(level: u32) -> &'static str {
-    match level {
-        0..=99 => "石阶",
-        100..=199 => "铁阶",
-        200..=299 => "金阶",
-        300..=399 => "钻阶",
-        400..=499 => "绿宝阶",
-        500..=599 => "蓝宝阶",
-        600..=699 => "红宝阶",
-        700..=799 => "水晶阶",
-        800..=899 => "蛋白石阶",
-        900..=999 => "紫水晶阶",
-        _ => "彩虹阶",
+    prestige_for_level_localized(level, ServerLanguage::Zh)
+}
+
+/// Returns the localized prestige tier name for a given BedWars star level (`Zh` or `En`).
+pub fn prestige_for_level_localized(level: u32, lang: ServerLanguage) -> &'static str {
+    match lang {
+        ServerLanguage::Zh => match level {
+            0..=99 => "石阶",
+            100..=199 => "铁阶",
+            200..=299 => "金阶",
+            300..=399 => "钻阶",
+            400..=499 => "绿宝阶",
+            500..=599 => "蓝宝阶",
+            600..=699 => "红宝阶",
+            700..=799 => "水晶阶",
+            800..=899 => "蛋白石阶",
+            900..=999 => "紫水晶阶",
+            _ => "彩虹阶",
+        },
+        ServerLanguage::En => match level {
+            0..=99 => "Stone",
+            100..=199 => "Iron",
+            200..=299 => "Gold",
+            300..=399 => "Diamond",
+            400..=499 => "Emerald",
+            500..=599 => "Sapphire",
+            600..=699 => "Ruby",
+            700..=799 => "Crystal",
+            800..=899 => "Opal",
+            900..=999 => "Amethyst",
+            _ => "Rainbow",
+        },
     }
 }
 

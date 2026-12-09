@@ -1,7 +1,7 @@
 //! BungeeCord / Waterfall server-side IP forwarding validation and identity extraction.
 
 use rustmc_protocol::{parse_bungeecord_handshake, BungeeCordHandshake};
-use rustmc_types::{BungeeCordConfig, ProfileProperty};
+use rustmc_types::{BungeeCordConfig, ProfileProperty, ServerLanguage};
 use std::net::{IpAddr, SocketAddr};
 use uuid::Uuid;
 
@@ -24,6 +24,32 @@ pub enum BungeeRejectReason {
     MissingOrInvalidForwarding,
     #[error("§c服务器未开启 Forge/FML BungeeCord 转发支持，禁止 FML 客户端加入！")]
     ForgeNotAllowed,
+}
+
+impl BungeeRejectReason {
+    /// Returns the localized disconnect message for `lang`.
+    pub const fn localized_message(&self, lang: ServerLanguage) -> &'static str {
+        match (self, lang) {
+            (Self::UntrustedProxy, ServerLanguage::Zh) => {
+                "§c禁止直连后端子服，请通过 BungeeCord / Waterfall 代理加入！"
+            }
+            (Self::UntrustedProxy, ServerLanguage::En) => {
+                "§cDirect connections are not allowed. Please join through the BungeeCord / Waterfall proxy!"
+            }
+            (Self::MissingOrInvalidForwarding, ServerLanguage::Zh) => {
+                "§c未检测到有效的 BungeeCord IP 转发数据，请在代理配置中启用 ip_forward！"
+            }
+            (Self::MissingOrInvalidForwarding, ServerLanguage::En) => {
+                "§cMissing or invalid BungeeCord IP forwarding data. Please enable ip_forward in your proxy config!"
+            }
+            (Self::ForgeNotAllowed, ServerLanguage::Zh) => {
+                "§c服务器未开启 Forge/FML BungeeCord 转发支持，禁止 FML 客户端加入！"
+            }
+            (Self::ForgeNotAllowed, ServerLanguage::En) => {
+                "§cForge/FML BungeeCord forwarding is disabled on this server!"
+            }
+        }
+    }
 }
 
 /// Validates an incoming Login handshake against [`BungeeCordConfig`].

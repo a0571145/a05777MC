@@ -8,7 +8,7 @@ use rustmc_plugin::{
 };
 use rustmc_types::{
     offline_uuid, BlockPos, BlockState, ChatComponent, GameMode, ItemStack, Location,
-    ServerConfig, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
+    ServerConfig, ServerLanguage, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
 };
 use rustmc_world::block;
 use std::sync::{Arc, Weak};
@@ -21,11 +21,18 @@ pub fn register_builtin_commands(server: &Arc<ServerInner>) {
     let ac_weak = Arc::downgrade(&server.anticheat);
     let srv_weak = Arc::downgrade(server);
 
-    register_with_deps(reg, reg_weak, perms_weak, Some(ac_weak), Some(srv_weak));
+    register_with_deps_for_language(
+        reg,
+        reg_weak,
+        perms_weak,
+        Some(ac_weak),
+        Some(srv_weak),
+        server.config.language,
+    );
 }
 
 /// Registers built-in commands with explicit registry/permission/anticheat/optional-server handles
-/// (also usable in unit tests with [`rustmc_plugin::testing::MockServerHandle`]).
+/// (defaulting `CommandSpec` descriptions to [`ServerLanguage::Zh`]).
 pub fn register_with_deps(
     reg: &Arc<CommandRegistry>,
     reg_weak: Weak<CommandRegistry>,
@@ -33,36 +40,59 @@ pub fn register_with_deps(
     ac_weak: Option<Weak<AnticheatEngine>>,
     srv_weak: Option<Weak<ServerInner>>,
 ) {
+    register_with_deps_for_language(
+        reg,
+        reg_weak,
+        perms_weak,
+        ac_weak,
+        srv_weak,
+        ServerLanguage::Zh,
+    );
+}
+
+/// Registers built-in commands with explicit [`ServerLanguage`] for localized `/help` metadata.
+pub fn register_with_deps_for_language(
+    reg: &Arc<CommandRegistry>,
+    reg_weak: Weak<CommandRegistry>,
+    perms_weak: Weak<DefaultPermissionManager>,
+    ac_weak: Option<Weak<AnticheatEngine>>,
+    srv_weak: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
+) {
     let handlers: Vec<Arc<dyn CommandHandler>> = vec![
-        Arc::new(HelpCommand { reg: reg_weak }),
-        Arc::new(ListCommand),
-        Arc::new(PluginsCommand),
-        Arc::new(VersionCommand),
-        Arc::new(SayCommand),
-        Arc::new(TellCommand),
-        Arc::new(GamemodeCommand),
-        Arc::new(TpCommand),
+        Arc::new(HelpCommand { reg: reg_weak, lang }),
+        Arc::new(ListCommand { lang }),
+        Arc::new(PluginsCommand { lang }),
+        Arc::new(VersionCommand { lang }),
+        Arc::new(SayCommand { lang }),
+        Arc::new(TellCommand { lang }),
+        Arc::new(GamemodeCommand { lang }),
+        Arc::new(TpCommand { lang }),
         Arc::new(TimeCommand {
             server: srv_weak.clone(),
+            lang,
         }),
-        Arc::new(SetblockCommand),
-        Arc::new(GiveCommand),
-        Arc::new(KickCommand),
+        Arc::new(SetblockCommand { lang }),
+        Arc::new(GiveCommand { lang }),
+        Arc::new(KickCommand { lang }),
         Arc::new(OpCommand {
             perms: perms_weak.clone(),
             server: srv_weak.clone(),
+            lang,
         }),
         Arc::new(DeopCommand {
             perms: perms_weak,
             server: srv_weak.clone(),
+            lang,
         }),
-        Arc::new(StopCommand),
-        Arc::new(TpsCommand),
-        Arc::new(SaveAllCommand),
-        Arc::new(BungeeCommand),
+        Arc::new(StopCommand { lang }),
+        Arc::new(TpsCommand { lang }),
+        Arc::new(SaveAllCommand { lang }),
+        Arc::new(BungeeCommand { lang }),
         Arc::new(AnticheatCommand {
             anticheat: ac_weak,
             server: srv_weak,
+            lang,
         }),
     ];
 
@@ -73,6 +103,7 @@ pub fn register_with_deps(
 
 struct HelpCommand {
     reg: Weak<CommandRegistry>,
+    lang: ServerLanguage,
 }
 
 impl CommandHandler for HelpCommand {
@@ -80,8 +111,11 @@ impl CommandHandler for HelpCommand {
         CommandSpec {
             name: "help".to_string(),
             aliases: vec!["?".to_string()],
-            description: "查看服务器可用指令列表".to_string(),
-            usage: "/help [指令名]".to_string(),
+            description: self
+                .lang
+                .tr("查看服务器可用指令列表", "List available server commands")
+                .to_string(),
+            usage: self.lang.tr("/help [指令名]", "/help [command]").to_string(),
             permission: None,
         }
     }
@@ -90,6 +124,7 @@ impl CommandHandler for HelpCommand {
         let Some(reg) = self.reg.upgrade() else {
             return Ok(());
         };
+        let lang = ctx.server.language();
         let specs = reg.list_commands();
         if let Some(query) = ctx.args.first() {
             let needle = query.trim_start_matches('/').to_ascii_lowercase();
@@ -100,19 +135,31 @@ impl CommandHandler for HelpCommand {
                         .is_none_or(|perm| ctx.permissions.has_permission(&ctx.sender, perm))
             });
             if let Some(found) = found {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§e/{} §7— §f{} §8（用法：{}）",
-                    found.name, found.description, found.usage
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!(
+                        "§e/{} §7— §f{} §8(Usage: {})",
+                        found.name, found.description, found.usage
+                    )
+                } else {
+                    format!(
+                        "§e/{} §7— §f{} §8（用法：{}）",
+                        found.name, found.description, found.usage
+                    )
+                }));
             } else {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c未找到指令 '{query}'，请输入 /help 查看可用指令。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§cCommand '{query}' not found. Type /help to list available commands.")
+                } else {
+                    format!("§c未找到指令 '{query}'，请输入 /help 查看可用指令。")
+                }));
             }
             return Ok(());
         }
 
-        ctx.reply(ChatComponent::from_legacy_str("§6=== RustMC 服务器指令列表 ==="));
+        ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+            "§6=== RustMC 服务器指令列表 ===",
+            "§6=== a05777MC Server Commands ===",
+        )));
         for spec in specs {
             if let Some(ref perm) = spec.permission {
                 if !ctx.permissions.has_permission(&ctx.sender, perm) {
@@ -128,20 +175,26 @@ impl CommandHandler for HelpCommand {
     }
 }
 
-struct ListCommand;
+struct ListCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for ListCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "list".to_string(),
             aliases: vec!["who".to_string(), "online".to_string()],
-            description: "查看当前在线玩家列表".to_string(),
+            description: self
+                .lang
+                .tr("查看当前在线玩家列表", "List currently online players")
+                .to_string(),
             usage: "/list".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let players = ctx.server.online_players();
         let max = ctx.server.config().network.max_players;
         let names: Vec<String> = players
@@ -149,7 +202,17 @@ impl CommandHandler for ListCommand {
             .map(|p| format!("{} ({})", p.username, p.version_name))
             .collect();
         let line = if names.is_empty() {
-            format!("§a当前在线玩家 (0/{max})：暂无玩家在线")
+            if lang.is_en() {
+                format!("§aOnline players (0/{max}): None")
+            } else {
+                format!("§a当前在线玩家 (0/{max})：暂无玩家在线")
+            }
+        } else if lang.is_en() {
+            format!(
+                "§aOnline players ({}/{max}): {}",
+                players.len(),
+                names.join(", ")
+            )
         } else {
             format!(
                 "§a当前在线玩家 ({}/{max})：{}",
@@ -162,52 +225,92 @@ impl CommandHandler for ListCommand {
     }
 }
 
-struct PluginsCommand;
+/// Returns a localized display name for built-in plugins when running in English mode,
+/// falling back to `meta.name` for third-party plugins or Chinese mode.
+pub fn localized_plugin_name(
+    meta: &rustmc_plugin::PluginMetadata,
+    lang: ServerLanguage,
+) -> &str {
+    if lang.is_en() {
+        match meta.id.as_str() {
+            "rustmc-lobby" => "RustMC BedWars Lobby",
+            "rustmc-bedwars" => "RustMC BedWars Engine",
+            "rustmc-bwaddons" => "RustMC BedWars Addons",
+            "rustmc-killtitle" => "RustMC Kill Titles",
+            "rustmc-owner-announcer" => "RustMC Owner Announcer",
+            "rustmc-skins" => "RustMC Skins",
+            "example-plugin" => "RustMC Example Plugin",
+            _ => &meta.name,
+        }
+    } else {
+        &meta.name
+    }
+}
+
+struct PluginsCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for PluginsCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "plugins".to_string(),
             aliases: vec!["pl".to_string()],
-            description: "列出已加载的服务器插件".to_string(),
+            description: self
+                .lang
+                .tr("列出已加载的服务器插件", "List loaded server plugins")
+                .to_string(),
             usage: "/plugins".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let plugins = ctx.server.loaded_plugins();
         if plugins.is_empty() {
-            ctx.reply(ChatComponent::from_legacy_str("§e已加载插件 (0)：无"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§e已加载插件 (0)：无",
+                "§eLoaded plugins (0): None",
+            )));
         } else {
             let formatted: Vec<String> = plugins
                 .iter()
-                .map(|p| format!("{} v{}", p.name, p.version))
+                .map(|p| format!("{} v{}", localized_plugin_name(p, lang), p.version))
                 .collect();
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§a已加载插件 ({})：{}",
-                plugins.len(),
-                formatted.join(", ")
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§aLoaded plugins ({}): {}", plugins.len(), formatted.join(", "))
+            } else {
+                format!("§a已加载插件 ({})：{}", plugins.len(), formatted.join(", "))
+            }));
         }
         Ok(())
     }
 }
 
-struct VersionCommand;
+struct VersionCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for VersionCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "version".to_string(),
             aliases: vec!["ver".to_string(), "about".to_string()],
-            description: "查看 RustMC 服务器核心与协议版本信息".to_string(),
+            description: self
+                .lang
+                .tr(
+                    "查看 RustMC 服务器核心与协议版本信息",
+                    "Show server core and protocol version info",
+                )
+                .to_string(),
             usage: "/version".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let cfg = ctx.server.config();
         let client_info = ctx
             .sender
@@ -215,82 +318,128 @@ impl CommandHandler for VersionCommand {
             .and_then(|u| {
                 let name = ctx.server.player_version_name(u)?;
                 let proto = ctx.server.player_protocol_version(u)?;
-                Some(format!(" §7| §b当前客户端：{name}（协议号 {proto}）"))
+                Some(if lang.is_en() {
+                    format!(" §7| §bYour Client: {name} (Protocol {proto})")
+                } else {
+                    format!(" §7| §b当前客户端：{name}（协议号 {proto}）")
+                })
             })
             .unwrap_or_default();
 
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "§bRustMC v{} — 支持 Minecraft {MC_VERSION_1_8_9} - 26.4+（核心协议 {PROTOCOL_VERSION_1_8_9}，兼容协议 {}..={}）{client_info}",
-            env!("CARGO_PKG_VERSION"),
-            cfg.multiversion.min_protocol,
-            cfg.multiversion.max_protocol
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!(
+                "§ba05777MC (RustMC) v{} — Minecraft {MC_VERSION_1_8_9} - 26.4+ (Core {PROTOCOL_VERSION_1_8_9}, Supported {}..={}){client_info}",
+                env!("CARGO_PKG_VERSION"),
+                cfg.multiversion.min_protocol,
+                cfg.multiversion.max_protocol
+            )
+        } else {
+            format!(
+                "§bRustMC v{} — 支持 Minecraft {MC_VERSION_1_8_9} - 26.4+（核心协议 {PROTOCOL_VERSION_1_8_9}，兼容协议 {}..={}）{client_info}",
+                env!("CARGO_PKG_VERSION"),
+                cfg.multiversion.min_protocol,
+                cfg.multiversion.max_protocol
+            )
+        }));
         Ok(())
     }
 }
 
-struct SayCommand;
+struct SayCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for SayCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "say".to_string(),
             aliases: Vec::new(),
-            description: "向全服玩家广播公告消息".to_string(),
-            usage: "/say <消息内容>".to_string(),
+            description: self
+                .lang
+                .tr("向全服玩家广播公告消息", "Broadcast an announcement to all players")
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/say <消息内容>", "/say <message>")
+                .to_string(),
             permission: Some("rustmc.command.say".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         if ctx.args.is_empty() {
-            ctx.reply(ChatComponent::from_legacy_str("§c用法：/say <消息内容>"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c用法：/say <消息内容>",
+                "§cUsage: /say <message>",
+            )));
             return Ok(());
         }
         let text = ctx.args.join(" ");
-        ctx.server.broadcast(ChatComponent::from_legacy_str(&format!(
-            "§d[全服广播 - {}] {text}",
-            ctx.sender.name()
-        )));
+        ctx.server.broadcast(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§d[Broadcast - {}] {text}", ctx.sender.name())
+        } else {
+            format!("§d[全服广播 - {}] {text}", ctx.sender.name())
+        }));
         Ok(())
     }
 }
 
-struct TellCommand;
+struct TellCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for TellCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "tell".to_string(),
             aliases: vec!["msg".to_string(), "w".to_string()],
-            description: "向指定玩家发送私聊消息".to_string(),
-            usage: "/tell <玩家名> <消息内容>".to_string(),
+            description: self
+                .lang
+                .tr("向指定玩家发送私聊消息", "Send a private message to a player")
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/tell <玩家名> <消息内容>", "/tell <player> <message>")
+                .to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         if ctx.args.len() < 2 {
-            ctx.reply(ChatComponent::from_legacy_str("§c用法：/tell <玩家名> <消息内容>"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c用法：/tell <玩家名> <消息内容>",
+                "§cUsage: /tell <player> <message>",
+            )));
             return Ok(());
         }
         let target_name = &ctx.args[0];
         let Some(target) = ctx.server.get_player_by_name(target_name) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c玩家 '{target_name}' 当前不在线。"
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§cPlayer '{target_name}' is not online.")
+            } else {
+                format!("§c玩家 '{target_name}' 当前不在线。")
+            }));
             return Ok(());
         };
         let msg = ctx.args[1..].join(" ");
+        let incoming = if lang.is_en() {
+            format!("§7§o{} whispers to you: ", ctx.sender.name())
+        } else {
+            format!("§7§o{} 悄悄对你说：", ctx.sender.name())
+        };
+        let outgoing = if lang.is_en() {
+            format!("§7§oYou whisper to {}: ", target.username)
+        } else {
+            format!("§7§o你悄悄对 {} 说：", target.username)
+        };
         let _ = ctx.server.send_message(
             target.uuid,
-            ChatComponent::from_legacy_str(&format!("§7§o{} 悄悄对你说：", ctx.sender.name()))
-                .extra(ChatComponent::text(msg.clone())),
+            ChatComponent::from_legacy_str(&incoming).extra(ChatComponent::text(msg.clone())),
         );
-        ctx.reply(
-            ChatComponent::from_legacy_str(&format!("§7§o你悄悄对 {} 说：", target.username))
-                .extra(ChatComponent::text(msg)),
-        );
+        ctx.reply(ChatComponent::from_legacy_str(&outgoing).extra(ChatComponent::text(msg)));
         Ok(())
     }
 
@@ -299,65 +448,90 @@ impl CommandHandler for TellCommand {
     }
 }
 
-fn gamemode_zh(mode: GameMode) -> &'static str {
-    match mode {
-        GameMode::Survival => "生存模式 (Survival)",
-        GameMode::Creative => "创造模式 (Creative)",
-        GameMode::Adventure => "冒险模式 (Adventure)",
-        GameMode::Spectator => "旁观模式 (Spectator)",
+fn gamemode_label(mode: GameMode, lang: ServerLanguage) -> &'static str {
+    match (mode, lang) {
+        (GameMode::Survival, ServerLanguage::Zh) => "生存模式 (Survival)",
+        (GameMode::Creative, ServerLanguage::Zh) => "创造模式 (Creative)",
+        (GameMode::Adventure, ServerLanguage::Zh) => "冒险模式 (Adventure)",
+        (GameMode::Spectator, ServerLanguage::Zh) => "旁观模式 (Spectator)",
+        (GameMode::Survival, ServerLanguage::En) => "Survival",
+        (GameMode::Creative, ServerLanguage::En) => "Creative",
+        (GameMode::Adventure, ServerLanguage::En) => "Adventure",
+        (GameMode::Spectator, ServerLanguage::En) => "Spectator",
     }
 }
 
-struct GamemodeCommand;
+struct GamemodeCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for GamemodeCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "gamemode".to_string(),
             aliases: vec!["gm".to_string()],
-            description: "切换玩家的游戏模式".to_string(),
-            usage: "/gamemode <模式> [玩家名]".to_string(),
+            description: self
+                .lang
+                .tr("切换玩家的游戏模式", "Change a player's gamemode")
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/gamemode <模式> [玩家名]", "/gamemode <mode> [player]")
+                .to_string(),
             permission: Some("rustmc.command.gamemode".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         if ctx.args.is_empty() {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c用法：/gamemode <survival|creative|adventure|spectator> [玩家名]",
-            ));
+                "§cUsage: /gamemode <survival|creative|adventure|spectator> [player]",
+            )));
             return Ok(());
         }
         let Some(mode) = GameMode::from_str_name(&ctx.args[0]) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c无效的游戏模式 '{}'，可选：survival、creative、adventure、spectator。",
-                ctx.args[0]
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!(
+                    "§cInvalid gamemode '{}'. Choose: survival, creative, adventure, spectator.",
+                    ctx.args[0]
+                )
+            } else {
+                format!(
+                    "§c无效的游戏模式 '{}'，可选：survival、creative、adventure、spectator。",
+                    ctx.args[0]
+                )
+            }));
             return Ok(());
         };
 
         let target_uuid = if let Some(player_name) = ctx.args.get(1) {
             let Some(p) = ctx.server.get_player_by_name(player_name) else {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c未找到在线玩家 '{player_name}'。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§cOnline player '{player_name}' not found.")
+                } else {
+                    format!("§c未找到在线玩家 '{player_name}'。")
+                }));
                 return Ok(());
             };
             p.uuid
         } else if let Some(uuid) = ctx.sender.uuid() {
             uuid
         } else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c控制台执行时必须指定目标玩家：/gamemode <模式> <玩家名>",
-            ));
+                "§cConsole must specify a target player: /gamemode <mode> <player>",
+            )));
             return Ok(());
         };
 
         ctx.server.set_gamemode(target_uuid, mode)?;
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "§a已将游戏模式切换为：{}",
-            gamemode_zh(mode)
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§aGamemode set to: {}", gamemode_label(mode, lang))
+        } else {
+            format!("§a已将游戏模式切换为：{}", gamemode_label(mode, lang))
+        }));
         Ok(())
     }
 
@@ -379,33 +553,50 @@ impl CommandHandler for GamemodeCommand {
     }
 }
 
-struct TpCommand;
+struct TpCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for TpCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "tp".to_string(),
             aliases: vec!["teleport".to_string()],
-            description: "将玩家传送至指定坐标或目标玩家位置".to_string(),
-            usage: "/tp [目标玩家] <目标玩家 | x y z>".to_string(),
+            description: self
+                .lang
+                .tr(
+                    "将玩家传送至指定坐标或目标玩家位置",
+                    "Teleport a player to coordinates or another player",
+                )
+                .to_string(),
+            usage: self
+                .lang
+                .tr(
+                    "/tp [目标玩家] <目标玩家 | x y z>",
+                    "/tp [player] <target | x y z>",
+                )
+                .to_string(),
             permission: Some("rustmc.command.tp".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         match ctx.args.len() {
             1 => {
                 let Some(src_uuid) = ctx.sender.uuid() else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c控制台执行时必须同时指定被传送玩家和目标玩家。",
-                    ));
+                        "§cConsole must specify both source and destination players.",
+                    )));
                     return Ok(());
                 };
                 let Some(dest) = ctx.server.get_player_by_name(&ctx.args[0]) else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§c未找到在线玩家 '{}'。",
-                        ctx.args[0]
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cOnline player '{}' not found.", ctx.args[0])
+                    } else {
+                        format!("§c未找到在线玩家 '{}'。", ctx.args[0])
+                    }));
                     return Ok(());
                 };
                 let src_world = ctx.server.player_world(src_uuid);
@@ -415,24 +606,27 @@ impl CommandHandler for TpCommand {
                 } else {
                     ctx.server.teleport_player(src_uuid, dest.location)?;
                 }
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已将你传送至 {} 的位置。",
-                    dest.username
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aTeleported you to {}.", dest.username)
+                } else {
+                    format!("§a已将你传送至 {} 的位置。", dest.username)
+                }));
             }
             2 => {
                 let Some(src) = ctx.server.get_player_by_name(&ctx.args[0]) else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§c未找到在线玩家 '{}'。",
-                        ctx.args[0]
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cOnline player '{}' not found.", ctx.args[0])
+                    } else {
+                        format!("§c未找到在线玩家 '{}'。", ctx.args[0])
+                    }));
                     return Ok(());
                 };
                 let Some(dest) = ctx.server.get_player_by_name(&ctx.args[1]) else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§c未找到在线玩家 '{}'。",
-                        ctx.args[1]
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cOnline player '{}' not found.", ctx.args[1])
+                    } else {
+                        format!("§c未找到在线玩家 '{}'。", ctx.args[1])
+                    }));
                     return Ok(());
                 };
                 if src.world != dest.world {
@@ -441,16 +635,18 @@ impl CommandHandler for TpCommand {
                 } else {
                     ctx.server.teleport_player(src.uuid, dest.location)?;
                 }
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已将 {} 传送至 {} 的位置。",
-                    src.username, dest.username
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aTeleported {} to {}.", src.username, dest.username)
+                } else {
+                    format!("§a已将 {} 传送至 {} 的位置。", src.username, dest.username)
+                }));
             }
             3 => {
                 let Some(src_uuid) = ctx.sender.uuid() else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c控制台执行时必须指定玩家名：/tp <玩家名> <x> <y> <z>",
-                    ));
+                        "§cConsole must specify a player: /tp <player> <x> <y> <z>",
+                    )));
                     return Ok(());
                 };
                 let x: f64 = ctx.args[0].parse()?;
@@ -463,9 +659,10 @@ impl CommandHandler for TpCommand {
                     || z.abs() > 30_000_000.0
                     || y.abs() > 10_000.0
                 {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c传送坐标无效或超出合法世界边界。",
-                    ));
+                        "§cInvalid coordinates or outside world bounds.",
+                    )));
                     return Ok(());
                 }
                 let (yaw, pitch) = ctx
@@ -475,16 +672,19 @@ impl CommandHandler for TpCommand {
                     .unwrap_or((0.0, 0.0));
                 let loc = Location::new(x, y, z, yaw, pitch, false);
                 ctx.server.teleport_player(src_uuid, loc)?;
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已传送至坐标 ({x}, {y}, {z})。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aTeleported to ({x}, {y}, {z}).")
+                } else {
+                    format!("§a已传送至坐标 ({x}, {y}, {z})。")
+                }));
             }
             4 => {
                 let Some(src) = ctx.server.get_player_by_name(&ctx.args[0]) else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§c未找到在线玩家 '{}'。",
-                        ctx.args[0]
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cOnline player '{}' not found.", ctx.args[0])
+                    } else {
+                        format!("§c未找到在线玩家 '{}'。", ctx.args[0])
+                    }));
                     return Ok(());
                 };
                 let x: f64 = ctx.args[1].parse()?;
@@ -497,22 +697,25 @@ impl CommandHandler for TpCommand {
                     || z.abs() > 30_000_000.0
                     || y.abs() > 10_000.0
                 {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c传送坐标无效或超出合法世界边界。",
-                    ));
+                        "§cInvalid coordinates or outside world bounds.",
+                    )));
                     return Ok(());
                 }
                 let loc = Location::new(x, y, z, src.location.yaw, src.location.pitch, false);
                 ctx.server.teleport_player(src.uuid, loc)?;
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已将 {} 传送至坐标 ({x}, {y}, {z})。",
-                    src.username
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aTeleported {} to ({x}, {y}, {z}).", src.username)
+                } else {
+                    format!("§a已将 {} 传送至坐标 ({x}, {y}, {z})。", src.username)
+                }));
             }
             _ => {
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§c用法：/tp [目标玩家] <目标玩家 | x y z>",
-                ));
+                    "§cUsage: /tp [player] <target | x y z>",
+                )));
             }
         }
         Ok(())
@@ -526,6 +729,7 @@ impl CommandHandler for TpCommand {
 
 struct TimeCommand {
     server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
 }
 
 impl CommandHandler for TimeCommand {
@@ -533,17 +737,25 @@ impl CommandHandler for TimeCommand {
         CommandSpec {
             name: "time".to_string(),
             aliases: Vec::new(),
-            description: "查询或修改当前世界时间".to_string(),
-            usage: "/time <set|add|query> [数值]".to_string(),
+            description: self
+                .lang
+                .tr("查询或修改当前世界时间", "Query or change the world time")
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/time <set|add|query> [数值]", "/time <set|add|query> [value]")
+                .to_string(),
             permission: Some("rustmc.command.time".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let Some(sub) = ctx.args.first().map(|s| s.to_ascii_lowercase()) else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c用法：/time <set|add|query> [数值]",
-            ));
+                "§cUsage: /time <set|add|query> [value]",
+            )));
             return Ok(());
         };
         let player_world = ctx
@@ -559,15 +771,18 @@ impl CommandHandler for TimeCommand {
                     Some((w, srv)) => srv.world_time_in(w).unwrap_or_else(|| ctx.server.world_time()),
                     None => ctx.server.world_time(),
                 };
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a当前世界时间：{t} ticks"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aCurrent world time: {t} ticks")
+                } else {
+                    format!("§a当前世界时间：{t} ticks")
+                }));
             }
             "set" => {
                 let Some(raw) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/time set <ticks|day|noon|night|midnight>",
-                    ));
+                        "§cUsage: /time set <ticks|day|noon|night|midnight>",
+                    )));
                     return Ok(());
                 };
                 let ticks = match raw.to_ascii_lowercase().as_str() {
@@ -583,13 +798,18 @@ impl CommandHandler for TimeCommand {
                 } else {
                     ctx.server.set_world_time(wrapped);
                 }
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已将世界时间设置为：{wrapped} ticks"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aWorld time set to {wrapped} ticks")
+                } else {
+                    format!("§a已将世界时间设置为：{wrapped} ticks")
+                }));
             }
             "add" => {
                 let Some(raw) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str("§c用法：/time add <ticks>"));
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                        "§c用法：/time add <ticks>",
+                        "§cUsage: /time add <ticks>",
+                    )));
                     return Ok(());
                 };
                 let delta: i64 = raw.parse()?;
@@ -603,64 +823,84 @@ impl CommandHandler for TimeCommand {
                 } else {
                     ctx.server.set_world_time(next);
                 }
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已增加 {delta} ticks（当前世界时间：{next} ticks）"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aAdded {delta} ticks (current time: {next} ticks)")
+                } else {
+                    format!("§a已增加 {delta} ticks（当前世界时间：{next} ticks）")
+                }));
             }
             _ => {
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§c用法：/time <set|add|query> [数值]",
-                ));
+                    "§cUsage: /time <set|add|query> [value]",
+                )));
             }
         }
         Ok(())
     }
 }
 
-struct SetblockCommand;
+struct SetblockCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for SetblockCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "setblock".to_string(),
             aliases: Vec::new(),
-            description: "在指定世界坐标放置方块".to_string(),
-            usage: "/setblock <x> <y> <z> <方块ID或名称> [数据值]".to_string(),
+            description: self
+                .lang
+                .tr("在指定世界坐标放置方块", "Place a block at coordinates")
+                .to_string(),
+            usage: self
+                .lang
+                .tr(
+                    "/setblock <x> <y> <z> <方块ID或名称> [数据值]",
+                    "/setblock <x> <y> <z> <block> [data]",
+                )
+                .to_string(),
             permission: Some("rustmc.command.setblock".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         if ctx.args.len() < 4 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c用法：/setblock <x> <y> <z> <方块ID或名称> [数据值]",
-            ));
+                "§cUsage: /setblock <x> <y> <z> <block> [data]",
+            )));
             return Ok(());
         }
         let x: i32 = ctx.args[0].parse()?;
         let y: i32 = ctx.args[1].parse()?;
         let z: i32 = ctx.args[2].parse()?;
         if !(0..256).contains(&y) || x.unsigned_abs() > 30_000_000 || z.unsigned_abs() > 30_000_000 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c坐标超出合法世界边界（X/Z 须在 ±30000000 内，Y 须在 0..256 内）。",
-            ));
+                "§cCoordinates out of bounds (X/Z within ±30000000, Y within 0..256).",
+            )));
             return Ok(());
         }
         let block_id = if let Ok(id) = ctx.args[3].parse::<u16>() {
             if block::block_name(id).is_none() {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c未知方块 ID '{id}'。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§cUnknown block ID '{id}'.")
+                } else {
+                    format!("§c未知方块 ID '{id}'。")
+                }));
                 return Ok(());
             }
             id
         } else if let Some(id) = block::block_id_by_name(&ctx.args[3]) {
             id
         } else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c未知方块 '{}'。",
-                ctx.args[3]
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§cUnknown block '{}'.", ctx.args[3])
+            } else {
+                format!("§c未知方块 '{}'。", ctx.args[3])
+            }));
             return Ok(());
         };
         let meta: u8 = if let Some(m) = ctx.args.get(4) {
@@ -675,9 +915,11 @@ impl CommandHandler for SetblockCommand {
         } else {
             ctx.server.set_block(pos, state)?;
         }
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "§a已在 ({x}, {y}, {z}) 放置方块 {block_id}:{meta}。"
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§aPlaced block {block_id}:{meta} at ({x}, {y}, {z}).")
+        } else {
+            format!("§a已在 ({x}, {y}, {z}) 放置方块 {block_id}:{meta}。")
+        }));
         Ok(())
     }
 }
@@ -733,43 +975,65 @@ fn resolve_target_uuid(ctx: &CommandContext, name: &str) -> Result<uuid::Uuid, S
     if !cfg.network.online_mode && !cfg.bungeecord.enabled {
         return Ok(offline_uuid(name));
     }
-    Err(format!(
-        "§c在线/代理模式下玩家 '{name}' 当前不在线，无法推断其正版 UUID；请待其上线后操作或直接传入 UUID。"
-    ))
+    Err(if ctx.server.language().is_en() {
+        format!(
+            "§cPlayer '{name}' is offline in online/proxy mode and their UUID cannot be derived; wait for them to join or pass their UUID directly."
+        )
+    } else {
+        format!(
+            "§c在线/代理模式下玩家 '{name}' 当前不在线，无法推断其正版 UUID；请待其上线后操作或直接传入 UUID。"
+        )
+    })
 }
 
-struct GiveCommand;
+struct GiveCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for GiveCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "give".to_string(),
             aliases: Vec::new(),
-            description: "给予指定玩家物品".to_string(),
-            usage: "/give <玩家名> <物品ID或名称> [数量] [耐久/数据值]".to_string(),
+            description: self
+                .lang
+                .tr("给予指定玩家物品", "Give an item to a player")
+                .to_string(),
+            usage: self
+                .lang
+                .tr(
+                    "/give <玩家名> <物品ID或名称> [数量] [耐久/数据值]",
+                    "/give <player> <item> [amount] [data]",
+                )
+                .to_string(),
             permission: Some("rustmc.command.give".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         if ctx.args.len() < 2 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c用法：/give <玩家名> <物品ID或名称> [数量] [耐久/数据值]",
-            ));
+                "§cUsage: /give <player> <item> [amount] [data]",
+            )));
             return Ok(());
         }
         let Some(target_snap) = ctx.server.get_player_by_name(&ctx.args[0]) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c未找到在线玩家 '{}'。",
-                ctx.args[0]
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§cOnline player '{}' not found.", ctx.args[0])
+            } else {
+                format!("§c未找到在线玩家 '{}'。", ctx.args[0])
+            }));
             return Ok(());
         };
         let item_id: i16 = if let Ok(id) = ctx.args[1].parse::<i16>() {
             if !is_valid_1_8_9_item_id(id) {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c无效物品 ID '{id}'（非合法 1.8.9 物品或方块 ID）。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§cInvalid item ID '{id}' (not a valid 1.8.9 item or block ID).")
+                } else {
+                    format!("§c无效物品 ID '{id}'（非合法 1.8.9 物品或方块 ID）。")
+                }));
                 return Ok(());
             }
             id
@@ -777,15 +1041,19 @@ impl CommandHandler for GiveCommand {
             id
         } else if let Some(id) = block::block_id_by_name(&ctx.args[1]) {
             if id == 0 {
-                ctx.reply(ChatComponent::from_legacy_str("§c不能给予空气物品 (0)。"));
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                    "§c不能给予空气物品 (0)。",
+                    "§cCannot give air (0).",
+                )));
                 return Ok(());
             }
             id as i16
         } else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c无效物品 '{}'。",
-                ctx.args[1]
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§cUnknown item '{}'.", ctx.args[1])
+            } else {
+                format!("§c无效物品 '{}'。", ctx.args[1])
+            }));
             return Ok(());
         };
         let count: i8 = ctx
@@ -804,15 +1072,29 @@ impl CommandHandler for GiveCommand {
 
         let stack = ItemStack::new(item_id, count, damage);
         if ctx.server.give_item(target_snap.uuid, stack) {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§a已给予 {} {count} 个物品（ID {item_id}:{damage}）。",
-                target_snap.username
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!(
+                    "§aGave {} x{count} item (ID {item_id}:{damage}).",
+                    target_snap.username
+                )
+            } else {
+                format!(
+                    "§a已给予 {} {count} 个物品（ID {item_id}:{damage}）。",
+                    target_snap.username
+                )
+            }));
         } else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c玩家 {} 的背包已满或已离线，未能发放物品。",
-                target_snap.username
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!(
+                    "§cFailed to give item: {}'s inventory is full or player went offline.",
+                    target_snap.username
+                )
+            } else {
+                format!(
+                    "§c玩家 {} 的背包已满或已离线，未能发放物品。",
+                    target_snap.username
+                )
+            }));
         }
         Ok(())
     }
@@ -822,44 +1104,60 @@ impl CommandHandler for GiveCommand {
     }
 }
 
-struct KickCommand;
+struct KickCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for KickCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "kick".to_string(),
             aliases: Vec::new(),
-            description: "将指定在线玩家踢出服务器".to_string(),
-            usage: "/kick <玩家名> [原因]".to_string(),
+            description: self
+                .lang
+                .tr("将指定在线玩家踢出服务器", "Kick an online player from the server")
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/kick <玩家名> [原因]", "/kick <player> [reason]")
+                .to_string(),
             permission: Some("rustmc.command.kick".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         if ctx.args.is_empty() {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c用法：/kick <玩家名> [原因]",
-            ));
+                "§cUsage: /kick <player> [reason]",
+            )));
             return Ok(());
         }
         let Some(target) = ctx.server.get_player_by_name(&ctx.args[0]) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c未找到在线玩家 '{}'。",
-                ctx.args[0]
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§cOnline player '{}' not found.", ctx.args[0])
+            } else {
+                format!("§c未找到在线玩家 '{}'。", ctx.args[0])
+            }));
             return Ok(());
         };
         let reason = if ctx.args.len() > 1 {
             ctx.args[1..].join(" ")
         } else {
-            "你已被管理员踢出服务器。".to_string()
+            lang.tr(
+                "你已被管理员踢出服务器。",
+                "You have been kicked by an administrator.",
+            )
+            .to_string()
         };
         ctx.server
             .kick_player(target.uuid, ChatComponent::from_legacy_str(&reason))?;
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "§a已踢出玩家 {}，原因：{reason}",
-            target.username
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§aKicked {} — Reason: {reason}", target.username)
+        } else {
+            format!("§a已踢出玩家 {}，原因：{reason}", target.username)
+        }));
         Ok(())
     }
 
@@ -871,6 +1169,7 @@ impl CommandHandler for KickCommand {
 struct OpCommand {
     perms: Weak<DefaultPermissionManager>,
     server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
 }
 
 impl CommandHandler for OpCommand {
@@ -878,15 +1177,22 @@ impl CommandHandler for OpCommand {
         CommandSpec {
             name: "op".to_string(),
             aliases: Vec::new(),
-            description: "授予指定玩家管理员 (OP) 权限".to_string(),
-            usage: "/op <玩家名>".to_string(),
+            description: self
+                .lang
+                .tr("授予指定玩家管理员 (OP) 权限", "Grant operator (OP) status to a player")
+                .to_string(),
+            usage: self.lang.tr("/op <玩家名>", "/op <player>").to_string(),
             permission: Some("rustmc.command.op".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let Some(name) = ctx.args.first() else {
-            ctx.reply(ChatComponent::from_legacy_str("§c用法：/op <玩家名>"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c用法：/op <玩家名>",
+                "§cUsage: /op <player>",
+            )));
             return Ok(());
         };
         let Some(perms) = self.perms.upgrade() else {
@@ -903,9 +1209,11 @@ impl CommandHandler for OpCommand {
         if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
             sync_player_anticheat_perms(&srv, uuid);
         }
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "§a已授予 {name} 服务器管理员 (OP) 权限。"
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§aGranted server operator (OP) status to {name}.")
+        } else {
+            format!("§a已授予 {name} 服务器管理员 (OP) 权限。")
+        }));
         Ok(())
     }
 
@@ -917,6 +1225,7 @@ impl CommandHandler for OpCommand {
 struct DeopCommand {
     perms: Weak<DefaultPermissionManager>,
     server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
 }
 
 impl CommandHandler for DeopCommand {
@@ -924,15 +1233,22 @@ impl CommandHandler for DeopCommand {
         CommandSpec {
             name: "deop".to_string(),
             aliases: Vec::new(),
-            description: "撤销指定玩家的管理员 (OP) 权限".to_string(),
-            usage: "/deop <玩家名>".to_string(),
+            description: self
+                .lang
+                .tr("撤销指定玩家的管理员 (OP) 权限", "Revoke operator (OP) status from a player")
+                .to_string(),
+            usage: self.lang.tr("/deop <玩家名>", "/deop <player>").to_string(),
             permission: Some("rustmc.command.deop".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let Some(name) = ctx.args.first() else {
-            ctx.reply(ChatComponent::from_legacy_str("§c用法：/deop <玩家名>"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c用法：/deop <玩家名>",
+                "§cUsage: /deop <player>",
+            )));
             return Ok(());
         };
         let Some(perms) = self.perms.upgrade() else {
@@ -949,9 +1265,11 @@ impl CommandHandler for DeopCommand {
         if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
             sync_player_anticheat_perms(&srv, uuid);
         }
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "§e已撤销 {name} 的服务器管理员 (OP) 权限。"
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§eRevoked server operator (OP) status from {name}.")
+        } else {
+            format!("§e已撤销 {name} 的服务器管理员 (OP) 权限。")
+        }));
         Ok(())
     }
 
@@ -960,40 +1278,55 @@ impl CommandHandler for DeopCommand {
     }
 }
 
-struct StopCommand;
+struct StopCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for StopCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "stop".to_string(),
             aliases: vec!["shutdown".to_string()],
-            description: "安全保存世界并关闭服务器".to_string(),
+            description: self
+                .lang
+                .tr("安全保存世界并关闭服务器", "Save worlds and gracefully stop the server")
+                .to_string(),
             usage: "/stop".to_string(),
             permission: Some("rustmc.command.stop".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
-        ctx.reply(ChatComponent::from_legacy_str("§e正在安全关闭服务器..."));
+        ctx.reply(ChatComponent::from_legacy_str(
+            ctx.server
+                .language()
+                .tr("§e正在安全关闭服务器...", "§eShutting down the server safely..."),
+        ));
         ctx.server.request_shutdown();
         Ok(())
     }
 }
 
-struct TpsCommand;
+struct TpsCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for TpsCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "tps".to_string(),
             aliases: Vec::new(),
-            description: "查看服务器当前实时 TPS".to_string(),
+            description: self
+                .lang
+                .tr("查看服务器当前实时 TPS", "Show current server ticks per second (TPS)")
+                .to_string(),
             usage: "/tps".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let tps = ctx.server.tps();
         let code = if tps >= 19.0 {
             "§a"
@@ -1002,21 +1335,28 @@ impl CommandHandler for TpsCommand {
         } else {
             "§c"
         };
-        ctx.reply(ChatComponent::from_legacy_str(&format!(
-            "{code}服务器实时 TPS：{tps:.2}"
-        )));
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("{code}Server TPS: {tps:.2}")
+        } else {
+            format!("{code}服务器实时 TPS：{tps:.2}")
+        }));
         Ok(())
     }
 }
 
-struct SaveAllCommand;
+struct SaveAllCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for SaveAllCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "save-all".to_string(),
             aliases: vec!["save".to_string()],
-            description: "立即将所有已修改的区块保存至磁盘".to_string(),
+            description: self
+                .lang
+                .tr("立即将所有已修改的区块保存至磁盘", "Save all modified world chunks to disk")
+                .to_string(),
             usage: "/save-all".to_string(),
             permission: Some("rustmc.command.save".to_string()),
         }
@@ -1024,31 +1364,51 @@ impl CommandHandler for SaveAllCommand {
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         ctx.server.save_world()?;
-        ctx.reply(ChatComponent::from_legacy_str("§a已保存所有世界区块数据。"));
+        ctx.reply(ChatComponent::from_legacy_str(
+            ctx.server
+                .language()
+                .tr("§a已保存所有世界区块数据。", "§aSaved all world chunks."),
+        ));
         Ok(())
     }
 }
 
-struct BungeeCommand;
+struct BungeeCommand {
+    lang: ServerLanguage,
+}
 
 impl CommandHandler for BungeeCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "bungee".to_string(),
             aliases: Vec::new(),
-            description: "发送 BungeeCord 跨服代理插件消息".to_string(),
-            usage: "/bungee <connect <子服名> [玩家名] | servers | server | count <子服名>>"
+            description: self
+                .lang
+                .tr("发送 BungeeCord 跨服代理插件消息", "Send BungeeCord proxy plugin messages")
+                .to_string(),
+            usage: self
+                .lang
+                .tr(
+                    "/bungee <connect <子服名> [玩家名] | servers | server | count <子服名>>",
+                    "/bungee <connect <server> [player] | servers | server | count <server>>",
+                )
                 .to_string(),
             permission: Some("rustmc.command.bungee".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        let usage = lang.tr(
+            "§c用法：/bungee <connect <子服名> [玩家名] | servers | server | count <子服名>>",
+            "§cUsage: /bungee <connect <server> [player] | servers | server | count <server>>",
+        );
+        let no_relay = lang.tr(
+            "§c当前没有在线玩家可用于中继 BungeeCord 消息。",
+            "§cNo online player available to relay BungeeCord plugin messages.",
+        );
         let Some(sub) = ctx.args.first().map(|s| s.to_ascii_lowercase()) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c用法：{}",
-                self.spec().usage
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(usage));
             return Ok(());
         };
 
@@ -1060,80 +1420,80 @@ impl CommandHandler for BungeeCommand {
         match sub.as_str() {
             "connect" => {
                 let Some(server_name) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/bungee connect <子服名> [玩家名]",
-                    ));
+                        "§cUsage: /bungee connect <server> [player]",
+                    )));
                     return Ok(());
                 };
                 if let Some(target_name) = ctx.args.get(2) {
                     let Some(via) = relay_uuid else {
-                        ctx.reply(ChatComponent::from_legacy_str(
-                            "§c当前没有在线玩家可用于中继 BungeeCord 消息。",
-                        ));
+                        ctx.reply(ChatComponent::from_legacy_str(no_relay));
                         return Ok(());
                     };
                     ctx.bungee.connect_other(via, target_name, server_name)?;
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a已请求 BungeeCord 将 {target_name} 传送至子服 {server_name}。"
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§aRequested BungeeCord to send {target_name} to server {server_name}.")
+                    } else {
+                        format!("§a已请求 BungeeCord 将 {target_name} 传送至子服 {server_name}。")
+                    }));
                 } else if let Some(uuid) = ctx.sender.uuid() {
                     ctx.bungee.connect_player(uuid, server_name)?;
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a正在将你连接至子服 {server_name}..."
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§aConnecting you to server {server_name}...")
+                    } else {
+                        format!("§a正在将你连接至子服 {server_name}...")
+                    }));
                 } else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c控制台执行时必须指定玩家：/bungee connect <子服名> <玩家名>",
-                    ));
+                        "§cConsole must specify a player: /bungee connect <server> <player>",
+                    )));
                 }
             }
             "servers" => {
                 let Some(via) = relay_uuid else {
-                    ctx.reply(ChatComponent::from_legacy_str(
-                        "§c当前没有在线玩家可用于中继 BungeeCord 消息。",
-                    ));
+                    ctx.reply(ChatComponent::from_legacy_str(no_relay));
                     return Ok(());
                 };
                 ctx.bungee.request_servers(via)?;
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§e已请求 BungeeCord 子服列表。",
-                ));
+                    "§eRequested BungeeCord server list.",
+                )));
             }
             "server" => {
                 let Some(via) = relay_uuid else {
-                    ctx.reply(ChatComponent::from_legacy_str(
-                        "§c当前没有在线玩家可用于中继 BungeeCord 消息。",
-                    ));
+                    ctx.reply(ChatComponent::from_legacy_str(no_relay));
                     return Ok(());
                 };
                 ctx.bungee.request_current_server(via)?;
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§e已请求当前所在的 BungeeCord 子服名称。",
-                ));
+                    "§eRequested current BungeeCord server name.",
+                )));
             }
             "count" => {
                 let Some(server_name) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/bungee count <子服名>",
-                    ));
+                        "§cUsage: /bungee count <server>",
+                    )));
                     return Ok(());
                 };
                 let Some(via) = relay_uuid else {
-                    ctx.reply(ChatComponent::from_legacy_str(
-                        "§c当前没有在线玩家可用于中继 BungeeCord 消息。",
-                    ));
+                    ctx.reply(ChatComponent::from_legacy_str(no_relay));
                     return Ok(());
                 };
                 ctx.bungee.request_player_count(via, server_name)?;
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§e已请求子服 '{server_name}' 的在线人数。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§eRequested player count for server '{server_name}'.")
+                } else {
+                    format!("§e已请求子服 '{server_name}' 的在线人数。")
+                }));
             }
             _ => {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c用法：{}",
-                    self.spec().usage
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(usage));
             }
         }
         Ok(())
@@ -1143,6 +1503,7 @@ impl CommandHandler for BungeeCommand {
 struct AnticheatCommand {
     anticheat: Option<Weak<AnticheatEngine>>,
     server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
 }
 
 impl CommandHandler for AnticheatCommand {
@@ -1150,22 +1511,36 @@ impl CommandHandler for AnticheatCommand {
         CommandSpec {
             name: "ac".to_string(),
             aliases: vec!["anticheat".to_string()],
-            description: "管理 RustMC 核心反作弊引擎".to_string(),
-            usage: "/ac <status | alerts | violations <玩家> | exempt <玩家> [on|off] | reset <玩家> | toggle <检测项> | reload>".to_string(),
+            description: self
+                .lang
+                .tr("管理 RustMC 核心反作弊引擎", "Manage the built-in anticheat engine")
+                .to_string(),
+            usage: self
+                .lang
+                .tr(
+                    "/ac <status | alerts | violations <玩家> | exempt <玩家> [on|off] | reset <玩家> | toggle <检测项> | reload>",
+                    "/ac <status | alerts | violations <player> | exempt <player> [on|off] | reset <player> | toggle <check> | reload>",
+                )
+                .to_string(),
             permission: Some("rustmc.anticheat.admin".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        let usage = lang.tr(
+            "§c用法：/ac <status | alerts | violations <玩家> | exempt <玩家> [on|off] | reset <玩家> | toggle <检测项> | reload>",
+            "§cUsage: /ac <status | alerts | violations <player> | exempt <player> [on|off] | reset <player> | toggle <check> | reload>",
+        );
         let Some(ac) = self.anticheat.as_ref().and_then(Weak::upgrade) else {
-            ctx.reply(ChatComponent::from_legacy_str("§c反作弊引擎尚未挂载。"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c反作弊引擎尚未挂载。",
+                "§cAnticheat engine is not attached.",
+            )));
             return Ok(());
         };
         let Some(sub) = ctx.args.first().map(|s| s.to_ascii_lowercase()) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c用法：{}",
-                self.spec().usage
-            )));
+            ctx.reply(ChatComponent::from_legacy_str(usage));
             return Ok(());
         };
 
@@ -1176,21 +1551,34 @@ impl CommandHandler for AnticheatCommand {
                     .iter()
                     .filter(|c| cfg.check_config(c.config_key()).enabled)
                     .count();
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§b[反作弊状态] 总开关：{} | 已启用检测项：{}/{} | 延迟补偿：{}ms | 严格检测延迟上限：{}ms | 自动踢出：{}",
-                    if cfg.enabled { "开启" } else { "关闭" },
-                    enabled_checks,
-                    CheckType::ALL.len(),
-                    cfg.lag_compensation_ms,
-                    cfg.max_ping_for_strict_checks_ms,
-                    if cfg.auto_kick_enabled { "开启" } else { "关闭" }
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!(
+                        "§b[AntiCheat Status] Engine: {} | Checks Enabled: {}/{} | Lag Comp: {}ms | Max Strict Ping: {}ms | Auto-Kick: {}",
+                        if cfg.enabled { "ON" } else { "OFF" },
+                        enabled_checks,
+                        CheckType::ALL.len(),
+                        cfg.lag_compensation_ms,
+                        cfg.max_ping_for_strict_checks_ms,
+                        if cfg.auto_kick_enabled { "ON" } else { "OFF" }
+                    )
+                } else {
+                    format!(
+                        "§b[反作弊状态] 总开关：{} | 已启用检测项：{}/{} | 延迟补偿：{}ms | 严格检测延迟上限：{}ms | 自动踢出：{}",
+                        if cfg.enabled { "开启" } else { "关闭" },
+                        enabled_checks,
+                        CheckType::ALL.len(),
+                        cfg.lag_compensation_ms,
+                        cfg.max_ping_for_strict_checks_ms,
+                        if cfg.auto_kick_enabled { "开启" } else { "关闭" }
+                    )
+                }));
             }
             "alerts" => {
                 let Some(uuid) = ctx.sender.uuid() else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§e控制台默认始终接收所有反作弊告警日志。",
-                    ));
+                        "§eThe console always receives all anticheat alert logs.",
+                    )));
                     return Ok(());
                 };
                 let enabled = ac.toggle_alerts(uuid);
@@ -1202,16 +1590,20 @@ impl CommandHandler for AnticheatCommand {
                     }
                 }
                 let code = if enabled { "§a" } else { "§e" };
-                let state_str = if enabled { "已开启" } else { "已关闭" };
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "{code}反作弊实时告警：{state_str}"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    let state_str = if enabled { "ENABLED" } else { "DISABLED" };
+                    format!("{code}AntiCheat live alerts: {state_str}")
+                } else {
+                    let state_str = if enabled { "已开启" } else { "已关闭" };
+                    format!("{code}反作弊实时告警：{state_str}")
+                }));
             }
             "violations" | "vl" => {
                 let Some(name) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/ac violations <玩家名>",
-                    ));
+                        "§cUsage: /ac violations <player>",
+                    )));
                     return Ok(());
                 };
                 let uuid = match resolve_target_uuid(ctx, name) {
@@ -1223,42 +1615,50 @@ impl CommandHandler for AnticheatCommand {
                 };
                 let vls = ac.get_violations(uuid);
                 if vls.is_empty() {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a玩家 {name} 当前无活跃违规记录。"
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§aPlayer {name} has no active violations.")
+                    } else {
+                        format!("§a玩家 {name} 当前无活跃违规记录。")
+                    }));
                 } else {
                     let mut parts: Vec<String> = vls
                         .iter()
-                        .map(|(chk, vl)| format!("{}: {:.1}", chk.display_name_zh(), vl))
+                        .map(|(chk, vl)| format!("{}: {:.1}", chk.localized_name(lang), vl))
                         .collect();
                     parts.sort();
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§e玩家 {name} 的违规记录：{}",
-                        parts.join(", ")
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§eViolations for {name}: {}", parts.join(", "))
+                    } else {
+                        format!("§e玩家 {name} 的违规记录：{}", parts.join(", "))
+                    }));
                 }
             }
             "exempt" => {
                 let Some(name) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/ac exempt <玩家名> [on|off]",
-                    ));
+                        "§cUsage: /ac exempt <player> [on|off]",
+                    )));
                     return Ok(());
                 };
                 let state = match ctx.args.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
                     None | Some("on" | "true" | "1") => true,
                     Some("off" | "false" | "0") => false,
                     Some(other) => {
-                        ctx.reply(ChatComponent::from_legacy_str(&format!(
-                            "§c无效的豁免状态 '{other}'，用法：/ac exempt <玩家名> [on|off]"
-                        )));
+                        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!("§cInvalid exemption state '{other}'. Usage: /ac exempt <player> [on|off]")
+                        } else {
+                            format!("§c无效的豁免状态 '{other}'，用法：/ac exempt <玩家名> [on|off]")
+                        }));
                         return Ok(());
                     }
                 };
                 let Some(online) = ctx.server.get_player_by_name(name) else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§c玩家 {name} 当前不在线，无法为其设置会话级反作弊豁免。"
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cPlayer {name} is not online; cannot set session anticheat exemption.")
+                    } else {
+                        format!("§c玩家 {name} 当前不在线，无法为其设置会话级反作弊豁免。")
+                    }));
                     return Ok(());
                 };
                 if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
@@ -1269,26 +1669,36 @@ impl CommandHandler for AnticheatCommand {
                     }
                     sync_player_anticheat_perms(&srv, online.uuid);
                     if !state && ac.is_player_exempt(online.uuid) {
-                        ctx.reply(ChatComponent::from_legacy_str(&format!(
-                            "§e已取消玩家 {} 的手动豁免，但该玩家仍因 OP 或绕过权限节点处于豁免状态。",
-                            online.username
-                        )));
+                        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!(
+                                "§eRemoved manual exemption for {}, but they remain exempt via OP or bypass permission.",
+                                online.username
+                            )
+                        } else {
+                            format!(
+                                "§e已取消玩家 {} 的手动豁免，但该玩家仍因 OP 或绕过权限节点处于豁免状态。",
+                                online.username
+                            )
+                        }));
                         return Ok(());
                     }
                 } else {
                     ac.set_player_exempt(online.uuid, state);
                 }
-                let state_str = if state { "开启" } else { "关闭" };
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已将玩家 {} 的反作弊豁免状态设为：{state_str}",
-                    online.username
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    let state_str = if state { "ON" } else { "OFF" };
+                    format!("§aSet anticheat exemption for {} to: {state_str}", online.username)
+                } else {
+                    let state_str = if state { "开启" } else { "关闭" };
+                    format!("§a已将玩家 {} 的反作弊豁免状态设为：{state_str}", online.username)
+                }));
             }
             "reset" => {
                 let Some(name) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/ac reset <玩家名>",
-                    ));
+                        "§cUsage: /ac reset <player>",
+                    )));
                     return Ok(());
                 };
                 let uuid = match resolve_target_uuid(ctx, name) {
@@ -1299,21 +1709,26 @@ impl CommandHandler for AnticheatCommand {
                     }
                 };
                 ac.reset_violations(uuid);
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已清空玩家 {name} 的反作弊违规计数。"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aCleared anticheat violation levels for {name}.")
+                } else {
+                    format!("§a已清空玩家 {name} 的反作弊违规计数。")
+                }));
             }
             "toggle" => {
                 let Some(raw_check) = ctx.args.get(1) else {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§c用法：/ac toggle <检测项>",
-                    ));
+                        "§cUsage: /ac toggle <check>",
+                    )));
                     return Ok(());
                 };
                 let Some(check) = CheckType::from_name(raw_check) else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§c未知的反作弊检测项 '{raw_check}'。"
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§cUnknown anticheat check '{raw_check}'.")
+                    } else {
+                        format!("§c未知的反作弊检测项 '{raw_check}'。")
+                    }));
                     return Ok(());
                 };
                 let current = ac.config().check_config(check.config_key()).enabled;
@@ -1323,18 +1738,21 @@ impl CommandHandler for AnticheatCommand {
                     srv.runtime_config.write().anticheat = ac.config();
                 }
                 let code = if next { "§a" } else { "§e" };
-                let state_str = if next { "开启" } else { "关闭" };
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "{code}反作弊检测项 {} 已{state_str}。",
-                    check.display_name_zh()
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    let state_str = if next { "enabled" } else { "disabled" };
+                    format!("{code}AntiCheat check {} is now {state_str}.", check.display_name())
+                } else {
+                    let state_str = if next { "开启" } else { "关闭" };
+                    format!("{code}反作弊检测项 {} 已{state_str}。", check.display_name_zh())
+                }));
             }
             "reload" => {
                 let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) else {
                     ac.update_config(ctx.server.config().anticheat);
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§a已重新加载反作弊配置。",
-                    ));
+                        "§aReloaded anticheat configuration.",
+                    )));
                     return Ok(());
                 };
                 let path = &srv.config_path;
@@ -1343,19 +1761,21 @@ impl CommandHandler for AnticheatCommand {
                     match ServerConfig::load_or_create(path) {
                         Ok(c) => {
                             if let Err(err) = c.validate() {
-                                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                                    "§c配置文件 '{}' 校验失败：{err}",
-                                    path.display()
-                                )));
+                                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                                    format!("§cConfig '{}' validation failed: {err}", path.display())
+                                } else {
+                                    format!("§c配置文件 '{}' 校验失败：{err}", path.display())
+                                }));
                                 return Ok(());
                             }
                             c
                         }
                         Err(err) => {
-                            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                                "§c重新加载配置文件 '{}' 失败：{err}",
-                                path.display()
-                            )));
+                            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                                format!("§cFailed to reload config '{}': {err}", path.display())
+                            } else {
+                                format!("§c重新加载配置文件 '{}' 失败：{err}", path.display())
+                            }));
                             return Ok(());
                         }
                     }
@@ -1370,22 +1790,27 @@ impl CommandHandler for AnticheatCommand {
                     sync_player_anticheat_perms(&srv, player.profile.uuid);
                 }
                 if from_disk {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a已从 '{}' 重新加载反作弊配置。",
-                        path.display()
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§aReloaded anticheat configuration from '{}'.", path.display())
+                    } else {
+                        format!("§a已从 '{}' 重新加载反作弊配置。", path.display())
+                    }));
                 } else {
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§e配置文件 '{}' 不存在，已按当前内存配置重新应用反作弊设置。",
-                        path.display()
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!(
+                            "§eConfig '{}' does not exist; re-applied in-memory anticheat configuration.",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "§e配置文件 '{}' 不存在，已按当前内存配置重新应用反作弊设置。",
+                            path.display()
+                        )
+                    }));
                 }
             }
             _ => {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c用法：{}",
-                    self.spec().usage
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(usage));
             }
         }
         Ok(())

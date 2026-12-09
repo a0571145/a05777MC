@@ -1,6 +1,6 @@
 //! Declarative configuration structs and TOML loader for `rustmc-lobby`.
 
-use rustmc_types::Location;
+use rustmc_types::{Location, ServerLanguage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -144,10 +144,28 @@ impl Default for LobbyConfig {
 }
 
 impl LobbyConfig {
+    /// Creates a default [`LobbyConfig`] tailored for `lang` (`Zh` or `En`).
+    pub fn default_for_language(lang: ServerLanguage) -> Self {
+        match lang {
+            ServerLanguage::Zh => Self::default(),
+            ServerLanguage::En => Self {
+                scoreboard_title: "§e§lBED WARS LOBBY".to_string(),
+                npcs: default_lobby_npcs_en(),
+                ..Self::default()
+            },
+        }
+    }
+
     /// Loads [`LobbyConfig`] from `path` if it exists; otherwise returns [`LobbyConfig::default()`].
     pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
+        Self::load_or_default_for_language(path, ServerLanguage::Zh)
+    }
+
+    /// Loads [`LobbyConfig`] from `path` if it exists; otherwise returns
+    /// [`LobbyConfig::default_for_language(lang)`].
+    pub fn load_or_default_for_language(path: &Path, lang: ServerLanguage) -> anyhow::Result<Self> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(Self::default_for_language(lang));
         }
         let raw = fs::read_to_string(path)?;
         Ok(toml::from_str(&raw)?)
@@ -312,6 +330,137 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
                 "§c§l极速起床模式".to_string(),
                 "§7自动三层包床 • 满级熔炉 • 极速搭桥".to_string(),
                 "§e▸ 点击开始匹配！".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+    ]
+}
+
+fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
+    vec![
+        LobbyNpcConfig {
+            id: "bw_solo".to_string(),
+            name: "§a§lBedWars • Solo".to_string(),
+            x: -9.5,
+            y: 66.0,
+            z: -10.5,
+            yaw: -42.0,
+            pitch: 0.0,
+            action: "join_solo".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§a§lBED WARS SOLO".to_string(),
+                "§78 Teams • 1 Player Each".to_string(),
+                "§e▸ CLICK TO PLAY!".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+        LobbyNpcConfig {
+            id: "bw_doubles".to_string(),
+            name: "§b§lBedWars • Doubles".to_string(),
+            x: -5.5,
+            y: 66.0,
+            z: -12.5,
+            yaw: -23.0,
+            pitch: 0.0,
+            action: "join_doubles".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§b§lBED WARS DOUBLES".to_string(),
+                "§78 Teams • 2 Players Each".to_string(),
+                "§e▸ CLICK TO PLAY!".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+        LobbyNpcConfig {
+            id: "bw_quads".to_string(),
+            name: "§e§lBedWars • Quads".to_string(),
+            x: -1.5,
+            y: 66.0,
+            z: -13.5,
+            yaw: -8.0,
+            pitch: 0.0,
+            action: "join_quads".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§e§lBED WARS 4v4v4v4".to_string(),
+                "§74 Teams • 4 Players Each".to_string(),
+                "§e▸ CLICK TO PLAY!".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+        LobbyNpcConfig {
+            id: "bw_quick_join".to_string(),
+            name: "§6§lQuick Join".to_string(),
+            x: 2.5,
+            y: 66.0,
+            z: -13.5,
+            yaw: 8.0,
+            pitch: 0.0,
+            action: "quick_join".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§6§lQUICK JOIN".to_string(),
+                "§7Join Best Available Arena".to_string(),
+                "§e▸ CLICK TO JOIN!".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+        LobbyNpcConfig {
+            id: "bw_stats".to_string(),
+            name: "§d§lStats & Leaderboard".to_string(),
+            x: 6.5,
+            y: 66.0,
+            z: -12.5,
+            yaw: 23.0,
+            pitch: 0.0,
+            action: "stats".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§d§lSTATS & LEADERBOARD".to_string(),
+                "§7Wins • Final Kills • Beds".to_string(),
+                "§e▸ CLICK TO VIEW!".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+        LobbyNpcConfig {
+            id: "bw_shop".to_string(),
+            name: "§c§lQuick Buy & Shop".to_string(),
+            x: 10.5,
+            y: 66.0,
+            z: -10.5,
+            yaw: 42.0,
+            pitch: 0.0,
+            action: "quick_buy".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§c§lQUICK BUY & SHOP".to_string(),
+                "§7Customize Your Hotbar Shop".to_string(),
+                "§e▸ CLICK TO CONFIGURE!".to_string(),
+            ],
+            skin_value: None,
+            skin_signature: None,
+        },
+        LobbyNpcConfig {
+            id: "bw_rush".to_string(),
+            name: "§c§lRush Mode".to_string(),
+            x: 0.5,
+            y: 65.0,
+            z: -5.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            action: "join_rush".to_string(),
+            look_at_players: true,
+            hologram_lines: vec![
+                "§c§lBED WARS RUSH MODE".to_string(),
+                "§7Auto Bed-Wrap • Max Forge • Fast Bridge".to_string(),
+                "§e▸ CLICK TO PLAY!".to_string(),
             ],
             skin_value: None,
             skin_signature: None,

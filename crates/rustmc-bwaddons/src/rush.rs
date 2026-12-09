@@ -14,7 +14,9 @@ use rustmc_plugin::{
     CommandSpec, EventPriority, PlayerDamageEvent, PlayerDeathEvent, PlayerInteractEntityEvent,
     PlayerInteractEvent, PlayerQuitEvent, PluginContext, ServerHandle, TaskId, TaskScheduler,
 };
-use rustmc_types::{BlockPos, BlockState, ChatComponent, GameMode, ItemStack, Location};
+use rustmc_types::{
+    BlockPos, BlockState, ChatComponent, GameMode, ItemStack, Location, ServerLanguage,
+};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -124,21 +126,40 @@ fn set_fast_bridge_enabled(
     location: Location,
     enable: bool,
 ) {
+    let lang = server.language();
     if enable {
         fast_bridge.insert(uuid, arena_id);
-        let _ = server.send_message(uuid, ChatComponent::from_legacy_str("§a极速搭桥：§2已开启"));
+        let _ = server.send_message(
+            uuid,
+            ChatComponent::from_legacy_str(lang.tr(
+                "§a极速搭桥：§2已开启",
+                "§aFast Bridge: §2ENABLED",
+            )),
+        );
         let _ = server.send_action_bar(
             uuid,
-            ChatComponent::from_legacy_str("§a极速搭桥：§2已开启 §7（侧向放置自动延伸）"),
+            ChatComponent::from_legacy_str(lang.tr(
+                "§a极速搭桥：§2已开启 §7（侧向放置自动延伸）",
+                "§aFast Bridge: §2ENABLED §7(Place sideways to auto-bridge)",
+            )),
         );
         server.play_sound(uuid, "random.orb", location, 0.8, 1.4);
     } else {
         fast_bridge.remove(&uuid);
         cancel_active_bridge(active_bridges, scheduler, uuid);
-        let _ = server.send_message(uuid, ChatComponent::from_legacy_str("§a极速搭桥：§c已关闭"));
+        let _ = server.send_message(
+            uuid,
+            ChatComponent::from_legacy_str(lang.tr(
+                "§a极速搭桥：§c已关闭",
+                "§aFast Bridge: §cDISABLED",
+            )),
+        );
         let _ = server.send_action_bar(
             uuid,
-            ChatComponent::from_legacy_str("§a极速搭桥：§c已关闭"),
+            ChatComponent::from_legacy_str(lang.tr(
+                "§a极速搭桥：§c已关闭",
+                "§aFast Bridge: §cDISABLED",
+            )),
         );
         server.play_sound(uuid, "random.click", location, 0.8, 0.8);
     }
@@ -150,6 +171,7 @@ struct FastBridgeCommand {
     fast_bridge: Arc<DashMap<Uuid, String>>,
     active_bridges: Arc<DashMap<Uuid, (TaskId, String)>>,
     scheduler: Arc<TaskScheduler>,
+    language: ServerLanguage,
 }
 
 impl CommandHandler for FastBridgeCommand {
@@ -157,33 +179,46 @@ impl CommandHandler for FastBridgeCommand {
         CommandSpec {
             name: "fb".to_string(),
             aliases: vec!["fastbridge".to_string(), "bridge".to_string()],
-            description: "在极速起床模式中开关快速搭桥功能".to_string(),
+            description: self
+                .language
+                .tr(
+                    "在极速起床模式中开关快速搭桥功能",
+                    "Toggle Fast Bridge in Rush BedWars",
+                )
+                .to_string(),
             usage: "/fb [on|off|status]".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let CommandSender::Player { uuid, .. } = ctx.sender else {
-            ctx.reply(ChatComponent::from_legacy_str("§c该指令仅限玩家在游戏中执行。"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c该指令仅限玩家在游戏中执行。",
+                "§cThis command can only be executed by a player in-game.",
+            )));
             return Ok(());
         };
         let Some((arena_id, snap)) = active_playing_player(&*self.bw, &*ctx.server, uuid) else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c仅可在进行中的极速起床对局内使用极速搭桥！",
-            ));
+                "§cYou can only use Fast Bridge during an active Rush BedWars match!",
+            )));
             return Ok(());
         };
         if !is_rush_arena(&self.config, &*self.bw, &arena_id) {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c当前房间未启用极速起床模式！",
-            ));
+                "§cRush Mode is not enabled in this arena!",
+            )));
             return Ok(());
         }
         if self.config.fast_bridge_max_blocks == 0 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c当前服务器已关闭极速搭桥功能！",
-            ));
+                "§cFast Bridge is currently disabled on this server!",
+            )));
             return Ok(());
         }
         let currently_on = self.fast_bridge.get(&uuid).is_some_and(|a| *a == arena_id);
@@ -227,16 +262,17 @@ impl CommandHandler for FastBridgeCommand {
             }
             Some("status" | "state" | "状态") => {
                 let msg = if currently_on {
-                    "§a极速搭桥：§2已开启"
+                    lang.tr("§a极速搭桥：§2已开启", "§aFast Bridge: §2ENABLED")
                 } else {
-                    "§a极速搭桥：§c已关闭"
+                    lang.tr("§a极速搭桥：§c已关闭", "§aFast Bridge: §cDISABLED")
                 };
                 ctx.reply(ChatComponent::from_legacy_str(msg));
             }
             _ => {
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§e用法：/fb [on|off|status] §7（或手持方块左键空气切换）",
-                ));
+                    "§eUsage: /fb [on|off|status] §7(or left-click air with a block to toggle)",
+                )));
             }
         }
         Ok(())
@@ -384,6 +420,7 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
         fast_bridge: Arc::clone(&fast_bridge),
         active_bridges: Arc::clone(&active_bridges),
         scheduler: Arc::clone(&ctx.scheduler),
+        language: ctx.server.language(),
     }));
 
     // 1. Game start: 3-layer bed wrap + Tier-4 Rush forge rates + player onboarding hint
@@ -442,13 +479,23 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
         }
 
         if cfg_start.fast_bridge_max_blocks > 0 {
-            let start_tip = ChatComponent::from_legacy_str(&format!(
-                "§e[极速起床] §f已自动三层包床并激活满级熔炉！§a手持方块左键空气或输入 §e/fb §a切换快速搭桥§7（最多延伸 {} 格）",
-                cfg_start.fast_bridge_max_blocks
-            ));
-            let action_tip = ChatComponent::from_legacy_str(
+            let lang = srv_start.language();
+            let start_tip_str = if lang.is_en() {
+                format!(
+                    "§e[Rush Mode] §f3-layer bed defense & Max Forge activated! §aLeft-click air with a block or run §e/fb §ato toggle Fast Bridge §7(up to {} blocks)",
+                    cfg_start.fast_bridge_max_blocks
+                )
+            } else {
+                format!(
+                    "§e[极速起床] §f已自动三层包床并激活满级熔炉！§a手持方块左键空气或输入 §e/fb §a切换快速搭桥§7（最多延伸 {} 格）",
+                    cfg_start.fast_bridge_max_blocks
+                )
+            };
+            let start_tip = ChatComponent::from_legacy_str(&start_tip_str);
+            let action_tip = ChatComponent::from_legacy_str(lang.tr(
                 "§e极速起床 §7| §a手持方块左键空气或输入 /fb 开启快速搭桥",
-            );
+                "§eRush Mode §7| §aLeft-click air with a block or run /fb to toggle Fast Bridge",
+            ));
             let mut notified = HashSet::new();
             for pid in arena_snap
                 .teams
@@ -674,7 +721,10 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
                 ) else {
                     let _ = srv.send_action_bar(
                         player_uuid,
-                        ChatComponent::from_legacy_str("§e极速搭桥：§c方块已耗尽"),
+                        ChatComponent::from_legacy_str(srv.language().tr(
+                            "§e极速搭桥：§c方块已耗尽",
+                            "§eFast Bridge: §cOut of blocks",
+                        )),
                     );
                     cancel_self();
                     return;

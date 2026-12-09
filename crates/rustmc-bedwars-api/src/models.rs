@@ -1,6 +1,6 @@
 //! Core BedWars data models, enums, and TOML configuration schemas.
 
-use rustmc_types::{BlockPos, ChatColor, Location};
+use rustmc_types::{BlockPos, ChatColor, Location, ServerLanguage};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Unique identifier for a configured BedWars arena (e.g., `"lighthouse"`).
@@ -54,7 +54,7 @@ impl BedwarsMode {
         }
     }
 
-    /// Human-readable display label.
+    /// Human-readable display label (Simplified Chinese).
     pub fn display_name(&self) -> &str {
         match self {
             Self::Solo => "单人模式",
@@ -64,6 +64,22 @@ impl BedwarsMode {
             Self::Custom(name) if name.eq_ignore_ascii_case("4v4") => "4v4 对决",
             Self::Custom(name) if name.eq_ignore_ascii_case("rush") => "极速起床",
             Self::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// Localized display label (`Zh` or `En`).
+    pub fn localized_display_name(&self, lang: ServerLanguage) -> &str {
+        match lang {
+            ServerLanguage::Zh => self.display_name(),
+            ServerLanguage::En => match self {
+                Self::Solo => "Solo",
+                Self::Doubles => "Doubles",
+                Self::Trios => "Trios",
+                Self::Quads => "Quads",
+                Self::Custom(name) if name.eq_ignore_ascii_case("4v4") => "4v4",
+                Self::Custom(name) if name.eq_ignore_ascii_case("rush") => "Rush",
+                Self::Custom(name) => name.as_str(),
+            },
         }
     }
 
@@ -178,7 +194,24 @@ impl TeamColor {
         }
     }
 
-    /// Display name of the team.
+    /// Localized scoreboard/tablist short prefix badge (`"红"`/`"R"`, `"灰"`/`"S"`, ...).
+    pub const fn localized_short_code(self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.short_code(),
+            ServerLanguage::En => match self {
+                Self::Red => "R",
+                Self::Blue => "B",
+                Self::Green => "G",
+                Self::Yellow => "Y",
+                Self::Aqua => "A",
+                Self::White => "W",
+                Self::Pink => "P",
+                Self::Gray => "S",
+            },
+        }
+    }
+
+    /// Display name of the team (Simplified Chinese).
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Red => "红队",
@@ -189,6 +222,23 @@ impl TeamColor {
             Self::White => "白队",
             Self::Pink => "粉队",
             Self::Gray => "灰队",
+        }
+    }
+
+    /// Localized display name of the team (`Zh` or `En`).
+    pub const fn localized_display_name(self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.display_name(),
+            ServerLanguage::En => match self {
+                Self::Red => "Red",
+                Self::Blue => "Blue",
+                Self::Green => "Green",
+                Self::Yellow => "Yellow",
+                Self::Aqua => "Aqua",
+                Self::White => "White",
+                Self::Pink => "Pink",
+                Self::Gray => "Gray",
+            },
         }
     }
 
@@ -257,13 +307,26 @@ impl Currency {
         }
     }
 
-    /// Human-readable display name.
+    /// Human-readable display name (Simplified Chinese).
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Iron => "铁锭",
             Self::Gold => "金锭",
             Self::Diamond => "钻石",
             Self::Emerald => "绿宝石",
+        }
+    }
+
+    /// Localized display name (`Zh` or `En`).
+    pub const fn localized_display_name(self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.display_name(),
+            ServerLanguage::En => match self {
+                Self::Iron => "Iron",
+                Self::Gold => "Gold",
+                Self::Diamond => "Diamond",
+                Self::Emerald => "Emerald",
+            },
         }
     }
 
@@ -311,7 +374,7 @@ pub enum TrapType {
 }
 
 impl TrapType {
-    /// Human-readable trap title.
+    /// Human-readable trap title (Simplified Chinese).
     pub fn display_name(&self) -> &str {
         match self {
             Self::ItsATrap => "这是个陷阱！",
@@ -319,6 +382,20 @@ impl TrapType {
             Self::Alarm => "警报陷阱",
             Self::MinerFatigue => "挖掘疲劳陷阱",
             Self::Custom(name) => name.as_str(),
+        }
+    }
+
+    /// Localized trap title (`Zh` or `En`).
+    pub fn localized_display_name(&self, lang: ServerLanguage) -> &str {
+        match lang {
+            ServerLanguage::Zh => self.display_name(),
+            ServerLanguage::En => match self {
+                Self::ItsATrap => "It's a trap!",
+                Self::CounterOffensive => "Counter-Offensive Trap",
+                Self::Alarm => "Alarm Trap",
+                Self::MinerFatigue => "Miner Fatigue Trap",
+                Self::Custom(name) => name.as_str(),
+            },
         }
     }
 }
@@ -360,7 +437,7 @@ pub enum GamePhase {
 }
 
 impl GamePhase {
-    /// Human-readable scoreboard label for the current active phase.
+    /// Human-readable scoreboard label for the current active phase (Simplified Chinese).
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Initial => "初始阶段",
@@ -374,7 +451,24 @@ impl GamePhase {
         }
     }
 
-    /// Human-readable scoreboard label for the upcoming timed phase event.
+    /// Localized label for the current active phase (`Zh` or `En`).
+    pub const fn localized_display_name(self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.display_name(),
+            ServerLanguage::En => match self {
+                Self::Initial => "Initial",
+                Self::DiamondII => "Diamond II",
+                Self::EmeraldII => "Emerald II",
+                Self::DiamondIII => "Diamond III",
+                Self::EmeraldIII => "Emerald III",
+                Self::BedDestruction => "Bed Destruction",
+                Self::SuddenDeath => "Sudden Death",
+                Self::GameEnd => "Game Over",
+            },
+        }
+    }
+
+    /// Human-readable scoreboard label for the upcoming timed phase event (Simplified Chinese).
     pub const fn next_event_name(&self) -> &'static str {
         match self {
             Self::Initial => "钻石生成点 II 级",
@@ -384,6 +478,22 @@ impl GamePhase {
             Self::EmeraldIII => "全图床自毁",
             Self::BedDestruction => "绝杀时刻",
             Self::SuddenDeath | Self::GameEnd => "游戏结束",
+        }
+    }
+
+    /// Localized scoreboard label for the upcoming timed phase event (`Zh` or `En`).
+    pub const fn localized_next_event_name(&self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.next_event_name(),
+            ServerLanguage::En => match self {
+                Self::Initial => "Diamond II",
+                Self::DiamondII => "Emerald II",
+                Self::EmeraldII => "Diamond III",
+                Self::DiamondIII => "Emerald III",
+                Self::EmeraldIII => "Bed Destruction",
+                Self::BedDestruction => "Sudden Death",
+                Self::SuddenDeath | Self::GameEnd => "Game Over",
+            },
         }
     }
 }
@@ -404,7 +514,7 @@ pub enum KillCause {
 }
 
 impl KillCause {
-    /// Human-readable display label for this kill cause.
+    /// Human-readable display label for this kill cause (Simplified Chinese).
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Melee => "近战击杀",
@@ -415,6 +525,23 @@ impl KillCause {
             Self::Fall => "摔落致死",
             Self::Mob => "生物击杀",
             Self::Disconnect | Self::Custom => "其他",
+        }
+    }
+
+    /// Localized display label for this kill cause (`Zh` or `En`).
+    pub const fn localized_display_name(self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.display_name(),
+            ServerLanguage::En => match self {
+                Self::Melee => "Melee",
+                Self::Void => "Void",
+                Self::Projectile => "Bow",
+                Self::Explosion => "TNT",
+                Self::Fire => "Fireball",
+                Self::Fall => "Fall",
+                Self::Mob => "Mob",
+                Self::Disconnect | Self::Custom => "Other",
+            },
         }
     }
 }
@@ -548,6 +675,70 @@ pub struct ArenaConfig {
     pub teams: Vec<TeamArenaConfig>,
     pub diamond_generators: Vec<GeneratorPointConfig>,
     pub emerald_generators: Vec<GeneratorPointConfig>,
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF
+        )
+    })
+}
+
+fn title_case_id(id: &str) -> String {
+    id.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = first.to_uppercase().to_string();
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extracts a clean English arena name from a bilingual `display_name` (such as
+/// `"空岛遗迹 (Acropolis)"` -> `"Acropolis"` or `"极速起床 · 赛道 (Speedway Rush)"` ->
+/// `"Speedway Rush"`), falling back to a title-cased `id` if no ASCII parenthesized name exists.
+pub fn extract_english_arena_name(id: &str, display_name: &str) -> String {
+    let trimmed = display_name.trim();
+    if let Some(end) = trimmed.rfind(')') {
+        if let Some(start) = trimmed[..end].rfind('(') {
+            let inner = trimmed[start + 1..end].trim();
+            if !inner.is_empty() && !contains_cjk(inner) {
+                return inner.to_string();
+            }
+        }
+    }
+    if !trimmed.is_empty() && !contains_cjk(trimmed) {
+        return trimmed.to_string();
+    }
+    let titled = title_case_id(id);
+    if titled.is_empty() {
+        id.to_string()
+    } else {
+        titled
+    }
+}
+
+impl ArenaConfig {
+    /// Returns the arena's display name localized for `lang`.
+    ///
+    /// In [`ServerLanguage::En`], extracts the English name from bilingual titles such as
+    /// `"空岛遗迹 (Acropolis)"` -> `"Acropolis"`, falling back to title-cased `self.id`.
+    pub fn localized_display_name(&self, lang: ServerLanguage) -> String {
+        match lang {
+            ServerLanguage::Zh => self.display_name.clone(),
+            ServerLanguage::En => extract_english_arena_name(&self.id, &self.display_name),
+        }
+    }
 }
 
 impl Default for ArenaConfig {

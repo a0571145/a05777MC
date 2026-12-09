@@ -10,7 +10,7 @@ use rustmc_owner_announcer::OwnerAnnouncerPlugin;
 use rustmc_plugin::{BungeeApi, CommandSender};
 use rustmc_server::{MojangSessionVerifier, ServerBuilder};
 use rustmc_skins::SkinsPlugin;
-use rustmc_types::ServerConfig;
+use rustmc_types::{ServerConfig, ServerLanguage, DEFAULT_MOTD_EN, DEFAULT_MOTD_ZH};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,12 +20,16 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "rustmc-server",
     version,
-    about = "RustMC 全版本 Minecraft (1.8.9 - 26.4+) 商业级服务端"
+    about = "a05777MC (RustMC) Multi-Version Minecraft (1.8.9 - 26.4+) Server"
 )]
 struct Cli {
-    /// 服务器 TOML 配置文件路径（不存在时将自动按默认配置生成）
+    /// Server TOML config path (auto-generated with defaults if missing)
     #[arg(long, default_value = "server.toml")]
     config: PathBuf,
+
+    /// Override server language ("zh" or "en")
+    #[arg(long)]
+    lang: Option<String>,
 
     /// 覆盖 TCP 监听地址与端口（例如 0.0.0.0:25565）
     #[arg(long)]
@@ -141,6 +145,23 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let mut config = ServerConfig::load_or_create(&cli.config)?;
+    if let Some(raw_lang) = cli.lang.take() {
+        config.language = ServerLanguage::parse_str(&raw_lang).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --lang value '{raw_lang}' (expected 'zh' or 'en')"
+            )
+        })?;
+    }
+    if config.language.is_en() {
+        if config.network.motd == DEFAULT_MOTD_ZH {
+            config.network.motd = DEFAULT_MOTD_EN.to_string();
+        }
+        if cli.lobby_config == Path::new("config/lobby.toml")
+            && Path::new("config/lobby.en.toml").is_file()
+        {
+            cli.lobby_config = PathBuf::from("config/lobby.en.toml");
+        }
+    }
     if let Some(bind) = cli.bind.take() {
         config.network.bind_address = bind;
     }
@@ -154,9 +175,14 @@ fn main() -> anyhow::Result<()> {
     if let Some(plugins_dir) = cli.plugins_dir.take() {
         config.plugins.directory = plugins_dir;
     }
-    config
-        .validate()
-        .map_err(|e| anyhow::anyhow!("服务端配置校验失败：{e}"))?;
+    let lang = config.language;
+    config.validate().map_err(|e| {
+        if lang.is_en() {
+            anyhow::anyhow!("Server config validation failed: {e}")
+        } else {
+            anyhow::anyhow!("服务端配置校验失败：{e}")
+        }
+    })?;
 
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
@@ -176,17 +202,26 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
         }
     }
 
+    let lang = config.language;
     let mut builder = ServerBuilder::new(config.clone()).with_config_path(cli.config.clone());
     if config.network.online_mode && config.bungeecord.enabled {
         tracing::warn!(
-            "同时启用了 network.online_mode = true 与 bungeecord.enabled = true；代理转发模式下将由 BungeeCord 负责正版校验，建议把 server.toml 中 network.online_mode 设为 false。"
+            "{}",
+            lang.tr(
+                "同时启用了 network.online_mode = true 与 bungeecord.enabled = true；代理转发模式下将由 BungeeCord 负责正版校验，建议把 server.toml 中 network.online_mode 设为 false。",
+                "Both network.online_mode = true and bungeecord.enabled = true are set; behind BungeeCord, authentication is handled by the proxy. Set network.online_mode = false in your server config.",
+            )
         );
     } else if config.network.online_mode {
-        let verifier = MojangSessionVerifier::from_network_config(&config.network);
+        let verifier = MojangSessionVerifier::from_config(&config);
         tracing::info!(
             endpoint = %verifier.has_joined_url(),
             prevent_proxy_connections = verifier.prevent_proxy_connections(),
-            "已启用 Mojang 正版会话验证器 (online_mode = true)"
+            "{}",
+            lang.tr(
+                "已启用 Mojang 正版会话验证器 (online_mode = true)",
+                "Mojang online-mode session verifier enabled (online_mode = true)",
+            )
         );
         builder = builder.with_auth_provider(Arc::new(verifier));
     }
@@ -233,15 +268,26 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
         .server_handle()
         .loaded_plugins()
         .into_iter()
-        .map(|p| format!("{} v{}", p.name, p.version))
+        .map(|p| {
+            format!(
+                "{} v{}",
+                rustmc_server::commands::localized_plugin_name(&p, lang),
+                p.version
+            )
+        })
         .collect();
     let loaded_worlds = running.world_manager().world_names();
 
     tracing::info!(
         addr = %running.local_addr(),
+        lang = %lang,
         worlds = ?loaded_worlds,
         plugins = ?loaded_plugins,
-        "RustMC 服务器已启动！输入 'help' 查看控制台指令，或输入 'stop' 安全保存并关闭服务器。"
+        "{}",
+        lang.tr(
+            "RustMC 服务器已启动！输入 'help' 查看控制台指令，或输入 'stop' 安全保存并关闭服务器。",
+            "a05777MC (RustMC) server started! Type 'help' for commands, or 'stop' to save and shut down.",
+        )
     );
 
     // Interactive stdin console loop on a detached OS thread so blocked stdin never stalls Tokio shutdown.
@@ -273,13 +319,25 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
                 match res {
                     rustmc_plugin::CommandDispatchResult::Executed => {}
                     rustmc_plugin::CommandDispatchResult::UnknownCommand(cmd) => {
-                        tracing::warn!("未知指令 '{cmd}'，请输入 'help' 查看可用指令。");
+                        if lang.is_en() {
+                            tracing::warn!("Unknown command '{cmd}'. Type 'help' for available commands.");
+                        } else {
+                            tracing::warn!("未知指令 '{cmd}'，请输入 'help' 查看可用指令。");
+                        }
                     }
                     rustmc_plugin::CommandDispatchResult::NoPermission(perm) => {
-                        tracing::warn!("缺少执行权限：{perm}");
+                        if lang.is_en() {
+                            tracing::warn!("Missing permission: {perm}");
+                        } else {
+                            tracing::warn!("缺少执行权限：{perm}");
+                        }
                     }
                     rustmc_plugin::CommandDispatchResult::Error(err) => {
-                        tracing::error!("指令执行出错：{err}");
+                        if lang.is_en() {
+                            tracing::error!("Command execution error: {err}");
+                        } else {
+                            tracing::error!("指令执行出错：{err}");
+                        }
                     }
                 }
             }
@@ -287,14 +345,26 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
 
     tokio::select! {
         _ = wait_shutdown_signal() => {
-            tracing::info!("收到系统关闭信号，正在保存世界并停止服务器...");
+            tracing::info!(
+                "{}",
+                lang.tr(
+                    "收到系统关闭信号，正在保存世界并停止服务器...",
+                    "Shutdown signal received, saving worlds and stopping server...",
+                )
+            );
             running.shutdown();
             running.wait_stopped().await;
         }
         _ = running.wait_stopped() => {}
     }
 
-    tracing::info!("RustMC 服务器已安全退出。");
+    tracing::info!(
+        "{}",
+        lang.tr(
+            "RustMC 服务器已安全退出。",
+            "a05777MC (RustMC) server stopped cleanly.",
+        )
+    );
     Ok(())
 }
 

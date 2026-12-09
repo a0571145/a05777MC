@@ -1,6 +1,6 @@
 //! Anticheat check identifiers, violation payloads, and punishment actions.
 
-use rustmc_types::Location;
+use rustmc_types::{Location, ServerLanguage};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -103,6 +103,14 @@ impl CheckType {
         }
     }
 
+    /// Returns the localized display name for `lang` (`Zh` or `En`).
+    pub const fn localized_name(self, lang: ServerLanguage) -> &'static str {
+        match lang {
+            ServerLanguage::Zh => self.display_name_zh(),
+            ServerLanguage::En => self.display_name(),
+        }
+    }
+
     /// Parses a check config key or name (case-insensitive) into a [`CheckType`].
     pub fn from_config_key(s: &str) -> Option<Self> {
         Self::from_name(s)
@@ -163,16 +171,31 @@ pub struct CheckViolation {
 }
 
 impl CheckViolation {
-    /// Formats a standardized Chinese staff alert line for this violation.
+    /// Formats a standardized staff alert line in Simplified Chinese (default).
     pub fn format_staff_alert(&self) -> String {
-        format!(
-            "§c§l[反作弊] §f{} §7触发 §e{} §7(VL: {:.1}/{:.1}) §8- {}",
-            self.player_name,
-            self.check.display_name_zh(),
-            self.vl,
-            self.max_vl,
-            self.detail
-        )
+        self.format_staff_alert_localized(ServerLanguage::Zh)
+    }
+
+    /// Formats a standardized staff alert line for the given [`ServerLanguage`].
+    pub fn format_staff_alert_localized(&self, lang: ServerLanguage) -> String {
+        match lang {
+            ServerLanguage::Zh => format!(
+                "§c§l[反作弊] §f{} §7触发 §e{} §7(VL: {:.1}/{:.1}) §8- {}",
+                self.player_name,
+                self.check.display_name_zh(),
+                self.vl,
+                self.max_vl,
+                self.detail
+            ),
+            ServerLanguage::En => format!(
+                "§c§l[AntiCheat] §f{} §7failed §e{} §7(VL: {:.1}/{:.1}) §8- {}",
+                self.player_name,
+                self.check.display_name(),
+                self.vl,
+                self.max_vl,
+                self.detail
+            ),
+        }
     }
 }
 

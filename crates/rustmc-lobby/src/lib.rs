@@ -10,9 +10,11 @@ pub mod state;
 pub use commands::{LobbyCommand, LobbyHubCommand, NpcCommand, SetLobbyCommand};
 pub use config::{LobbyConfig, LobbyNpcConfig, LobbySpawnConfig};
 pub use state::{
-    lobby_hotbar_game_selector, lobby_hotbar_quick_play, lobby_hotbar_stats,
-    lobby_hotbar_visibility, mode_for_join_action, selector_action_for_slot, LobbyRuntime,
-    SpawnedLobbyNpc, GAME_SELECTOR_ROWS, GAME_SELECTOR_WINDOW_ID, HOTBAR_SLOT_GAME_SELECTOR,
+    lobby_hotbar_game_selector, lobby_hotbar_game_selector_localized, lobby_hotbar_quick_play,
+    lobby_hotbar_quick_play_localized, lobby_hotbar_stats, lobby_hotbar_stats_localized,
+    lobby_hotbar_visibility, lobby_hotbar_visibility_localized, mode_for_join_action,
+    mode_for_join_action_localized, selector_action_for_slot, LobbyRuntime, SpawnedLobbyNpc,
+    GAME_SELECTOR_ROWS, GAME_SELECTOR_WINDOW_ID, HOTBAR_SLOT_GAME_SELECTOR,
     HOTBAR_SLOT_QUICK_PLAY, HOTBAR_SLOT_STATS, HOTBAR_SLOT_VISIBILITY, ITEM_BED, ITEM_COMPASS,
     ITEM_DYE, ITEM_EMERALD, ITEM_EYE_OF_ENDER, ITEM_FEATHER, ITEM_NETHER_STAR,
     LOBBY_NPC_MAX_REACH, NPC_CLICK_COOLDOWN, SLOT_GAME_SELECTOR, SLOT_QUICK_PLAY, SLOT_STATS,
@@ -119,9 +121,19 @@ impl Plugin for LobbyPlugin {
     }
 
     fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        *self.runtime.language.write() = lang;
         if self.load_from_disk_on_enable {
-            if let Some(path) = self.runtime.config_path.read().clone() {
-                match LobbyConfig::load_or_default(&path) {
+            let path_opt = self.runtime.config_path.read().clone();
+            if let Some(mut path) = path_opt {
+                if lang.is_en()
+                    && path == Path::new(DEFAULT_LOBBY_CONFIG_PATH)
+                    && Path::new("config/lobby.en.toml").is_file()
+                {
+                    path = PathBuf::from("config/lobby.en.toml");
+                    *self.runtime.config_path.write() = Some(path.clone());
+                }
+                match LobbyConfig::load_or_default_for_language(&path, lang) {
                     Ok(cfg) => *self.runtime.config.write() = cfg,
                     Err(err) => warn!("Failed to reload {:?}, using existing config: {err}", path),
                 }
@@ -267,9 +279,10 @@ impl Plugin for LobbyPlugin {
                     server.play_sound(ev.uuid, "random.orb", spawn, 1.0, 1.2);
                     let _ = server.send_action_bar(
                         ev.uuid,
-                        rustmc_types::ChatComponent::from_legacy_str(
+                        rustmc_types::ChatComponent::from_legacy_str(server.language().tr(
                             "§e你掉出了主大厅边界，已传送回出生点！",
-                        ),
+                            "§eYou fell into the void and were teleported back to spawn!",
+                        )),
                     );
                 }
             });
@@ -332,8 +345,13 @@ impl Plugin for LobbyPlugin {
                 let held_slot = server.get_player(ev.uuid).map(|p| p.held_slot);
 
                 if let (Some(item), Some(slot)) = (&ev.item, held_slot) {
+                    let lang = server.language();
                     if slot == HOTBAR_SLOT_GAME_SELECTOR
-                        && matches_lobby_hotbar_item(item, &lobby_hotbar_game_selector(), can_build)
+                        && matches_lobby_hotbar_item(
+                            item,
+                            &lobby_hotbar_game_selector_localized(lang),
+                            can_build,
+                        )
                     {
                         ev.cancelled = true;
                         rt.open_game_selector_with_services(
@@ -344,7 +362,11 @@ impl Plugin for LobbyPlugin {
                         return;
                     }
                     if slot == HOTBAR_SLOT_QUICK_PLAY
-                        && matches_lobby_hotbar_item(item, &lobby_hotbar_quick_play(), can_build)
+                        && matches_lobby_hotbar_item(
+                            item,
+                            &lobby_hotbar_quick_play_localized(lang),
+                            can_build,
+                        )
                     {
                         ev.cancelled = true;
                         rt.execute_action(
@@ -357,7 +379,11 @@ impl Plugin for LobbyPlugin {
                         return;
                     }
                     if slot == HOTBAR_SLOT_STATS
-                        && matches_lobby_hotbar_item(item, &lobby_hotbar_stats(), can_build)
+                        && matches_lobby_hotbar_item(
+                            item,
+                            &lobby_hotbar_stats_localized(lang),
+                            can_build,
+                        )
                     {
                         ev.cancelled = true;
                         rt.execute_action(server.as_ref(), &services, &bungee, ev.uuid, "stats");
@@ -368,7 +394,7 @@ impl Plugin for LobbyPlugin {
                         && matches!(item.damage, 8 | 10)
                         && matches_lobby_hotbar_item(
                             item,
-                            &lobby_hotbar_visibility(item.damage == 8),
+                            &lobby_hotbar_visibility_localized(item.damage == 8, lang),
                             can_build,
                         )
                     {
@@ -2842,6 +2868,141 @@ mod tests {
         assert!(server.sidebar_scoreboard(bob).is_none());
         assert!(!rt.is_player_hidden(alice));
         assert!(!server.is_player_hidden(alice, bob));
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn english_mode_lobby_config_tablist_scoreboard_hotbar_and_selector_have_zero_cjk() {
+        fn has_cjk(s: &str) -> bool {
+            s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        }
+
+        // 1. Validate real workspace `config/lobby.en.toml` against `config/lobby.toml`
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let zh_cfg = LobbyConfig::load_or_default(&repo_root.join("config/lobby.toml")).unwrap();
+        let en_cfg = LobbyConfig::load_or_default(&repo_root.join("config/lobby.en.toml")).unwrap();
+
+        assert_eq!(en_cfg.world_name, zh_cfg.world_name);
+        assert_eq!(en_cfg.world_dir, zh_cfg.world_dir);
+        assert_eq!(en_cfg.spawn, zh_cfg.spawn);
+        assert_eq!(en_cfg.npcs.len(), 7, "config/lobby.en.toml must define all 7 NPCs");
+        assert_eq!(en_cfg.npcs.len(), zh_cfg.npcs.len());
+        assert_eq!(en_cfg.scoreboard_title, "§e§lBED WARS LOBBY");
+        assert_eq!(en_cfg.scoreboard_footer, "§etest.rustmc.dev");
+        assert!(!has_cjk(&en_cfg.scoreboard_title));
+        assert!(!has_cjk(&en_cfg.scoreboard_footer));
+
+        for (en_npc, zh_npc) in en_cfg.npcs.iter().zip(zh_cfg.npcs.iter()) {
+            assert_eq!(en_npc.id, zh_npc.id);
+            assert_eq!(en_npc.action, zh_npc.action);
+            assert_eq!(
+                (en_npc.x, en_npc.y, en_npc.z, en_npc.yaw, en_npc.pitch),
+                (zh_npc.x, zh_npc.y, zh_npc.z, zh_npc.yaw, zh_npc.pitch)
+            );
+            assert!(!has_cjk(&en_npc.name), "NPC '{}' name has CJK: {}", en_npc.id, en_npc.name);
+            for line in &en_npc.hologram_lines {
+                assert!(!has_cjk(line), "NPC '{}' hologram has CJK: {line}", en_npc.id);
+            }
+        }
+
+        // 2. Enable LobbyPlugin on an English MockServerHandle
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::with_language(rustmc_types::ServerLanguage::En));
+        let mut manager = PluginManager::new();
+        server.attach_event_bus(Arc::clone(manager.events()));
+
+        let plugin = LobbyPlugin::with_config(en_cfg);
+        let rt = plugin.runtime();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let alice = uuid::Uuid::new_v4();
+        let mut snap = PlayerSnapshot::new(
+            EntityId(101),
+            alice,
+            "EnglishPlayer",
+            Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565),
+        );
+        snap.world = "bw_lobby".to_string();
+        server.add_player(snap);
+        rt.apply_lobby_state(server.as_ref(), manager.services(), alice);
+
+        // 3. Verify English TabList
+        let (tab_hdr, tab_ftr) = server
+            .tablist_header_footer(alice)
+            .expect("English lobby TabList header/footer must be sent");
+        let hdr = tab_hdr.to_plain_text();
+        let ftr = tab_ftr.to_plain_text();
+        assert!(hdr.contains("a05777MC"), "TabList header missing brand: {hdr}");
+        assert!(hdr.contains("BedWars Lobby"), "TabList header missing BedWars Lobby: {hdr}");
+        assert!(!has_cjk(&hdr), "TabList header contains CJK: {hdr}");
+        assert!(!has_cjk(&ftr), "TabList footer contains CJK: {ftr}");
+
+        // 4. Verify English Scoreboard (<= 15 lines, footer + credit, zero CJK)
+        let (sb_title, sb_lines) = server
+            .sidebar_scoreboard(alice)
+            .expect("English lobby sidebar scoreboard must be set");
+        assert!(sb_title.contains("BED WARS LOBBY"), "sb_title: {sb_title}");
+        assert!(sb_lines.len() <= 15, "Lobby scoreboard exceeded 15 lines: {}", sb_lines.len());
+        assert_eq!(sb_lines.get(sb_lines.len() - 2).map(String::as_str), Some("§etest.rustmc.dev"));
+        assert_eq!(sb_lines.last().map(String::as_str), Some("§7by a05777"));
+        assert!(!has_cjk(&sb_title));
+        for line in &sb_lines {
+            assert!(!has_cjk(line), "English lobby scoreboard line has CJK: {line}");
+        }
+        let joined_sb = sb_lines.join("\n");
+        for expected_label in ["Level:", "Wins:", "Kills:", "Final Kills:", "Beds Broken:", "Online:", "Playing:"] {
+            assert!(
+                joined_sb.contains(expected_label),
+                "English lobby scoreboard missing '{expected_label}':\n{joined_sb}"
+            );
+        }
+
+        // 5. Verify English hotbar items & visibility toggle & Game Selector GUI
+        for slot in [SLOT_GAME_SELECTOR, SLOT_QUICK_PLAY, SLOT_STATS, SLOT_VISIBILITY] {
+            let item = server.get_player_slot(alice, slot).expect("hotbar item present");
+            let name = item.display_name().unwrap_or_default();
+            assert!(!name.is_empty() && !has_cjk(&name), "hotbar slot {slot} name has CJK: {name}");
+            for l in item.lore() {
+                assert!(!has_cjk(&l), "hotbar slot {slot} lore has CJK: {l}");
+            }
+        }
+
+        server.clear_recorded();
+        assert!(rt.toggle_visibility(server.as_ref(), alice));
+        let vis_msgs: Vec<String> = server
+            .sent_messages()
+            .into_iter()
+            .filter(|(u, _)| *u == alice)
+            .map(|(_, m)| m.to_plain_text())
+            .collect();
+        assert!(vis_msgs.iter().any(|m| m.contains("hidden")), "vis_msgs: {vis_msgs:?}");
+        assert!(vis_msgs.iter().all(|m| !has_cjk(m)));
+
+        server.clear_recorded();
+        rt.open_game_selector(server.as_ref(), alice);
+        let guis = server.opened_guis();
+        let gui = guis.last().expect("Game Selector GUI opened");
+        let title = gui.title.to_plain_text();
+        assert!(title.contains("BedWars"), "selector title: {title}");
+        assert!(!has_cjk(&title), "selector title has CJK: {title}");
+        for (_, item) in &gui.items {
+            if let Some(name) = item.display_name() {
+                assert!(!has_cjk(&name), "selector item name has CJK: {name}");
+            }
+            for l in item.lore() {
+                assert!(!has_cjk(&l), "selector item lore has CJK: {l}");
+            }
+        }
 
         manager.disable_all();
     }

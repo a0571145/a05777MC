@@ -6,7 +6,7 @@ use crate::arena::ArenaNpcRole;
 use crate::manager::BedwarsManager;
 use rustmc_bedwars_api::{ArenaState, BedwarsApi, BedwarsMode};
 use rustmc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
-use rustmc_types::{ChatColor, ChatComponent};
+use rustmc_types::{ChatColor, ChatComponent, ServerLanguage};
 use std::sync::Arc;
 
 const ARENAS_PER_PAGE: usize = 12;
@@ -23,29 +23,42 @@ impl BedwarsCommand {
     }
 }
 
-fn state_label_zh(state: ArenaState) -> &'static str {
-    match state {
-        ArenaState::Disabled => "§8已禁用",
-        ArenaState::Waiting => "§a等待中",
-        ArenaState::Starting => "§e倒计时",
-        ArenaState::Playing => "§c游戏中",
-        ArenaState::Ending => "§6结算中",
-        ArenaState::Restarting => "§d重置中",
+fn state_label(state: ArenaState, lang: ServerLanguage) -> &'static str {
+    match (state, lang) {
+        (ArenaState::Disabled, ServerLanguage::Zh) => "§8已禁用",
+        (ArenaState::Waiting, ServerLanguage::Zh) => "§a等待中",
+        (ArenaState::Starting, ServerLanguage::Zh) => "§e倒计时",
+        (ArenaState::Playing, ServerLanguage::Zh) => "§c游戏中",
+        (ArenaState::Ending, ServerLanguage::Zh) => "§6结算中",
+        (ArenaState::Restarting, ServerLanguage::Zh) => "§d重置中",
+        (ArenaState::Disabled, ServerLanguage::En) => "§8Disabled",
+        (ArenaState::Waiting, ServerLanguage::En) => "§aWaiting",
+        (ArenaState::Starting, ServerLanguage::En) => "§eStarting",
+        (ArenaState::Playing, ServerLanguage::En) => "§cIn-Game",
+        (ArenaState::Ending, ServerLanguage::En) => "§6Ending",
+        (ArenaState::Restarting, ServerLanguage::En) => "§dResetting",
     }
 }
 
 impl CommandHandler for BedwarsCommand {
     fn spec(&self) -> CommandSpec {
+        let lang = self.manager.language();
         CommandSpec {
             name: "bw".to_string(),
             aliases: vec!["bedwars".to_string()],
-            description: "起床战争匹配、战绩、商店、全图喊话与管理指令".to_string(),
+            description: lang
+                .tr(
+                    "起床战争匹配、战绩、商店、全图喊话与管理指令",
+                    "BedWars matchmaking, stats, shop, shout, and admin commands",
+                )
+                .to_string(),
             usage: "/bw <join|leave|rejoin|spectate|stats|quickbuy|shop|upgrades|shout|list|forcestart|forcestop|admin>".to_string(),
             permission: None,
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let sub = ctx
             .args
             .first()
@@ -56,8 +69,11 @@ impl CommandHandler for BedwarsCommand {
             "join" => {
                 let Some(uuid) = ctx.sender.uuid() else {
                     ctx.reply(
-                        ChatComponent::text("只有玩家才能加入起床战争房间。")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "只有玩家才能加入起床战争房间。",
+                            "Only players can join a BedWars arena.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
@@ -69,73 +85,98 @@ impl CommandHandler for BedwarsCommand {
                             .find(|a| a.id.eq_ignore_ascii_case(target))
                     }) {
                         self.manager.join_arena(uuid, &exact.id)?;
-                        ctx.reply(ChatComponent::from_legacy_str(&format!(
-                            "§a已加入地图 §e{} §7（{}）！",
-                            exact.display_name, exact.id
-                        )));
+                        let disp = exact.localized_display_name(lang);
+                        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!("§aJoined arena §e{disp} §7({})!", exact.id)
+                        } else {
+                            format!("§a已加入地图 §e{disp} §7（{}）！", exact.id)
+                        }));
                     } else {
                         let mode = BedwarsMode::from_str_name(target);
                         let has_mode = !matches!(mode, BedwarsMode::Custom(_))
                             || self.manager.arenas().iter().any(|a| a.mode == mode);
                         if has_mode {
                             let joined = self.manager.join_mode(uuid, mode.clone())?;
-                            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                                "§a已为你匹配加入 §e{} §a房间 §7（{}）！",
-                                mode.display_name(),
-                                joined
-                            )));
+                            let mode_label = mode.localized_display_name(lang);
+                            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                                format!("§aJoined §e{mode_label} §aarena §7({joined})!")
+                            } else {
+                                format!("§a已为你匹配加入 §e{mode_label} §a房间 §7（{joined}）！")
+                            }));
                         } else {
                             let joined = self.manager.join_by_prefix(uuid, target)?;
-                            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                                "§a已为你按前缀 §e{target} §a匹配进入房间 §7（{joined}）！"
-                            )));
+                            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                                format!("§aMatched prefix §e{target} §a-> arena §7({joined})!")
+                            } else {
+                                format!("§a已为你按前缀 §e{target} §a匹配进入房间 §7（{joined}）！")
+                            }));
                         }
                     }
                 } else {
                     let joined = self.manager.quick_join(uuid)?;
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a已快速加入房间 §e{joined}§a！"
-                    )));
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§aQuick-joined arena §e{joined}§a!")
+                    } else {
+                        format!("§a已快速加入房间 §e{joined}§a！")
+                    }));
                 }
             }
             "leave" => {
                 let Some(uuid) = ctx.sender.uuid() else {
                     ctx.reply(
-                        ChatComponent::text("控制台无法退出竞技场房间。")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "控制台无法退出竞技场房间。",
+                            "Console cannot leave a BedWars arena.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
                 self.manager.leave_arena(uuid)?;
                 ctx.reply(
-                    ChatComponent::text("已离开当前房间，返回起床战争大厅。")
-                        .color(ChatColor::Yellow),
+                    ChatComponent::text(lang.tr(
+                        "已离开当前房间，返回起床战争大厅。",
+                        "Left the arena and returned to the BedWars Lobby.",
+                    ))
+                    .color(ChatColor::Yellow),
                 );
             }
             "rejoin" => {
                 let Some(uuid) = ctx.sender.uuid() else {
                     ctx.reply(
-                        ChatComponent::text("只有玩家才能重连起床战争对局。")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "只有玩家才能重连起床战争对局。",
+                            "Only players can rejoin a BedWars match.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
                 let arena = self.manager.rejoin_arena(uuid)?;
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a已成功重连至进行中的对局 §e{arena}§a！"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!("§aRejoined ongoing match §e{arena}§a!")
+                } else {
+                    format!("§a已成功重连至进行中的对局 §e{arena}§a！")
+                }));
             }
             "spectate" => {
                 let Some(uuid) = ctx.sender.uuid() else {
                     ctx.reply(
-                        ChatComponent::text("只有玩家才能观战起床战争对局。")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "只有玩家才能观战起床战争对局。",
+                            "Only players can spectate a BedWars match.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
                 let Some(target) = ctx.args.get(1) else {
                     ctx.reply(
-                        ChatComponent::text("用法：/bw spectate <地图ID>").color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "用法：/bw spectate <地图ID>",
+                            "Usage: /bw spectate <arena_id>",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
@@ -146,10 +187,12 @@ impl CommandHandler for BedwarsCommand {
                         .find(|a| a.id.eq_ignore_ascii_case(target))
                 }) {
                     self.manager.spectate_arena(uuid, &exact.id)?;
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a已进入地图 §e{} §7（{}） §a观战模式！",
-                        exact.display_name, exact.id
-                    )));
+                    let disp = exact.localized_display_name(lang);
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!("§aNow spectating §e{disp} §7({})§a!", exact.id)
+                    } else {
+                        format!("§a已进入地图 §e{disp} §7（{}） §a观战模式！", exact.id)
+                    }));
                 } else {
                     self.manager.spectate_arena(uuid, target)?;
                 }
@@ -168,16 +211,19 @@ impl CommandHandler for BedwarsCommand {
 
                 let Some(st) = stats_opt else {
                     ctx.reply(
-                        ChatComponent::text("未找到该玩家的起床战争战绩数据。")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "未找到该玩家的起床战争战绩数据。",
+                            "No BedWars stats found for that player.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
-                ctx.reply(
-                    ChatComponent::text(format!(
-                        "[{}☆ {}] {} | 胜场：{} | 击杀：{} | 最终击杀：{} | 拆床：{} | FKDR：{:.2} | 硬币：{}",
+                let prestige = st.localized_prestige(lang);
+                let line = if lang.is_en() {
+                    format!(
+                        "[{}☆ {prestige}] {} | Wins: {} | Kills: {} | Final Kills: {} | Beds: {} | FKDR: {:.2} | Coins: {}",
                         st.level,
-                        st.prestige,
                         st.username,
                         st.wins,
                         st.kills,
@@ -185,9 +231,21 @@ impl CommandHandler for BedwarsCommand {
                         st.beds_broken,
                         st.fkdr(),
                         st.coins
-                    ))
-                    .color(ChatColor::Gold),
-                );
+                    )
+                } else {
+                    format!(
+                        "[{}☆ {prestige}] {} | 胜场：{} | 击杀：{} | 最终击杀：{} | 拆床：{} | FKDR：{:.2} | 硬币：{}",
+                        st.level,
+                        st.username,
+                        st.wins,
+                        st.kills,
+                        st.final_kills,
+                        st.beds_broken,
+                        st.fkdr(),
+                        st.coins
+                    )
+                };
+                ctx.reply(ChatComponent::text(line).color(ChatColor::Gold));
             }
             "quickbuy" => {
                 let Some(uuid) = ctx.sender.uuid() else {
@@ -204,8 +262,11 @@ impl CommandHandler for BedwarsCommand {
                     .has_permission(&ctx.sender, "rustmc.bedwars.admin");
                 if !is_admin && !self.manager.is_near_npc(uuid, ArenaNpcRole::ItemShop, 8.0) {
                     ctx.reply(
-                        ChatComponent::text("请靠近任意道具商人（8 格以内）再使用 /bw shop！")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "请靠近任意道具商人（8 格以内）再使用 /bw shop！",
+                            "Move within 8 blocks of an Item Shop NPC to use /bw shop!",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 }
@@ -220,8 +281,11 @@ impl CommandHandler for BedwarsCommand {
                     .has_permission(&ctx.sender, "rustmc.bedwars.admin");
                 if !is_admin && !self.manager.is_near_npc(uuid, ArenaNpcRole::TeamUpgrades, 8.0) {
                     ctx.reply(
-                        ChatComponent::text("请靠近任意团队升级商人（8 格以内）再使用 /bw upgrades！")
-                            .color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "请靠近任意团队升级商人（8 格以内）再使用 /bw upgrades！",
+                            "Move within 8 blocks of a Team Upgrades NPC to use /bw upgrades!",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 }
@@ -233,7 +297,11 @@ impl CommandHandler for BedwarsCommand {
                 };
                 if ctx.args.len() < 2 {
                     ctx.reply(
-                        ChatComponent::text("用法：/bw shout <喊话内容>").color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "用法：/bw shout <喊话内容>",
+                            "Usage: /bw shout <message>",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 }
@@ -244,8 +312,11 @@ impl CommandHandler for BedwarsCommand {
                 let all_arenas = self.manager.arenas();
                 if all_arenas.is_empty() {
                     ctx.reply(
-                        ChatComponent::text("当前未加载任何起床战争地图。")
-                            .color(ChatColor::Yellow),
+                        ChatComponent::text(lang.tr(
+                            "当前未加载任何起床战争地图。",
+                            "No BedWars arenas are currently loaded.",
+                        ))
+                        .color(ChatColor::Yellow),
                     );
                     return Ok(());
                 }
@@ -270,8 +341,11 @@ impl CommandHandler for BedwarsCommand {
 
                 if filtered.is_empty() {
                     ctx.reply(
-                        ChatComponent::text("未找到符合筛选条件的起床战争地图。")
-                            .color(ChatColor::Yellow),
+                        ChatComponent::text(lang.tr(
+                            "未找到符合筛选条件的起床战争地图。",
+                            "No BedWars arenas match that filter.",
+                        ))
+                        .color(ChatColor::Yellow),
                     );
                     return Ok(());
                 }
@@ -283,24 +357,31 @@ impl CommandHandler for BedwarsCommand {
                 let start = (page - 1) * ARENAS_PER_PAGE;
                 let slice = &filtered[start..(start + ARENAS_PER_PAGE).min(total_arenas)];
 
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§e§l起床战争地图列表 §7（共 {total_arenas} 张，在线 {total_online} 人） §8- §f第 {page}/{total_pages} 页"
-                )));
+                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                    format!(
+                        "§e§lBedWars Arenas §7({total_arenas} total, {total_online} playing) §8- §fPage {page}/{total_pages}"
+                    )
+                } else {
+                    format!(
+                        "§e§l起床战争地图列表 §7（共 {total_arenas} 张，在线 {total_online} 人） §8- §f第 {page}/{total_pages} 页"
+                    )
+                }));
                 for a in slice {
                     ctx.reply(ChatComponent::from_legacy_str(&format!(
                         "§b• {} §7({}) [{}] - {} §7[{}/{}]",
                         a.id,
-                        a.display_name,
-                        a.mode.display_name(),
-                        state_label_zh(a.state),
+                        a.localized_display_name(lang),
+                        a.mode.localized_display_name(lang),
+                        state_label(a.state, lang),
                         a.player_count,
                         a.max_players
                     )));
                 }
                 if total_pages > 1 {
-                    ctx.reply(ChatComponent::from_legacy_str(
+                    ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                         "§7提示：使用 §e/bw list [页码|模式] §7翻页，或 §e/bw join <地图ID|模式> §7直接加入。",
-                    ));
+                        "§7Tip: Use §e/bw list [page|mode] §7to browse, or §e/bw join <arena|mode> §7to play.",
+                    )));
                 }
             }
             "forcestart" => {
@@ -312,11 +393,20 @@ impl CommandHandler for BedwarsCommand {
                     .get(1)
                     .cloned()
                     .or_else(|| ctx.sender.uuid().and_then(|u| self.manager.player_arena(u)))
-                    .ok_or_else(|| anyhow::anyhow!("请指定地图 ID：/bw forcestart <地图ID>"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(lang.tr(
+                            "请指定地图 ID：/bw forcestart <地图ID>",
+                            "Specify an arena ID: /bw forcestart <arena_id>",
+                        ))
+                    })?;
                 self.manager.force_start(&arena_id)?;
                 ctx.reply(
-                    ChatComponent::text(format!("已强制开始房间 '{arena_id}'。"))
-                        .color(ChatColor::Green),
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Force-started arena '{arena_id}'.")
+                    } else {
+                        format!("已强制开始房间 '{arena_id}'。")
+                    })
+                    .color(ChatColor::Green),
                 );
             }
             "forcestop" => {
@@ -328,11 +418,20 @@ impl CommandHandler for BedwarsCommand {
                     .get(1)
                     .cloned()
                     .or_else(|| ctx.sender.uuid().and_then(|u| self.manager.player_arena(u)))
-                    .ok_or_else(|| anyhow::anyhow!("请指定地图 ID：/bw forcestop <地图ID>"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(lang.tr(
+                            "请指定地图 ID：/bw forcestop <地图ID>",
+                            "Specify an arena ID: /bw forcestop <arena_id>",
+                        ))
+                    })?;
                 self.manager.force_stop(&arena_id)?;
                 ctx.reply(
-                    ChatComponent::text(format!("已强制结束并重置房间 '{arena_id}'。"))
-                        .color(ChatColor::Yellow),
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Force-stopped and reset arena '{arena_id}'.")
+                    } else {
+                        format!("已强制结束并重置房间 '{arena_id}'。")
+                    })
+                    .color(ChatColor::Yellow),
                 );
             }
             "admin" => {
@@ -348,33 +447,48 @@ impl CommandHandler for BedwarsCommand {
                     "reload" => {
                         let count = self.manager.load_from_disk()?;
                         ctx.reply(
-                            ChatComponent::text(format!("已重新加载 {count} 个起床战争房间配置。"))
-                                .color(ChatColor::Green),
+                            ChatComponent::text(if lang.is_en() {
+                                format!("Reloaded {count} BedWars arena configurations.")
+                            } else {
+                                format!("已重新加载 {count} 个起床战争房间配置。")
+                            })
+                            .color(ChatColor::Green),
                         );
                     }
                     "enable" | "disable" => {
                         let Some(id) = ctx.args.get(2) else {
                             ctx.reply(
-                                ChatComponent::text(format!("用法：/bw admin {action} <地图ID>"))
-                                    .color(ChatColor::Red),
+                                ChatComponent::text(if lang.is_en() {
+                                    format!("Usage: /bw admin {action} <arena_id>")
+                                } else {
+                                    format!("用法：/bw admin {action} <地图ID>")
+                                })
+                                .color(ChatColor::Red),
                             );
                             return Ok(());
                         };
                         let enable = action == "enable";
                         self.manager.set_arena_enabled(id, enable)?;
-                        let state_txt = if enable { "启用" } else { "禁用" };
                         ctx.reply(
-                            ChatComponent::text(format!("已{state_txt}地图 '{id}'。"))
-                                .color(ChatColor::Green),
+                            ChatComponent::text(if lang.is_en() {
+                                let state_txt = if enable { "Enabled" } else { "Disabled" };
+                                format!("{state_txt} arena '{id}'.")
+                            } else {
+                                let state_txt = if enable { "启用" } else { "禁用" };
+                                format!("已{state_txt}地图 '{id}'。")
+                            })
+                            .color(ChatColor::Green),
                         );
                     }
                     "setlobby" => {
                         if let Some(world) = ctx.args.get(2) {
                             if !ctx.server.world_names().iter().any(|w| w == world) {
                                 ctx.reply(
-                                    ChatComponent::text(format!(
-                                        "世界 '{world}' 未加载或不存在，无法设为起床战争大厅！"
-                                    ))
+                                    ChatComponent::text(if lang.is_en() {
+                                        format!("World '{world}' is not loaded; cannot set as BedWars lobby!")
+                                    } else {
+                                        format!("世界 '{world}' 未加载或不存在，无法设为起床战争大厅！")
+                                    })
                                     .color(ChatColor::Red),
                                 );
                                 return Ok(());
@@ -384,9 +498,11 @@ impl CommandHandler for BedwarsCommand {
                             if let Some(w) = ctx.server.player_world(uuid) {
                                 if !ctx.server.world_names().iter().any(|wn| wn == &w) {
                                     ctx.reply(
-                                        ChatComponent::text(format!(
-                                            "世界 '{w}' 未加载或不存在，无法设为起床战争大厅！"
-                                        ))
+                                        ChatComponent::text(if lang.is_en() {
+                                            format!("World '{w}' is not loaded; cannot set as BedWars lobby!")
+                                        } else {
+                                            format!("世界 '{w}' 未加载或不存在，无法设为起床战争大厅！")
+                                        })
                                         .color(ChatColor::Red),
                                     );
                                     return Ok(());
@@ -396,15 +512,20 @@ impl CommandHandler for BedwarsCommand {
                         }
                         let current = self.manager.global.read().lobby_world.clone();
                         ctx.reply(
-                            ChatComponent::text(format!("起床战争大厅世界已设置为 '{current}'。"))
-                                .color(ChatColor::Green),
+                            ChatComponent::text(if lang.is_en() {
+                                format!("BedWars lobby world set to '{current}'.")
+                            } else {
+                                format!("起床战争大厅世界已设置为 '{current}'。")
+                            })
+                            .color(ChatColor::Green),
                         );
                     }
                     _ => {
                         ctx.reply(
-                            ChatComponent::text(
+                            ChatComponent::text(lang.tr(
                                 "用法：/bw admin <reload|enable <地图ID>|disable <地图ID>|setlobby [世界名]>",
-                            )
+                                "Usage: /bw admin <reload|enable <arena>|disable <arena>|setlobby [world]>",
+                            ))
                             .color(ChatColor::Yellow),
                         );
                     }
@@ -412,9 +533,10 @@ impl CommandHandler for BedwarsCommand {
             }
             _ => {
                 ctx.reply(
-                    ChatComponent::text(
+                    ChatComponent::text(lang.tr(
                         "起床战争指令：/bw join [模式|地图ID], /bw leave, /bw rejoin, /bw spectate <地图ID>, /bw stats, /bw quickbuy, /bw shop, /bw upgrades, /bw shout <消息>, /bw list [页码|模式]",
-                    )
+                        "BedWars commands: /bw join [mode|arena], /bw leave, /bw rejoin, /bw spectate <arena>, /bw stats, /bw quickbuy, /bw shop, /bw upgrades, /bw shout <msg>, /bw list [page|mode]",
+                    ))
                     .color(ChatColor::Gold),
                 );
             }
@@ -491,8 +613,11 @@ fn check_admin(sender: &CommandSender, ctx: &CommandContext) -> bool {
         true
     } else {
         ctx.reply(
-            ChatComponent::text("你没有执行此指令的权限（需要权限：rustmc.bedwars.admin）。")
-                .color(ChatColor::Red),
+            ChatComponent::text(ctx.server.language().tr(
+                "你没有执行此指令的权限（需要权限：rustmc.bedwars.admin）。",
+                "You don't have permission to run this command (requires: rustmc.bedwars.admin).",
+            ))
+            .color(ChatColor::Red),
         );
         false
     }

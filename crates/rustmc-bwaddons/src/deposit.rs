@@ -7,18 +7,18 @@ use rustmc_bedwars_api::{BedwarsApi, TeamColor};
 use rustmc_plugin::{
     Cancellable, EventPriority, PlayerInteractEvent, PluginContext, ServerHandle,
 };
-use rustmc_types::{BlockPos, ChatComponent, ItemStack, Location};
+use rustmc_types::{BlockPos, ChatComponent, ItemStack, Location, ServerLanguage};
 use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_DEPOSIT_REACH_SQ: f64 = 36.0; // 6.0 blocks
 
-fn currency_name(item_id: i16) -> Option<&'static str> {
+fn currency_name(item_id: i16, lang: ServerLanguage) -> Option<&'static str> {
     match item_id {
-        265 => Some("铁锭"),
-        266 => Some("金锭"),
-        264 => Some("钻石"),
-        388 => Some("绿宝石"),
+        265 => Some(lang.tr("铁锭", "Iron")),
+        266 => Some(lang.tr("金锭", "Gold")),
+        264 => Some(lang.tr("钻石", "Diamond")),
+        388 => Some(lang.tr("绿宝石", "Emerald")),
         _ => None,
     }
 }
@@ -144,7 +144,8 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
         if stack.is_empty() {
             return;
         }
-        let Some(cname) = currency_name(stack.item_id) else {
+        let lang = server.language();
+        let Some(cname) = currency_name(stack.item_id, lang) else {
             return;
         };
         let Some((arena_id, snap)) = active_playing_player(&*bw, &*server, ev.uuid) else {
@@ -158,7 +159,11 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
 
         let block_id = server.get_block_in(&snap.world, pos).block_id();
         let (is_ender, container_name, full_msg) = match block_id {
-            130 => (true, "末影箱", "§c你的末影箱已满！"),
+            130 => (
+                true,
+                lang.tr("末影箱", "Ender Chest"),
+                lang.tr("§c你的末影箱已满！", "§cYour Ender Chest is full!"),
+            ),
             54 | 146 => {
                 let Some(my_team) = bw.player_team(ev.uuid) else {
                     return;
@@ -167,15 +172,20 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
                     if is_near_enemy_base(&*bw, &arena_id, my_team, pos) {
                         let _ = server.send_message(
                             ev.uuid,
-                            ChatComponent::from_legacy_str(
+                            ChatComponent::from_legacy_str(lang.tr(
                                 "§c只能向自己队伍基地的箱子快捷存入资源！",
-                            ),
+                                "§cYou can only quick-deposit into your own team's base chest!",
+                            )),
                         );
                         ev.set_cancelled(true);
                     }
                     return;
                 }
-                (false, "箱子", "§c该箱子已满！")
+                (
+                    false,
+                    lang.tr("箱子", "Chest"),
+                    lang.tr("§c该箱子已满！", "§cThat chest is full!"),
+                )
             }
             _ => return,
         };
@@ -210,13 +220,12 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
 
         match res {
             Ok(()) => {
-                let _ = server.send_message(
-                    snap.uuid,
-                    ChatComponent::from_legacy_str(&format!(
-                        "§a已将 {} 个{}存入{}。",
-                        taken_count, cname, container_name
-                    )),
-                );
+                let msg = if lang.is_en() {
+                    format!("§aDeposited {taken_count} {cname} into {container_name}.")
+                } else {
+                    format!("§a已将 {taken_count} 个{cname}存入{container_name}。")
+                };
+                let _ = server.send_message(snap.uuid, ChatComponent::from_legacy_str(&msg));
                 server.play_sound(snap.uuid, "random.chestclosed", snap.location, 1.0, 1.0);
                 ev.set_cancelled(true);
             }
@@ -236,13 +245,12 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
                     );
                 }
                 if deposited > 0 {
-                    let _ = server.send_message(
-                        snap.uuid,
-                        ChatComponent::from_legacy_str(&format!(
-                            "§a已将 {} 个{}存入{}。",
-                            deposited, cname, container_name
-                        )),
-                    );
+                    let msg = if lang.is_en() {
+                        format!("§aDeposited {deposited} {cname} into {container_name}.")
+                    } else {
+                        format!("§a已将 {deposited} 个{cname}存入{container_name}。")
+                    };
+                    let _ = server.send_message(snap.uuid, ChatComponent::from_legacy_str(&msg));
                     server.play_sound(snap.uuid, "random.chestclosed", snap.location, 1.0, 1.0);
                 }
                 let _ = server.send_message(snap.uuid, ChatComponent::from_legacy_str(full_msg));

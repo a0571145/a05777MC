@@ -435,6 +435,7 @@ impl Plugin for SkinsPlugin {
             worker: Arc::clone(&self.worker),
             player_seq: Arc::clone(&self.player_seq),
             cooldowns: Arc::clone(&self.cooldowns),
+            language: ctx.server.language(),
         }));
 
         Ok(())
@@ -1130,5 +1131,131 @@ mod tests {
 
         manager.disable_all();
         assert_eq!(manager.events().total_listeners(), 0);
+    }
+
+    #[test]
+    fn english_mode_skin_commands_and_worker_messages_have_zero_cjk() {
+        fn has_cjk(s: &str) -> bool {
+            s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("skins_en.json");
+        let provider = Arc::new(MockSkinProvider::new());
+        provider.insert("Dream", "DREAM_VAL", "DREAM_SIG");
+
+        let cfg = SkinsConfig {
+            enabled: true,
+            restore_on_join: true,
+            command_cooldown_secs: 30,
+            ..SkinsConfig::default()
+        };
+
+        let server = Arc::new(MockServerHandle::with_language(
+            rustmc_types::ServerLanguage::En,
+        ));
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(SkinsPlugin::with_config_and_provider(
+                cfg,
+                &data_path,
+                Arc::clone(&provider) as Arc<dyn SkinProvider>,
+            )))
+            .unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let perms: Arc<dyn PermissionProvider> = Arc::new(DefaultPermissionManager::new());
+        let srv_dyn: Arc<dyn ServerHandle> = Arc::clone(&server) as Arc<dyn ServerHandle>;
+        let bungee = BungeeApi::new(Arc::clone(&srv_dyn));
+
+        let alice = Uuid::new_v4();
+        server.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            alice,
+            "Alice",
+            Location::default(),
+            sock(),
+        ));
+        let sender = CommandSender::Player {
+            uuid: alice,
+            name: "Alice".to_string(),
+        };
+
+        // 1. `/skin` help
+        server.clear_recorded();
+        assert_eq!(
+            manager.commands().dispatch_with_services(
+                sender.clone(),
+                "/skin",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms),
+                bungee.clone(),
+                Arc::clone(manager.services()),
+            ),
+            CommandDispatchResult::Executed
+        );
+        let help_msgs: Vec<String> = server
+            .sent_messages()
+            .into_iter()
+            .map(|(_, m)| m.to_plain_text())
+            .collect();
+        assert!(help_msgs.iter().any(|m| m.contains("[Skins] Command Usage:")));
+        assert!(help_msgs.iter().all(|m| !has_cjk(m)), "help_msgs: {help_msgs:?}");
+
+        // 2. `/skin Dream` (async fetch + applied)
+        server.clear_recorded();
+        assert_eq!(
+            manager.commands().dispatch_with_services(
+                sender.clone(),
+                "/skin Dream",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms),
+                bungee.clone(),
+                Arc::clone(manager.services()),
+            ),
+            CommandDispatchResult::Executed
+        );
+        for _ in 0..40 {
+            if server.get_player_skin(alice).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(
+            server.get_player_skin(alice),
+            Some(("DREAM_VAL".to_string(), Some("DREAM_SIG".to_string())))
+        );
+        let set_msgs: Vec<String> = server
+            .sent_messages()
+            .into_iter()
+            .map(|(_, m)| m.to_plain_text())
+            .collect();
+        assert!(set_msgs.iter().any(|m| m.contains("[Skins]") && m.contains("Dream")));
+        assert!(set_msgs.iter().all(|m| !has_cjk(m)), "set_msgs: {set_msgs:?}");
+
+        // 3. Cooldown reply in English
+        server.clear_recorded();
+        assert_eq!(
+            manager.commands().dispatch_with_services(
+                sender,
+                "/skin clear",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms),
+                bungee,
+                Arc::clone(manager.services()),
+            ),
+            CommandDispatchResult::Executed
+        );
+        let cd_msgs: Vec<String> = server
+            .sent_messages()
+            .into_iter()
+            .map(|(_, m)| m.to_plain_text())
+            .collect();
+        assert!(cd_msgs.iter().any(|m| m.contains("[Skins] Please wait")));
+        assert!(cd_msgs.iter().all(|m| !has_cjk(m)), "cd_msgs: {cd_msgs:?}");
+
+        manager.disable_all();
     }
 }

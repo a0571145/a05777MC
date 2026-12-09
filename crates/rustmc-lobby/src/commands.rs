@@ -16,9 +16,14 @@ pub struct LobbyCommand {
 
 impl LobbyCommand {
     fn send_to_lobby(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let CommandSender::Player { uuid, .. } = ctx.sender else {
             ctx.reply(
-                ChatComponent::text("仅玩家可执行返回大厅指令。").color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "仅玩家可执行返回大厅指令。",
+                    "Only players can use the lobby command.",
+                ))
+                .color(ChatColor::Red),
             );
             return Ok(());
         };
@@ -55,17 +60,26 @@ impl LobbyCommand {
             self.runtime
                 .send_player_to_lobby(ctx.server.as_ref(), &ctx.services, uuid);
         }
-        ctx.reply(ChatComponent::text("已传送至起床战争主大厅！").color(ChatColor::Green));
+        ctx.reply(
+            ChatComponent::text(lang.tr(
+                "已传送至起床战争主大厅！",
+                "Teleported to the BedWars Lobby!",
+            ))
+            .color(ChatColor::Green),
+        );
         Ok(())
     }
 }
 
 impl CommandHandler for LobbyCommand {
     fn spec(&self) -> CommandSpec {
+        let lang = self.runtime.language();
         CommandSpec {
             name: "lobby".to_string(),
             aliases: vec!["l".to_string()],
-            description: "返回起床战争主大厅".to_string(),
+            description: lang
+                .tr("返回起床战争主大厅", "Return to the BedWars Main Lobby")
+                .to_string(),
             usage: "/lobby".to_string(),
             permission: None,
         }
@@ -84,10 +98,13 @@ pub struct LobbyHubCommand {
 
 impl CommandHandler for LobbyHubCommand {
     fn spec(&self) -> CommandSpec {
+        let lang = self.runtime.language();
         CommandSpec {
             name: "hub".to_string(),
             aliases: Vec::new(),
-            description: "返回起床战争主大厅".to_string(),
+            description: lang
+                .tr("返回起床战争主大厅", "Return to the BedWars Main Lobby")
+                .to_string(),
             usage: "/hub".to_string(),
             permission: None,
         }
@@ -108,27 +125,39 @@ pub struct NpcCommand {
 
 impl CommandHandler for NpcCommand {
     fn spec(&self) -> CommandSpec {
+        let lang = self.runtime.language();
         CommandSpec {
             name: "npc".to_string(),
             aliases: Vec::new(),
-            description: "管理起床战争主大厅 NPC".to_string(),
+            description: lang
+                .tr("管理起床战争主大厅 NPC", "Manage BedWars Lobby NPCs")
+                .to_string(),
             usage: "/npc <list|reload|tp <id>>".to_string(),
             permission: Some("rustmc.lobby.admin".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let sub = ctx.args.first().map(|s| s.to_ascii_lowercase());
         match sub.as_deref() {
             Some("list") | None => {
                 let npcs = self.runtime.active_npcs();
                 if npcs.is_empty() {
                     ctx.reply(
-                        ChatComponent::text("当前没有已加载的大厅 NPC。").color(ChatColor::Yellow),
+                        ChatComponent::text(lang.tr(
+                            "当前没有已加载的大厅 NPC。",
+                            "No lobby NPCs are currently loaded.",
+                        ))
+                        .color(ChatColor::Yellow),
                     );
                     return Ok(());
                 }
-                let mut lines = vec![format!("§e主大厅 NPC 列表 ({})：", npcs.len())];
+                let mut lines = vec![if lang.is_en() {
+                    format!("§eLobby NPCs ({}):", npcs.len())
+                } else {
+                    format!("§e主大厅 NPC 列表 ({})：", npcs.len())
+                }];
                 for npc in npcs {
                     lines.push(format!(
                         "§7- §b{} §8(eid={}, action={}, pos={:.1},{:.1},{:.1})",
@@ -147,7 +176,7 @@ impl CommandHandler for NpcCommand {
                     let _lifecycle_guard = self.runtime.npc_lifecycle_lock.lock();
                     let path_opt = self.runtime.config_path.read().clone();
                     if let Some(path) = path_opt {
-                        let loaded = LobbyConfig::load_or_default(&path)?;
+                        let loaded = LobbyConfig::load_or_default_for_language(&path, lang)?;
                         let prev_world_name = self.runtime.config.read().world_name.clone();
                         let world_changed = loaded.world_name != prev_world_name;
                         if !ctx
@@ -192,20 +221,29 @@ impl CommandHandler for NpcCommand {
                     self.runtime.active_npcs().len()
                 };
                 ctx.reply(
-                    ChatComponent::text(format!("已重载大厅配置并重新生成 {count} 个 NPC。"))
-                        .color(ChatColor::Green),
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Reloaded lobby config and respawned {count} NPCs.")
+                    } else {
+                        format!("已重载大厅配置并重新生成 {count} 个 NPC。")
+                    })
+                    .color(ChatColor::Green),
                 );
             }
             Some("tp") => {
                 let Some(target_id) = ctx.args.get(1) else {
                     ctx.reply(
-                        ChatComponent::text("用法: /npc tp <id>").color(ChatColor::Red),
+                        ChatComponent::text(lang.tr("用法: /npc tp <id>", "Usage: /npc tp <id>"))
+                            .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
                 let CommandSender::Player { uuid, .. } = ctx.sender else {
                     ctx.reply(
-                        ChatComponent::text("仅玩家可传送至大厅 NPC。").color(ChatColor::Red),
+                        ChatComponent::text(lang.tr(
+                            "仅玩家可传送至大厅 NPC。",
+                            "Only players can teleport to lobby NPCs.",
+                        ))
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
@@ -216,8 +254,12 @@ impl CommandHandler for NpcCommand {
                     .find(|n| n.id.eq_ignore_ascii_case(target_id));
                 let Some(npc) = npc else {
                     ctx.reply(
-                        ChatComponent::text(format!("未找到编号为 '{target_id}' 的 NPC。"))
-                            .color(ChatColor::Red),
+                        ChatComponent::text(if lang.is_en() {
+                            format!("NPC '{target_id}' not found.")
+                        } else {
+                            format!("未找到编号为 '{target_id}' 的 NPC。")
+                        })
+                        .color(ChatColor::Red),
                     );
                     return Ok(());
                 };
@@ -234,15 +276,21 @@ impl CommandHandler for NpcCommand {
                     let _ = ctx.server.teleport_player(uuid, npc.location);
                 }
                 ctx.reply(
-                    ChatComponent::text(format!("已传送至 NPC '{}'。", npc.id))
-                        .color(ChatColor::Green),
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Teleported to NPC '{}'.", npc.id)
+                    } else {
+                        format!("已传送至 NPC '{}'。", npc.id)
+                    })
+                    .color(ChatColor::Green),
                 );
             }
             Some(other) => {
                 ctx.reply(
-                    ChatComponent::text(format!(
-                        "未知子指令 '{other}'。用法: /npc <list|reload|tp <id>>"
-                    ))
+                    ChatComponent::text(if lang.is_en() {
+                        format!("Unknown subcommand '{other}'. Usage: /npc <list|reload|tp <id>>")
+                    } else {
+                        format!("未知子指令 '{other}'。用法: /npc <list|reload|tp <id>>")
+                    })
                     .color(ChatColor::Red),
                 );
             }
@@ -280,19 +328,30 @@ pub struct SetLobbyCommand {
 
 impl CommandHandler for SetLobbyCommand {
     fn spec(&self) -> CommandSpec {
+        let lang = self.runtime.language();
         CommandSpec {
             name: "setlobby".to_string(),
             aliases: Vec::new(),
-            description: "将起床战争主大厅出生点设置为当前位置".to_string(),
+            description: lang
+                .tr(
+                    "将起床战争主大厅出生点设置为当前位置",
+                    "Set the BedWars Lobby spawn to your current location",
+                )
+                .to_string(),
             usage: "/setlobby".to_string(),
             permission: Some("rustmc.lobby.admin".to_string()),
         }
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
         let CommandSender::Player { uuid, .. } = ctx.sender else {
             ctx.reply(
-                ChatComponent::text("仅玩家可执行 /setlobby。").color(ChatColor::Red),
+                ChatComponent::text(lang.tr(
+                    "仅玩家可执行 /setlobby。",
+                    "Only players can execute /setlobby.",
+                ))
+                .color(ChatColor::Red),
             );
             return Ok(());
         };
@@ -306,10 +365,17 @@ impl CommandHandler for SetLobbyCommand {
             });
             if is_arena_world {
                 ctx.reply(
-                    ChatComponent::text(format!(
-                        "不能将起床战争地图世界 '{}' 设置为主大厅出生点！",
-                        player.world
-                    ))
+                    ChatComponent::text(if lang.is_en() {
+                        format!(
+                            "Cannot set BedWars arena world '{}' as the lobby spawn!",
+                            player.world
+                        )
+                    } else {
+                        format!(
+                            "不能将起床战争地图世界 '{}' 设置为主大厅出生点！",
+                            player.world
+                        )
+                    })
                     .color(ChatColor::Red),
                 );
                 return Ok(());
@@ -319,10 +385,17 @@ impl CommandHandler for SetLobbyCommand {
         let void_y = self.runtime.config.read().void_y;
         if player.location.y < void_y {
             ctx.reply(
-                ChatComponent::text(format!(
-                    "当前位置 Y={:.1} 低于大厅虚空救援阈值 void_y={:.1}，无法设置主大厅出生点！",
-                    player.location.y, void_y
-                ))
+                ChatComponent::text(if lang.is_en() {
+                    format!(
+                        "Current Y={:.1} is below lobby void rescue threshold void_y={:.1}; cannot set lobby spawn!",
+                        player.location.y, void_y
+                    )
+                } else {
+                    format!(
+                        "当前位置 Y={:.1} 低于大厅虚空救援阈值 void_y={:.1}，无法设置主大厅出生点！",
+                        player.location.y, void_y
+                    )
+                })
                 .color(ChatColor::Red),
             );
             return Ok(());
@@ -377,10 +450,17 @@ impl CommandHandler for SetLobbyCommand {
         };
 
         ctx.reply(
-            ChatComponent::text(format!(
-                "已将世界 '{}' 的大厅出生点更新为 ({:.2}, {:.2}, {:.2})。",
-                player.world, player.location.x, player.location.y, player.location.z
-            ))
+            ChatComponent::text(if lang.is_en() {
+                format!(
+                    "Updated lobby spawn in world '{}' to ({:.2}, {:.2}, {:.2}).",
+                    player.world, player.location.x, player.location.y, player.location.z
+                )
+            } else {
+                format!(
+                    "已将世界 '{}' 的大厅出生点更新为 ({:.2}, {:.2}, {:.2})。",
+                    player.world, player.location.x, player.location.y, player.location.z
+                )
+            })
             .color(ChatColor::Green),
         );
         if cleared_mismatched_world_dir {
@@ -389,18 +469,32 @@ impl CommandHandler for SetLobbyCommand {
                 prev_world_name, player.world, prev_world_dir
             );
             ctx.reply(
-                ChatComponent::text(format!(
-                    "注意：大厅世界已从 '{}' 切换为 '{}'，原 world_dir ('{}') 已清空以防止下次启动加载旧目录；若 '{}' 需要从磁盘加载，请在 lobby.toml 中手动配置 world_dir。",
-                    prev_world_name, player.world, prev_world_dir, player.world
-                ))
+                ChatComponent::text(if lang.is_en() {
+                    format!(
+                        "Note: lobby world changed from '{}' to '{}'; cleared old world_dir ('{}') to avoid loading the old directory on restart. Configure world_dir in lobby config if '{}' must be loaded from disk.",
+                        prev_world_name, player.world, prev_world_dir, player.world
+                    )
+                } else {
+                    format!(
+                        "注意：大厅世界已从 '{}' 切换为 '{}'，原 world_dir ('{}') 已清空以防止下次启动加载旧目录；若 '{}' 需要从磁盘加载，请在 lobby.toml 中手动配置 world_dir。",
+                        prev_world_name, player.world, prev_world_dir, player.world
+                    )
+                })
                 .color(ChatColor::Yellow),
             );
         } else if world_changed && prev_world_dir.trim().is_empty() {
             ctx.reply(
-                ChatComponent::text(format!(
-                    "注意：大厅世界已切换为 '{}'，当前 world_dir 为空，请确认 lobby.toml 配置正确。",
-                    player.world
-                ))
+                ChatComponent::text(if lang.is_en() {
+                    format!(
+                        "Note: lobby world changed to '{}' and world_dir is empty; verify your lobby config.",
+                        player.world
+                    )
+                } else {
+                    format!(
+                        "注意：大厅世界已切换为 '{}'，当前 world_dir 为空，请确认 lobby.toml 配置正确。",
+                        player.world
+                    )
+                })
                 .color(ChatColor::Yellow),
             );
         }

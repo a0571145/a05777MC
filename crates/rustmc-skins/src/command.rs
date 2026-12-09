@@ -7,7 +7,7 @@ use crate::worker::{FetchWaiter, SkinFetchWorker, SubmitStatus};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use rustmc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
-use rustmc_types::ChatComponent;
+use rustmc_types::{ChatComponent, ServerLanguage};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ pub(crate) struct SkinCommand {
     pub worker: Arc<RwLock<Option<Arc<SkinFetchWorker>>>>,
     pub player_seq: Arc<DashMap<Uuid, u64>>,
     pub cooldowns: Arc<DashMap<Uuid, Instant>>,
+    pub language: ServerLanguage,
 }
 
 impl SkinCommand {
@@ -43,9 +44,14 @@ impl SkinCommand {
             let elapsed = now.saturating_duration_since(*last).as_secs();
             if elapsed < cooldown_secs {
                 let rem = (cooldown_secs - elapsed).max(1);
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c[皮肤] §f换肤冷却中，请等待 §e{rem} §f秒后再试。"
-                )));
+                let msg = if ctx.server.language().is_en() {
+                    format!(
+                        "§c[Skins] §fPlease wait §e{rem}s §fbefore changing your skin again."
+                    )
+                } else {
+                    format!("§c[皮肤] §f换肤冷却中，请等待 §e{rem} §f秒后再试。")
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&msg));
                 return false;
             }
         }
@@ -54,6 +60,31 @@ impl SkinCommand {
     }
 
     fn send_usage(&self, ctx: &CommandContext) {
+        let lang = ctx.server.language();
+        if lang.is_en() {
+            ctx.reply(ChatComponent::from_legacy_str("§a[Skins] §fCommand Usage:"));
+            ctx.reply(ChatComponent::from_legacy_str(
+                "§7- §e/skin <player> §7Change your skin to a Minecraft player's skin",
+            ));
+            ctx.reply(ChatComponent::from_legacy_str(
+                "§7- §e/skin update §7Force refresh your current skin bypassing cache",
+            ));
+            ctx.reply(ChatComponent::from_legacy_str(
+                "§7- §e/skin clear §7Clear your custom skin and restore default",
+            ));
+            if Self::has_admin_perm(ctx) {
+                ctx.reply(ChatComponent::from_legacy_str(
+                    "§7- §e/skin set <online_player> <skin> §7Set another player's skin",
+                ));
+                ctx.reply(ChatComponent::from_legacy_str(
+                    "§7- §e/skin clear <online_player> §7Reset another player's skin",
+                ));
+                ctx.reply(ChatComponent::from_legacy_str(
+                    "§7- §e/skin reload §7Hot-reload skins plugin configuration",
+                ));
+            }
+            return;
+        }
         ctx.reply(ChatComponent::from_legacy_str("§a[皮肤] §f指令用法："));
         ctx.reply(ChatComponent::from_legacy_str(
             "§7- §e/skin <玩家名> §7切换为指定正版玩家的皮肤",
@@ -78,37 +109,51 @@ impl SkinCommand {
     }
 
     fn handle_reload(&self, ctx: &CommandContext) {
+        let lang = ctx.server.language();
         if !Self::has_admin_perm(ctx) {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c[皮肤] §f你没有权限执行此操作（需要权限：§e{PERM_SKINS_ADMIN}§f）。"
-            )));
+            let msg = if lang.is_en() {
+                format!(
+                    "§c[Skins] §fYou don't have permission to do that (requires §e{PERM_SKINS_ADMIN}§f)."
+                )
+            } else {
+                format!(
+                    "§c[皮肤] §f你没有权限执行此操作（需要权限：§e{PERM_SKINS_ADMIN}§f）。"
+                )
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         }
         let path_opt = self.config_path.read().clone();
         let Some(path) = path_opt else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§a[皮肤] §f当前使用内存配置，无需从磁盘重载。",
-            ));
+                "§a[Skins] §fUsing in-memory configuration; nothing to reload from disk.",
+            )));
             return;
         };
         if !path.is_file() {
             *self.config.write() = SkinsConfig::default();
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§a[皮肤] §f配置文件不存在，已恢复默认皮肤配置。",
-            ));
+                "§a[Skins] §fConfig file not found; restored default skins configuration.",
+            )));
             return;
         }
         match SkinsConfig::load_from_file(&path) {
             Ok(new_cfg) => {
                 *self.config.write() = new_cfg;
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§a[皮肤] §f已成功热重载皮肤配置！",
-                ));
+                    "§a[Skins] §fSuccessfully reloaded skins configuration!",
+                )));
             }
             Err(err) => {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c[皮肤] §f重载皮肤配置失败：{err}"
-                )));
+                let msg = if lang.is_en() {
+                    format!("§c[Skins] §fFailed to reload skins configuration: {err}")
+                } else {
+                    format!("§c[皮肤] §f重载皮肤配置失败：{err}")
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&msg));
             }
         }
     }
@@ -121,10 +166,12 @@ impl SkinCommand {
         waiter: FetchWaiter,
         pending_msg: &str,
     ) {
+        let lang = ctx.server.language();
         let Some(worker) = self.worker.read().clone() else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f皮肤服务未就绪，请稍后重试。",
-            ));
+                "§c[Skins] §fSkin service is not ready yet. Please try again shortly.",
+            )));
             return;
         };
         match worker.submit(skin_name, force_refresh, waiter) {
@@ -132,43 +179,64 @@ impl SkinCommand {
                 ctx.reply(ChatComponent::from_legacy_str(pending_msg));
             }
             SubmitStatus::QueueFull => {
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§c[皮肤] §f当前换肤请求队列繁忙，请稍后再试。",
-                ));
+                    "§c[Skins] §fSkin lookup queue is busy. Please try again shortly.",
+                )));
             }
             SubmitStatus::Shutdown => {
-                ctx.reply(ChatComponent::from_legacy_str(
+                ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§c[皮肤] §f皮肤插件正在关闭，无法处理换肤请求。",
-                ));
+                    "§c[Skins] §fSkins plugin is shutting down and cannot accept requests.",
+                )));
             }
         }
     }
 
     fn handle_admin_set(&self, ctx: &CommandContext, cfg: &SkinsConfig) {
+        let lang = ctx.server.language();
         if !Self::has_admin_perm(ctx) {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c[皮肤] §f你没有权限为其他玩家更换皮肤（需要权限：§e{PERM_SKINS_ADMIN}§f）。"
-            )));
+            let msg = if lang.is_en() {
+                format!(
+                    "§c[Skins] §fYou don't have permission to set other players' skins (requires §e{PERM_SKINS_ADMIN}§f)."
+                )
+            } else {
+                format!(
+                    "§c[皮肤] §f你没有权限为其他玩家更换皮肤（需要权限：§e{PERM_SKINS_ADMIN}§f）。"
+                )
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         }
         if ctx.args.len() != 3 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f用法：§e/skin set <在线玩家> <皮肤名>",
-            ));
+                "§c[Skins] §fUsage: §e/skin set <online_player> <skin>",
+            )));
             return;
         }
         let target_arg = ctx.args[1].trim();
         let skin_name = ctx.args[2].trim();
         let Some(target) = ctx.server.get_player_by_name(target_arg) else {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c[皮肤] §f玩家 §e{target_arg} §f当前不在线。"
-            )));
+            let msg = if lang.is_en() {
+                format!("§c[Skins] §fPlayer §e{target_arg} §fis not online.")
+            } else {
+                format!("§c[皮肤] §f玩家 §e{target_arg} §f当前不在线。")
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         };
         if !is_valid_mc_username(skin_name) {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c[皮肤] §f无效的皮肤名称 §e{skin_name}§f（需为 1-16 位字母、数字或下划线）。"
-            )));
+            let msg = if lang.is_en() {
+                format!(
+                    "§c[Skins] §fInvalid skin name §e{skin_name} §f(must be 1-16 letters, numbers, or underscores)."
+                )
+            } else {
+                format!(
+                    "§c[皮肤] §f无效的皮肤名称 §e{skin_name}§f（需为 1-16 位字母、数字或下划线）。"
+                )
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         }
 
@@ -178,17 +246,27 @@ impl SkinCommand {
             let _ = ctx
                 .server
                 .set_player_skin(target.uuid, cached.value, cached.signature);
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§a[皮肤] §f已将玩家 §e{} §f的皮肤设置为 §b{skin_name}§f。",
-                target.username
-            )));
+            let reply = if lang.is_en() {
+                format!(
+                    "§a[Skins] §fSet §e{}§f's skin to §b{skin_name}§f.",
+                    target.username
+                )
+            } else {
+                format!(
+                    "§a[皮肤] §f已将玩家 §e{} §f的皮肤设置为 §b{skin_name}§f。",
+                    target.username
+                )
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&reply));
             if ctx.sender.uuid() != Some(target.uuid) {
-                let _ = ctx.server.send_message(
-                    target.uuid,
-                    ChatComponent::from_legacy_str(&format!(
-                        "§a[皮肤] §f管理员已将你的皮肤更新为 §b{skin_name}§f。"
-                    )),
-                );
+                let notice = if lang.is_en() {
+                    format!("§a[Skins] §fAn administrator changed your skin to §b{skin_name}§f.")
+                } else {
+                    format!("§a[皮肤] §f管理员已将你的皮肤更新为 §b{skin_name}§f。")
+                };
+                let _ = ctx
+                    .server
+                    .send_message(target.uuid, ChatComponent::from_legacy_str(&notice));
             }
             return;
         }
@@ -205,32 +283,45 @@ impl SkinCommand {
             clear_if_not_found: false,
             is_admin_set: true,
         };
-        self.submit_fetch(
-            ctx,
-            skin_name,
-            false,
-            waiter,
-            &format!(
+        let pending = if lang.is_en() {
+            format!(
+                "§a[Skins] §fFetching skin §b{skin_name} §ffor §e{}§f...",
+                target.username
+            )
+        } else {
+            format!(
                 "§a[皮肤] §f正在为玩家 §e{} §f获取皮肤 §b{skin_name}§f...",
                 target.username
-            ),
-        );
+            )
+        };
+        self.submit_fetch(ctx, skin_name, false, waiter, &pending);
     }
 
     fn handle_clear(&self, ctx: &CommandContext, cfg: &SkinsConfig) {
+        let lang = ctx.server.language();
         if ctx.args.len() == 2 {
             // Admin clear target
             if !Self::has_admin_perm(ctx) {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c[皮肤] §f你没有权限重置其他玩家的皮肤（需要权限：§e{PERM_SKINS_ADMIN}§f）。"
-                )));
+                let msg = if lang.is_en() {
+                    format!(
+                        "§c[Skins] §fYou don't have permission to reset other players' skins (requires §e{PERM_SKINS_ADMIN}§f)."
+                    )
+                } else {
+                    format!(
+                        "§c[皮肤] §f你没有权限重置其他玩家的皮肤（需要权限：§e{PERM_SKINS_ADMIN}§f）。"
+                    )
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&msg));
                 return;
             }
             let target_arg = ctx.args[1].trim();
             let Some(target) = ctx.server.get_player_by_name(target_arg) else {
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§c[皮肤] §f玩家 §e{target_arg} §f当前不在线。"
-                )));
+                let msg = if lang.is_en() {
+                    format!("§c[Skins] §fPlayer §e{target_arg} §fis not online.")
+                } else {
+                    format!("§c[皮肤] §f玩家 §e{target_arg} §f当前不在线。")
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&msg));
                 return;
             };
             self.storage.remove_override(target.uuid);
@@ -244,16 +335,25 @@ impl SkinCommand {
                     let _ =
                         ctx.server
                             .set_player_skin(target.uuid, cached.value, cached.signature);
-                    ctx.reply(ChatComponent::from_legacy_str(&format!(
-                        "§a[皮肤] §f已清除玩家 §e{} §f的皮肤绑定并恢复其默认正版皮肤。",
-                        target.username
-                    )));
+                    let reply = if lang.is_en() {
+                        format!(
+                            "§a[Skins] §fCleared §e{}§f's skin override and restored their default skin.",
+                            target.username
+                        )
+                    } else {
+                        format!(
+                            "§a[皮肤] §f已清除玩家 §e{} §f的皮肤绑定并恢复其默认正版皮肤。",
+                            target.username
+                        )
+                    };
+                    ctx.reply(ChatComponent::from_legacy_str(&reply));
                     if ctx.sender.uuid() != Some(target.uuid) {
                         let _ = ctx.server.send_message(
                             target.uuid,
-                            ChatComponent::from_legacy_str(
+                            ChatComponent::from_legacy_str(lang.tr(
                                 "§a[皮肤] §f管理员已重置你的皮肤绑定。",
-                            ),
+                                "§a[Skins] §fAn administrator reset your custom skin.",
+                            )),
                         );
                     }
                     return;
@@ -270,28 +370,39 @@ impl SkinCommand {
                     clear_if_not_found: true,
                     is_admin_set: false,
                 };
-                self.submit_fetch(
-                    ctx,
-                    &target.username,
-                    false,
-                    waiter,
-                    &format!(
+                let pending = if lang.is_en() {
+                    format!(
+                        "§a[Skins] §fCleared §e{}§f's skin override, restoring default skin...",
+                        target.username
+                    )
+                } else {
+                    format!(
                         "§a[皮肤] §f已清除玩家 §e{} §f的皮肤绑定，正在恢复其默认皮肤...",
                         target.username
-                    ),
-                );
+                    )
+                };
+                self.submit_fetch(ctx, &target.username, false, waiter, &pending);
             } else {
                 let _ = ctx.server.clear_player_skin(target.uuid);
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a[皮肤] §f已重置玩家 §e{} §f的皮肤为默认外观。",
-                    target.username
-                )));
+                let reply = if lang.is_en() {
+                    format!(
+                        "§a[Skins] §fReset §e{}§f's skin to default.",
+                        target.username
+                    )
+                } else {
+                    format!(
+                        "§a[皮肤] §f已重置玩家 §e{} §f的皮肤为默认外观。",
+                        target.username
+                    )
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&reply));
                 if ctx.sender.uuid() != Some(target.uuid) {
                     let _ = ctx.server.send_message(
                         target.uuid,
-                        ChatComponent::from_legacy_str(
+                        ChatComponent::from_legacy_str(lang.tr(
                             "§a[皮肤] §f管理员已将你的皮肤重置为默认外观。",
-                        ),
+                            "§a[Skins] §fAn administrator reset your skin to default.",
+                        )),
                     );
                 }
             }
@@ -299,16 +410,18 @@ impl SkinCommand {
         }
 
         if ctx.args.len() != 1 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f用法：§e/skin clear [在线玩家]",
-            ));
+                "§c[Skins] §fUsage: §e/skin clear [online_player]",
+            )));
             return;
         }
 
         let CommandSender::Player { uuid, name } = &ctx.sender else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f控制台请使用 §e/skin clear <在线玩家>§f。",
-            ));
+                "§c[Skins] §fFrom console, use §e/skin clear <online_player>§f.",
+            )));
             return;
         };
         if !self.check_and_stamp_cooldown(ctx, *uuid, cfg.command_cooldown_secs) {
@@ -322,9 +435,12 @@ impl SkinCommand {
                 let _ = ctx
                     .server
                     .set_player_skin(*uuid, cached.value, cached.signature);
-                ctx.reply(ChatComponent::from_legacy_str(&format!(
-                    "§a[皮肤] §f已清除自定义皮肤并恢复为 §b{name} §f的正版皮肤！"
-                )));
+                let msg = if lang.is_en() {
+                    format!("§a[Skins] §fCleared custom skin and restored §b{name}§f's skin!")
+                } else {
+                    format!("§a[皮肤] §f已清除自定义皮肤并恢复为 §b{name} §f的正版皮肤！")
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&msg));
                 return;
             }
             let waiter = FetchWaiter {
@@ -344,33 +460,45 @@ impl SkinCommand {
                 name,
                 false,
                 waiter,
-                "§a[皮肤] §f已清除自定义皮肤绑定，正在恢复默认皮肤...",
+                lang.tr(
+                    "§a[皮肤] §f已清除自定义皮肤绑定，正在恢复默认皮肤...",
+                    "§a[Skins] §fCleared custom skin override, restoring default skin...",
+                ),
             );
         } else {
             let _ = ctx.server.clear_player_skin(*uuid);
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§a[皮肤] §f已重置为默认皮肤！",
-            ));
+                "§a[Skins] §fYour skin has been reset to default!",
+            )));
         }
     }
 
     fn handle_update(&self, ctx: &CommandContext, cfg: &SkinsConfig) {
+        let lang = ctx.server.language();
         if ctx.args.len() != 1 {
-            ctx.reply(ChatComponent::from_legacy_str("§c[皮肤] §f用法：§e/skin update"));
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c[皮肤] §f用法：§e/skin update",
+                "§c[Skins] §fUsage: §e/skin update",
+            )));
             return;
         }
         let CommandSender::Player { uuid, name } = &ctx.sender else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f该子指令仅限游戏内玩家执行。",
-            ));
+                "§c[Skins] §fThis subcommand can only be executed by an in-game player.",
+            )));
             return;
         };
         let existing_override = self.storage.get_override(*uuid);
         let skin_name = existing_override.clone().unwrap_or_else(|| name.clone());
         if !is_valid_mc_username(&skin_name) {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c[皮肤] §f无效的皮肤名称 §e{skin_name}§f。"
-            )));
+            let msg = if lang.is_en() {
+                format!("§c[Skins] §fInvalid skin name §e{skin_name}§f.")
+            } else {
+                format!("§c[皮肤] §f无效的皮肤名称 §e{skin_name}§f。")
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         }
         if !self.check_and_stamp_cooldown(ctx, *uuid, cfg.command_cooldown_secs) {
@@ -390,32 +518,41 @@ impl SkinCommand {
             clear_if_not_found: false,
             is_admin_set: false,
         };
-        self.submit_fetch(
-            ctx,
-            &skin_name,
-            true,
-            waiter,
-            &format!("§a[皮肤] §f正在强制刷新皮肤 §b{skin_name}§f..."),
-        );
+        let pending = if lang.is_en() {
+            format!("§a[Skins] §fRefreshing skin §b{skin_name}§f...")
+        } else {
+            format!("§a[皮肤] §f正在强制刷新皮肤 §b{skin_name}§f...")
+        };
+        self.submit_fetch(ctx, &skin_name, true, waiter, &pending);
     }
 
     fn handle_self_set(&self, ctx: &CommandContext, cfg: &SkinsConfig, skin_name: &str) {
+        let lang = ctx.server.language();
         if ctx.args.len() != 1 {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f参数错误，请输入 §e/skin §f查看用法。",
-            ));
+                "§c[Skins] §fInvalid arguments. Run §e/skin §ffor usage.",
+            )));
             return;
         }
         let CommandSender::Player { uuid, name } = &ctx.sender else {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§c[皮肤] §f控制台请使用 §e/skin set <在线玩家> <皮肤名>§f。",
-            ));
+                "§c[Skins] §fFrom console, use §e/skin set <online_player> <skin>§f.",
+            )));
             return;
         };
         if !is_valid_mc_username(skin_name) {
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§c[皮肤] §f无效的皮肤名称 §e{skin_name}§f（需为 1-16 位字母、数字或下划线）。"
-            )));
+            let msg = if lang.is_en() {
+                format!(
+                    "§c[Skins] §fInvalid skin name §e{skin_name} §f(must be 1-16 letters, numbers, or underscores)."
+                )
+            } else {
+                format!(
+                    "§c[皮肤] §f无效的皮肤名称 §e{skin_name}§f（需为 1-16 位字母、数字或下划线）。"
+                )
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         }
         if !self.check_and_stamp_cooldown(ctx, *uuid, cfg.command_cooldown_secs) {
@@ -428,9 +565,12 @@ impl SkinCommand {
             let _ = ctx
                 .server
                 .set_player_skin(*uuid, cached.value, cached.signature);
-            ctx.reply(ChatComponent::from_legacy_str(&format!(
-                "§a[皮肤] §f皮肤已成功切换为 §b{skin_name}§f！"
-            )));
+            let msg = if lang.is_en() {
+                format!("§a[Skins] §fYour skin has been changed to §b{skin_name}§f!")
+            } else {
+                format!("§a[皮肤] §f皮肤已成功切换为 §b{skin_name}§f！")
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&msg));
             return;
         }
 
@@ -446,13 +586,12 @@ impl SkinCommand {
             clear_if_not_found: false,
             is_admin_set: false,
         };
-        self.submit_fetch(
-            ctx,
-            skin_name,
-            false,
-            waiter,
-            &format!("§a[皮肤] §f正在获取皮肤 §b{skin_name}§f，请稍候..."),
-        );
+        let pending = if lang.is_en() {
+            format!("§a[Skins] §fFetching skin §b{skin_name}§f, please wait...")
+        } else {
+            format!("§a[皮肤] §f正在获取皮肤 §b{skin_name}§f，请稍候...")
+        };
+        self.submit_fetch(ctx, skin_name, false, waiter, &pending);
     }
 }
 
@@ -461,8 +600,19 @@ impl CommandHandler for SkinCommand {
         CommandSpec {
             name: "skin".to_string(),
             aliases: vec!["sr".to_string(), "skins".to_string()],
-            description: "皮肤修复与实时换肤指令（SkinsRestorer 风格）".to_string(),
-            usage: "/skin <玩家名 | update | clear [玩家] | set <玩家> <皮肤名> | reload>"
+            description: self
+                .language
+                .tr(
+                    "皮肤修复与实时换肤指令（SkinsRestorer 风格）",
+                    "Restore and change player skins live (SkinsRestorer style)",
+                )
+                .to_string(),
+            usage: self
+                .language
+                .tr(
+                    "/skin <玩家名 | update | clear [玩家] | set <玩家> <皮肤名> | reload>",
+                    "/skin <player | update | clear [player] | set <player> <skin> | reload>",
+                )
                 .to_string(),
             permission: None,
         }
@@ -484,9 +634,10 @@ impl CommandHandler for SkinCommand {
 
         let cfg = self.config.read().clone();
         if !cfg.enabled {
-            ctx.reply(ChatComponent::from_legacy_str(
+            ctx.reply(ChatComponent::from_legacy_str(ctx.server.language().tr(
                 "§c[皮肤] §f皮肤插件当前已在配置中禁用。",
-            ));
+                "§c[Skins] §fThe skins plugin is currently disabled in configuration.",
+            )));
             return Ok(());
         }
 

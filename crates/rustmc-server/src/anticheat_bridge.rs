@@ -100,13 +100,14 @@ pub fn process_violations_with_movement(
     let tp_seq_before = player.teleport_seq.load(Ordering::Acquire);
     let origin_world = player.world.read().clone();
     let alert_perm = server.runtime_config.read().anticheat.alert_permission.clone();
+    let lang = server.config.language;
     let subscribers: HashSet<Uuid> = server.anticheat.alert_subscribers().into_iter().collect();
 
     for v in violations {
         let mut ev = AnticheatViolationEvent {
             uuid: v.player_uuid,
             username: v.player_name.clone(),
-            check_name: v.check.display_name_zh().to_string(),
+            check_name: v.check.localized_name(lang).to_string(),
             vl: v.vl,
             max_vl: v.max_vl,
             detail: v.detail.clone(),
@@ -120,15 +121,16 @@ pub fn process_violations_with_movement(
             continue;
         }
 
-        let alert_msg = ChatComponent::from_legacy_str(&v.format_staff_alert());
+        let alert_msg = ChatComponent::from_legacy_str(&v.format_staff_alert_localized(lang));
 
         tracing::warn!(
             player = %v.player_name,
-            check = %v.check.display_name_zh(),
+            check = %v.check.localized_name(lang),
             vl = v.vl,
             max_vl = v.max_vl,
             detail = %v.detail,
-            "触发反作弊检测"
+            "{}",
+            lang.tr("触发反作弊检测", "Anticheat violation triggered")
         );
 
         for staff in server.all_players() {
@@ -164,7 +166,7 @@ pub fn process_violations_with_movement(
                 let mut punish_ev = AnticheatPunishEvent {
                     uuid: v.player_uuid,
                     username: v.player_name.clone(),
-                    check_name: v.check.display_name_zh().to_string(),
+                    check_name: v.check.localized_name(lang).to_string(),
                     vl: v.vl,
                     action: action_label.to_string(),
                     cancelled: false,
@@ -173,8 +175,13 @@ pub fn process_violations_with_movement(
                 if !punish_ev.cancelled {
                     outcome.cancelled = true;
                     outcome.kicked = true;
-                    let kick_msg = if reason.contains("反作弊") {
+                    let kick_msg = if reason.contains("反作弊") || reason.contains("AntiCheat") {
                         reason.clone()
+                    } else if lang.is_en() {
+                        format!(
+                            "§c[AntiCheat] Unfair advantage detected ({}), disconnected.",
+                            v.check.display_name()
+                        )
                     } else {
                         format!(
                             "§c[反作弊] 检测到异常行为（{}），已断开连接",

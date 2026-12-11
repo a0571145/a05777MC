@@ -3,6 +3,7 @@
 
 use crate::config::LobbyConfig;
 use chrono::Local;
+use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
 use rustmc_bedwars_api::{BedwarsApi, BedwarsMode, BedwarsPlayerStats, LeaderboardMetric};
 use rustmc_plugin::{BungeeApi, ServerHandle, ServiceRegistry};
@@ -181,6 +182,8 @@ pub struct SpawnedLobbyNpc {
     pub base_hologram_lines: Vec<String>,
     pub hologram_entity_ids: Vec<EntityId>,
     pub last_rendered_lines: Vec<String>,
+    pub last_yaw_byte: i8,
+    pub last_pitch_byte: i8,
 }
 
 /// Shared thread-safe state for [`crate::LobbyPlugin`].
@@ -194,6 +197,10 @@ pub struct LobbyRuntime {
     pub npc_click_cooldowns: RwLock<HashMap<(Uuid, String), Instant>>,
     pub open_selectors: RwLock<HashSet<Uuid>>,
     pub pending_lobby_transfers: RwLock<HashSet<Uuid>>,
+    /// Last rendered sidebar `(title, lines)` per lobby player to suppress unchanged packet storms.
+    pub last_scoreboard: DashMap<Uuid, (String, Vec<String>)>,
+    /// Last rendered `(mode_counts, language)` per open Game Selector viewer.
+    pub(crate) selector_rendered_state: DashMap<Uuid, ([usize; 7], ServerLanguage)>,
     /// Serializes NPC spawn/despawn/config reload lifecycle transitions to prevent leaked ghost
     /// NPCs and ArmorStand holograms under concurrent `/npc reload`, `/setlobby`, or disable calls.
     pub(crate) npc_lifecycle_lock: Mutex<()>,
@@ -211,6 +218,8 @@ impl LobbyRuntime {
             npc_click_cooldowns: RwLock::new(HashMap::new()),
             open_selectors: RwLock::new(HashSet::new()),
             pending_lobby_transfers: RwLock::new(HashSet::new()),
+            last_scoreboard: DashMap::new(),
+            selector_rendered_state: DashMap::new(),
             npc_lifecycle_lock: Mutex::new(()),
         }
     }
@@ -295,6 +304,8 @@ impl LobbyRuntime {
                 base_hologram_lines: npc_cfg.hologram_lines.clone(),
                 hologram_entity_ids: holo_ids,
                 last_rendered_lines: rendered_lines,
+                last_yaw_byte: angle_to_byte(loc.yaw),
+                last_pitch_byte: angle_to_byte(loc.pitch),
             });
         }
 
@@ -339,20 +350,17 @@ impl LobbyRuntime {
         }
     }
 
-    /// Rotates NPCs with `look_at_players == true` toward the nearest player within 10 blocks.
+    /// Rotates NPCs with `look_at_players == true` toward the nearest player within 10 blocks,
+    /// emitting packets only when the protocol-quantized `(yaw_byte, pitch_byte)` changes.
     pub fn update_npc_looks(&self, server: &dyn ServerHandle) {
         let world_name = self.world_name();
-        let lobby_players: Vec<_> = server
-            .online_players()
-            .into_iter()
-            .filter(|p| p.world == world_name)
-            .collect();
+        let lobby_players = server.online_players_in_world(&world_name);
         if lobby_players.is_empty() {
             return;
         }
 
-        let npcs = self.npcs.read();
-        for npc in npcs.iter() {
+        let mut npcs = self.npcs.write();
+        for npc in npcs.iter_mut() {
             if !npc.look_at_players {
                 continue;
             }
@@ -365,7 +373,13 @@ impl LobbyRuntime {
             }
             if let Some((_, target)) = best {
                 let (yaw, pitch) = look_angles(npc.location, target);
-                server.update_npc_look(npc.entity_id, yaw, pitch);
+                let yaw_byte = angle_to_byte(yaw);
+                let pitch_byte = angle_to_byte(pitch);
+                if yaw_byte != npc.last_yaw_byte || pitch_byte != npc.last_pitch_byte {
+                    npc.last_yaw_byte = yaw_byte;
+                    npc.last_pitch_byte = pitch_byte;
+                    server.update_npc_look(npc.entity_id, yaw, pitch);
+                }
             }
         }
     }
@@ -440,6 +454,7 @@ impl LobbyRuntime {
         server.clear_potion_effects(uuid);
         server.set_invisible(uuid, false);
         self.equip_lobby_hotbar(server, uuid);
+        self.last_scoreboard.remove(&uuid);
         self.update_player_scoreboard(server, services, uuid);
 
         let lang = server.language();
@@ -457,37 +472,62 @@ impl LobbyRuntime {
 
     /// Synchronizes hidden-player visibility whenever `uuid` enters `lobby_world`.
     pub fn sync_visibility_on_enter(&self, server: &dyn ServerHandle, uuid: Uuid) {
-        let world_name = self.world_name();
         let (entering_is_hiding, hidden_snapshot) = {
             let set = self.hidden_players.read();
+            if set.is_empty() {
+                return;
+            }
             (set.contains(&uuid), set.clone())
         };
-        for other in server.online_players() {
-            if other.uuid == uuid || other.world != world_name {
+        let world_name = self.world_name();
+        let lobby_players = server.online_players_in_world(&world_name);
+        if lobby_players.is_empty() {
+            return;
+        }
+        let mut hide_for_entering = if entering_is_hiding {
+            Vec::with_capacity(lobby_players.len())
+        } else {
+            Vec::new()
+        };
+        for other in &lobby_players {
+            if other.uuid == uuid {
                 continue;
             }
             if hidden_snapshot.contains(&other.uuid) {
                 server.set_player_hidden(other.uuid, uuid, true);
             }
             if entering_is_hiding {
-                server.set_player_hidden(uuid, other.uuid, true);
+                hide_for_entering.push(other.uuid);
             }
+        }
+        if !hide_for_entering.is_empty() {
+            let _ = server.set_players_hidden_batch(uuid, &hide_for_entering, true);
         }
     }
 
     /// Reveals all player pairs involving `uuid` when leaving `lobby_world` or disconnecting.
     pub fn clear_visibility_pairs(&self, server: &dyn ServerHandle, uuid: Uuid) {
-        let viewer_hides_others = self.is_player_hidden(uuid);
-        let hidden_snapshot = self.hidden_players.read().clone();
-        for other in server.online_players() {
-            if other.uuid == uuid {
-                continue;
+        let (viewer_hides_others, hidden_snapshot) = {
+            let set = self.hidden_players.read();
+            if set.is_empty() {
+                return;
             }
-            if viewer_hides_others {
-                server.set_player_hidden(uuid, other.uuid, false);
+            (set.contains(&uuid), set.clone())
+        };
+        if viewer_hides_others {
+            let targets: Vec<Uuid> = server
+                .online_players()
+                .into_iter()
+                .map(|p| p.uuid)
+                .filter(|&other_uuid| other_uuid != uuid)
+                .collect();
+            if !targets.is_empty() {
+                let _ = server.set_players_hidden_batch(uuid, &targets, false);
             }
-            if hidden_snapshot.contains(&other.uuid) {
-                server.set_player_hidden(other.uuid, uuid, false);
+        }
+        for other_viewer in hidden_snapshot {
+            if other_viewer != uuid && server.get_player(other_viewer).is_some() {
+                server.set_player_hidden(other_viewer, uuid, false);
             }
         }
     }
@@ -499,12 +539,15 @@ impl LobbyRuntime {
         if viewers.is_empty() {
             return;
         }
-        let online = server.online_players();
+        let online_uuids: Vec<Uuid> = server.online_players().into_iter().map(|p| p.uuid).collect();
         for viewer in viewers {
-            for other in &online {
-                if other.uuid != viewer {
-                    server.set_player_hidden(viewer, other.uuid, false);
-                }
+            let targets: Vec<Uuid> = online_uuids
+                .iter()
+                .copied()
+                .filter(|&other| other != viewer)
+                .collect();
+            if !targets.is_empty() {
+                let _ = server.set_players_hidden_batch(viewer, &targets, false);
             }
         }
     }
@@ -559,10 +602,14 @@ impl LobbyRuntime {
         };
 
         let world_name = self.world_name();
-        for other in server.online_players() {
-            if other.uuid != uuid && other.world == world_name {
-                server.set_player_hidden(uuid, other.uuid, now_hidden);
-            }
+        let targets: Vec<Uuid> = server
+            .online_players_in_world(&world_name)
+            .into_iter()
+            .map(|p| p.uuid)
+            .filter(|&other_uuid| other_uuid != uuid)
+            .collect();
+        if !targets.is_empty() {
+            let _ = server.set_players_hidden_batch(uuid, &targets, now_hidden);
         }
 
         let lang = server.language();
@@ -621,7 +668,8 @@ impl LobbyRuntime {
     }
 
     /// Refreshes all currently open Game Selector GUIs in-place without resetting the player's cursor,
-    /// closing and cleaning up any tracked selector whose player has left the lobby world.
+    /// closing and cleaning up any tracked selector whose player has left the lobby world, and
+    /// skipping GUI rebuilds/updates when mode counts and language are unchanged.
     pub fn refresh_open_selectors(&self, server: &dyn ServerHandle, services: &ServiceRegistry) {
         let viewers: Vec<Uuid> = {
             let open = self.open_selectors.read();
@@ -632,34 +680,50 @@ impl LobbyRuntime {
         };
 
         let lobby_world = self.world_name();
-        let lang = server.language();
-        let bw_api = services.get::<Arc<dyn BedwarsApi>>();
-        let items = build_game_selector_items(bw_api.as_deref(), lang);
-
+        let mut active_viewers = Vec::with_capacity(viewers.len());
         let mut stale = Vec::new();
         for uuid in viewers {
             match server.player_world(uuid) {
-                Some(ref w) if w == &lobby_world => {
-                    if !server.update_chest_gui(
+                Some(ref w) if w == &lobby_world => active_viewers.push(uuid),
+                Some(_) => stale.push((uuid, true)),
+                None => stale.push((uuid, false)),
+            }
+        }
+
+        if !active_viewers.is_empty() {
+            let lang = server.language();
+            let bw_api = services.get::<Arc<dyn BedwarsApi>>();
+            let counts = selector_mode_counts(bw_api.as_deref());
+            let changed_viewers: Vec<Uuid> = active_viewers
+                .into_iter()
+                .filter(|uuid| {
+                    self.selector_rendered_state
+                        .get(uuid)
+                        .is_none_or(|prev| *prev != (counts, lang))
+                })
+                .collect();
+
+            if !changed_viewers.is_empty() {
+                let items = build_game_selector_items_from_counts(counts, lang);
+                for uuid in changed_viewers {
+                    if server.update_chest_gui(
                         uuid,
                         GAME_SELECTOR_WINDOW_ID,
                         GAME_SELECTOR_ROWS,
                         items.clone(),
                     ) {
+                        self.selector_rendered_state.insert(uuid, (counts, lang));
+                    } else {
                         stale.push((uuid, false));
                     }
                 }
-                Some(_) => {
-                    stale.push((uuid, true));
-                }
-                None => {
-                    stale.push((uuid, false));
-                }
             }
         }
+
         if !stale.is_empty() {
             let mut open = self.open_selectors.write();
             for (uuid, should_close) in stale {
+                self.selector_rendered_state.remove(&uuid);
                 if open.remove(&uuid) && should_close {
                     server.close_window(uuid, GAME_SELECTOR_WINDOW_ID);
                 }
@@ -674,7 +738,8 @@ impl LobbyRuntime {
         uuid: Uuid,
     ) {
         let lang = server.language();
-        let items = build_game_selector_items(bw_api, lang);
+        let counts = selector_mode_counts(bw_api);
+        let items = build_game_selector_items_from_counts(counts, lang);
         if server.open_chest_gui(
             uuid,
             GAME_SELECTOR_WINDOW_ID,
@@ -686,6 +751,7 @@ impl LobbyRuntime {
             items,
         ) {
             self.open_selectors.write().insert(uuid);
+            self.selector_rendered_state.insert(uuid, (counts, lang));
         }
     }
 
@@ -697,19 +763,48 @@ impl LobbyRuntime {
         uuid: Uuid,
     ) {
         let lang = server.language();
-        let cfg = self.config.read();
+        let (cfg_title, cfg_footer) = {
+            let cfg = self.config.read();
+            (cfg.scoreboard_title.clone(), cfg.scoreboard_footer.clone())
+        };
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
-        let stats = bw_api
-            .as_ref()
-            .and_then(|api| api.get_stats(uuid))
-            .unwrap_or_else(|| BedwarsPlayerStats::new(uuid, ""));
-        let online_count = server.online_players().len();
+        let online_count = server.online_player_count();
         let total_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
         let date_str = Local::now().format("%m/%d/%y").to_string();
 
+        self.send_player_scoreboard_with_context(
+            server,
+            uuid,
+            bw_api.as_deref(),
+            lang,
+            &cfg_title,
+            &cfg_footer,
+            online_count,
+            total_playing,
+            &date_str,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_player_scoreboard_with_context(
+        &self,
+        server: &dyn ServerHandle,
+        uuid: Uuid,
+        bw_api: Option<&dyn BedwarsApi>,
+        lang: ServerLanguage,
+        cfg_title: &str,
+        cfg_footer: &str,
+        online_count: usize,
+        total_playing: usize,
+        date_str: &str,
+    ) {
+        let stats = bw_api
+            .and_then(|api| api.get_stats(uuid))
+            .unwrap_or_else(|| BedwarsPlayerStats::new(uuid, ""));
+
         let (title, lines) = match lang {
             ServerLanguage::Zh => (
-                cfg.scoreboard_title.as_str(),
+                cfg_title,
                 vec![
                     format!("§7{date_str} §8大厅-1"),
                     "§1".to_string(),
@@ -722,15 +817,15 @@ impl LobbyRuntime {
                     format!("连胜: §d{}", stats.winstreak),
                     "§3".to_string(),
                     format!("在线人数: §a{online_count} §7(游戏中: §e{total_playing}§7)"),
-                    cfg.scoreboard_footer.clone(),
+                    cfg_footer.to_string(),
                     "§7by a05777".to_string(),
                 ],
             ),
             ServerLanguage::En => {
-                let title = if cfg.scoreboard_title == "§e§l起床战争大厅" {
+                let title = if cfg_title == "§e§l起床战争大厅" {
                     "§e§lBED WARS LOBBY"
                 } else {
-                    cfg.scoreboard_title.as_str()
+                    cfg_title
                 };
                 (
                     title,
@@ -746,23 +841,58 @@ impl LobbyRuntime {
                         format!("Winstreak: §d{}", stats.winstreak),
                         "§3".to_string(),
                         format!("Online: §a{online_count} §7(Playing: §e{total_playing}§7)"),
-                        cfg.scoreboard_footer.clone(),
+                        cfg_footer.to_string(),
                         "§7by a05777".to_string(),
                     ],
                 )
             }
         };
 
+        if self
+            .last_scoreboard
+            .get(&uuid)
+            .is_some_and(|prev| prev.0 == title && prev.1 == lines)
+        {
+            return;
+        }
         server.set_sidebar_scoreboard(uuid, title, &lines);
+        self.last_scoreboard
+            .insert(uuid, (title.to_string(), lines));
     }
 
-    /// Refreshes sidebar scoreboards for all players currently in the lobby world.
+    /// Refreshes sidebar scoreboards for all players currently in the lobby world, hoisting
+    /// shared queries outside the loop and skipping players whose rendered sidebar is unchanged.
     pub fn refresh_all_scoreboards(&self, server: &dyn ServerHandle, services: &ServiceRegistry) {
-        let world_name = self.world_name();
-        for player in server.online_players() {
-            if player.world == world_name {
-                self.update_player_scoreboard(server, services, player.uuid);
-            }
+        let (world_name, cfg_title, cfg_footer) = {
+            let cfg = self.config.read();
+            (
+                cfg.world_name.clone(),
+                cfg.scoreboard_title.clone(),
+                cfg.scoreboard_footer.clone(),
+            )
+        };
+        let lobby_players = server.online_players_in_world(&world_name);
+        if lobby_players.is_empty() {
+            return;
+        }
+        let online_count = server.online_player_count();
+        let bw_api = services.get::<Arc<dyn BedwarsApi>>();
+        let total_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
+        let date_str = Local::now().format("%m/%d/%y").to_string();
+        let lang = server.language();
+
+        for player in lobby_players {
+            self.send_player_scoreboard_with_context(
+                server,
+                player.uuid,
+                bw_api.as_deref(),
+                lang,
+                &cfg_title,
+                &cfg_footer,
+                online_count,
+                total_playing,
+                &date_str,
+            );
         }
     }
 
@@ -1026,20 +1156,25 @@ impl LobbyRuntime {
     }
 }
 
-/// Builds the 27-slot Game Selector GUI items enriched with live per-mode online counts.
-fn build_game_selector_items(
-    bw_api: Option<&dyn BedwarsApi>,
+fn selector_mode_counts(bw_api: Option<&dyn BedwarsApi>) -> [usize; 7] {
+    [
+        bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Custom("rush".to_string()))),
+        bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Solo)),
+        bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Doubles)),
+        bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Trios)),
+        bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Quads)),
+        bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Custom("4v4".to_string()))),
+        bw_api.map_or(0, |a| a.total_playing()),
+    ]
+}
+
+/// Builds the 27-slot Game Selector GUI items from pre-queried per-mode online counts.
+fn build_game_selector_items_from_counts(
+    counts: [usize; 7],
     lang: ServerLanguage,
 ) -> Vec<(usize, ItemStack)> {
-    let rush_online = bw_api
-        .map_or(0, |a| a.online_in_mode(BedwarsMode::Custom("rush".to_string())));
-    let solo_online = bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Solo));
-    let doubles_online = bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Doubles));
-    let trios_online = bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Trios));
-    let quads_online = bw_api.map_or(0, |a| a.online_in_mode(BedwarsMode::Quads));
-    let four_v_four_online = bw_api
-        .map_or(0, |a| a.online_in_mode(BedwarsMode::Custom("4v4".to_string())));
-    let total_playing = bw_api.map_or(0, |a| a.total_playing());
+    let [rush_online, solo_online, doubles_online, trios_online, quads_online, four_v_four_online, total_playing] =
+        counts;
 
     if lang.is_en() {
         return vec![
@@ -1354,4 +1489,8 @@ fn look_angles(from: Location, to: Location) -> (f32, f32) {
     let yaw = ((-dx).atan2(dz).to_degrees()) as f32;
     let pitch = (-(dy.atan2(horiz)).to_degrees()) as f32;
     (yaw, pitch)
+}
+
+fn angle_to_byte(deg: f32) -> i8 {
+    (deg.rem_euclid(360.0) * (256.0 / 360.0)).floor() as u8 as i8
 }

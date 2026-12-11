@@ -155,26 +155,27 @@ fn real_config_loading_from_workspace_disk() {
 
     let bw = pm.services().get::<Arc<dyn BedwarsApi>>().unwrap();
     let arenas = bw.arenas();
-    assert!(
-        arenas.len() >= 137,
-        "expected all 137 Hypixel + invasion arena TOMLs; got {}",
+    assert_eq!(
+        arenas.len(),
+        36,
+        "expected all 36 original BedWars arena TOMLs across 18 worlds; got {}",
         arenas.len()
     );
-    // Lazy world loading: enabling 137 disk arenas must NOT eagerly load arena .mca worlds!
+    // Lazy world loading: enabling 36 disk arenas must NOT eagerly load arena .mca worlds!
     assert_eq!(mock.world_names(), vec!["world".to_string()]);
-    let lighthouse = bw.get_arena("lighthouse").unwrap();
-    assert_eq!(lighthouse.mode, BedwarsMode::Solo);
-    assert_eq!(lighthouse.max_players, 8);
-    assert!(!lighthouse.teams.is_empty());
-    let doubles = bw.get_arena("lighthouse_doubles").unwrap();
+    let sunspire = bw.get_arena("sunspire").unwrap();
+    assert_eq!(sunspire.mode, BedwarsMode::Solo);
+    assert_eq!(sunspire.max_players, 8);
+    assert!(!sunspire.teams.is_empty());
+    let doubles = bw.get_arena("sunspire_doubles").unwrap();
     assert_eq!(doubles.mode, BedwarsMode::Doubles);
     assert_eq!(doubles.max_players, 16);
     let invasion = bw.get_arena("invasion").unwrap();
     assert_eq!(invasion.mode, BedwarsMode::Quads);
     assert_eq!(invasion.max_players, 16);
-    let cryptic_4v4 = bw.get_arena("cryptic_4v4").unwrap();
-    assert_eq!(cryptic_4v4.mode, BedwarsMode::Custom("4v4".to_string()));
-    assert_eq!(cryptic_4v4.mode.display_name(), "4v4 对决");
+    let twin_keeps = bw.get_arena("twin_keeps_4v4").unwrap();
+    assert_eq!(twin_keeps.mode, BedwarsMode::Custom("4v4".to_string()));
+    assert_eq!(twin_keeps.mode.display_name(), "4v4 对决");
 }
 
 #[test]
@@ -352,13 +353,13 @@ fn full_match_bed_break_void_kill_rollback_and_json_stats() {
     assert_eq!(stats.final_kills, 1);
     assert_eq!(stats.coins, 175); // 50 bed + 25 final kill + 100 win
 
+    pm.disable_all();
+
     let json_path = dir.path().join("rustmc-bedwars/data/bedwars_stats.json");
     let reopened = rustmc_bedwars::stats::FileStatsStorage::open(json_path).unwrap();
     let lb = reopened.top_leaderboard(LeaderboardMetric::Wins, 10).unwrap();
     assert_eq!(lb[0].uuid, alice);
     assert_eq!(lb[0].value, 1);
-
-    pm.disable_all();
 }
 #[test]
 fn shop_permanent_armor_tool_downgrade_and_respawn() {
@@ -2126,7 +2127,7 @@ fn gameplay_hardening_potions_ender_chest_kb_zones_chests_lobby_and_arena_names(
         );
         checked_arenas += 1;
     }
-    assert!(checked_arenas >= 139, "expected >= 139 arena TOMLs, checked {checked_arenas}");
+    assert_eq!(checked_arenas, 36, "expected 36 original arena TOMLs, checked {checked_arenas}");
 
     // 3. Full match hardening checks
     let dir = tempfile::tempdir().unwrap();
@@ -5823,6 +5824,7 @@ fn give_currency_chunks_overflow_drops_and_stats_concurrent_reads() {
         h.join().unwrap();
     }
 
+    storage.flush_now().unwrap();
     let reloaded = rustmc_bedwars::stats::FileStatsStorage::open(&stats_path).unwrap();
     let top = reloaded.top_leaderboard(LeaderboardMetric::Wins, 10).unwrap();
     assert_eq!(top.len(), 4);
@@ -5863,9 +5865,10 @@ fn english_mode_all_139_arena_names_scoreboards_shop_and_upgrades_have_zero_cjk(
         );
         arena_count += 1;
     }
-    assert!(
-        arena_count >= 139,
-        "Expected at least 139 arena configs, found {arena_count}"
+    assert_eq!(
+        arena_count,
+        36,
+        "Expected 36 original arena configs, found {arena_count}"
     );
 
     // 2. Spin up BedwarsPlugin on an English MockServerHandle and verify Waiting, 4-team, and 8-team scoreboards
@@ -6037,6 +6040,68 @@ fn english_mode_all_139_arena_names_scoreboards_shop_and_upgrades_have_zero_cjk(
     assert!(play8_joined.contains("Beds Broken: §a0"), "play8_joined:\n{play8_joined}");
     assert!(play8_joined.contains("(YOU)"), "play8_joined:\n{play8_joined}");
     assert!(!has_cjk(&play8_joined), "English 8-team scoreboard has CJK:\n{play8_joined}");
+
+    pm.disable_all();
+}
+
+#[test]
+fn idle_arena_unloads_world_after_120s_and_reloads_on_next_join_plus_batch_placed_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let cfg = test_arena_config("idle_unload");
+    let world_name = cfg.world_name.clone();
+    bw.register_arena(cfg).unwrap();
+
+    // 1. First player joins -> lazily loads arena world & spawns NPCs/holograms
+    let alice = add_test_player(&mock, 1, "Alice");
+    bw.join_arena(alice, "idle_unload").unwrap();
+    assert!(mock.world_names().contains(&world_name));
+    assert!(!mock.active_npcs().is_empty());
+    assert!(!mock.active_holograms().is_empty());
+
+    // Batch placed-block registration works in a single lock call
+    let batch_positions = [
+        BlockPos::new(10, 65, 10),
+        BlockPos::new(11, 65, 10),
+        BlockPos::new(12, 65, 10),
+    ];
+    bw.register_placed_blocks_batch("idle_unload", &batch_positions)
+        .unwrap();
+    for pos in batch_positions {
+        assert!(bw.is_block_player_placed("idle_unload", pos));
+    }
+
+    // 2. Player leaves -> arena becomes idle; ticking 2,399 ticks keeps world loaded,
+    //    and tick 2,400 (120s) despawns static entities & unloads the world!
+    bw.leave_arena(alice).unwrap();
+    let mut tick = 0_u64;
+    tick_n(
+        &pm,
+        &mock,
+        &mut tick,
+        rustmc_bedwars::arena::IDLE_WORLD_UNLOAD_TICKS - 1,
+    );
+    assert!(mock.world_names().contains(&world_name));
+
+    tick_n(&pm, &mock, &mut tick, 1);
+    assert!(
+        !mock.world_names().contains(&world_name),
+        "idle arena world must be unloaded after IDLE_WORLD_UNLOAD_TICKS"
+    );
+    assert!(
+        mock.active_npcs().is_empty(),
+        "static NPCs must be despawned on idle unload"
+    );
+    assert!(
+        mock.active_holograms().is_empty(),
+        "static holograms must be despawned on idle unload"
+    );
+
+    // 3. Next player joining cleanly reloads the world and respawns NPCs/holograms
+    bw.join_arena(alice, "idle_unload").unwrap();
+    assert!(mock.world_names().contains(&world_name));
+    assert!(!mock.active_npcs().is_empty());
+    assert!(!mock.active_holograms().is_empty());
 
     pm.disable_all();
 }

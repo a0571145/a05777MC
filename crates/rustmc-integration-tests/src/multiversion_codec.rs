@@ -114,11 +114,23 @@ pub enum DecodedLoginPacket {
         verify_token: Vec<u8>,
         should_authenticate: bool,
     },
+    /// `26.4+` (`>= 778`) `ClientboundKeyPacket (0x01)` for X25519 `SessionKeyExchange`.
+    V26_4KeyRequest {
+        salt: i64,
+        server_id: String,
+        server_key: Vec<u8>,
+        should_authenticate: bool,
+    },
+    /// `26.4+` (`>= 778`) `ClientboundApplyOptionsPacket (0x06)`.
+    ApplyOptions {
+        options: u8,
+    },
     LoginSuccess {
         uuid: Uuid,
         username: String,
         properties: Vec<ProfileProperty>,
         session_id: Option<Uuid>,
+        options: Option<u8>,
     },
     SetCompression {
         threshold: i32,
@@ -140,21 +152,35 @@ pub fn decode_login_clientbound(
             DecodedLoginPacket::Disconnect(reason)
         }
         0x01 => {
-            let server_id = r.read_string()?;
-            let pk_len = r.read_varint()? as usize;
-            let public_key = r.read_bytes(pk_len)?.to_vec();
-            let vt_len = r.read_varint()? as usize;
-            let verify_token = r.read_bytes(vt_len)?.to_vec();
-            let should_authenticate = if version.protocol >= 766 {
-                r.read_bool()?
+            if version.uses_26_4_deferred_connection_options() {
+                let salt = r.read_i64()?;
+                let server_id = r.read_string()?;
+                let pk_len = r.read_varint()? as usize;
+                let server_key = r.read_bytes(pk_len)?.to_vec();
+                let should_authenticate = r.read_bool()?;
+                DecodedLoginPacket::V26_4KeyRequest {
+                    salt,
+                    server_id,
+                    server_key,
+                    should_authenticate,
+                }
             } else {
-                true
-            };
-            DecodedLoginPacket::EncryptionRequest {
-                server_id,
-                public_key,
-                verify_token,
-                should_authenticate,
+                let server_id = r.read_string()?;
+                let pk_len = r.read_varint()? as usize;
+                let public_key = r.read_bytes(pk_len)?.to_vec();
+                let vt_len = r.read_varint()? as usize;
+                let verify_token = r.read_bytes(vt_len)?.to_vec();
+                let should_authenticate = if version.protocol >= 766 {
+                    r.read_bool()?
+                } else {
+                    true
+                };
+                DecodedLoginPacket::EncryptionRequest {
+                    server_id,
+                    public_key,
+                    verify_token,
+                    should_authenticate,
+                }
             }
         }
         0x02 => {
@@ -188,16 +214,26 @@ pub fn decode_login_clientbound(
             } else {
                 None
             };
+            let options = if version.uses_26_4_deferred_connection_options() {
+                Some(r.read_u8()?)
+            } else {
+                None
+            };
             DecodedLoginPacket::LoginSuccess {
                 uuid,
                 username,
                 properties,
                 session_id,
+                options,
             }
         }
         0x03 => {
             let threshold = r.read_varint()?;
             DecodedLoginPacket::SetCompression { threshold }
+        }
+        0x06 if version.uses_26_4_deferred_connection_options() => {
+            let options = r.read_u8()?;
+            DecodedLoginPacket::ApplyOptions { options }
         }
         other => bail!("unexpected Login clientbound packet ID 0x{other:02X}"),
     };
@@ -1252,7 +1288,9 @@ pub fn decode_play_clientbound(
         }));
     }
 
-    if packet_id == ids.entity_velocity {
+    if packet_id == ids.entity_velocity
+        || (ids.add_entity_motion != NO_PACKET_ID && packet_id == ids.add_entity_motion)
+    {
         let entity_id = EntityId(r.read_varint()?);
         let (velocity_x, velocity_y, velocity_z) = if version.uses_lp_vec3() {
             // 1.21.9+ (>= 773): compact LpVec3 in blocks/tick (old short / 8000.0)
@@ -1265,6 +1303,12 @@ pub fn decode_play_clientbound(
         } else {
             (r.read_i16()?, r.read_i16()?, r.read_i16()?)
         };
+        if !r.is_empty() {
+            bail!(
+                "trailing {} bytes in EntityVelocity/AddEntityMotion for {version}",
+                r.remaining()
+            );
+        }
         return Ok(DecodedClientbound::plain(PlayClientbound::EntityVelocity {
             entity_id,
             velocity_x,
@@ -1291,8 +1335,12 @@ pub fn decode_play_clientbound(
     if packet_id == ids.entity_relative_move {
         let entity_id = EntityId(r.read_varint()?);
         let (dx, dy, dz, on_ground) = if version.protocol >= 777 {
-            // 26.3+ (>= 777): flags (bit0=on_ground, bit1=SINGLE_STEP), interpolation_steps, dx, dy, dz.
+            // 26.3+ (>= 777): flags (bit0=on_ground, bit1=SINGLE_STEP),
+            // 26.4+ (>= 778) inserts start_immediately: bool before interpolation_steps, dx, dy, dz.
             let flags = r.read_varint()?;
+            if version.uses_26_4_entity_movement() {
+                let _start_immediately = r.read_bool()?;
+            }
             let _interp_steps = r.read_varint()?;
             (r.read_i16()?, r.read_i16()?, r.read_i16()?, (flags & 1) != 0)
         } else {
@@ -1341,8 +1389,12 @@ pub fn decode_play_clientbound(
     if packet_id == ids.entity_look_and_relative_move {
         let entity_id = EntityId(r.read_varint()?);
         let (dx, dy, dz, yaw, pitch, on_ground) = if version.protocol >= 777 {
-            // 26.3+ (>= 777): flags (bit0=on_ground, bit1=SINGLE_STEP), interpolation_steps, dx, dy, dz, yaw, pitch.
+            // 26.3+ (>= 777): flags (bit0=on_ground, bit1=SINGLE_STEP),
+            // 26.4+ (>= 778) inserts start_immediately: bool before interpolation_steps, dx, dy, dz, yaw, pitch.
             let flags = r.read_varint()?;
+            if version.uses_26_4_entity_movement() {
+                let _start_immediately = r.read_bool()?;
+            }
             let _interp_steps = r.read_varint()?;
             (
                 r.read_i16()?,
@@ -1434,6 +1486,7 @@ pub fn decode_play_clientbound(
         let entity_id = EntityId(r.read_varint()?);
         let (fx, fy, fz, yaw_deg, pitch_deg, on_ground) = if version.protocol >= 777 {
             // 26.3+ (>= 777): stepped EntityPositionSync (no delta velocity).
+            // 26.4+ (>= 778): adds `start_immediately: bool` in Stepped path and `y_head_rot: f32`.
             let mode = r.read_varint()?;
             let (mut x, mut y, mut z) = (0.0, 0.0, 0.0);
             if mode == 1 {
@@ -1442,14 +1495,22 @@ pub fn decode_play_clientbound(
                     x = r.read_f64()?;
                     y = r.read_f64()?;
                     z = r.read_f64()?;
+                    let _interp_steps = r.read_varint()?;
                 }
-                let _interp_steps = r.read_varint()?;
+                if version.uses_26_4_entity_movement() {
+                    let _start_immediately = r.read_bool()?;
+                }
             } else {
                 x = r.read_f64()?;
                 y = r.read_f64()?;
                 z = r.read_f64()?;
             }
-            (x, y, z, r.read_f32()?, r.read_f32()?, r.read_bool()?)
+            let y_rot = r.read_f32()?;
+            let x_rot = r.read_f32()?;
+            if version.uses_26_4_entity_movement() {
+                let _y_head_rot = r.read_f32()?;
+            }
+            (x, y, z, y_rot, x_rot, r.read_bool()?)
         } else {
             let fx = r.read_f64()?;
             let fy = r.read_f64()?;
@@ -2470,7 +2531,9 @@ fn decode_respawn(
         dimension_from_str(&r.read_string()?)
     };
     let world_name = r.read_string()?;
-    let _hashed_seed = r.read_i64()?;
+    if !version.uses_26_4_spawn_info_format() {
+        let _hashed_seed = r.read_i64()?;
+    }
     let gamemode = if version.uses_26_3_varint_gamemode() {
         // 26.3+ (>= 777): gamemode is VarInt, previous_gamemode is OptionalVarInt (0=None, mode+1)
         let gm = r.read_varint()?;
@@ -2481,7 +2544,9 @@ fn decode_respawn(
         let _prev_gm = r.read_i8()?;
         gm
     };
-    let _is_debug = r.read_bool()?;
+    if !version.uses_26_4_spawn_info_format() {
+        let _is_debug = r.read_bool()?;
+    }
     let is_flat = r.read_bool()?;
     if r.read_bool()? {
         let _ = r.read_string()?;
@@ -2805,7 +2870,9 @@ fn decode_explosion(
         } else {
             0.0
         };
-        let (player_vx, player_vy, player_vz) = if r.read_bool()? {
+        let (player_vx, player_vy, player_vz) = if version.uses_26_4_explosion_format() {
+            (0.0, 0.0, 0.0)
+        } else if r.read_bool()? {
             (
                 r.read_f64()? as f32,
                 r.read_f64()? as f32,
@@ -2814,8 +2881,17 @@ fn decode_explosion(
         } else {
             (0.0, 0.0, 0.0)
         };
-        let _particle = r.read_varint()?;
-        let _sound = read_inline_sound_event(r)?;
+        if version.uses_26_4_explosion_format() {
+            if r.read_bool()? {
+                let _particle = r.read_varint()?;
+            }
+            if r.read_bool()? {
+                let _sound = read_inline_sound_event(r)?;
+            }
+        } else {
+            let _particle = r.read_varint()?;
+            let _sound = read_inline_sound_event(r)?;
+        }
         if version.protocol >= 773 {
             let bp_count = r.read_varint()?.max(0) as usize;
             for _ in 0..bp_count {
@@ -2825,8 +2901,8 @@ fn decode_explosion(
                 let _weight = r.read_varint()?;
             }
         }
-        if version.protocol >= 777 {
-            // 26.3+ (>= 777) appends trailing play_sound: bool.
+        if version.protocol == 777 {
+            // 26.3 (777) appends trailing play_sound: bool (removed in 26.4 / 778).
             let _play_sound = r.read_bool()?;
         }
         if !r.is_empty() {
@@ -3221,7 +3297,9 @@ fn decode_join_game(
         dimension_from_str(&r.read_string()?)
     };
     let world_name = r.read_string()?;
-    let _hashed_seed = r.read_i64()?;
+    if !version.uses_26_4_spawn_info_format() {
+        let _hashed_seed = r.read_i64()?;
+    }
     let gamemode = if version.uses_26_3_varint_gamemode() {
         // 26.3+ (>= 777): gamemode is VarInt, previous_gamemode is OptionalVarInt (0=None, mode+1)
         let gm = r.read_varint()?;
@@ -3232,7 +3310,9 @@ fn decode_join_game(
         let _prev_gm = r.read_i8()?;
         gm
     };
-    let _is_debug = r.read_bool()?;
+    if !version.uses_26_4_spawn_info_format() {
+        let _is_debug = r.read_bool()?;
+    }
     let is_flat = r.read_bool()?;
     if r.read_bool()? {
         let _ = r.read_string()?;
@@ -4107,27 +4187,64 @@ mod tests {
                 assert_eq!(decoded_uuid, None, "unexpected uuid on pre-1.19.1 {ver}");
             }
 
-            // EncryptionRequest round-trip (>= 766 trailing should_authenticate)
-            let (er_id, er_payload) = tr.encode_encryption_request("", &[1, 2, 3], &[4, 5, 6, 7], false);
-            match decode_login_clientbound(ver, er_id, &er_payload)
-                .unwrap_or_else(|e| panic!("EncryptionRequest decode failed for {ver}: {e}"))
-            {
-                DecodedLoginPacket::EncryptionRequest {
-                    public_key,
-                    verify_token,
-                    should_authenticate,
-                    ..
-                } => {
-                    assert_eq!(public_key, vec![1, 2, 3]);
-                    assert_eq!(verify_token, vec![4, 5, 6, 7]);
-                    if ver.protocol >= 766 {
-                        assert!(!should_authenticate);
+            // EncryptionRequest / 26.4+ KeyRequest + ApplyOptions round-trip
+            if ver.uses_26_4_deferred_connection_options() {
+                let kp = rustmc_protocol::X25519KeyPair::from_private_bytes([0x22u8; 32]);
+                let (kr_id, kr_payload) = tr.encode_v26_4_key_request(
+                    0x1234_5678_9ABC_DEF0,
+                    rustmc_protocol::DEFAULT_SERVER_NAME,
+                    kp.public_key_spki(),
+                    true,
+                );
+                match decode_login_clientbound(ver, kr_id, &kr_payload)
+                    .unwrap_or_else(|e| panic!("V26_4KeyRequest decode failed for {ver}: {e}"))
+                {
+                    DecodedLoginPacket::V26_4KeyRequest {
+                        salt,
+                        server_id,
+                        server_key,
+                        should_authenticate,
+                    } => {
+                        assert_eq!(salt, 0x1234_5678_9ABC_DEF0);
+                        assert_eq!(server_id, "server");
+                        assert_eq!(server_key.as_slice(), kp.public_key_spki());
+                        assert!(should_authenticate);
                     }
+                    other => panic!("unexpected V26_4KeyRequest decode for {ver}: {other:?}"),
                 }
-                other => panic!("unexpected EncryptionRequest decode for {ver}: {other:?}"),
+                let (ao_id, ao_payload) =
+                    tr.encode_v26_4_apply_options(rustmc_protocol::LOGIN_OPTION_ENCRYPTION);
+                match decode_login_clientbound(ver, ao_id, &ao_payload)
+                    .unwrap_or_else(|e| panic!("ApplyOptions decode failed for {ver}: {e}"))
+                {
+                    DecodedLoginPacket::ApplyOptions { options } => {
+                        assert_eq!(options, rustmc_protocol::LOGIN_OPTION_ENCRYPTION);
+                    }
+                    other => panic!("unexpected ApplyOptions decode for {ver}: {other:?}"),
+                }
+            } else {
+                let (er_id, er_payload) =
+                    tr.encode_encryption_request("", &[1, 2, 3], &[4, 5, 6, 7], false);
+                match decode_login_clientbound(ver, er_id, &er_payload)
+                    .unwrap_or_else(|e| panic!("EncryptionRequest decode failed for {ver}: {e}"))
+                {
+                    DecodedLoginPacket::EncryptionRequest {
+                        public_key,
+                        verify_token,
+                        should_authenticate,
+                        ..
+                    } => {
+                        assert_eq!(public_key, vec![1, 2, 3]);
+                        assert_eq!(verify_token, vec![4, 5, 6, 7]);
+                        if ver.protocol >= 766 {
+                            assert!(!should_authenticate);
+                        }
+                    }
+                    other => panic!("unexpected EncryptionRequest decode for {ver}: {other:?}"),
+                }
             }
 
-            // LoginSuccess round-trip (766..=767 strict_error_handling, >= 776 session_id UUID)
+            // LoginSuccess round-trip (766..=767 strict_error_handling, >= 776 session_id UUID, >= 778 options)
             let props = vec![ProfileProperty {
                 name: "textures".to_string(),
                 value: "abc".to_string(),
@@ -4142,6 +4259,7 @@ mod tests {
                     username,
                     properties,
                     session_id,
+                    options,
                 } => {
                     assert_eq!(got_uuid, uuid);
                     assert_eq!(username, "Alice");
@@ -4152,6 +4270,11 @@ mod tests {
                         assert_eq!(session_id, Some(uuid), "missing 26.2+ session_id on {ver}");
                     } else {
                         assert_eq!(session_id, None, "unexpected session_id on {ver}");
+                    }
+                    if ver.uses_26_4_deferred_connection_options() {
+                        assert_eq!(options, Some(0x00));
+                    } else {
+                        assert_eq!(options, None);
                     }
                 }
                 other => panic!("unexpected LoginSuccess decode for {ver}: {other:?}"),

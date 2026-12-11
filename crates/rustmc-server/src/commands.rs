@@ -4,7 +4,8 @@ use crate::anticheat_bridge::sync_player_anticheat_perms;
 use crate::server::ServerInner;
 use rustmc_anticheat::{AnticheatEngine, CheckType};
 use rustmc_plugin::{
-    CommandContext, CommandHandler, CommandRegistry, CommandSpec, DefaultPermissionManager,
+    CommandContext, CommandHandler, CommandRegistry, CommandSender, CommandSpec,
+    DefaultPermissionManager, ServerHandle,
 };
 use rustmc_types::{
     offline_uuid, BlockPos, BlockState, ChatComponent, GameMode, ItemStack, Location,
@@ -61,20 +62,38 @@ pub fn register_with_deps_for_language(
 ) {
     let handlers: Vec<Arc<dyn CommandHandler>> = vec![
         Arc::new(HelpCommand { reg: reg_weak, lang }),
-        Arc::new(ListCommand { lang }),
+        Arc::new(ListCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
         Arc::new(PluginsCommand { lang }),
         Arc::new(VersionCommand { lang }),
         Arc::new(SayCommand { lang }),
-        Arc::new(TellCommand { lang }),
-        Arc::new(GamemodeCommand { lang }),
-        Arc::new(TpCommand { lang }),
+        Arc::new(TellCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
+        Arc::new(GamemodeCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
+        Arc::new(TpCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
         Arc::new(TimeCommand {
             server: srv_weak.clone(),
             lang,
         }),
         Arc::new(SetblockCommand { lang }),
-        Arc::new(GiveCommand { lang }),
-        Arc::new(KickCommand { lang }),
+        Arc::new(GiveCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
+        Arc::new(KickCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
         Arc::new(OpCommand {
             perms: perms_weak.clone(),
             server: srv_weak.clone(),
@@ -88,7 +107,10 @@ pub fn register_with_deps_for_language(
         Arc::new(StopCommand { lang }),
         Arc::new(TpsCommand { lang }),
         Arc::new(SaveAllCommand { lang }),
-        Arc::new(BungeeCommand { lang }),
+        Arc::new(BungeeCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
         Arc::new(AnticheatCommand {
             anticheat: ac_weak,
             server: srv_weak,
@@ -176,6 +198,7 @@ impl CommandHandler for HelpCommand {
 }
 
 struct ListCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -195,12 +218,23 @@ impl CommandHandler for ListCommand {
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         let lang = ctx.server.language();
-        let players = ctx.server.online_players();
         let max = ctx.server.config().network.max_players;
-        let names: Vec<String> = players
-            .iter()
-            .map(|p| format!("{} ({})", p.username, p.version_name))
-            .collect();
+        let names: Vec<String> = if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
+            srv.players
+                .iter()
+                .map(|entry| {
+                    let p = entry.value();
+                    format!("{} ({})", p.profile.name, p.version_name)
+                })
+                .collect()
+        } else {
+            ctx.server
+                .online_players()
+                .iter()
+                .map(|p| format!("{} ({})", p.username, p.version_name))
+                .collect()
+        };
+        let count = names.len();
         let line = if names.is_empty() {
             if lang.is_en() {
                 format!("§aOnline players (0/{max}): None")
@@ -208,17 +242,9 @@ impl CommandHandler for ListCommand {
                 format!("§a当前在线玩家 (0/{max})：暂无玩家在线")
             }
         } else if lang.is_en() {
-            format!(
-                "§aOnline players ({}/{max}): {}",
-                players.len(),
-                names.join(", ")
-            )
+            format!("§aOnline players ({count}/{max}): {}", names.join(", "))
         } else {
-            format!(
-                "§a当前在线玩家 ({}/{max})：{}",
-                players.len(),
-                names.join(", ")
-            )
+            format!("§a当前在线玩家 ({count}/{max})：{}", names.join(", "))
         };
         ctx.reply(ChatComponent::from_legacy_str(&line));
         Ok(())
@@ -386,6 +412,7 @@ impl CommandHandler for SayCommand {
 }
 
 struct TellCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -444,7 +471,7 @@ impl CommandHandler for TellCommand {
     }
 
     fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
-        complete_player_name(ctx, 0)
+        complete_player_name(ctx, self.server.as_ref(), 0)
     }
 }
 
@@ -462,6 +489,7 @@ fn gamemode_label(mode: GameMode, lang: ServerLanguage) -> &'static str {
 }
 
 struct GamemodeCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -548,12 +576,13 @@ impl CommandHandler for GamemodeCommand {
                 .map(str::to_owned)
                 .collect()
         } else {
-            complete_player_name(ctx, 1)
+            complete_player_name(ctx, self.server.as_ref(), 1)
         }
     }
 }
 
 struct TpCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -723,7 +752,7 @@ impl CommandHandler for TpCommand {
 
     fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
         let idx = ctx.args.len().saturating_sub(1);
-        complete_player_name(ctx, idx)
+        complete_player_name(ctx, self.server.as_ref(), idx)
     }
 }
 
@@ -987,6 +1016,7 @@ fn resolve_target_uuid(ctx: &CommandContext, name: &str) -> Result<uuid::Uuid, S
 }
 
 struct GiveCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -1100,11 +1130,12 @@ impl CommandHandler for GiveCommand {
     }
 
     fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
-        complete_player_name(ctx, 0)
+        complete_player_name(ctx, self.server.as_ref(), 0)
     }
 }
 
 struct KickCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -1162,7 +1193,7 @@ impl CommandHandler for KickCommand {
     }
 
     fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
-        complete_player_name(ctx, 0)
+        complete_player_name(ctx, self.server.as_ref(), 0)
     }
 }
 
@@ -1218,7 +1249,7 @@ impl CommandHandler for OpCommand {
     }
 
     fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
-        complete_player_name(ctx, 0)
+        complete_player_name(ctx, self.server.as_ref(), 0)
     }
 }
 
@@ -1274,7 +1305,7 @@ impl CommandHandler for DeopCommand {
     }
 
     fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
-        complete_player_name(ctx, 0)
+        complete_player_name(ctx, self.server.as_ref(), 0)
     }
 }
 
@@ -1363,17 +1394,44 @@ impl CommandHandler for SaveAllCommand {
     }
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let server = Arc::clone(&ctx.server);
+            let sender = ctx.sender.clone();
+            rt.spawn_blocking(move || match server.save_world() {
+                Ok(()) => {
+                    reply_to_sender(
+                        server.as_ref(),
+                        &sender,
+                        ChatComponent::from_legacy_str(
+                            lang.tr("§a已保存所有世界区块数据。", "§aSaved all world chunks."),
+                        ),
+                    );
+                }
+                Err(err) => {
+                    reply_to_sender(
+                        server.as_ref(),
+                        &sender,
+                        ChatComponent::from_legacy_str(&if lang.is_en() {
+                            format!("§cFailed to save world chunks: {err}")
+                        } else {
+                            format!("§c保存世界区块数据失败：{err}")
+                        }),
+                    );
+                }
+            });
+            return Ok(());
+        }
         ctx.server.save_world()?;
         ctx.reply(ChatComponent::from_legacy_str(
-            ctx.server
-                .language()
-                .tr("§a已保存所有世界区块数据。", "§aSaved all world chunks."),
+            lang.tr("§a已保存所有世界区块数据。", "§aSaved all world chunks."),
         ));
         Ok(())
     }
 }
 
 struct BungeeCommand {
+    server: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 }
 
@@ -1412,10 +1470,13 @@ impl CommandHandler for BungeeCommand {
             return Ok(());
         };
 
-        let relay_uuid = ctx
-            .sender
-            .uuid()
-            .or_else(|| ctx.server.online_players().first().map(|p| p.uuid));
+        let relay_uuid = ctx.sender.uuid().or_else(|| {
+            if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
+                srv.players.iter().next().map(|entry| *entry.key())
+            } else {
+                ctx.server.online_players().first().map(|p| p.uuid)
+            }
+        });
 
         match sub.as_str() {
             "connect" => {
@@ -1755,58 +1816,105 @@ impl CommandHandler for AnticheatCommand {
                     )));
                     return Ok(());
                 };
-                let path = &srv.config_path;
-                let from_disk = path.is_file();
-                let cfg = if from_disk {
-                    match ServerConfig::load_or_create(path) {
-                        Ok(c) => {
-                            if let Err(err) = c.validate() {
-                                ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
-                                    format!("§cConfig '{}' validation failed: {err}", path.display())
-                                } else {
-                                    format!("§c配置文件 '{}' 校验失败：{err}", path.display())
-                                }));
-                                return Ok(());
+                let run_reload = move |srv: Arc<ServerInner>,
+                                       ac: Arc<AnticheatEngine>,
+                                       server_handle: Arc<dyn ServerHandle>,
+                                       sender: CommandSender,
+                                       lang: ServerLanguage| {
+                    let path = &srv.config_path;
+                    let from_disk = path.is_file();
+                    let cfg = if from_disk {
+                        match ServerConfig::load_or_create(path) {
+                            Ok(c) => {
+                                if let Err(err) = c.validate() {
+                                    reply_to_sender(
+                                        server_handle.as_ref(),
+                                        &sender,
+                                        ChatComponent::from_legacy_str(&if lang.is_en() {
+                                            format!(
+                                                "§cConfig '{}' validation failed: {err}",
+                                                path.display()
+                                            )
+                                        } else {
+                                            format!(
+                                                "§c配置文件 '{}' 校验失败：{err}",
+                                                path.display()
+                                            )
+                                        }),
+                                    );
+                                    return;
+                                }
+                                c
                             }
-                            c
+                            Err(err) => {
+                                reply_to_sender(
+                                    server_handle.as_ref(),
+                                    &sender,
+                                    ChatComponent::from_legacy_str(&if lang.is_en() {
+                                        format!(
+                                            "§cFailed to reload config '{}': {err}",
+                                            path.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "§c重新加载配置文件 '{}' 失败：{err}",
+                                            path.display()
+                                        )
+                                    }),
+                                );
+                                return;
+                            }
                         }
-                        Err(err) => {
-                            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
-                                format!("§cFailed to reload config '{}': {err}", path.display())
-                            } else {
-                                format!("§c重新加载配置文件 '{}' 失败：{err}", path.display())
-                            }));
-                            return Ok(());
-                        }
+                    } else {
+                        srv.runtime_config.read().clone()
+                    };
+                    ac.update_config(cfg.anticheat.clone());
+                    // Only update the anticheat section so startup CLI overrides (--bind, --bungeecord,
+                    // --world-gen, --plugins-dir, lobby_world, etc.) are never clobbered.
+                    srv.runtime_config.write().anticheat = cfg.anticheat;
+                    for player in srv.all_players() {
+                        sync_player_anticheat_perms(&srv, player.profile.uuid);
                     }
-                } else {
-                    srv.runtime_config.read().clone()
+                    if from_disk {
+                        reply_to_sender(
+                            server_handle.as_ref(),
+                            &sender,
+                            ChatComponent::from_legacy_str(&if lang.is_en() {
+                                format!(
+                                    "§aReloaded anticheat configuration from '{}'.",
+                                    path.display()
+                                )
+                            } else {
+                                format!("§a已从 '{}' 重新加载反作弊配置。", path.display())
+                            }),
+                        );
+                    } else {
+                        reply_to_sender(
+                            server_handle.as_ref(),
+                            &sender,
+                            ChatComponent::from_legacy_str(&if lang.is_en() {
+                                format!(
+                                    "§eConfig '{}' does not exist; re-applied in-memory anticheat configuration.",
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "§e配置文件 '{}' 不存在，已按当前内存配置重新应用反作弊设置。",
+                                    path.display()
+                                )
+                            }),
+                        );
+                    }
                 };
-                ac.update_config(cfg.anticheat.clone());
-                // Only update the anticheat section so startup CLI overrides (--bind, --bungeecord,
-                // --world-gen, --plugins-dir, lobby_world, etc.) are never clobbered.
-                srv.runtime_config.write().anticheat = cfg.anticheat;
-                for player in srv.all_players() {
-                    sync_player_anticheat_perms(&srv, player.profile.uuid);
-                }
-                if from_disk {
-                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
-                        format!("§aReloaded anticheat configuration from '{}'.", path.display())
-                    } else {
-                        format!("§a已从 '{}' 重新加载反作弊配置。", path.display())
-                    }));
+
+                let server_handle = Arc::clone(&ctx.server);
+                let sender = ctx.sender.clone();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn_blocking(move || {
+                        run_reload(srv, ac, server_handle, sender, lang);
+                    });
                 } else {
-                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
-                        format!(
-                            "§eConfig '{}' does not exist; re-applied in-memory anticheat configuration.",
-                            path.display()
-                        )
-                    } else {
-                        format!(
-                            "§e配置文件 '{}' 不存在，已按当前内存配置重新应用反作弊设置。",
-                            path.display()
-                        )
-                    }));
+                    run_reload(srv, ac, server_handle, sender, lang);
                 }
             }
             _ => {
@@ -1836,17 +1944,44 @@ impl CommandHandler for AnticheatCommand {
                 .filter(|name| name.starts_with(&prefix))
                 .collect()
         } else {
-            complete_player_name(ctx, 1)
+            complete_player_name(ctx, self.server.as_ref(), 1)
         }
     }
 }
 
-fn complete_player_name(ctx: &CommandContext, arg_idx: usize) -> Vec<String> {
+fn reply_to_sender(server: &dyn ServerHandle, sender: &CommandSender, msg: ChatComponent) {
+    match sender {
+        CommandSender::Player { uuid, .. } => {
+            let _ = server.send_message(*uuid, msg);
+        }
+        CommandSender::Console => {
+            server.send_console_message(msg);
+        }
+    }
+}
+
+fn complete_player_name(
+    ctx: &CommandContext,
+    server: Option<&Weak<ServerInner>>,
+    arg_idx: usize,
+) -> Vec<String> {
     let prefix = ctx
         .args
         .get(arg_idx)
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if let Some(srv) = server.and_then(Weak::upgrade) {
+        return srv
+            .players
+            .iter()
+            .filter_map(|entry| {
+                let name = &entry.value().profile.name;
+                name.to_ascii_lowercase()
+                    .starts_with(&prefix)
+                    .then(|| name.clone())
+            })
+            .collect();
+    }
     ctx.server
         .online_players()
         .into_iter()

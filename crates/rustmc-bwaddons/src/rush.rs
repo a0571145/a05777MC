@@ -350,9 +350,7 @@ fn protect_bed(
         // Notify anticheat BEFORE writing world blocks so concurrent movement threads never hit a Phase race.
         server.notify_block_placed_for_anticheat(world, &positions);
         if server.set_blocks_batch(world, &changes) > 0 {
-            for &pos in &positions {
-                bw.register_placed_block(arena_id, pos);
-            }
+            let _ = bw.register_placed_blocks_batch(arena_id, &positions);
         }
     }
 }
@@ -382,8 +380,8 @@ fn has_player_aabb_overlap(
     let bx = f64::from(target.x) + 0.5;
     let by = f64::from(target.y);
     let bz = f64::from(target.z) + 0.5;
-    server.online_players().into_iter().any(|p| {
-        if p.world != world || p.gamemode == GameMode::Spectator {
+    server.online_players_in_world(world).into_iter().any(|p| {
+        if p.gamemode == GameMode::Spectator {
             return false;
         }
         if p.uuid == placer_uuid {
@@ -602,16 +600,10 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
         if ev.is_cancelled() || cfg_place.fast_bridge_max_blocks == 0 {
             return;
         }
-        let Some((arena_id, snap)) = active_playing_player(&*bw_place, &*srv_place, ev.uuid)
-        else {
+        // Fast-path: skip non-Fast-Bridge players immediately before any BedwarsApi/arena lock calls.
+        let Some(fb_arena) = fb_place.get(&ev.uuid).map(|a| a.clone()) else {
             return;
         };
-        if fb_place.get(&ev.uuid).is_none_or(|a| *a != arena_id) {
-            return;
-        }
-        if !is_rush_arena(&cfg_place, &*bw_place, &arena_id) {
-            return;
-        }
         let placed_item_id = ev.new_state.block_id() as i16;
         if !is_bridge_block_item(placed_item_id) {
             return;
@@ -619,6 +611,16 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
         let Some((dx, dy, dz)) = cardinal_step(ev.placed_against, ev.pos) else {
             return;
         };
+        let Some((arena_id, snap)) = active_playing_player(&*bw_place, &*srv_place, ev.uuid)
+        else {
+            return;
+        };
+        if fb_arena != arena_id {
+            return;
+        }
+        if !is_rush_arena(&cfg_place, &*bw_place, &arena_id) {
+            return;
+        }
 
         // Ensure at most one active Fast Bridge timer runs per player at any time.
         cancel_active_bridge(&ab_place, &sched_place, ev.uuid);

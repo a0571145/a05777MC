@@ -21,6 +21,47 @@ pub trait BlockLookup: Send + Sync {
     fn is_solid(&self, state: BlockState) -> bool {
         block::is_solid(state.block_id())
     }
+
+    /// Samples a 3D box `[min_x..min_x+dx) × [min_y..min_y+dy) × [min_z..min_z+dz)` into `out`
+    /// in Y-Z-X layout (`out[(iy * dz + iz) * dx + ix]`).
+    ///
+    /// Implementations backed by [`World`] override this to lock each touched chunk at most once.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        let total = dx.saturating_mul(dy).saturating_mul(dz);
+        debug_assert!(out.len() >= total);
+        if total == 0 {
+            return;
+        }
+        for iy in 0..dy {
+            let Some(y) = min_y.checked_add(iy as i32) else {
+                continue;
+            };
+            let y_off = iy * dz;
+            for iz in 0..dz {
+                let Some(z) = min_z.checked_add(iz as i32) else {
+                    continue;
+                };
+                let row_off = (y_off + iz) * dx;
+                for ix in 0..dx {
+                    let Some(x) = min_x.checked_add(ix as i32) else {
+                        continue;
+                    };
+                    out[row_off + ix] = self.get_block(world, BlockPos::new(x, y, z));
+                }
+            }
+        }
+    }
 }
 
 impl BlockLookup for World {
@@ -34,6 +75,20 @@ impl BlockLookup for World {
 
     fn is_solid(&self, state: BlockState) -> bool {
         block::is_solid(state.block_id())
+    }
+
+    fn sample_box(
+        &self,
+        _world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        World::sample_block_box(self, min_x, min_y, min_z, dx, dy, dz, out);
     }
 }
 
@@ -49,6 +104,20 @@ impl BlockLookup for Arc<World> {
     fn is_solid(&self, state: BlockState) -> bool {
         block::is_solid(state.block_id())
     }
+
+    fn sample_box(
+        &self,
+        _world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        World::sample_block_box(self, min_x, min_y, min_z, dx, dy, dz, out);
+    }
 }
 
 impl BlockLookup for HashMap<String, Arc<World>> {
@@ -62,18 +131,57 @@ impl BlockLookup for HashMap<String, Arc<World>> {
         self.get(world)
             .is_some_and(|w| World::is_chunk_loaded(w, pos.chunk_pos()))
     }
+
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        if let Some(w) = self.get(world) {
+            World::sample_block_box(w, min_x, min_y, min_z, dx, dy, dz, out);
+        } else {
+            let total = dx.saturating_mul(dy).saturating_mul(dz).min(out.len());
+            out[..total].fill(BlockState::AIR);
+        }
+    }
 }
 
 impl BlockLookup for DashMap<String, Arc<World>> {
     fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
-        self.get(world)
-            .and_then(|w| World::get_block_if_loaded(&w, pos))
+        let w = self.get(world).map(|entry| Arc::clone(entry.value()));
+        w.and_then(|w| World::get_block_if_loaded(&w, pos))
             .unwrap_or(BlockState::AIR)
     }
 
     fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
-        self.get(world)
-            .is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+        let w = self.get(world).map(|entry| Arc::clone(entry.value()));
+        w.is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+    }
+
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        let w = self.get(world).map(|entry| Arc::clone(entry.value()));
+        if let Some(w) = w {
+            World::sample_block_box(&w, min_x, min_y, min_z, dx, dy, dz, out);
+        } else {
+            let total = dx.saturating_mul(dy).saturating_mul(dz).min(out.len());
+            out[..total].fill(BlockState::AIR);
+        }
     }
 }
 
@@ -97,6 +205,21 @@ impl BlockLookup for EmptyBlockLookup {
     fn get_block(&self, _world: &str, _pos: BlockPos) -> BlockState {
         BlockState::AIR
     }
+
+    fn sample_box(
+        &self,
+        _world: &str,
+        _min_x: i32,
+        _min_y: i32,
+        _min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        let total = dx.saturating_mul(dy).saturating_mul(dz).min(out.len());
+        out[..total].fill(BlockState::AIR);
+    }
 }
 
 /// Returns `true` if `state` is a climbable block (ladder or vine).
@@ -104,15 +227,16 @@ pub const fn is_climbable(state: BlockState) -> bool {
     matches!(state.block_id(), block::LADDER | block::VINE)
 }
 
-/// Returns `true` if the block at `pos` in `world` is climbable for `protocol_version`
-/// (ladders, vines, and on MC `1.9+` / protocol `>= 107` an open trapdoor directly above a ladder).
-pub fn is_climbable_at(
+/// Returns `true` if the pre-fetched block `state` at `pos` in `world` is climbable for
+/// `protocol_version` (ladders, vines, and on MC `1.9+` / protocol `>= 107` an open trapdoor
+/// directly above a ladder), avoiding a redundant `lookup.get_block(world, pos)` query.
+pub fn is_climbable_state_at(
     lookup: &dyn BlockLookup,
     world: &str,
     pos: BlockPos,
+    state: BlockState,
     protocol_version: i32,
 ) -> bool {
-    let state = lookup.get_block(world, pos);
     if is_climbable(state) {
         return true;
     }
@@ -124,6 +248,18 @@ pub fn is_climbable_at(
         return below.block_id() == block::LADDER;
     }
     false
+}
+
+/// Returns `true` if the block at `pos` in `world` is climbable for `protocol_version`
+/// (ladders, vines, and on MC `1.9+` / protocol `>= 107` an open trapdoor directly above a ladder).
+pub fn is_climbable_at(
+    lookup: &dyn BlockLookup,
+    world: &str,
+    pos: BlockPos,
+    protocol_version: i32,
+) -> bool {
+    let state = lookup.get_block(world, pos);
+    is_climbable_state_at(lookup, world, pos, state, protocol_version)
 }
 
 /// Returns `true` if `state` is a liquid (water or lava).

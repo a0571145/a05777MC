@@ -508,15 +508,16 @@ fn cleanup_old_lobby_world(
     prev_world_name: &str,
 ) {
     let old_world_players: Vec<uuid::Uuid> = server
-        .online_players()
+        .online_players_in_world(prev_world_name)
         .into_iter()
-        .filter(|p| p.world == prev_world_name)
         .map(|p| p.uuid)
         .collect();
     for pid in &old_world_players {
+        runtime.selector_rendered_state.remove(pid);
         if runtime.open_selectors.write().remove(pid) {
             server.close_window(*pid, crate::GAME_SELECTOR_WINDOW_ID);
         }
+        runtime.last_scoreboard.remove(pid);
         server.clear_sidebar_scoreboard(*pid);
         runtime.clear_visibility_pairs(server, *pid);
     }

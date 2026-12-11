@@ -864,7 +864,9 @@ async fn multiversion_known_packs_empty_inline_nbt_fallback_e2e() -> anyhow::Res
                 reg_count += 1;
                 if !matches!(
                     registry_id.as_str(),
-                    "minecraft:sulfur_cube_archetype" | "minecraft:dialog"
+                    "minecraft:sulfur_cube_archetype"
+                        | "minecraft:dialog"
+                        | "minecraft:block_state_provider"
                 ) {
                     assert!(
                         !entries.is_empty(),
@@ -883,10 +885,13 @@ async fn multiversion_known_packs_empty_inline_nbt_fallback_e2e() -> anyhow::Res
                         "empty inline Network NBT for {registry_id}/{} on {ver}",
                         entry.id
                     );
-                    if registry_id == "minecraft:block_transformer" {
+                    if matches!(
+                        registry_id.as_str(),
+                        "minecraft:block_transformer" | "minecraft:dispense_behavior"
+                    ) {
                         assert_eq!(
                             bytes[0], 0x09,
-                            "26.3+ block_transformer root tag must be TAG_List (0x09) on {ver}"
+                            "26.3+/26.4+ {registry_id} root tag must be TAG_List (0x09) on {ver}"
                         );
                     }
                     inline_entry_count += 1;
@@ -1102,6 +1107,138 @@ async fn multiversion_modern_pvp_block_ack_time_and_velocity_e2e() -> anyhow::Re
     for c in [c_189, c_773, c_775, c_777, c_778] {
         c.disconnect().await?;
     }
+    server.shutdown();
+    server.wait_stopped().await;
+    Ok(())
+}
+
+/// Full end-to-end verification of Minecraft `26.4 (778)` `online_mode = true` Login encryption
+/// (X25519 + HKDF-SHA256 + HmacSHA256 + `ApplyOptions`/`OptionsApplied` + separate-key/IV
+/// AES-128-CFB8) combined with deferred Zlib compression (`compression_threshold = 256`),
+/// `MojangSessionVerifier` (`prevent_proxy_connections = true`), Configuration, and live Play!
+#[tokio::test]
+async fn multiversion_26_4_online_mode_encrypted_and_compressed_e2e() -> anyhow::Result<()> {
+    use rustmc_server::auth::MojangSessionVerifier;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let mock_http = TcpListener::bind("127.0.0.1:0")?;
+    let mock_addr = mock_http.local_addr()?;
+    let expected_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let expected_auth_bg = Arc::clone(&expected_auth);
+
+    let http_thread = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = mock_http.accept() {
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                    break;
+                }
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let expected = expected_auth_bg.lock().unwrap().clone().unwrap_or_default();
+            let (status, body) = if path.contains("username=Online264")
+                && !expected.is_empty()
+                && path.contains(&format!("serverId={expected}"))
+                && path.contains("ip=127.0.0.1")
+            {
+                (
+                    "200 OK",
+                    r#"{"id":"0123456789abcdef0123456789abcdef","name":"Online264","properties":[{"name":"textures","value":"dGV4MjY0","signature":"c2lnMjY0"}]}"#,
+                )
+            } else {
+                ("204 No Content", "")
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let mut cfg = ServerConfig::default();
+    cfg.network.bind_address = "127.0.0.1:0".to_string();
+    cfg.network.online_mode = true;
+    cfg.network.compression_threshold = 256;
+    cfg.world.level_type = "flat".to_string();
+    cfg.world.view_distance = 2;
+    cfg.plugins.enabled = false;
+    cfg.anticheat.enabled = false;
+    let verifier = MojangSessionVerifier::with_endpoint(
+        format!("http://{mock_addr}/session/minecraft/hasJoined"),
+        true,
+    );
+    let server = ServerBuilder::new(cfg)
+        .with_auth_provider(Arc::new(verifier))
+        .without_disk_persistence()
+        .without_dynamic_plugins()
+        .build()?
+        .start()?;
+    let addr = server.local_addr();
+    let handle = server.server_handle();
+
+    let expected_auth_client = Arc::clone(&expected_auth);
+    let mut c264 = MockMcClient::connect_and_login_v26_4_online(
+        addr,
+        ProtocolVersion::V26_4,
+        "Online264",
+        [0x99u8; 32],
+        move |digest| {
+            assert_eq!(digest.len(), 40);
+            *expected_auth_client.lock().unwrap() = Some(digest.to_string());
+        },
+    )
+    .await?;
+
+    assert_eq!(
+        c264.uuid(),
+        Some(uuid::Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdef")?)
+    );
+    assert_eq!(c264.login_properties().len(), 1);
+    assert_eq!(c264.login_properties()[0].name, "textures");
+
+    // Verify encrypted + compressed Play state: JoinGame, ChunkData, PlayerPositionAndLook, and Chat echo!
+    let mut saw_join = false;
+    let mut saw_chunk = false;
+    let mut saw_pos = false;
+    c264.recv_until(Duration::from_secs(5), true, |pkt| {
+        match pkt {
+            PlayClientbound::JoinGame { .. } => saw_join = true,
+            PlayClientbound::ChunkData { .. } => saw_chunk = true,
+            PlayClientbound::PlayerPositionAndLook { .. } => saw_pos = true,
+            _ => {}
+        }
+        (saw_join && saw_chunk && saw_pos).then_some(())
+    })
+    .await?;
+
+    // Send encrypted + compressed ChatMessage and confirm echo back over the encrypted + compressed stream!
+    c264.send_chat("Encrypted 26.4 hello!").await?;
+    c264.recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+        PlayClientbound::ChatMessage { message, .. }
+            if message.to_plain_text().contains("Encrypted 26.4 hello!") =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await?;
+
+    // Confirm server tracked the player with protocol 778 and verified UUID
+    let snap = handle
+        .get_player(c264.uuid().unwrap())
+        .expect("Online264 must be registered on server");
+    assert_eq!(snap.protocol_version, 778);
+    assert_eq!(snap.username, "Online264");
+
+    c264.disconnect().await?;
+    http_thread.join().unwrap();
     server.shutdown();
     server.wait_stopped().await;
     Ok(())

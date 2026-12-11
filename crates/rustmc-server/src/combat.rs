@@ -161,6 +161,50 @@ pub fn enchant_level(item: Option<&ItemStack>, enchant_id: i16) -> u8 {
         .unwrap_or(0)
 }
 
+/// Extracts `(sharpness_level, knockback_level)` from a melee weapon in a single NBT parse.
+pub fn melee_weapon_enchants(item: Option<&ItemStack>) -> (u8, u8) {
+    let Some(stack) = item else {
+        return (0, 0);
+    };
+    if stack.is_empty() || stack.nbt_bytes.is_none() {
+        return (0, 0);
+    }
+    let mut sharpness = 0u8;
+    let mut knockback = 0u8;
+    for (id, raw_lvl) in parse_item_enchants(stack) {
+        let lvl = raw_lvl.clamp(0, 255) as u8;
+        match id {
+            16 => sharpness = sharpness.max(lvl),
+            19 => knockback = knockback.max(lvl),
+            _ => {}
+        }
+    }
+    (sharpness, knockback)
+}
+
+/// Extracts `(power_level, punch_level, has_infinity)` from a bow in a single NBT parse.
+pub fn bow_enchants(item: Option<&ItemStack>) -> (u8, u8, bool) {
+    let Some(stack) = item else {
+        return (0, 0, false);
+    };
+    if stack.is_empty() || stack.nbt_bytes.is_none() {
+        return (0, 0, false);
+    }
+    let mut power = 0u8;
+    let mut punch = 0u8;
+    let mut infinity = false;
+    for (id, raw_lvl) in parse_item_enchants(stack) {
+        let lvl = raw_lvl.clamp(0, 255) as u8;
+        match id {
+            48 => power = power.max(lvl),
+            49 => punch = punch.max(lvl),
+            51 if lvl > 0 => infinity = true,
+            _ => {}
+        }
+    }
+    (power, punch, infinity)
+}
+
 /// Authentic Minecraft 1.8.9 base melee weapon/tool damage table (fist = `1.0`).
 pub const fn base_weapon_damage(item_id: i16) -> f32 {
     match item_id {
@@ -326,12 +370,10 @@ pub fn compute_melee_attack(input: &MeleeAttackInput<'_>) -> MeleeAttackResult {
         dmg *= 1.5;
     }
 
-    let sharpness_level = enchant_level(input.held_item, 16);
+    let (sharpness_level, knockback_level) = melee_weapon_enchants(input.held_item);
     if sharpness_level > 0 {
         dmg += 1.25 * f32::from(sharpness_level);
     }
-
-    let knockback_level = enchant_level(input.held_item, 19);
 
     MeleeAttackResult {
         raw_damage: dmg.max(0.0),

@@ -1,0 +1,75 @@
+# RustMC 100% Original BedWars Arena: 冰川裂谷 (Glacier Rift)
+# Theme: Twin frozen ice-ridge fortresses facing across a sweeping glacial crystal arch and packed-ice bridge flanked by snow-pine outposts
+# Layout: 2-Team 4v4 Mirrored | Mode: 4v4
+
+id = "glacier_rift_4v4"
+display_name = "冰川裂谷 (Glacier Rift)"
+mode = "4v4"
+min_players = 2
+max_players = 8
+team_size = 4
+world_name = "arena_glacier_rift_4v4"
+world_dir = "maps/arenas/glacier_rift"
+void_y = 35.0
+
+[waiting_lobby]
+x = 0.5
+y = 116.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 88.0
+z = -27.5
+yaw = 0.0
+pitch = 34.2
+
+[bounds_min]
+x = -67
+y = 23
+z = -76
+
+[bounds_max]
+x = 67
+y = 110
+z = 76
+
+[[teams]]
+color = "red"
+spawn = { x = 0.5, y = 65.0, z = -50.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 65, z = -45 }
+bed_head = { x = 0, y = 65, z = -44 }
+forge = { x = 0.5, y = 65.0, z = -54.5 }
+shop_npc = { x = 5.5, y = 65.0, z = -51.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = -4.5, y = 65.0, z = -51.5, yaw = -68.2, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 0.5, y = 65.0, z = 51.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 65, z = 45 }
+bed_head = { x = 0, y = 65, z = 44 }
+forge = { x = 0.5, y = 65.0, z = 55.5 }
+shop_npc = { x = -4.5, y = 65.0, z = 52.5, yaw = -111.8, pitch = 0.0 }
+upgrade_npc = { x = 5.5, y = 65.0, z = 52.5, yaw = 111.8, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 32.5
+y = 66.0
+z = -19.5
+
+[[diamond_generators]]
+x = -31.5
+y = 66.0
+z = 20.5
+
+[[emerald_generators]]
+x = -7.5
+y = 65.0
+z = 0.5
+
+[[emerald_generators]]
+x = 8.5
+y = 65.0
+z = 0.5

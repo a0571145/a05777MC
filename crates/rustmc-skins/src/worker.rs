@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use uuid::Uuid;
 
-const WORKER_THREAD_COUNT: usize = 2;
+const WORKER_THREAD_COUNT: usize = 4;
 const MAX_PENDING_SKIN_KEYS: usize = 256;
 const MAX_WAITERS_PER_KEY: usize = 256;
 
@@ -72,6 +72,12 @@ struct WorkerRuntime {
 pub struct SkinFetchWorker {
     runtime: Arc<WorkerRuntime>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for SkinFetchWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl SkinFetchWorker {

@@ -1,7 +1,7 @@
 //! Persistent kill-rank title plugin (`KillTitlePlugin`), ported from `KillTitlePlugin.jar`
 //! and usable both statically and as a `cdylib` (`.so`).
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustmc_bedwars_api::{
     ArenaState, BedwarsApi, BedwarsArenaResetEvent, BedwarsGameEndEvent, BedwarsGameStartEvent,
@@ -9,12 +9,13 @@ use rustmc_bedwars_api::{
 };
 use rustmc_plugin::{
     declare_plugin, Cancellable, EventPriority, PlayerChatEvent, PlayerDeathEvent, PlayerJoinEvent,
-    PlayerQuitEvent, PlayerRespawnEvent, PlayerWorldChangeEvent, Plugin, PluginContext,
-    PluginMetadata, ServerHandle, ServiceRegistry, PLUGIN_API_VERSION,
+    PlayerQuitEvent, PlayerRespawnEvent, PlayerSnapshot, PlayerWorldChangeEvent, Plugin,
+    PluginContext, PluginMetadata, ServerHandle, ServiceRegistry, TaskScheduler,
+    PLUGIN_API_VERSION,
 };
 use rustmc_types::{ChatColor, ChatComponent, ServerLanguage};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +36,14 @@ pub const GAME_END_RESYNC_DELAY_TICKS: u64 = 120;
 /// Periodic timer interval (in ticks) for background disk flushes when kill counts are dirty
 /// (`100` ticks = 5s).
 pub const DISK_FLUSH_INTERVAL_TICKS: u64 = 100;
+
+/// Delay (in ticks) after [`PlayerJoinEvent`] before coalesced KillTitle tablist sync starts.
+const JOIN_SYNC_DELAY_TICKS: u64 = 20;
+
+/// Maximum number of queued joiners processed per tick during a coalesced join-wave drain.
+/// Spreads large bursts (e.g. 200 concurrent logins) smoothly across multiple ticks while
+/// completing normal batches (`<= 25` players) in a single tick at `t + 20`.
+pub const JOIN_SYNC_BATCH_LIMIT: usize = 25;
 
 /// Ordered kill-rank tiers matching `KillTitlePlugin.jar`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -88,6 +97,25 @@ impl KillTitleTier {
             }
         } else {
             self.prefix()
+        }
+    }
+
+    /// Language-aware legacy-formatted tablist prefix with trailing space (zero allocation).
+    pub const fn localized_tablist_prefix(self, lang: ServerLanguage) -> &'static str {
+        if lang.is_en() {
+            match self {
+                Self::Newbie => "§7[Recruit] ",
+                Self::Warrior => "§a[Fighter] ",
+                Self::Elite => "§b[Elite] ",
+                Self::God => "§e§l[Warlord] ",
+            }
+        } else {
+            match self {
+                Self::Newbie => "§7[新兵] ",
+                Self::Warrior => "§a[悍将] ",
+                Self::Elite => "§b[精锐] ",
+                Self::God => "§e§l[战神] ",
+            }
         }
     }
 
@@ -148,6 +176,69 @@ struct FlushControl {
     shutdown: bool,
 }
 
+/// Deduplicated FIFO queue of newly joined players awaiting coalesced, chunked KillTitle sync.
+#[derive(Default)]
+struct PendingJoinQueue {
+    order: VecDeque<Uuid>,
+    queued: HashSet<Uuid>,
+}
+
+impl PendingJoinQueue {
+    fn push(&mut self, uuid: Uuid) {
+        if self.queued.insert(uuid) {
+            self.order.push_back(uuid);
+            self.compact_if_needed();
+        }
+    }
+
+    fn remove(&mut self, uuid: Uuid) {
+        if self.queued.remove(&uuid) {
+            self.compact_if_needed();
+        }
+    }
+
+    fn contains(&self, uuid: Uuid) -> bool {
+        self.queued.contains(&uuid)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queued.is_empty()
+    }
+
+    fn queued_snapshot(&self) -> HashSet<Uuid> {
+        self.queued.clone()
+    }
+
+    fn pop_batch(&mut self, limit: usize) -> Vec<Uuid> {
+        let mut batch = Vec::with_capacity(limit.min(self.queued.len()));
+        while batch.len() < limit {
+            let Some(uuid) = self.order.pop_front() else {
+                break;
+            };
+            if self.queued.remove(&uuid) {
+                batch.push(uuid);
+            }
+        }
+        if self.queued.is_empty() {
+            self.order.clear();
+        }
+        batch
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.queued.clear();
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > self.queued.len().saturating_mul(2).saturating_add(64) {
+            let mut seen = HashSet::with_capacity(self.queued.len());
+            self.order
+                .retain(|id| self.queued.contains(id) && seen.insert(*id));
+        }
+    }
+}
+
 /// Delay (in ticks) after [`BedwarsReconnectEvent`] before verifying whether the player
 /// stayed outside an active BedWars match and needs their `kt_*` tablist team restored.
 const RECONNECT_VERIFY_DELAY_TICKS: u64 = 5;
@@ -156,10 +247,20 @@ struct KillTitleState {
     data_path: PathBuf,
     online_cache: DashMap<Uuid, u64>,
     persisted: RwLock<HashMap<Uuid, u64>>,
-    /// Tracks the last `KillTitleTier` tablist team applied for `(viewer_uuid, target_uuid)`.
-    applied_teams: DashMap<(Uuid, Uuid), KillTitleTier>,
-    /// Tracks unsuppressed players whose current tier is already synced with other synced lobby peers.
-    fully_synced: DashMap<Uuid, KillTitleTier>,
+    /// O(N) per-target state: the KillTitle tier currently broadcast to synced lobby viewers
+    /// (absent when suppressed in an active BedWars match or not yet broadcast).
+    broadcast_tier: DashMap<Uuid, KillTitleTier>,
+    /// O(N) per-viewer state: online unsuppressed viewers who have received the global
+    /// `broadcast_tier` snapshot.
+    synced_viewers: DashSet<Uuid>,
+    /// Coalesced FIFO queue of newly joined players awaiting chunked KillTitle tablist sync.
+    pending_join_sync: Mutex<PendingJoinQueue>,
+    /// Coalescing flag ensuring at most one join-sync drain task is scheduled at a time.
+    join_sync_scheduled: AtomicBool,
+    /// Coalescing flags preventing overlapping full-server resync storms on rapid multi-player
+    /// world transitions or arena ends.
+    pending_world_resync: AtomicBool,
+    pending_game_end_resync: AtomicBool,
     update_lock: Mutex<()>,
     save_lock: Mutex<()>,
     /// Set when `load_from_disk` encounters a non-`NotFound` I/O read failure (or fails to back up a
@@ -180,8 +281,12 @@ impl KillTitleState {
             data_path,
             online_cache: DashMap::new(),
             persisted: RwLock::new(HashMap::new()),
-            applied_teams: DashMap::new(),
-            fully_synced: DashMap::new(),
+            broadcast_tier: DashMap::new(),
+            synced_viewers: DashSet::new(),
+            pending_join_sync: Mutex::new(PendingJoinQueue::default()),
+            join_sync_scheduled: AtomicBool::new(false),
+            pending_world_resync: AtomicBool::new(false),
+            pending_game_end_resync: AtomicBool::new(false),
             update_lock: Mutex::new(()),
             save_lock: Mutex::new(()),
             load_failed: AtomicBool::new(false),
@@ -195,14 +300,47 @@ impl KillTitleState {
         }
     }
 
+    fn enqueue_pending_join(&self, uuid: Uuid) {
+        self.pending_join_sync.lock().push(uuid);
+    }
+
+    fn remove_pending_join(&self, uuid: Uuid) {
+        self.pending_join_sync.lock().remove(uuid);
+    }
+
+    fn is_pending_join(&self, uuid: Uuid) -> bool {
+        self.pending_join_sync.lock().contains(uuid)
+    }
+
+    fn is_pending_join_empty(&self) -> bool {
+        self.pending_join_sync.lock().is_empty()
+    }
+
+    fn pending_join_snapshot(&self) -> HashSet<Uuid> {
+        self.pending_join_sync.lock().queued_snapshot()
+    }
+
+    fn clear_pending_joins(&self) {
+        self.pending_join_sync.lock().clear();
+    }
+
     fn is_load_failed(&self) -> bool {
         self.load_failed.load(Ordering::Acquire)
     }
 
     fn clear_applied_for_player(&self, uuid: Uuid) {
-        self.fully_synced.remove(&uuid);
-        self.applied_teams
-            .retain(|&(viewer, target), _| viewer != uuid && target != uuid);
+        self.synced_viewers.remove(&uuid);
+        self.broadcast_tier.remove(&uuid);
+    }
+
+    fn mark_viewer_unsynced(&self, uuid: Uuid) {
+        self.synced_viewers.remove(&uuid);
+    }
+
+    fn is_player_synced(&self, uuid: Uuid) -> bool {
+        let tier = self.get_tier(uuid);
+        self.synced_viewers.contains(&uuid)
+            && self.broadcast_tier.get(&uuid).is_some_and(|t| *t == tier)
     }
 
     fn is_dirty(&self) -> bool {
@@ -617,7 +755,7 @@ impl Plugin for KillTitlePlugin {
             );
         }
 
-        // 1. PlayerJoinEvent: cache kills & schedule 20-tick delayed team refresh
+        // 1. PlayerJoinEvent: cache kills & enqueue into coalesced, chunked 20-tick sync queue
         {
             let state = Arc::clone(&self.state);
             let services = Arc::clone(&ctx.services);
@@ -628,17 +766,26 @@ impl Plugin for KillTitlePlugin {
                 let uuid = ev.uuid;
                 state.load_player_into_cache(uuid);
                 state.clear_applied_for_player(uuid);
+                state.enqueue_pending_join(uuid);
 
-                let state_task = Arc::clone(&state);
-                let services_task = Arc::clone(&services);
-                scheduler.run_later(&plugin_id, 20, move |srv| {
-                    sync_player_and_viewers(uuid, srv, &services_task, &state_task);
-                });
+                if state
+                    .join_sync_scheduled
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    schedule_join_sync_drain(
+                        JOIN_SYNC_DELAY_TICKS,
+                        &scheduler,
+                        &plugin_id,
+                        &services,
+                        &state,
+                    );
+                }
             });
         }
 
         // 2. PlayerWorldChangeEvent & PlayerRespawnEvent:
-        //    immediate sync when returning to a lobby world + 20-tick follow-up sync
+        //    immediate sync when returning to a lobby world + coalesced 20-tick follow-up sync
         {
             let state = Arc::clone(&self.state);
             let server = Arc::clone(&ctx.server);
@@ -648,15 +795,34 @@ impl Plugin for KillTitlePlugin {
 
             ctx.register_listener::<PlayerWorldChangeEvent, _>(EventPriority::Normal, move |ev| {
                 let uuid = ev.uuid;
-                state.clear_applied_for_player(uuid);
                 if is_lobby_world(&ev.to_world) {
+                    if is_lobby_world(&ev.from_world) && state.is_pending_join(uuid) {
+                        // Initial login transfer between lobby worlds (e.g. default "world" ->
+                        // "bw_lobby"): keep player in the coalesced join-sync queue so large
+                        // join waves never bypass chunking.
+                        return;
+                    }
+                    state.remove_pending_join(uuid);
+                    state.mark_viewer_unsynced(uuid);
+                    if !is_lobby_world(&ev.from_world) {
+                        // Crossing from an arena/non-lobby world back to lobby: ensure immediate
+                        // re-broadcast without emitting speculative removal packets.
+                        state.broadcast_tier.remove(&uuid);
+                    }
                     sync_player_and_viewers(uuid, server.as_ref(), &services, &state);
+                } else {
+                    // Leaving lobby for a waiting arena: preserve `broadcast_tier` so a subsequent
+                    // `BedwarsGameStartEvent` removes the exact 1 known team cleanly.
+                    state.mark_viewer_unsynced(uuid);
                 }
-                let state_task = Arc::clone(&state);
-                let services_task = Arc::clone(&services);
-                scheduler.run_later(&plugin_id, 20, move |srv| {
-                    sync_player_and_viewers(uuid, srv, &services_task, &state_task);
-                });
+                if !state.pending_world_resync.swap(true, Ordering::AcqRel) {
+                    let state_task = Arc::clone(&state);
+                    let services_task = Arc::clone(&services);
+                    scheduler.run_later(&plugin_id, 20, move |srv| {
+                        state_task.pending_world_resync.store(false, Ordering::Release);
+                        resync_unsynced_players(srv, &services_task, &state_task);
+                    });
+                }
             });
         }
 
@@ -697,20 +863,19 @@ impl Plugin for KillTitlePlugin {
                 if arena_players.is_empty() {
                     return;
                 }
-                for viewer in &online {
-                    for target in &arena_players {
-                        state.applied_teams.remove(&(viewer.uuid, target.uuid));
-                        for team in KillTitleTier::ALL_TEAMS {
-                            server.remove_tablist_team_entry(
-                                viewer.uuid,
-                                team,
-                                &target.username,
-                            );
+
+                for target in &arena_players {
+                    state.synced_viewers.remove(&target.uuid);
+                    state.remove_pending_join(target.uuid);
+                    if let Some((_, old_tier)) = state.broadcast_tier.remove(&target.uuid) {
+                        let team = old_tier.team_name();
+                        // Remove across ALL online viewers (including recently-unsynced viewers in
+                        // other waiting rooms whose clients still carry `target` in `kt_*`).
+                        // `remove_tablist_team_entry` is an O(1) no-op if not present on a viewer.
+                        for viewer in &online {
+                            server.remove_tablist_team_entry(viewer.uuid, team, &target.username);
                         }
                     }
-                }
-                for target in &arena_players {
-                    state.clear_applied_for_player(target.uuid);
                 }
             });
         }
@@ -728,10 +893,16 @@ impl Plugin for KillTitlePlugin {
                 let Some(reconnected) = server.get_player(ev.player_uuid) else {
                     return;
                 };
-                state.clear_applied_for_player(ev.player_uuid);
+                state.synced_viewers.remove(&ev.player_uuid);
+                state.remove_pending_join(ev.player_uuid);
+                let old_tier = state
+                    .broadcast_tier
+                    .remove(&ev.player_uuid)
+                    .map(|(_, t)| t);
                 let online = server.online_players();
-                for viewer in &online {
-                    for team in KillTitleTier::ALL_TEAMS {
+                if let Some(tier) = old_tier {
+                    let team = tier.team_name();
+                    for viewer in &online {
                         server.remove_tablist_team_entry(viewer.uuid, team, &reconnected.username);
                     }
                 }
@@ -741,10 +912,12 @@ impl Plugin for KillTitlePlugin {
                             && bw_api.player_arena(other.uuid).as_deref()
                                 == Some(ev.arena_id.as_str())
                         {
-                            for team in KillTitleTier::ALL_TEAMS {
+                            if let Some(other_tier) =
+                                state.broadcast_tier.get(&other.uuid).map(|r| *r)
+                            {
                                 server.remove_tablist_team_entry(
                                     ev.player_uuid,
-                                    team,
+                                    other_tier.team_name(),
                                     &other.username,
                                 );
                             }
@@ -769,11 +942,16 @@ impl Plugin for KillTitlePlugin {
             let plugin_id = ctx.plugin_id.clone();
 
             ctx.register_listener::<BedwarsGameEndEvent, _>(EventPriority::Normal, move |_ev| {
-                let state_task = Arc::clone(&state);
-                let services_task = Arc::clone(&services);
-                scheduler.run_later(&plugin_id, GAME_END_RESYNC_DELAY_TICKS, move |srv| {
-                    resync_unsynced_players(srv, &services_task, &state_task);
-                });
+                if !state.pending_game_end_resync.swap(true, Ordering::AcqRel) {
+                    let state_task = Arc::clone(&state);
+                    let services_task = Arc::clone(&services);
+                    scheduler.run_later(&plugin_id, GAME_END_RESYNC_DELAY_TICKS, move |srv| {
+                        state_task
+                            .pending_game_end_resync
+                            .store(false, Ordering::Release);
+                        resync_unsynced_players(srv, &services_task, &state_task);
+                    });
+                }
             });
         }
         {
@@ -786,17 +964,19 @@ impl Plugin for KillTitlePlugin {
             });
         }
 
-        // 4. PlayerQuitEvent: clean up kt_* teams across remaining viewers & drop cache entry
+        // 4. PlayerQuitEvent: O(1) state cleanup & single-team removal across synced viewers
         {
             let state = Arc::clone(&self.state);
             let server = Arc::clone(&ctx.server);
 
             ctx.register_listener::<PlayerQuitEvent, _>(EventPriority::Normal, move |ev| {
                 state.drop_player_from_cache(ev.uuid);
-                state.clear_applied_for_player(ev.uuid);
-                for viewer in server.online_players() {
-                    if viewer.uuid != ev.uuid {
-                        for team in KillTitleTier::ALL_TEAMS {
+                state.remove_pending_join(ev.uuid);
+                state.synced_viewers.remove(&ev.uuid);
+                if let Some((_, old_tier)) = state.broadcast_tier.remove(&ev.uuid) {
+                    let team = old_tier.team_name();
+                    for viewer in server.online_players() {
+                        if viewer.uuid != ev.uuid && state.synced_viewers.contains(&viewer.uuid) {
                             server.remove_tablist_team_entry(viewer.uuid, team, &ev.username);
                         }
                     }
@@ -898,8 +1078,18 @@ impl Plugin for KillTitlePlugin {
     fn on_disable(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
         self.state.stop_background_flusher_and_flush();
         self.state.online_cache.clear();
-        self.state.applied_teams.clear();
-        self.state.fully_synced.clear();
+        self.state.broadcast_tier.clear();
+        self.state.synced_viewers.clear();
+        self.state.clear_pending_joins();
+        self.state
+            .join_sync_scheduled
+            .store(false, Ordering::Release);
+        self.state
+            .pending_world_resync
+            .store(false, Ordering::Release);
+        self.state
+            .pending_game_end_resync
+            .store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -998,29 +1188,50 @@ fn is_in_active_bedwars_match(uuid: Uuid, services: &ServiceRegistry) -> bool {
     })
 }
 
-fn apply_team_for_pair(
+/// Builds the set of players currently inside an active BedWars match (`Playing`/`Ending`/`Restarting`),
+/// hoisting the `BedwarsApi` lookup and deduplicating `get_arena` per unique arena ID.
+fn collect_active_match_players(
+    online: &[PlayerSnapshot],
+    services: &ServiceRegistry,
+) -> HashSet<Uuid> {
+    let Some(bw_api) = services.get::<Arc<dyn BedwarsApi>>() else {
+        return HashSet::new();
+    };
+    let mut arena_active: HashMap<String, bool> = HashMap::new();
+    let mut active = HashSet::new();
+    for player in online {
+        if let Some(arena_id) = bw_api.player_arena(player.uuid) {
+            let is_active = if let Some(&cached) = arena_active.get(&arena_id) {
+                cached
+            } else {
+                let val = bw_api.get_arena(&arena_id).is_some_and(|snap| {
+                    matches!(
+                        snap.state,
+                        ArenaState::Playing | ArenaState::Ending | ArenaState::Restarting
+                    )
+                });
+                arena_active.insert(arena_id, val);
+                val
+            };
+            if is_active {
+                active.insert(player.uuid);
+            }
+        }
+    }
+    active
+}
+
+fn send_team_update(
     viewer_uuid: Uuid,
-    target_uuid: Uuid,
     target_username: &str,
+    old_tier: Option<KillTitleTier>,
     tier: KillTitleTier,
     prefix: &str,
     server: &dyn ServerHandle,
-    state: &KillTitleState,
 ) {
-    let prev = state
-        .applied_teams
-        .get(&(viewer_uuid, target_uuid))
-        .map(|entry| *entry);
-    if prev == Some(tier) {
-        return;
-    }
-    if let Some(old_tier) = prev {
-        server.remove_tablist_team_entry(viewer_uuid, old_tier.team_name(), target_username);
-    } else {
-        for old_team in KillTitleTier::ALL_TEAMS {
-            if old_team != tier.team_name() {
-                server.remove_tablist_team_entry(viewer_uuid, old_team, target_username);
-            }
+    if let Some(old) = old_tier {
+        if old != tier {
+            server.remove_tablist_team_entry(viewer_uuid, old.team_name(), target_username);
         }
     }
     server.set_tablist_team(
@@ -1031,7 +1242,188 @@ fn apply_team_for_pair(
         "",
         tier.color_id(),
     );
-    state.applied_teams.insert((viewer_uuid, target_uuid), tier);
+}
+
+fn schedule_join_sync_drain(
+    delay_ticks: u64,
+    scheduler: &Arc<TaskScheduler>,
+    plugin_id: &str,
+    services: &Arc<ServiceRegistry>,
+    state: &Arc<KillTitleState>,
+) {
+    let state_task = Arc::clone(state);
+    let services_task = Arc::clone(services);
+    let scheduler_task = Arc::clone(scheduler);
+    let plugin_id_task = plugin_id.to_string();
+    scheduler.run_later(plugin_id, delay_ticks, move |srv| {
+        drain_pending_join_sync_batch(
+            srv,
+            &services_task,
+            &state_task,
+            &scheduler_task,
+            &plugin_id_task,
+        );
+    });
+}
+
+fn drain_pending_join_sync_batch(
+    server: &dyn ServerHandle,
+    services: &Arc<ServiceRegistry>,
+    state: &Arc<KillTitleState>,
+    scheduler: &Arc<TaskScheduler>,
+    plugin_id: &str,
+) {
+    let (batch, remaining_pending, has_more) = {
+        let mut queue = state.pending_join_sync.lock();
+        let batch = queue.pop_batch(JOIN_SYNC_BATCH_LIMIT);
+        let has_more = !queue.is_empty();
+        let remaining = if has_more {
+            queue.queued_snapshot()
+        } else {
+            // Release scheduled flag while holding `queue` so concurrent enqueues never lose a wakeup.
+            state.join_sync_scheduled.store(false, Ordering::Release);
+            HashSet::new()
+        };
+        (batch, remaining, has_more)
+    };
+
+    if has_more {
+        // Keep `join_sync_scheduled == true` and chain the next chunk for the very next tick.
+        schedule_join_sync_drain(1, scheduler, plugin_id, services, state);
+    } else if !state.is_pending_join_empty()
+        && state
+            .join_sync_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        // Defensive re-check after unlocking `queue` to guarantee zero lost wakeups.
+        schedule_join_sync_drain(JOIN_SYNC_DELAY_TICKS, scheduler, plugin_id, services, state);
+    }
+
+    if !batch.is_empty() {
+        sync_join_batch(&batch, &remaining_pending, server, services, state);
+    }
+}
+
+fn sync_join_batch(
+    batch: &[Uuid],
+    remaining_pending: &HashSet<Uuid>,
+    server: &dyn ServerHandle,
+    services: &ServiceRegistry,
+    state: &KillTitleState,
+) {
+    let pending: Vec<Uuid> = batch
+        .iter()
+        .copied()
+        .filter(|&uuid| !state.is_player_synced(uuid))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    // Snapshot online players and active BedWars match membership ONCE for the entire batch.
+    let online = server.online_players();
+    if online.is_empty() {
+        return;
+    }
+    let active_match = collect_active_match_players(&online, services);
+
+    let online_by_uuid: HashMap<Uuid, usize> = online
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.uuid, idx))
+        .collect();
+
+    let mut batch_joiners: Vec<(&PlayerSnapshot, KillTitleTier, Option<KillTitleTier>, bool)> =
+        Vec::with_capacity(pending.len());
+    for uuid in pending {
+        if active_match.contains(&uuid) {
+            state.synced_viewers.remove(&uuid);
+            continue;
+        }
+        let Some(&idx) = online_by_uuid.get(&uuid) else {
+            continue;
+        };
+        let player = &online[idx];
+        let tier = state.get_tier(uuid);
+        let old_tier = state.broadcast_tier.insert(uuid, tier);
+        let viewer_needs_sync = !state.synced_viewers.contains(&uuid);
+        batch_joiners.push((player, tier, old_tier, viewer_needs_sync));
+    }
+
+    if batch_joiners.is_empty() {
+        return;
+    }
+
+    let lang = server.language();
+
+    // 1. Push each joiner whose tier changed/initialized to already-synced, unsuppressed viewers
+    //    (disjoint from `viewer_needs_sync` joiners so we never duplicate work within the batch).
+    let existing_synced_viewers: Vec<Uuid> = online
+        .iter()
+        .filter(|v| !active_match.contains(&v.uuid) && state.synced_viewers.contains(&v.uuid))
+        .map(|v| v.uuid)
+        .collect();
+
+    if !existing_synced_viewers.is_empty() {
+        for &(target, tier, old_tier, _) in &batch_joiners {
+            if old_tier == Some(tier) {
+                continue;
+            }
+            let prefix = tier.localized_tablist_prefix(lang);
+            for &viewer_uuid in &existing_synced_viewers {
+                send_team_update(
+                    viewer_uuid,
+                    &target.username,
+                    old_tier,
+                    tier,
+                    prefix,
+                    server,
+                );
+            }
+        }
+    }
+
+    // 2. Sync every unsynced joiner in this batch with all non-suppressed online players
+    //    (excluding still-queued future joiners not yet broadcast, since their own upcoming
+    //    batch tick will push them to these newly-synced viewers with zero duplication).
+    let viewers_to_sync: Vec<&PlayerSnapshot> = batch_joiners
+        .iter()
+        .filter(|&&(_, _, _, needs_sync)| needs_sync)
+        .map(|&(p, ..)| p)
+        .collect();
+
+    if !viewers_to_sync.is_empty() {
+        let targets: Vec<(&PlayerSnapshot, KillTitleTier)> = online
+            .iter()
+            .filter_map(|p| {
+                if active_match.contains(&p.uuid) {
+                    return None;
+                }
+                if let Some(bt) = state.broadcast_tier.get(&p.uuid) {
+                    Some((p, *bt))
+                } else if remaining_pending.contains(&p.uuid) {
+                    None
+                } else {
+                    Some((p, state.get_tier(p.uuid)))
+                }
+            })
+            .collect();
+
+        for viewer in &viewers_to_sync {
+            for &(target, tier) in &targets {
+                server.set_tablist_team(
+                    viewer.uuid,
+                    tier.team_name(),
+                    &target.username,
+                    tier.localized_tablist_prefix(lang),
+                    "",
+                    tier.color_id(),
+                );
+            }
+            state.synced_viewers.insert(viewer.uuid);
+        }
+    }
 }
 
 fn resync_unsynced_players(
@@ -1044,65 +1436,75 @@ fn resync_unsynced_players(
         return;
     }
 
-    let mut unsuppressed = Vec::with_capacity(online.len());
-    let mut needs_sync = Vec::new();
+    let active_match = collect_active_match_players(&online, services);
+    let pending_joins = state.pending_join_snapshot();
+    let mut unsuppressed: Vec<(&PlayerSnapshot, KillTitleTier)> = Vec::with_capacity(online.len());
+    let mut changed_targets: Vec<(usize, Option<KillTitleTier>)> = Vec::new();
+    let mut unsynced_viewers: Vec<usize> = Vec::new();
+
     for player in &online {
-        if is_in_active_bedwars_match(player.uuid, services) {
-            state.fully_synced.remove(&player.uuid);
+        if active_match.contains(&player.uuid) {
+            state.synced_viewers.remove(&player.uuid);
+            continue;
+        }
+        // Leave newly joined players queued in `pending_join_sync` to the chunked join-wave
+        // drain so concurrent world-resync timers cannot bypass `JOIN_SYNC_BATCH_LIMIT`.
+        if pending_joins.contains(&player.uuid) {
             continue;
         }
         let tier = state.get_tier(player.uuid);
-        let already_synced = state
-            .fully_synced
-            .get(&player.uuid)
-            .is_some_and(|entry| *entry == tier);
+        let old_tier = state.broadcast_tier.get(&player.uuid).map(|r| *r);
         let idx = unsuppressed.len();
         unsuppressed.push((player, tier));
-        if !already_synced {
-            needs_sync.push(idx);
+        if old_tier != Some(tier) {
+            changed_targets.push((idx, old_tier));
+        }
+        if !state.synced_viewers.contains(&player.uuid) {
+            unsynced_viewers.push(idx);
         }
     }
 
-    if needs_sync.is_empty() {
+    if changed_targets.is_empty() && unsynced_viewers.is_empty() {
         return;
     }
 
     let lang = server.language();
-    for &target_idx in &needs_sync {
+
+    // 1. Update already-synced viewers with only the newly joined / returning / ranked-up targets.
+    for &(target_idx, old_tier) in &changed_targets {
         let (target, tier) = unsuppressed[target_idx];
-        let prefix = format!("{} ", tier.localized_prefix(lang));
+        let prefix = tier.localized_tablist_prefix(lang);
         for &(viewer, _) in &unsuppressed {
-            apply_team_for_pair(
-                viewer.uuid,
-                target.uuid,
-                &target.username,
-                tier,
-                &prefix,
-                server,
-                state,
-            );
+            if state.synced_viewers.contains(&viewer.uuid) {
+                send_team_update(
+                    viewer.uuid,
+                    &target.username,
+                    old_tier,
+                    tier,
+                    prefix,
+                    server,
+                );
+            }
         }
+        state.broadcast_tier.insert(target.uuid, tier);
     }
 
-    for &(other, other_tier) in &unsuppressed {
-        let prefix = format!("{} ", other_tier.localized_prefix(lang));
-        for &viewer_idx in &needs_sync {
+    // 2. Send the full unsuppressed snapshot to every viewer not yet in `synced_viewers`.
+    if !unsynced_viewers.is_empty() {
+        for &viewer_idx in &unsynced_viewers {
             let (viewer, _) = unsuppressed[viewer_idx];
-            apply_team_for_pair(
-                viewer.uuid,
-                other.uuid,
-                &other.username,
-                other_tier,
-                &prefix,
-                server,
-                state,
-            );
+            for &(target, tier) in &unsuppressed {
+                server.set_tablist_team(
+                    viewer.uuid,
+                    tier.team_name(),
+                    &target.username,
+                    tier.localized_tablist_prefix(lang),
+                    "",
+                    tier.color_id(),
+                );
+            }
+            state.synced_viewers.insert(viewer.uuid);
         }
-    }
-
-    for &idx in &needs_sync {
-        let (player, tier) = unsuppressed[idx];
-        state.fully_synced.insert(player.uuid, tier);
     }
 }
 
@@ -1112,46 +1514,76 @@ fn sync_player_and_viewers(
     services: &ServiceRegistry,
     state: &KillTitleState,
 ) {
+    state.remove_pending_join(uuid);
     if is_in_active_bedwars_match(uuid, services) {
-        state.fully_synced.remove(&uuid);
+        state.synced_viewers.remove(&uuid);
         return;
     }
     let Some(target) = server.get_player(uuid) else {
         return;
     };
-    let lang = server.language();
     let online = server.online_players();
-    let tier = state.get_tier(uuid);
-    let prefix = format!("{} ", tier.localized_prefix(lang));
+    let active_match = collect_active_match_players(&online, services);
+    if active_match.contains(&uuid) {
+        state.synced_viewers.remove(&uuid);
+        return;
+    }
 
-    for other in &online {
-        if is_in_active_bedwars_match(other.uuid, services) {
-            continue;
-        }
-        apply_team_for_pair(
-            other.uuid,
-            uuid,
-            &target.username,
-            tier,
-            &prefix,
-            server,
-            state,
-        );
-        if other.uuid != uuid {
-            let other_tier = state.get_tier(other.uuid);
-            let other_prefix = format!("{} ", other_tier.localized_prefix(lang));
-            apply_team_for_pair(
-                uuid,
-                other.uuid,
-                &other.username,
-                other_tier,
-                &other_prefix,
-                server,
-                state,
-            );
+    let lang = server.language();
+    let tier = state.get_tier(uuid);
+    let prefix = tier.localized_tablist_prefix(lang);
+    let old_tier = state.broadcast_tier.insert(uuid, tier);
+
+    if old_tier != Some(tier) {
+        for other in &online {
+            if other.uuid == uuid || active_match.contains(&other.uuid) {
+                continue;
+            }
+            if state.synced_viewers.contains(&other.uuid) {
+                send_team_update(
+                    other.uuid,
+                    &target.username,
+                    old_tier,
+                    tier,
+                    prefix,
+                    server,
+                );
+            }
         }
     }
-    state.fully_synced.insert(uuid, tier);
+
+    if !state.synced_viewers.contains(&uuid) {
+        let pending_joins = state.pending_join_snapshot();
+        server.set_tablist_team(
+            uuid,
+            tier.team_name(),
+            &target.username,
+            prefix,
+            "",
+            tier.color_id(),
+        );
+        for other in &online {
+            if other.uuid == uuid || active_match.contains(&other.uuid) {
+                continue;
+            }
+            let other_tier = if let Some(bt) = state.broadcast_tier.get(&other.uuid) {
+                *bt
+            } else if pending_joins.contains(&other.uuid) {
+                continue;
+            } else {
+                state.get_tier(other.uuid)
+            };
+            server.set_tablist_team(
+                uuid,
+                other_tier.team_name(),
+                &other.username,
+                other_tier.localized_tablist_prefix(lang),
+                "",
+                other_tier.color_id(),
+            );
+        }
+        state.synced_viewers.insert(uuid);
+    }
 }
 
 fn refresh_player_team(
@@ -1164,29 +1596,33 @@ fn refresh_player_team(
         return;
     };
     if is_in_active_bedwars_match(target_uuid, services) {
-        state.fully_synced.remove(&target_uuid);
+        state.synced_viewers.remove(&target_uuid);
         return;
     }
     let tier = state.get_tier(target_uuid);
-    let prefix = format!("{} ", tier.localized_prefix(server.language()));
+    let old_tier = state.broadcast_tier.get(&target_uuid).map(|r| *r);
+    if old_tier == Some(tier) {
+        return;
+    }
 
-    for viewer in server.online_players() {
-        if is_in_active_bedwars_match(viewer.uuid, services) {
+    let online = server.online_players();
+    let active_match = collect_active_match_players(&online, services);
+    let prefix = tier.localized_tablist_prefix(server.language());
+
+    for viewer in &online {
+        if active_match.contains(&viewer.uuid) {
             continue;
         }
-        apply_team_for_pair(
+        send_team_update(
             viewer.uuid,
-            target_uuid,
             &target.username,
+            old_tier,
             tier,
-            &prefix,
+            prefix,
             server,
-            state,
         );
     }
-    if let Some(mut entry) = state.fully_synced.get_mut(&target_uuid) {
-        *entry = tier;
-    }
+    state.broadcast_tier.insert(target_uuid, tier);
 }
 
 #[cfg(test)]
@@ -1204,16 +1640,12 @@ fn refresh_player_team_for_viewer(
         return;
     }
     let tier = state.get_tier(target_uuid);
+    let old_tier = state.broadcast_tier.get(&target_uuid).map(|r| *r);
+    if state.synced_viewers.contains(&viewer_uuid) && old_tier == Some(tier) {
+        return;
+    }
     let prefix = format!("{} ", tier.prefix());
-    apply_team_for_pair(
-        viewer_uuid,
-        target_uuid,
-        target_username,
-        tier,
-        &prefix,
-        server,
-        state,
-    );
+    send_team_update(viewer_uuid, target_username, old_tier, tier, &prefix, server);
 }
 
 declare_plugin!(KillTitlePlugin);
@@ -1230,17 +1662,20 @@ mod tests {
     };
     use rustmc_plugin::testing::MockServerHandle;
     use rustmc_plugin::{DamageCause, PlayerSnapshot, PluginManager};
-    use rustmc_types::{EntityId, Location};
+    use rustmc_types::{BlockPos, BlockState, EntityId, GameMode, Location, ServerConfig};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicUsize;
 
     struct MockBedwarsApi {
         in_arena: RwLock<HashMap<Uuid, (ArenaId, ArenaState)>>,
+        player_arena_calls: AtomicUsize,
     }
 
     impl MockBedwarsApi {
         fn new() -> Self {
             Self {
                 in_arena: RwLock::new(HashMap::new()),
+                player_arena_calls: AtomicUsize::new(0),
             }
         }
 
@@ -1252,6 +1687,14 @@ mod tests {
 
         fn clear_player(&self, uuid: Uuid) {
             self.in_arena.write().remove(&uuid);
+        }
+
+        fn reset_call_count(&self) {
+            self.player_arena_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn player_arena_calls(&self) -> usize {
+            self.player_arena_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -1311,6 +1754,7 @@ mod tests {
             0
         }
         fn player_arena(&self, player_uuid: Uuid) -> Option<ArenaId> {
+            self.player_arena_calls.fetch_add(1, Ordering::SeqCst);
             self.in_arena
                 .read()
                 .get(&player_uuid)
@@ -1675,21 +2119,20 @@ mod tests {
             keep_inventory: false,
         });
 
-        // PlayerQuitEvent cleans up kt_* teams across viewers
+        // PlayerQuitEvent cleans up only Killer's known kt_* team across synced viewers (1 packet, not 4!)
         server.clear_recorded();
         manager.events().fire(&mut PlayerQuitEvent {
             uuid: killer,
             username: "Killer".to_string(),
             quit_message: None,
         });
-        assert_eq!(
-            server
-                .tablist_team_removals()
-                .iter()
-                .filter(|(v, _, target)| *v == viewer && target == "Killer")
-                .count(),
-            4
-        );
+        let quit_removals: Vec<_> = server
+            .tablist_team_removals()
+            .into_iter()
+            .filter(|(v, _, target)| *v == viewer && target == "Killer")
+            .collect();
+        assert_eq!(quit_removals.len(), 1);
+        assert_eq!(quit_removals[0].1, KillTitleTier::Warrior.team_name());
 
         manager.disable_all();
 
@@ -2068,7 +2511,7 @@ mod tests {
         });
         assert!(server.tablist_team_removals().is_empty());
 
-        // Uncancelled BedwarsReconnectEvent immediately yields all 4 kt_* teams cleanly to BedWars
+        // Uncancelled BedwarsReconnectEvent immediately yields Rejoiner's known kt_* team cleanly (1 packet, not 4!)
         manager.events().fire(&mut BedwarsReconnectEvent {
             arena_id: "lighthouse".to_string(),
             player_uuid: rejoiner,
@@ -2077,22 +2520,24 @@ mod tests {
         });
         let removals = server.tablist_team_removals();
         for expected_viewer in [rejoiner, teammate, lobby_peer] {
+            let matching: Vec<_> = removals
+                .iter()
+                .filter(|(v, _, target)| *v == expected_viewer && target == "Rejoiner")
+                .collect();
             assert_eq!(
-                removals
-                    .iter()
-                    .filter(|(v, _, target)| *v == expected_viewer && target == "Rejoiner")
-                    .count(),
-                4,
-                "expected all 4 kt_* teams removed for Rejoiner on viewer {expected_viewer}"
+                matching.len(),
+                1,
+                "expected exactly 1 known kt_* team removal for Rejoiner on viewer {expected_viewer}: {matching:?}"
             );
+            assert_eq!(matching[0].1, KillTitleTier::Newbie.team_name());
         }
         assert_eq!(
             removals
                 .iter()
                 .filter(|(v, _, target)| *v == rejoiner && target == "Teammate")
                 .count(),
-            4,
-            "expected stale kt_* teams for arena Teammate cleared on Rejoiner's client"
+            0,
+            "Teammate was already suppressed in active Playing match and had no kt_* team to remove"
         );
 
         manager.disable_all();
@@ -2710,19 +3155,20 @@ mod tests {
             state.increment_kill(fast_starter);
         }
         resync_unsynced_players(server.as_ref(), manager.services(), &state);
-        assert!(state.fully_synced.contains_key(&fast_starter));
+        assert!(state.synced_viewers.contains(&fast_starter));
 
-        // 1. FastStarter enters arena waiting world -> PlayerWorldChangeEvent clears applied_teams & fully_synced
+        // 1. FastStarter enters arena waiting world -> PlayerWorldChangeEvent marks viewer unsynced
+        //    while preserving `broadcast_tier[fast_starter] == Warrior`
         bw_mock.set_player_arena(fast_starter, "rush_1", ArenaState::Waiting);
         manager.events().fire(&mut PlayerWorldChangeEvent {
             uuid: fast_starter,
             from_world: "bw_lobby".to_string(),
             to_world: "world_rush_1".to_string(),
         });
-        assert!(!state.fully_synced.contains_key(&fast_starter));
+        assert!(!state.synced_viewers.contains(&fast_starter));
 
         // 2. Before delayed sync fires, BedwarsGameStartEvent fires immediately ->
-        //    LobbyViewer MUST still receive removals for ALL kt_* teams for FastStarter!
+        //    LobbyViewer receives exact 1-packet removal of FastStarter's known `kt_03_warrior` team!
         bw_mock.set_player_arena(fast_starter, "rush_1", ArenaState::Playing);
         server.clear_recorded();
         manager.events().fire(&mut BedwarsGameStartEvent {
@@ -2731,27 +3177,29 @@ mod tests {
             teams: vec![TeamColor::Red, TeamColor::Blue],
             player_count: 2,
         });
-        let removals = server.tablist_team_removals();
-        for team in KillTitleTier::ALL_TEAMS {
-            assert!(
-                removals
-                    .iter()
-                    .any(|(v, t, target)| *v == lobby_viewer && t == team && target == "FastStarter"),
-                "BedwarsGameStartEvent must remove {team} for FastStarter on LobbyViewer even after world-change cleared applied_teams"
-            );
-        }
+        let removals: Vec<_> = server
+            .tablist_team_removals()
+            .into_iter()
+            .filter(|(v, _, target)| *v == lobby_viewer && target == "FastStarter")
+            .collect();
+        assert_eq!(
+            removals.len(),
+            1,
+            "BedwarsGameStartEvent must remove FastStarter's single known kt_* team without 4x amplification: {removals:?}"
+        );
+        assert_eq!(removals[0].1, KillTitleTier::Warrior.team_name());
 
-        // 3. After returning to lobby, clear fully_synced for FastStarter (unsynced target) and
-        //    call refresh_player_team -> MUST NOT falsely mark FastStarter as fully_synced!
+        // 3. After returning to lobby, clear state for FastStarter (unsynced target) and
+        //    call refresh_player_team -> MUST NOT falsely mark FastStarter as a synced viewer!
         bw_mock.clear_player(fast_starter);
         state.clear_applied_for_player(fast_starter);
-        assert!(!state.fully_synced.contains_key(&fast_starter));
+        assert!(!state.synced_viewers.contains(&fast_starter));
 
         server.clear_recorded();
         refresh_player_team(fast_starter, server.as_ref(), manager.services(), &state);
         assert!(
-            !state.fully_synced.contains_key(&fast_starter),
-            "refresh_player_team only syncs viewer->target and must NOT insert an unsynced target into fully_synced"
+            !state.synced_viewers.contains(&fast_starter),
+            "refresh_player_team only syncs viewer->target and must NOT insert an unsynced target into synced_viewers"
         );
 
         // Next resync_unsynced_players MUST still sync target->other (FastStarter receiving LobbyViewer's team)
@@ -2763,7 +3211,7 @@ mod tests {
             }),
             "unsynced FastStarter must receive LobbyViewer's kt_* team on subsequent resync_unsynced_players"
         );
-        assert!(state.fully_synced.contains_key(&fast_starter));
+        assert!(state.synced_viewers.contains(&fast_starter));
 
         manager.disable_all();
     }
@@ -2841,6 +3289,523 @@ mod tests {
             "broadcasts: {broadcasts:?}"
         );
         assert!(broadcasts.iter().all(|m| !has_cjk(m)));
+
+        manager.disable_all();
+    }
+
+    struct CountingServerHandle {
+        inner: Arc<MockServerHandle>,
+        online_players_calls: AtomicUsize,
+    }
+
+    impl CountingServerHandle {
+        fn new(inner: Arc<MockServerHandle>) -> Self {
+            Self {
+                inner,
+                online_players_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.online_players_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn online_players_calls(&self) -> usize {
+            self.online_players_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ServerHandle for CountingServerHandle {
+        fn server_version(&self) -> &str {
+            self.inner.server_version()
+        }
+        fn config(&self) -> ServerConfig {
+            self.inner.config()
+        }
+        fn language(&self) -> ServerLanguage {
+            self.inner.language()
+        }
+        fn online_players(&self) -> Vec<PlayerSnapshot> {
+            self.online_players_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.online_players()
+        }
+        fn get_player(&self, uuid: Uuid) -> Option<PlayerSnapshot> {
+            self.inner.get_player(uuid)
+        }
+        fn get_player_by_name(&self, name: &str) -> Option<PlayerSnapshot> {
+            self.inner.get_player_by_name(name)
+        }
+        fn send_message(&self, uuid: Uuid, message: ChatComponent) -> anyhow::Result<()> {
+            self.inner.send_message(uuid, message)
+        }
+        fn send_action_bar(&self, uuid: Uuid, message: ChatComponent) -> anyhow::Result<()> {
+            self.inner.send_action_bar(uuid, message)
+        }
+        fn send_title(
+            &self,
+            uuid: Uuid,
+            title: Option<ChatComponent>,
+            subtitle: Option<ChatComponent>,
+            fade_in: i32,
+            stay: i32,
+            fade_out: i32,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .send_title(uuid, title, subtitle, fade_in, stay, fade_out)
+        }
+        fn broadcast(&self, message: ChatComponent) {
+            self.inner.broadcast(message);
+        }
+        fn kick_player(&self, uuid: Uuid, reason: ChatComponent) -> anyhow::Result<()> {
+            self.inner.kick_player(uuid, reason)
+        }
+        fn teleport_player(&self, uuid: Uuid, location: Location) -> anyhow::Result<()> {
+            self.inner.teleport_player(uuid, location)
+        }
+        fn set_gamemode(&self, uuid: Uuid, gamemode: GameMode) -> anyhow::Result<()> {
+            self.inner.set_gamemode(uuid, gamemode)
+        }
+        fn send_plugin_message(
+            &self,
+            uuid: Uuid,
+            channel: &str,
+            data: &[u8],
+        ) -> anyhow::Result<()> {
+            self.inner.send_plugin_message(uuid, channel, data)
+        }
+        fn get_block(&self, pos: BlockPos) -> anyhow::Result<BlockState> {
+            self.inner.get_block(pos)
+        }
+        fn set_block(&self, pos: BlockPos, state: BlockState) -> anyhow::Result<()> {
+            self.inner.set_block(pos, state)
+        }
+        fn world_time(&self) -> i64 {
+            self.inner.world_time()
+        }
+        fn set_world_time(&self, time: i64) {
+            self.inner.set_world_time(time);
+        }
+        fn tps(&self) -> f64 {
+            self.inner.tps()
+        }
+        fn save_world(&self) -> anyhow::Result<()> {
+            self.inner.save_world()
+        }
+        fn request_shutdown(&self) {
+            self.inner.request_shutdown();
+        }
+        fn loaded_plugins(&self) -> Vec<PluginMetadata> {
+            self.inner.loaded_plugins()
+        }
+        fn send_console_message(&self, message: ChatComponent) {
+            self.inner.send_console_message(message);
+        }
+        fn set_tablist_team(
+            &self,
+            viewer_uuid: Uuid,
+            team_name: &str,
+            entry_username: &str,
+            prefix: &str,
+            suffix: &str,
+            color_id: i8,
+        ) {
+            self.inner.set_tablist_team(
+                viewer_uuid,
+                team_name,
+                entry_username,
+                prefix,
+                suffix,
+                color_id,
+            );
+        }
+        fn remove_tablist_team_entry(
+            &self,
+            viewer_uuid: Uuid,
+            team_name: &str,
+            entry_username: &str,
+        ) {
+            self.inner
+                .remove_tablist_team_entry(viewer_uuid, team_name, entry_username);
+        }
+    }
+
+    #[test]
+    fn bedwars_game_start_removes_kt_teams_even_for_recently_unsynced_waiting_room_viewers() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("game_start_unsynced_viewer.json");
+
+        let server = Arc::new(MockServerHandle::new());
+        let bw_mock = Arc::new(MockBedwarsApi::new());
+        let mut manager = PluginManager::new();
+        manager
+            .services()
+            .register(Arc::clone(&bw_mock) as Arc<dyn BedwarsApi>);
+
+        let plugin = KillTitlePlugin::with_data_path(&data_path);
+        let state = Arc::clone(&plugin.state);
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let arena_a_starter = Uuid::new_v4();
+        let lobby_viewer = Uuid::new_v4();
+        let other_waiting_viewer = Uuid::new_v4();
+
+        server.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            arena_a_starter,
+            "ArenaAStarter",
+            Location::default(),
+            sock(),
+        ));
+        server.add_player(PlayerSnapshot::new(
+            EntityId(2),
+            lobby_viewer,
+            "LobbyViewer",
+            Location::default(),
+            sock(),
+        ));
+        server.add_player(PlayerSnapshot::new(
+            EntityId(3),
+            other_waiting_viewer,
+            "ArenaBWaiter",
+            Location::default(),
+            sock(),
+        ));
+
+        for _ in 0..100 {
+            state.increment_kill(arena_a_starter);
+        }
+        resync_unsynced_players(server.as_ref(), manager.services(), &state);
+        assert!(state.synced_viewers.contains(&other_waiting_viewer));
+        assert!(state.synced_viewers.contains(&lobby_viewer));
+
+        // Viewer enters Arena B's waiting world -> PlayerWorldChangeEvent removes them from
+        // `synced_viewers`, while their client STILL holds ArenaAStarter in `kt_03_warrior`.
+        bw_mock.set_player_arena(other_waiting_viewer, "arena_b", ArenaState::Waiting);
+        manager.events().fire(&mut PlayerWorldChangeEvent {
+            uuid: other_waiting_viewer,
+            from_world: "bw_lobby".to_string(),
+            to_world: "world_arena_b".to_string(),
+        });
+        assert!(
+            !state.synced_viewers.contains(&other_waiting_viewer),
+            "waiting-room transition must mark viewer unsynced before delayed resync"
+        );
+
+        // Arena A starts immediately before delayed resync runs.
+        bw_mock.set_player_arena(arena_a_starter, "arena_a", ArenaState::Playing);
+        server.clear_recorded();
+        manager.events().fire(&mut BedwarsGameStartEvent {
+            arena_id: "arena_a".to_string(),
+            mode: BedwarsMode::Solo,
+            teams: vec![TeamColor::Red, TeamColor::Blue],
+            player_count: 2,
+        });
+
+        let removals = server.tablist_team_removals();
+        for expected_viewer in [other_waiting_viewer, lobby_viewer, arena_a_starter] {
+            let matching: Vec<_> = removals
+                .iter()
+                .filter(|(v, _, target)| *v == expected_viewer && target == "ArenaAStarter")
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "BedwarsGameStartEvent must remove ArenaAStarter's kt_* team for viewer {expected_viewer} (including recently-unsynced waiting-room viewers): {matching:?}"
+            );
+            assert_eq!(matching[0].1, KillTitleTier::Warrior.team_name());
+        }
+
+        // Delayed world resync at tick 20 re-syncs ArenaBWaiter for lobby peers, NOT active ArenaAStarter.
+        server.clear_recorded();
+        manager.scheduler().tick(20, server.as_ref());
+        assert!(
+            !server
+                .tablist_teams()
+                .iter()
+                .any(|(v, _, target, ..)| *v == other_waiting_viewer && target == "ArenaAStarter"),
+            "active Playing ArenaAStarter must remain suppressed on subsequent resync"
+        );
+        assert!(
+            server
+                .tablist_teams()
+                .iter()
+                .any(|(v, _, target, ..)| *v == other_waiting_viewer && target == "LobbyViewer"),
+            "waiting-room viewer should still resync non-suppressed peers"
+        );
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn coalesced_join_wave_batches_online_queries_and_chunks_large_bursts_across_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("join_wave_batch.json");
+
+        let mock_server = Arc::new(MockServerHandle::new());
+        let counting_server = Arc::new(CountingServerHandle::new(Arc::clone(&mock_server)));
+        let bw_mock = Arc::new(MockBedwarsApi::new());
+
+        let existing_lobby = Uuid::new_v4();
+        mock_server.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            existing_lobby,
+            "ExistingElite",
+            Location::default(),
+            sock(),
+        ));
+
+        let mut manager = PluginManager::new();
+        manager
+            .services()
+            .register(Arc::clone(&bw_mock) as Arc<dyn BedwarsApi>);
+
+        let plugin = KillTitlePlugin::with_data_path(&data_path);
+        let state = Arc::clone(&plugin.state);
+        for _ in 0..500 {
+            state.increment_kill(existing_lobby);
+        }
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(
+                dir.path(),
+                Arc::clone(&counting_server) as Arc<dyn ServerHandle>,
+            )
+            .unwrap();
+
+        // --- Part 1: Concurrent small wave (10 joiners <= JOIN_SYNC_BATCH_LIMIT) ---
+        mock_server.clear_recorded();
+        counting_server.reset_counts();
+        bw_mock.reset_call_count();
+        let tasks_before_small = manager.scheduler().pending_count();
+
+        let mut small_joiners = Vec::new();
+        for i in 0..10 {
+            let uuid = Uuid::new_v4();
+            let name = format!("SmallJoin{i}");
+            if i == 0 {
+                for _ in 0..100 {
+                    state.increment_kill(uuid);
+                }
+            }
+            mock_server.add_player(PlayerSnapshot::new(
+                EntityId(10 + i),
+                uuid,
+                name.clone(),
+                Location::default(),
+                sock(),
+            ));
+            manager.events().fire(&mut PlayerJoinEvent {
+                uuid,
+                username: name.clone(),
+                join_message: None,
+            });
+            small_joiners.push((uuid, name));
+        }
+
+        // Coalescing must schedule only ONE drain task for all 10 joiners!
+        assert_eq!(
+            manager.scheduler().pending_count(),
+            tasks_before_small + 1,
+            "10 concurrent PlayerJoinEvents must coalesce into a single scheduled drain task"
+        );
+
+        // Nothing runs before tick 20
+        manager.scheduler().tick(19, counting_server.as_ref());
+        assert_eq!(counting_server.online_players_calls(), 0);
+        assert!(mock_server.tablist_teams().is_empty());
+
+        // At tick 20, all 10 joiners process in a SINGLE online_players() + BedwarsApi pass
+        manager.scheduler().tick(20, counting_server.as_ref());
+        assert_eq!(
+            counting_server.online_players_calls(),
+            1,
+            "all 10 coalesced joiners must share exactly 1 server.online_players() snapshot"
+        );
+        assert_eq!(
+            bw_mock.player_arena_calls(),
+            11,
+            "collect_active_match_players must run once for the 11 online players (not 10x11)"
+        );
+        assert!(state.is_pending_join_empty());
+        assert!(!state.join_sync_scheduled.load(Ordering::Acquire));
+
+        let teams_small = mock_server.tablist_teams();
+        // Verify zero duplicate (viewer, target) updates and full coverage
+        let mut seen_small = HashSet::new();
+        for (viewer, _, target, ..) in &teams_small {
+            assert!(
+                seen_small.insert((*viewer, target.clone())),
+                "duplicate tablist team emission for viewer={viewer} target={target}"
+            );
+        }
+        // ExistingElite receives all 10 joiners, and each joiner receives all 11 online players.
+        assert_eq!(seen_small.len(), 10 + 10 * 11);
+        assert!(teams_small.iter().any(|(v, team, target, ..)| {
+            *v == existing_lobby && target == "SmallJoin0" && team == "kt_03_warrior"
+        }));
+        assert!(teams_small.iter().any(|(v, team, target, ..)| {
+            *v == small_joiners[9].0 && target == "ExistingElite" && team == "kt_02_elite"
+        }));
+
+        // --- Part 2: Large burst (60 joiners > JOIN_SYNC_BATCH_LIMIT = 25) ---
+        mock_server.clear_recorded();
+        counting_server.reset_counts();
+        bw_mock.reset_call_count();
+
+        let mut burst_joiners = Vec::new();
+        for i in 0..60 {
+            let uuid = Uuid::new_v4();
+            let name = format!("Burst{i}");
+            if i == 0 {
+                for _ in 0..2000 {
+                    state.increment_kill(uuid);
+                }
+            }
+            mock_server.add_player(PlayerSnapshot::new(
+                EntityId(100 + i),
+                uuid,
+                name.clone(),
+                Location::default(),
+                sock(),
+            ));
+            manager.events().fire(&mut PlayerJoinEvent {
+                uuid,
+                username: name.clone(),
+                join_message: None,
+            });
+            burst_joiners.push((uuid, name));
+        }
+
+        // Burst59 quits before drain -> must be removed from pending_join_sync cleanly
+        let (quitter_uuid, quitter_name) = burst_joiners.pop().unwrap();
+        mock_server.remove_player(quitter_uuid);
+        manager.events().fire(&mut PlayerQuitEvent {
+            uuid: quitter_uuid,
+            username: quitter_name.clone(),
+            quit_message: None,
+        });
+        assert!(!state.is_pending_join(quitter_uuid));
+
+        // Burst58 enters an active Playing BedWars match before drain -> must remain suppressed
+        let (playing_uuid, playing_name) = burst_joiners.pop().unwrap();
+        bw_mock.set_player_arena(playing_uuid, "lighthouse", ArenaState::Playing);
+
+        // Initial login world transfer ("world" -> "bw_lobby") for a pending joiner AND a
+        // concurrent `resync_unsynced_players` call must NOT bypass the chunked join-sync queue!
+        manager.events().fire(&mut PlayerWorldChangeEvent {
+            uuid: burst_joiners[0].0,
+            from_world: "world".to_string(),
+            to_world: "bw_lobby".to_string(),
+        });
+        assert!(state.is_pending_join(burst_joiners[0].0));
+        assert!(mock_server.tablist_teams().is_empty());
+        resync_unsynced_players(counting_server.as_ref(), manager.services(), &state);
+        assert!(
+            mock_server.tablist_teams().is_empty(),
+            "resync_unsynced_players must leave queued joiners to the chunked join-wave drain"
+        );
+        counting_server.reset_counts();
+
+        // 59 queued entries (58 unsuppressed + 1 active Playing) -> 3 chunks (25, 25, 9) at ticks 40, 41, 42
+        manager.scheduler().tick(39, counting_server.as_ref());
+        assert_eq!(counting_server.online_players_calls(), 0);
+        assert!(mock_server.tablist_teams().is_empty());
+
+        // Tick 40: Chunk 1 (25 joiners)
+        manager.scheduler().tick(40, counting_server.as_ref());
+        assert_eq!(counting_server.online_players_calls(), 1);
+        assert_eq!(state.synced_viewers.len(), 11 + JOIN_SYNC_BATCH_LIMIT);
+        assert!(state.join_sync_scheduled.load(Ordering::Acquire));
+
+        // Tick 41: Chunk 2 (next 25 joiners)
+        manager.scheduler().tick(41, counting_server.as_ref());
+        assert_eq!(counting_server.online_players_calls(), 2);
+        assert_eq!(state.synced_viewers.len(), 11 + JOIN_SYNC_BATCH_LIMIT * 2);
+        assert!(state.join_sync_scheduled.load(Ordering::Acquire));
+
+        // Tick 42: Chunk 3 (final 8 unsuppressed + 1 suppressed Playing joiner)
+        manager.scheduler().tick(42, counting_server.as_ref());
+        assert_eq!(
+            counting_server.online_players_calls(),
+            3,
+            "60-player join burst must only call online_players() once per chunk (3 total, not 60)"
+        );
+        assert_eq!(state.synced_viewers.len(), 11 + 58);
+        assert!(state.is_pending_join_empty());
+        assert!(!state.join_sync_scheduled.load(Ordering::Acquire));
+        assert!(!state.synced_viewers.contains(&playing_uuid));
+        assert!(!state.broadcast_tier.contains_key(&playing_uuid));
+
+        // Verify complete, duplicate-free sync across all 58 unsuppressed burst joiners + 11 existing players
+        let teams_burst = mock_server.tablist_teams();
+        let mut seen_burst: HashMap<(Uuid, String), String> = HashMap::new();
+        for (viewer, team, target, ..) in &teams_burst {
+            assert_ne!(
+                *viewer, playing_uuid,
+                "active BedWars match player must not receive kt_* updates"
+            );
+            assert_ne!(
+                target, &playing_name,
+                "active BedWars match player must not be broadcast to kt_* teams"
+            );
+            assert_ne!(
+                target, &quitter_name,
+                "player who quit before drain must not be broadcast"
+            );
+            let prev = seen_burst.insert((*viewer, target.clone()), team.clone());
+            assert!(
+                prev.is_none(),
+                "duplicate tablist team emission across chunks for viewer={viewer} target={target}"
+            );
+        }
+
+        // Every existing player received all 58 unsuppressed burst joiners; every unsuppressed burst
+        // joiner received all 69 unsuppressed online players (11 existing + 58 burst).
+        assert_eq!(seen_burst.len(), 11 * 58 + 58 * (11 + 58));
+        assert_eq!(
+            seen_burst.get(&(existing_lobby, "Burst0".to_string())).map(String::as_str),
+            Some("kt_01_god")
+        );
+        assert_eq!(
+            seen_burst
+                .get(&(burst_joiners[57].0, "Burst0".to_string()))
+                .map(String::as_str),
+            Some("kt_01_god")
+        );
+        assert_eq!(
+            seen_burst
+                .get(&(burst_joiners[0].0, "Burst57".to_string()))
+                .map(String::as_str),
+            Some("kt_04_newbie")
+        );
+
+        // --- Part 3: Post-burst single joiner schedules cleanly (zero lost wakeups) ---
+        mock_server.clear_recorded();
+        counting_server.reset_counts();
+        let late_joiner = Uuid::new_v4();
+        mock_server.add_player(PlayerSnapshot::new(
+            EntityId(999),
+            late_joiner,
+            "LateJoiner",
+            Location::default(),
+            sock(),
+        ));
+        manager.events().fire(&mut PlayerJoinEvent {
+            uuid: late_joiner,
+            username: "LateJoiner".to_string(),
+            join_message: None,
+        });
+        manager.scheduler().tick(61, counting_server.as_ref());
+        assert_eq!(counting_server.online_players_calls(), 0);
+        manager.scheduler().tick(62, counting_server.as_ref());
+        assert_eq!(counting_server.online_players_calls(), 1);
+        assert!(state.synced_viewers.contains(&late_joiner));
+        assert!(mock_server.tablist_teams().iter().any(|(v, team, target, ..)| {
+            *v == existing_lobby && target == "LateJoiner" && team == "kt_04_newbie"
+        }));
 
         manager.disable_all();
     }

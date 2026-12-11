@@ -1805,6 +1805,9 @@ fn encode_1_20_5_components(item: &ItemStack, version: ProtocolVersion) -> Vec<(
             if !hidden.is_empty() {
                 if let Some(id) = generated::data_component_name_to_id(proto, "tooltip_display") {
                     let mut w = PacketWriter::new();
+                    if version.uses_26_4_tooltip_display_split_lines() {
+                        w.write_bool(false); // split_lines = false (26.4+)
+                    }
                     w.write_bool(false); // hide_tooltip = false (only hide selected sections)
                     w.write_varint(hidden.len() as i32);
                     for cid in hidden {
@@ -2498,6 +2501,9 @@ fn read_component_by_name(
             Ok(())
         }
         "tooltip_display" => {
+            if version.uses_26_4_tooltip_display_split_lines() {
+                let _split_lines = reader.read_bool()?;
+            }
             let hide_all = reader.read_bool()?;
             let hidden_cnt = read_checked_len(reader)?;
             if hide_all {
@@ -2543,6 +2549,7 @@ fn read_component_by_name(
         | "additional_trade_cost"
         | "block_transformer"
         | "villager_food"
+        | "dispense_behavior"
         | "dye"
         | "provides_pottery_pattern"
         | "cushion/color"
@@ -4611,6 +4618,12 @@ mod tests {
                 let td_id = generated::data_component_name_to_id(proto, "tooltip_display").unwrap();
                 let (_, td_payload) = comps.iter().find(|(id, _)| *id == td_id).unwrap();
                 let mut tr = PacketReader::new(td_payload);
+                if ver.uses_26_4_tooltip_display_split_lines() {
+                    assert!(
+                        !tr.read_bool().unwrap(),
+                        "26.4+ tooltip_display.split_lines must be false"
+                    );
+                }
                 assert!(!tr.read_bool().unwrap(), "tooltip_display.hide_tooltip must be false");
                 assert!(tr.read_varint().unwrap() >= 7);
             }

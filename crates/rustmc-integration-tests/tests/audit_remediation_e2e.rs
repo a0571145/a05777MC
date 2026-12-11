@@ -173,12 +173,18 @@ async fn enter_stage1_config_1_20_6(
     start.write_uuid(&offline_uuid(username));
     stream.write_raw_packet(0x00, start.as_slice()).await?;
 
+    let mut pending_compression: Option<i32> = None;
     loop {
         let (pkt_id, payload) =
             tokio::time::timeout(PACKET_WAIT, stream.read_raw_packet()).await??;
         if pkt_id == 0x03 {
             let mut r = PacketReader::new(&payload);
-            stream.set_compression(r.read_varint()?);
+            let th = r.read_varint()?;
+            if ver.uses_26_4_deferred_connection_options() {
+                pending_compression = Some(th);
+            } else {
+                stream.set_compression(th);
+            }
         } else if pkt_id == 0x02 {
             break;
         } else {
@@ -189,6 +195,9 @@ async fn enter_stage1_config_1_20_6(
     stream
         .write_raw_packet(LoginAcknowledged::packet_id(), &[])
         .await?;
+    if let Some(th) = pending_compression {
+        stream.set_compression(th);
+    }
 
     loop {
         let (cid, cpayload) =
@@ -1193,9 +1202,9 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
         .get::<Arc<dyn BedwarsApi>>()
         .expect("cross-cdylib BedwarsApi");
 
-    // Register real `lighthouse` (solo) & `lighthouse_doubles` (doubles) arenas with resolved map paths
+    // Register real `sunspire` (solo) & `sunspire_doubles` (doubles) arenas with resolved map paths
     let mut lh_solo: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     lh_solo.world_dir = repo_root()
         .join(&lh_solo.world_dir)
@@ -1204,7 +1213,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     bw_api.register_arena(lh_solo.clone())?;
 
     let mut lh_dbl: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse_doubles.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire_doubles.toml"),
     )?)?;
     lh_dbl.world_dir = repo_root()
         .join(&lh_dbl.world_dir)
@@ -1240,7 +1249,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     // Rapid concurrent world transfers & commands across DSO EventBus/CommandRegistry/TaskScheduler/ServiceRegistry
     for cli in &mut stress_clients {
         let uid = cli.uuid().unwrap();
-        bw_api.join_arena(uid, "lighthouse")?;
+        bw_api.join_arena(uid, "sunspire")?;
     }
     tokio::time::sleep(Duration::from_millis(180)).await;
     for cli in &mut stress_clients {
@@ -1293,9 +1302,9 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     // 3C. BedWars Forge-Split anti-dupe over TCP (1 forge gold + 63 dropped gold -> teammate <= 1 gold!)
     // ------------------------------------------------------------------------
     bw_api.set_party_hook(Arc::new(StaticPairPartyHook { a: u1, b: u2 }));
-    bw_api.join_arena(u1, "lighthouse_doubles")?;
-    bw_api.join_arena(u2, "lighthouse_doubles")?;
-    bw_api.join_arena(u3, "lighthouse_doubles")?;
+    bw_api.join_arena(u1, "sunspire_doubles")?;
+    bw_api.join_arena(u2, "sunspire_doubles")?;
+    bw_api.join_arena(u3, "sunspire_doubles")?;
     for cli in [&mut p1, &mut p2, &mut p3] {
         cli.recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - lh_dbl.waiting_lobby.y).abs() < 2.5)
@@ -1304,7 +1313,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
         .await?;
     }
 
-    bw_api.force_start("lighthouse_doubles")?;
+    bw_api.force_start("sunspire_doubles")?;
     for cli in [&mut p1, &mut p2, &mut p3] {
         cli.recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 65.0).abs() < 2.5)
@@ -1316,12 +1325,12 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     let shared_team = bw_api.player_team(u1).expect("p1 doubles team");
     assert_eq!(bw_api.player_team(u2), Some(shared_team));
     let shared_forge = bw_api
-        .arena_team_spawns("lighthouse_doubles")
+        .arena_team_spawns("sunspire_doubles")
         .into_iter()
         .find(|(c, _, _)| *c == shared_team)
         .map(|(_, _, f)| f)
         .expect("shared forge");
-    let dbl_world = "arena_lighthouse_doubles";
+    let dbl_world = "arena_sunspire_doubles";
 
     // Move teammates well away from the forge so we can spawn exactly 1 forge gold cleanly
     let away_spot = Location::new(
@@ -1349,7 +1358,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
 
     // Clear any existing ground gold near forge by quick sweep, then configure exact 1-gold spawn
     bw_api.set_team_forge_rates(
-        "lighthouse_doubles",
+        "sunspire_doubles",
         shared_team,
         ForgeRatesOverride {
             iron_ticks: 100_000,
@@ -1379,7 +1388,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
 
     // Freeze forge immediately so no additional forge gold spawns during merge & pickup
     bw_api.set_team_forge_rates(
-        "lighthouse_doubles",
+        "sunspire_doubles",
         shared_team,
         ForgeRatesOverride {
             iron_ticks: 100_000,
@@ -1575,7 +1584,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     // 3F. BedWars `/bw spectate` blocked while holding disconnect reservation!
     // ------------------------------------------------------------------------
     {
-        // Disconnect p1 while still in active match (`lighthouse_doubles`) -> creates reconnect reservation!
+        // Disconnect p1 while still in active match (`sunspire_doubles`) -> creates reconnect reservation!
         p1.disconnect().await?;
         assert!(
             wait_player_offline(&handle, u1, Duration::from_secs(3)).await,
@@ -1587,7 +1596,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
         assert_eq!(p1_re.uuid(), Some(u1));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        p1_re.send_command("bw spectate lighthouse_doubles").await?;
+        p1_re.send_command("bw spectate sunspire_doubles").await?;
         let (spec_deny, _) = p1_re
             .recv_until(PACKET_WAIT, true, |pkt| match pkt {
                 PlayClientbound::ChatMessage { message, .. }
@@ -1612,8 +1621,8 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     // 3G. Lobby `/npc tp` while inside active BedWars arena cleanly leaves arena first!
     // ------------------------------------------------------------------------
     {
-        // p3 is still actively playing inside `lighthouse_doubles`!
-        assert_eq!(bw_api.player_arena(u3).as_deref(), Some("lighthouse_doubles"));
+        // p3 is still actively playing inside `sunspire_doubles`!
+        assert_eq!(bw_api.player_arena(u3).as_deref(), Some("sunspire_doubles"));
         assert_eq!(handle.player_world(u3).as_deref(), Some(dbl_world));
 
         p3.send_command("npc tp bw_solo").await?;

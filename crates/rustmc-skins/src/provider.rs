@@ -2,7 +2,7 @@
 
 use crate::config::{is_valid_mc_username, SkinsConfig};
 use anyhow::{anyhow, bail};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::sync::Arc;
@@ -43,16 +43,20 @@ pub struct MojangSkinProvider {
     mojang_profile_base: String,
     mojang_session_base: String,
     ashcon_user_base: String,
+    cached_agent: Mutex<(u64, ureq::Agent)>,
 }
 
 impl MojangSkinProvider {
     /// Creates a [`MojangSkinProvider`] using live timeout and fallback settings from `config`.
     pub fn new(config: Arc<RwLock<SkinsConfig>>) -> Self {
+        let timeout_secs = config.read().effective_http_timeout_secs();
+        let agent = Self::build_agent(Duration::from_secs(timeout_secs));
         Self {
             config,
             mojang_profile_base: MOJANG_PROFILE_BASE_URL.to_string(),
             mojang_session_base: MOJANG_SESSION_BASE_URL.to_string(),
             ashcon_user_base: ASHCON_USER_BASE_URL.to_string(),
+            cached_agent: Mutex::new((timeout_secs, agent)),
         }
     }
 
@@ -73,12 +77,24 @@ impl MojangSkinProvider {
         mojang_session_base: impl Into<String>,
         ashcon_user_base: impl Into<String>,
     ) -> Self {
+        let timeout_secs = config.read().effective_http_timeout_secs();
+        let agent = Self::build_agent(Duration::from_secs(timeout_secs));
         Self {
             config,
             mojang_profile_base: mojang_profile_base.into().trim_end_matches('/').to_string(),
             mojang_session_base: mojang_session_base.into().trim_end_matches('/').to_string(),
             ashcon_user_base: ashcon_user_base.into().trim_end_matches('/').to_string(),
+            cached_agent: Mutex::new((timeout_secs, agent)),
         }
+    }
+
+    fn agent_for_timeout(&self, timeout_secs: u64) -> ureq::Agent {
+        let mut guard = self.cached_agent.lock();
+        if guard.0 != timeout_secs {
+            guard.1 = Self::build_agent(Duration::from_secs(timeout_secs));
+            guard.0 = timeout_secs;
+        }
+        guard.1.clone()
     }
 
     fn build_agent(timeout: Duration) -> ureq::Agent {
@@ -160,14 +176,11 @@ impl SkinProvider for MojangSkinProvider {
             bail!("无效的 Minecraft 用户名: {username}");
         }
 
-        let (timeout, fallback_enabled) = {
+        let (timeout_secs, fallback_enabled) = {
             let cfg = self.config.read();
-            (
-                Duration::from_secs(cfg.effective_http_timeout_secs()),
-                cfg.fallback_api_enabled,
-            )
+            (cfg.effective_http_timeout_secs(), cfg.fallback_api_enabled)
         };
-        let agent = Self::build_agent(timeout);
+        let agent = self.agent_for_timeout(timeout_secs);
 
         match self.fetch_from_mojang(&agent, username) {
             Ok(result) => Ok(result),

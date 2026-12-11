@@ -82,9 +82,9 @@ fn prepare_special_env() -> anyhow::Result<SpecialTestEnv> {
     std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
 
     for (file_name, map_rel) in [
-        ("rush_speedway.toml", "maps/arenas/speedway"),
-        ("airshow_doubles.toml", "maps/arenas/airshow"),
-        ("lighthouse.toml", "maps/arenas/lighthouse"),
+        ("rush_sunspire.toml", "maps/arenas/sunspire"),
+        ("frostfjord_doubles.toml", "maps/arenas/frostfjord"),
+        ("sunspire.toml", "maps/arenas/sunspire"),
     ] {
         let raw = std::fs::read_to_string(repo.join("config/bedwars/arenas").join(file_name))?;
         let rewritten = raw.replace(
@@ -221,12 +221,12 @@ async fn rush_mode_bed_wrap_forge_and_fast_bridge_e2e() -> anyhow::Result<()> {
     let (mut p2, _) = login_wait_ready(addr, ProtocolVersion::V1_21_4, "RushModern").await?;
 
     let arena_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/rush_speedway.toml"),
+        repo_root().join("config/bedwars/arenas/rush_sunspire.toml"),
     )?)?;
     let spawn_ys: Vec<f64> = arena_cfg.teams.iter().map(|t| t.spawn.y).collect();
     join_and_forcestart_2p(
         &bw_api,
-        "rush_speedway",
+        "rush_sunspire",
         arena_cfg.waiting_lobby.y,
         &spawn_ys,
         &mut p1,
@@ -234,10 +234,10 @@ async fn rush_mode_bed_wrap_forge_and_fast_bridge_e2e() -> anyhow::Result<()> {
     )
     .await?;
 
-    let world = "arena_rush_speedway";
+    let world = "arena_rush_sunspire";
 
     // 1. Verify 3-layer bed protection around active beds (Planks 5, Wool 35:meta, Glass 95:meta)
-    let beds = bw_api.arena_team_beds("rush_speedway");
+    let beds = bw_api.arena_team_beds("rush_sunspire");
     assert!(beds.len() >= 2, "expected >= 2 active team beds: {beds:?}");
     let (sample_color, sample_foot, _sample_head) = beds[0];
     let l1_pos = BlockPos::new(sample_foot.x, sample_foot.y + 1, sample_foot.z);
@@ -348,8 +348,8 @@ async fn rush_mode_bed_wrap_forge_and_fast_bridge_e2e() -> anyhow::Result<()> {
     let stand1 = BlockPos::new(60, runway_y, 58);
     handle.set_block_in(world, stand1, BlockState::new(1, 0));
     handle.set_block_in(world, anchor1, BlockState::new(1, 0));
-    bw_api.register_placed_block("rush_speedway", stand1);
-    bw_api.register_placed_block("rush_speedway", anchor1);
+    bw_api.register_placed_block("rush_sunspire", stand1);
+    bw_api.register_placed_block("rush_sunspire", anchor1);
     for dx in 1..=7 {
         handle.set_block_in(world, BlockPos::new(60 + dx, runway_y, 60), BlockState::AIR);
     }
@@ -384,14 +384,14 @@ async fn rush_mode_bed_wrap_forge_and_fast_bridge_e2e() -> anyhow::Result<()> {
     let stand2 = BlockPos::new(60, runway_y, 62);
     handle.set_block_in(world, stand2, BlockState::new(1, 0));
     handle.set_block_in(world, anchor2, BlockState::new(1, 0));
-    bw_api.register_placed_block("rush_speedway", stand2);
-    bw_api.register_placed_block("rush_speedway", anchor2);
+    bw_api.register_placed_block("rush_sunspire", stand2);
+    bw_api.register_placed_block("rush_sunspire", anchor2);
     for dx in 1..=6 {
         handle.set_block_in(world, BlockPos::new(60 + dx, runway_y, 64), BlockState::AIR);
     }
     let obstacle = BlockPos::new(64, runway_y, 64);
     handle.set_block_in(world, obstacle, BlockState::new(1, 0));
-    bw_api.register_placed_block("rush_speedway", obstacle);
+    bw_api.register_placed_block("rush_sunspire", obstacle);
 
     handle.teleport_player(p1_uuid, Location::new(60.5, stand_y, 62.5, 0.0, 0.0, true))?;
     let (_, _) = p1
@@ -410,7 +410,7 @@ async fn rush_mode_bed_wrap_forge_and_fast_bridge_e2e() -> anyhow::Result<()> {
     assert_eq!(handle.get_block_in(world, BlockPos::new(65, runway_y, 64)), BlockState::AIR);
 
     // 4. Arena reset cleans up ALL auto-placed bed wrap & bridge blocks
-    bw_api.force_stop("rush_speedway")?;
+    bw_api.force_stop("rush_sunspire")?;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(handle.get_block_in(world, l1_pos), BlockState::AIR);
     assert_eq!(handle.get_block_in(world, l2_pos), BlockState::AIR);
@@ -458,12 +458,12 @@ async fn quick_deposit_chest_and_ender_chest_e2e() -> anyhow::Result<()> {
     let (mut p2, _) = login_wait_ready(addr, ProtocolVersion::V1_21_4, "DepositOther").await?;
 
     let arena_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     let spawn_ys: Vec<f64> = arena_cfg.teams.iter().map(|t| t.spawn.y).collect();
     join_and_forcestart_2p(
         &bw_api,
-        "lighthouse",
+        "sunspire",
         arena_cfg.waiting_lobby.y,
         &spawn_ys,
         &mut p1,
@@ -480,7 +480,7 @@ async fn quick_deposit_chest_and_ender_chest_e2e() -> anyhow::Result<()> {
         .spawn
         .to_location();
 
-    let world = "arena_lighthouse";
+    let world = "arena_sunspire";
     let chest_pos = BlockPos::new(spawn.x.floor() as i32 + 1, spawn.y.floor() as i32, spawn.z.floor() as i32);
     let echest_pos = BlockPos::new(spawn.x.floor() as i32 - 1, spawn.y.floor() as i32, spawn.z.floor() as i32);
     handle.set_block_in(world, chest_pos, BlockState::new(54, 2));
@@ -770,7 +770,7 @@ async fn killtitle_and_owner_announcer_e2e() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()> {
-    // Part A: All 7 Lobby NPCs + Game Selector Rush slot + `/bw join rush` & `/bw join airshow` prefix fallback
+    // Part A: All 7 Lobby NPCs + Game Selector Rush slot + `/bw join rush` & `/bw join frostfjord` prefix fallback
     let env = prepare_special_env()?;
     let mut cfg = base_server_config(&env.plugins_dir);
     cfg.anticheat.enabled = false;
@@ -803,11 +803,11 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
     let p2_uuid = p2.uuid().unwrap();
 
     let rush_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/rush_speedway.toml"),
+        repo_root().join("config/bedwars/arenas/rush_sunspire.toml"),
     )?)?;
     let rush_wl_y = rush_cfg.waiting_lobby.y;
 
-    // Move within Lobby NPC reach (<= 6.5 blocks) and right-click `bw_rush` NPC -> joins `rush_speedway`
+    // Move within Lobby NPC reach (<= 6.5 blocks) and right-click `bw_rush` NPC -> joins `rush_sunspire`
     let near_rush = Location::new(
         rush_npc.location.x + 1.5,
         rush_npc.location.y,
@@ -833,7 +833,7 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
             .then_some(())
     })
     .await?;
-    assert_eq!(bw_api.player_arena(p1_uuid).as_deref(), Some("rush_speedway"));
+    assert_eq!(bw_api.player_arena(p1_uuid).as_deref(), Some("rush_sunspire"));
 
     p1.send_command("bw leave").await?;
     p1.recv_until(Duration::from_secs(3), true, |pkt| {
@@ -860,7 +860,7 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
     assert_eq!(sel_slots.get(4).and_then(|s| s.as_ref()).map(|i| i.item_id), Some(ITEM_FEATHER));
     assert_eq!(sel_slots.get(6).and_then(|s| s.as_ref()).map(|i| i.item_id), None);
 
-    // Click slot 4 (Rush) -> joins `rush_speedway`
+    // Click slot 4 (Rush) -> joins `rush_sunspire`
     p2.send_click_window(
         GAME_SELECTOR_WINDOW_ID,
         4,
@@ -875,9 +875,9 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
             .then_some(())
     })
     .await?;
-    assert_eq!(bw_api.player_arena(p2_uuid).as_deref(), Some("rush_speedway"));
+    assert_eq!(bw_api.player_arena(p2_uuid).as_deref(), Some("rush_sunspire"));
 
-    // Leave `rush_speedway` so subsequent `/bw join rush` stays cleanly in Waiting state
+    // Leave `rush_sunspire` so subsequent `/bw join rush` stays cleanly in Waiting state
     p2.send_command("bw leave").await?;
     p2.recv_until(Duration::from_secs(3), true, |pkt| {
         matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 65.0).abs() < 1.5)
@@ -885,24 +885,24 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
     })
     .await?;
 
-    // `/bw join rush` (mode dispatch -> `rush_speedway`) and prefix fallback `/bw join airshow` -> `airshow_doubles`
+    // `/bw join rush` (mode dispatch -> `rush_sunspire`) and prefix fallback `/bw join frostfjord` -> `frostfjord_doubles`
     p1.send_command("bw join rush").await?;
     p1.recv_until(Duration::from_secs(3), true, |pkt| {
-        matches!(pkt, PlayClientbound::ChatMessage { message, .. } if message.to_plain_text().contains("rush_speedway"))
+        matches!(pkt, PlayClientbound::ChatMessage { message, .. } if message.to_plain_text().contains("rush_sunspire"))
             .then_some(())
     })
     .await
     .context("lobby_7_npcs: bw join rush")?;
-    assert_eq!(bw_api.player_arena(p1_uuid).as_deref(), Some("rush_speedway"));
+    assert_eq!(bw_api.player_arena(p1_uuid).as_deref(), Some("rush_sunspire"));
 
-    p1.send_command("bw join airshow").await?;
+    p1.send_command("bw join frostfjord").await?;
     p1.recv_until(Duration::from_secs(3), true, |pkt| {
-        matches!(pkt, PlayClientbound::ChatMessage { message, .. } if message.to_plain_text().contains("airshow_doubles"))
+        matches!(pkt, PlayClientbound::ChatMessage { message, .. } if message.to_plain_text().contains("frostfjord_doubles"))
             .then_some(())
     })
     .await
-    .context("lobby_7_npcs: bw join airshow")?;
-    assert_eq!(bw_api.player_arena(p1_uuid).as_deref(), Some("airshow_doubles"));
+    .context("lobby_7_npcs: bw join frostfjord")?;
+    assert_eq!(bw_api.player_arena(p1_uuid).as_deref(), Some("frostfjord_doubles"));
 
     let _ = handle;
     p1.disconnect().await?;
@@ -974,8 +974,8 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
 
     // Also verify `BwAddonsConfig` & `AtomicBool` cleanliness via workspace config parity
     let parsed_addons = BwAddonsConfig::load_or_default(&repo_root().join("config/bwaddons.toml"))?;
-    assert!(parsed_addons.is_rush("rush_speedway"));
-    assert!(parsed_addons.is_rush("rush_lighthouse"));
+    assert!(parsed_addons.is_rush("rush_sunspire"));
+    assert!(parsed_addons.is_rush("rush_clockwork"));
     let _ = AtomicBool::new(true);
 
     Ok(())
@@ -1018,12 +1018,12 @@ async fn rush_fast_bridge_with_anticheat_mining_fb_and_lobby_return_e2e() -> any
     server.permission_manager().remove_op(p1_uuid);
 
     let arena_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/rush_speedway.toml"),
+        repo_root().join("config/bedwars/arenas/rush_sunspire.toml"),
     )?)?;
     let spawn_ys: Vec<f64> = arena_cfg.teams.iter().map(|t| t.spawn.y).collect();
     join_and_forcestart_2p(
         &bw_api,
-        "rush_speedway",
+        "rush_sunspire",
         arena_cfg.waiting_lobby.y,
         &spawn_ys,
         &mut p1,
@@ -1031,7 +1031,7 @@ async fn rush_fast_bridge_with_anticheat_mining_fb_and_lobby_return_e2e() -> any
     )
     .await?;
 
-    let world = "arena_rush_speedway";
+    let world = "arena_rush_sunspire";
     let p1_team = bw_api.player_team(p1_uuid).expect("p1 team");
     let p2_team = bw_api.player_team(p2_uuid).expect("p2 team");
 
@@ -1085,8 +1085,8 @@ async fn rush_fast_bridge_with_anticheat_mining_fb_and_lobby_return_e2e() -> any
     let mine_stone = BlockPos::new(51, runway_y, 52);
     handle.set_block_in(world, mine_stone, BlockState::new(1, 0));
     handle.set_block_in(world, anchor1, BlockState::new(1, 0));
-    bw_api.register_placed_block("rush_speedway", mine_stone);
-    bw_api.register_placed_block("rush_speedway", anchor1);
+    bw_api.register_placed_block("rush_sunspire", mine_stone);
+    bw_api.register_placed_block("rush_sunspire", anchor1);
     for dx in 1..=7 {
         handle.set_block_in(world, BlockPos::new(52 + dx, runway_y, 52), BlockState::AIR);
     }
@@ -1161,7 +1161,7 @@ async fn rush_fast_bridge_with_anticheat_mining_fb_and_lobby_return_e2e() -> any
     // 4. Modern 1.21.4 client (`p2`) also Fast Bridges cleanly with Anticheat ENABLED via `/fb on`
     let anchor2 = BlockPos::new(52, runway_y, 58);
     handle.set_block_in(world, anchor2, BlockState::new(1, 0));
-    bw_api.register_placed_block("rush_speedway", anchor2);
+    bw_api.register_placed_block("rush_sunspire", anchor2);
     for dx in 1..=7 {
         handle.set_block_in(world, BlockPos::new(52 + dx, runway_y, 58), BlockState::AIR);
     }

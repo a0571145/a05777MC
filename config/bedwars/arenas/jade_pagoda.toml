@@ -1,0 +1,149 @@
+# RustMC 100% Original BedWars Arena: 翠竹亭台 (Jade Pagoda)
+# Theme: Misty East Asian sanctuary with curved multi-tiered prismarine & dark-oak pagodas, bamboo groves, and lantern shrines
+# Layout: 8-Team Octagonal Balanced | Mode: solo
+
+id = "jade_pagoda"
+display_name = "翠竹亭台 (Jade Pagoda)"
+mode = "solo"
+min_players = 2
+max_players = 8
+team_size = 1
+world_name = "arena_jade_pagoda"
+world_dir = "maps/arenas/jade_pagoda"
+void_y = 36.0
+
+[waiting_lobby]
+x = 0.5
+y = 116.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 88.0
+z = -27.5
+yaw = 0.0
+pitch = 34.2
+
+[bounds_min]
+x = -97
+y = 24
+z = -97
+
+[bounds_max]
+x = 97
+y = 110
+z = 97
+
+[[teams]]
+color = "red"
+spawn = { x = 0.5, y = 65.0, z = -70.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 65, z = -64 }
+bed_head = { x = 0, y = 65, z = -63 }
+forge = { x = 0.5, y = 65.0, z = -73.5 }
+shop_npc = { x = 4.5, y = 65.0, z = -71.5, yaw = 63.4, pitch = 0.0 }
+upgrade_npc = { x = -3.5, y = 65.0, z = -71.5, yaw = -63.4, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 51.5, y = 65.0, z = -47.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 44, y = 65, z = -48 }
+bed_head = { x = 43, y = 65, z = -48 }
+forge = { x = 54.5, y = 65.0, z = -47.5 }
+shop_npc = { x = 52.5, y = 65.0, z = -43.5, yaw = 153.4, pitch = 0.0 }
+upgrade_npc = { x = 52.5, y = 65.0, z = -51.5, yaw = 26.6, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 71.5, y = 65.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 64, y = 65, z = 0 }
+bed_head = { x = 63, y = 65, z = 0 }
+forge = { x = 74.5, y = 65.0, z = 0.5 }
+shop_npc = { x = 72.5, y = 65.0, z = 4.5, yaw = 153.4, pitch = 0.0 }
+upgrade_npc = { x = 72.5, y = 65.0, z = -3.5, yaw = 26.6, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 48.5, y = 65.0, z = 51.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 48, y = 65, z = 44 }
+bed_head = { x = 48, y = 65, z = 43 }
+forge = { x = 48.5, y = 65.0, z = 54.5 }
+shop_npc = { x = 44.5, y = 65.0, z = 52.5, yaw = -116.6, pitch = 0.0 }
+upgrade_npc = { x = 52.5, y = 65.0, z = 52.5, yaw = 116.6, pitch = 0.0 }
+
+[[teams]]
+color = "aqua"
+spawn = { x = 0.5, y = 65.0, z = 71.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 65, z = 64 }
+bed_head = { x = 0, y = 65, z = 63 }
+forge = { x = 0.5, y = 65.0, z = 74.5 }
+shop_npc = { x = -3.5, y = 65.0, z = 72.5, yaw = -116.6, pitch = 0.0 }
+upgrade_npc = { x = 4.5, y = 65.0, z = 72.5, yaw = 116.6, pitch = 0.0 }
+
+[[teams]]
+color = "white"
+spawn = { x = -50.5, y = 65.0, z = 48.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -44, y = 65, z = 48 }
+bed_head = { x = -43, y = 65, z = 48 }
+forge = { x = -53.5, y = 65.0, z = 48.5 }
+shop_npc = { x = -51.5, y = 65.0, z = 44.5, yaw = -26.6, pitch = 0.0 }
+upgrade_npc = { x = -51.5, y = 65.0, z = 52.5, yaw = -153.4, pitch = 0.0 }
+
+[[teams]]
+color = "pink"
+spawn = { x = -70.5, y = 65.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -64, y = 65, z = 0 }
+bed_head = { x = -63, y = 65, z = 0 }
+forge = { x = -73.5, y = 65.0, z = 0.5 }
+shop_npc = { x = -71.5, y = 65.0, z = -3.5, yaw = -26.6, pitch = 0.0 }
+upgrade_npc = { x = -71.5, y = 65.0, z = 4.5, yaw = -153.4, pitch = 0.0 }
+
+[[teams]]
+color = "gray"
+spawn = { x = -47.5, y = 65.0, z = -50.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = -48, y = 65, z = -44 }
+bed_head = { x = -48, y = 65, z = -43 }
+forge = { x = -47.5, y = 65.0, z = -53.5 }
+shop_npc = { x = -43.5, y = 65.0, z = -51.5, yaw = 63.4, pitch = 0.0 }
+upgrade_npc = { x = -51.5, y = 65.0, z = -51.5, yaw = -63.4, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 41.5
+y = 66.0
+z = 17.5
+
+[[diamond_generators]]
+x = -16.5
+y = 66.0
+z = 41.5
+
+[[diamond_generators]]
+x = -40.5
+y = 66.0
+z = -16.5
+
+[[diamond_generators]]
+x = 17.5
+y = 66.0
+z = -40.5
+
+[[emerald_generators]]
+x = 12.5
+y = 65.0
+z = 5.5
+
+[[emerald_generators]]
+x = -4.5
+y = 65.0
+z = 12.5
+
+[[emerald_generators]]
+x = -11.5
+y = 65.0
+z = -4.5
+
+[[emerald_generators]]
+x = 5.5
+y = 65.0
+z = -11.5

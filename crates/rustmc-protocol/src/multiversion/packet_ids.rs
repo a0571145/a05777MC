@@ -1,7 +1,7 @@
 //! Centralized Play-state clientbound and serverbound packet ID tables across all eras (`47..=778+`).
 //!
-//! Every packet ID across all 50 cataloged release protocols (`1.8.9`–`26.3`, with `26.4+`
-//! inheriting `26.3`) is cross-verified against official Mojang/ViaVersion protocol enums.
+//! Every packet ID across all 50 cataloged release protocols (`1.8.9`–`26.4`, with `26.4+`
+//! inheriting `26.4`) is cross-verified against official Mojang/ViaVersion protocol enums.
 
 use crate::multiversion::version::{ProtocolEra, ProtocolVersion};
 
@@ -28,6 +28,7 @@ pub struct ClientboundPacketIds {
     pub spawn_object: i32,
     pub spawn_mob: i32,
     pub entity_velocity: i32,
+    pub add_entity_motion: i32,
     pub destroy_entities: i32,
     pub entity_relative_move: i32,
     pub entity_look: i32,
@@ -133,8 +134,152 @@ pub struct ServerboundPacketIds {
     pub pong: i32,
 }
 
-/// Returns the Play clientbound packet ID table for `version`.
+static CLIENTBOUND_TABLES: [ClientboundPacketIds; 25] = [
+    build_clientbound_ids(ProtocolVersion::V1_8_9),  // 0: V1_8
+    build_clientbound_ids(ProtocolVersion::V1_9),    // 1: V1_9 (<= 109)
+    build_clientbound_ids(ProtocolVersion::V1_9_4),  // 2: V1_9..=V1_11 (>= 110)
+    build_clientbound_ids(ProtocolVersion::V1_12),   // 3: V1_12 (335)
+    build_clientbound_ids(ProtocolVersion::V1_12_2), // 4: V1_12 (> 335)
+    build_clientbound_ids(ProtocolVersion::V1_13),   // 5: V1_13
+    build_clientbound_ids(ProtocolVersion::V1_14),   // 6: V1_14
+    build_clientbound_ids(ProtocolVersion::V1_15),   // 7: V1_15
+    build_clientbound_ids(ProtocolVersion::V1_16),   // 8: V1_16
+    build_clientbound_ids(ProtocolVersion::V1_16_2), // 9: V1_16_2
+    build_clientbound_ids(ProtocolVersion::V1_17),   // 10: V1_17
+    build_clientbound_ids(ProtocolVersion::V1_18),   // 11: V1_18
+    build_clientbound_ids(ProtocolVersion::V1_19),   // 12: V1_19
+    build_clientbound_ids(ProtocolVersion::V1_19_2), // 13: V1_19_1
+    build_clientbound_ids(ProtocolVersion::V1_19_3), // 14: V1_19_3
+    build_clientbound_ids(ProtocolVersion::V1_19_4), // 15: V1_19_4 | V1_20
+    build_clientbound_ids(ProtocolVersion::V1_20_2), // 16: V1_20_2
+    build_clientbound_ids(ProtocolVersion::V1_20_4), // 17: V1_20_3
+    build_clientbound_ids(ProtocolVersion::V1_20_6), // 18: V1_20_5 | V1_21
+    build_clientbound_ids(ProtocolVersion::V1_21_3), // 19: V1_21_2 | V1_21_4
+    build_clientbound_ids(ProtocolVersion::V1_21_5), // 20: V1_21_5 | V1_21_6
+    build_clientbound_ids(ProtocolVersion::V1_21_10),// 21: V1_21_9 | V1_21_11
+    build_clientbound_ids(ProtocolVersion::V26_1),   // 22: V26_1 | V26_2
+    build_clientbound_ids(ProtocolVersion::V26_3),   // 23: V26_3
+    build_clientbound_ids(ProtocolVersion::V26_4),   // 24: V26_4+
+];
+
+static SERVERBOUND_TABLES: [ServerboundPacketIds; 22] = [
+    build_serverbound_ids(ProtocolVersion::V1_8_9),  // 0: V1_8
+    build_serverbound_ids(ProtocolVersion::V1_9),    // 1: V1_9..=V1_11
+    build_serverbound_ids(ProtocolVersion::V1_12),   // 2: V1_12 (335)
+    build_serverbound_ids(ProtocolVersion::V1_12_2), // 3: V1_12 (> 335)
+    build_serverbound_ids(ProtocolVersion::V1_13),   // 4: V1_13
+    build_serverbound_ids(ProtocolVersion::V1_14),   // 5: V1_14 | V1_15
+    build_serverbound_ids(ProtocolVersion::V1_16),   // 6: V1_16
+    build_serverbound_ids(ProtocolVersion::V1_16_2), // 7: V1_16_2
+    build_serverbound_ids(ProtocolVersion::V1_17),   // 8: V1_17 | V1_18
+    build_serverbound_ids(ProtocolVersion::V1_19),   // 9: V1_19
+    build_serverbound_ids(ProtocolVersion::V1_19_2), // 10: V1_19_1
+    build_serverbound_ids(ProtocolVersion::V1_19_3), // 11: V1_19_3
+    build_serverbound_ids(ProtocolVersion::V1_19_4), // 12: V1_19_4 | V1_20
+    build_serverbound_ids(ProtocolVersion::V1_20_2), // 13: V1_20_2
+    build_serverbound_ids(ProtocolVersion::V1_20_4), // 14: V1_20_3
+    build_serverbound_ids(ProtocolVersion::V1_20_6), // 15: V1_20_5 | V1_21
+    build_serverbound_ids(ProtocolVersion::V1_21_3), // 16: V1_21_2
+    build_serverbound_ids(ProtocolVersion::V1_21_4), // 17: V1_21_4
+    build_serverbound_ids(ProtocolVersion::V1_21_5), // 18: V1_21_5
+    build_serverbound_ids(ProtocolVersion::V1_21_8), // 19: V1_21_6 | V1_21_9 | V1_21_11
+    build_serverbound_ids(ProtocolVersion::V26_1),   // 20: V26_1 | V26_2
+    build_serverbound_ids(ProtocolVersion::V26_3),   // 21: V26_3+
+];
+
+/// Returns a `'static` reference to the Play clientbound packet ID table for `version`
+/// with zero stack copy.
+#[inline]
+pub const fn clientbound_ids_ref(version: ProtocolVersion) -> &'static ClientboundPacketIds {
+    let idx = match version.era() {
+        ProtocolEra::V1_8 => 0,
+        ProtocolEra::V1_9 | ProtocolEra::V1_10 | ProtocolEra::V1_11 => {
+            if version.protocol <= 109 {
+                1
+            } else {
+                2
+            }
+        }
+        ProtocolEra::V1_12 => {
+            if version.protocol == 335 {
+                3
+            } else {
+                4
+            }
+        }
+        ProtocolEra::V1_13 => 5,
+        ProtocolEra::V1_14 => 6,
+        ProtocolEra::V1_15 => 7,
+        ProtocolEra::V1_16 => 8,
+        ProtocolEra::V1_16_2 => 9,
+        ProtocolEra::V1_17 => 10,
+        ProtocolEra::V1_18 => 11,
+        ProtocolEra::V1_19 => 12,
+        ProtocolEra::V1_19_1 => 13,
+        ProtocolEra::V1_19_3 => 14,
+        ProtocolEra::V1_19_4 | ProtocolEra::V1_20 => 15,
+        ProtocolEra::V1_20_2 => 16,
+        ProtocolEra::V1_20_3 => 17,
+        ProtocolEra::V1_20_5 | ProtocolEra::V1_21 => 18,
+        ProtocolEra::V1_21_2 | ProtocolEra::V1_21_4 => 19,
+        ProtocolEra::V1_21_5 | ProtocolEra::V1_21_6 => 20,
+        ProtocolEra::V1_21_9 | ProtocolEra::V1_21_11 => 21,
+        ProtocolEra::V26_1 | ProtocolEra::V26_2 => 22,
+        ProtocolEra::V26_3 => 23,
+        ProtocolEra::V26_4 => 24,
+    };
+    &CLIENTBOUND_TABLES[idx]
+}
+
+/// Returns a `'static` reference to the Play serverbound packet ID table for `version`
+/// with zero stack copy.
+#[inline]
+pub const fn serverbound_ids_ref(version: ProtocolVersion) -> &'static ServerboundPacketIds {
+    let idx = match version.era() {
+        ProtocolEra::V1_8 => 0,
+        ProtocolEra::V1_9 | ProtocolEra::V1_10 | ProtocolEra::V1_11 => 1,
+        ProtocolEra::V1_12 => {
+            if version.protocol == 335 {
+                2
+            } else {
+                3
+            }
+        }
+        ProtocolEra::V1_13 => 4,
+        ProtocolEra::V1_14 | ProtocolEra::V1_15 => 5,
+        ProtocolEra::V1_16 => 6,
+        ProtocolEra::V1_16_2 => 7,
+        ProtocolEra::V1_17 | ProtocolEra::V1_18 => 8,
+        ProtocolEra::V1_19 => 9,
+        ProtocolEra::V1_19_1 => 10,
+        ProtocolEra::V1_19_3 => 11,
+        ProtocolEra::V1_19_4 | ProtocolEra::V1_20 => 12,
+        ProtocolEra::V1_20_2 => 13,
+        ProtocolEra::V1_20_3 => 14,
+        ProtocolEra::V1_20_5 | ProtocolEra::V1_21 => 15,
+        ProtocolEra::V1_21_2 => 16,
+        ProtocolEra::V1_21_4 => 17,
+        ProtocolEra::V1_21_5 => 18,
+        ProtocolEra::V1_21_6 | ProtocolEra::V1_21_9 | ProtocolEra::V1_21_11 => 19,
+        ProtocolEra::V26_1 | ProtocolEra::V26_2 => 20,
+        ProtocolEra::V26_3 | ProtocolEra::V26_4 => 21,
+    };
+    &SERVERBOUND_TABLES[idx]
+}
+
+/// Returns the Play clientbound packet ID table for `version` (prefer [`clientbound_ids_ref`] on hot paths).
+#[inline]
 pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketIds {
+    *clientbound_ids_ref(version)
+}
+
+/// Returns the Play serverbound packet ID table for `version` (prefer [`serverbound_ids_ref`] on hot paths).
+#[inline]
+pub const fn serverbound_ids_for(version: ProtocolVersion) -> ServerboundPacketIds {
+    *serverbound_ids_ref(version)
+}
+
+const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds {
     match version.era() {
         ProtocolEra::V1_8 => ClientboundPacketIds {
             keep_alive: 0x00,
@@ -154,6 +299,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x0E,
             spawn_mob: 0x0F,
             entity_velocity: 0x12,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x13,
             entity_relative_move: 0x15,
             entity_look: 0x16,
@@ -238,6 +384,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
                     spawn_object: 0x00,
                     spawn_mob: 0x03,
                     entity_velocity: 0x3B,
+                    add_entity_motion: NO_PACKET_ID,
                     destroy_entities: 0x30,
                     entity_relative_move: 0x25,
                     entity_look: 0x27,
@@ -320,6 +467,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
                     spawn_object: 0x00,
                     spawn_mob: 0x03,
                     entity_velocity: 0x3B,
+                    add_entity_motion: NO_PACKET_ID,
                     destroy_entities: 0x30,
                     entity_relative_move: 0x25,
                     entity_look: 0x27,
@@ -406,6 +554,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
                     spawn_object: 0x00,
                     spawn_mob: 0x03,
                     entity_velocity: 0x3D,
+                    add_entity_motion: NO_PACKET_ID,
                     destroy_entities: 0x31,
                     entity_relative_move: 0x26,
                     entity_look: 0x28,
@@ -488,6 +637,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
                     spawn_object: 0x00,
                     spawn_mob: 0x03,
                     entity_velocity: 0x3E,
+                    add_entity_motion: NO_PACKET_ID,
                     destroy_entities: 0x32,
                     entity_relative_move: 0x26,
                     entity_look: 0x28,
@@ -571,6 +721,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x03,
             entity_velocity: 0x41,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x35,
             entity_relative_move: 0x28,
             entity_look: 0x2A,
@@ -652,6 +803,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x03,
             entity_velocity: 0x45,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x37,
             entity_relative_move: 0x28,
             entity_look: 0x2A,
@@ -733,6 +885,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x03,
             entity_velocity: 0x46,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x38,
             entity_relative_move: 0x29,
             entity_look: 0x2B,
@@ -814,6 +967,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x02,
             entity_velocity: 0x46,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x37,
             entity_relative_move: 0x28,
             entity_look: 0x2A,
@@ -895,6 +1049,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x02,
             entity_velocity: 0x46,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x36,
             entity_relative_move: 0x27,
             entity_look: 0x29,
@@ -976,6 +1131,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x02,
             entity_velocity: 0x4F,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x3A,
             entity_relative_move: 0x29,
             entity_look: 0x2B,
@@ -1057,6 +1213,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x02,
             entity_velocity: 0x4F,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x3A,
             entity_relative_move: 0x29,
             entity_look: 0x2B,
@@ -1138,6 +1295,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x00,
             entity_velocity: 0x4F,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x38,
             entity_relative_move: 0x26,
             entity_look: 0x28,
@@ -1219,6 +1377,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x00,
             entity_velocity: 0x52,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x3B,
             entity_relative_move: 0x28,
             entity_look: 0x2A,
@@ -1300,6 +1459,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x00,
             spawn_mob: 0x00,
             entity_velocity: 0x50,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x3A,
             entity_relative_move: 0x27,
             entity_look: 0x29,
@@ -1381,6 +1541,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x54,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x3E,
             entity_relative_move: 0x2B,
             entity_look: 0x2D,
@@ -1462,6 +1623,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x56,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x40,
             entity_relative_move: 0x2C,
             entity_look: 0x2E,
@@ -1543,6 +1705,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x58,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x40,
             entity_relative_move: 0x2C,
             entity_look: 0x2E,
@@ -1624,6 +1787,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x5A,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x42,
             entity_relative_move: 0x2E,
             entity_look: 0x30,
@@ -1705,6 +1869,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x5F,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x47,
             entity_relative_move: 0x2F,
             entity_look: 0x32,
@@ -1786,6 +1951,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x5E,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x46,
             entity_relative_move: 0x2E,
             entity_look: 0x31,
@@ -1867,6 +2033,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x63,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x4B,
             entity_relative_move: 0x33,
             entity_look: 0x36,
@@ -1948,6 +2115,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x65,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x4D,
             entity_relative_move: 0x35,
             entity_look: 0x38,
@@ -2029,6 +2197,7 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             spawn_object: 0x01,
             spawn_mob: 0x01,
             entity_velocity: 0x67,
+            add_entity_motion: NO_PACKET_ID,
             destroy_entities: 0x4E,
             entity_relative_move: 0x36,
             entity_look: 0x39,
@@ -2092,11 +2261,92 @@ pub const fn clientbound_ids_for(version: ProtocolVersion) -> ClientboundPacketI
             update_tags: 0x89,
             swing_animation: 0x7B,
         },
+        ProtocolEra::V26_4 => ClientboundPacketIds {
+            keep_alive: 0x2E,
+            join_game: 0x33,
+            chat: 0x7D,
+            system_chat: 0x7D,
+            time_update: 0x74,
+            entity_equipment: 0x69,
+            spawn_position: 0x64,
+            update_health: 0x6B,
+            respawn: 0x55,
+            player_position_and_look: 0x4A,
+            held_item_change: 0x6C,
+            animation: 0x03,
+            spawn_player: 0x01,
+            collect_item: 0x80,
+            spawn_object: 0x01,
+            spawn_mob: 0x01,
+            entity_velocity: 0x68,
+            add_entity_motion: 0x02,
+            destroy_entities: 0x4F,
+            entity_relative_move: 0x37,
+            entity_look: 0x3A,
+            entity_look_and_relative_move: 0x38,
+            entity_teleport: 0x81,
+            entity_position_sync: 0x24,
+            entity_head_look: 0x56,
+            entity_metadata: 0x66,
+            entity_effect: 0x88,
+            remove_entity_effect: 0x50,
+            entity_properties: 0x87,
+            set_experience: 0x6A,
+            chunk_data: 0x2F,
+            update_light: 0x32,
+            unload_chunk: 0x27,
+            set_center_chunk: 0x61,
+            update_view_distance: 0x62,
+            chunk_batch_start: 0x0D,
+            chunk_batch_finished: 0x0C,
+            multi_block_change: 0x57,
+            block_changed_ack: 0x05,
+            update_block_entity: 0x07,
+            block_action: 0x08,
+            block_change: 0x09,
+            update_sign: NO_PACKET_ID,
+            explosion: 0x25,
+            sound_effect: 0x78,
+            particle: 0x31,
+            change_game_state: 0x28,
+            open_window: 0x3D,
+            close_window: 0x12,
+            set_slot: 0x15,
+            set_cursor_item: 0x63,
+            set_player_inventory: 0x6F,
+            window_items: 0x13,
+            confirm_transaction: NO_PACKET_ID,
+            player_list_item: 0x48,
+            player_info_remove: 0x47,
+            player_abilities: 0x42,
+            tab_complete: 0x10,
+            scoreboard_objective: 0x6D,
+            set_passengers: 0x6E,
+            update_score: 0x71,
+            reset_score: 0x51,
+            display_scoreboard: 0x65,
+            teams: 0x70,
+            plugin_message: 0x19,
+            disconnect: 0x21,
+            server_difficulty: 0x0B,
+            title: NO_PACKET_ID,
+            set_title_text: 0x75,
+            set_subtitle_text: 0x73,
+            set_action_bar_text: 0x5A,
+            set_title_times: 0x76,
+            clear_titles: 0x0F,
+            player_list_header_footer: 0x7E,
+            hurt_animation: 0x2C,
+            attach_entity: 0x67,
+            pong_response: 0x40,
+            entity_event: 0x23,
+            update_tags: 0x8A,
+            swing_animation: 0x7C,
+        },
     }
 }
 
-/// Returns the Play serverbound packet ID table for `version`.
-pub const fn serverbound_ids_for(version: ProtocolVersion) -> ServerboundPacketIds {
+const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds {
     match version.era() {
         ProtocolEra::V1_8 => ServerboundPacketIds {
             confirm_teleportation: NO_PACKET_ID,
@@ -2902,7 +3152,7 @@ pub const fn serverbound_ids_for(version: ProtocolVersion) -> ServerboundPacketI
             ping_request: 0x26,
             pong: 0x2D,
         },
-        ProtocolEra::V26_3 => ServerboundPacketIds {
+        ProtocolEra::V26_3 | ProtocolEra::V26_4 => ServerboundPacketIds {
             confirm_teleportation: 0x00,
             keep_alive: 0x1C,
             chat_message: 0x09,
@@ -2981,6 +3231,7 @@ mod tests {
             assert_eq!(cb.pong_response != NO_PACKET_ID, p >= 764, "pong_response for {ver}");
             assert_eq!(cb.update_tags != NO_PACKET_ID, p >= 393, "update_tags for {ver}");
             assert_eq!(cb.swing_animation != NO_PACKET_ID, p >= 777, "swing_animation for {ver}");
+            assert_eq!(cb.add_entity_motion != NO_PACKET_ID, p >= 778, "add_entity_motion for {ver}");
             assert_eq!(
                 cb.confirm_transaction != NO_PACKET_ID,
                 p < 755,
@@ -3038,6 +3289,7 @@ mod tests {
                 ("collect_item", cb.collect_item),
                 ("spawn_object", cb.spawn_object),
                 ("entity_velocity", cb.entity_velocity),
+                ("add_entity_motion", cb.add_entity_motion),
                 ("destroy_entities", cb.destroy_entities),
                 ("entity_relative_move", cb.entity_relative_move),
                 ("entity_look", cb.entity_look),
@@ -3207,7 +3459,7 @@ mod tests {
             (ProtocolVersion::V26_1, 0x2C, 0x31, 0x79, 0x71, 0x38, 0x83, 0x84, 0x5E, 0x0C, 0x2A, 0x64, 0x3E, 0x22),
             (ProtocolVersion::V26_2, 0x2C, 0x31, 0x79, 0x71, 0x38, 0x83, 0x84, 0x5E, 0x0C, 0x2A, 0x64, 0x3E, 0x22),
             (ProtocolVersion::V26_3, 0x2D, 0x32, 0x7C, 0x73, 0x39, 0x86, 0x87, 0x60, 0x0C, 0x2B, 0x66, 0x3F, 0x22),
-            (ProtocolVersion::V26_4, 0x2D, 0x32, 0x7C, 0x73, 0x39, 0x86, 0x87, 0x60, 0x0C, 0x2B, 0x66, 0x3F, 0x22),
+            (ProtocolVersion::V26_4, 0x2E, 0x33, 0x7D, 0x74, 0x3A, 0x87, 0x88, 0x61, 0x0D, 0x2C, 0x67, 0x40, 0x23),
         ];
 
         for &(
@@ -3365,13 +3617,37 @@ mod tests {
             (ProtocolVersion::V26_1, 0x86, NO_PACKET_ID),
             (ProtocolVersion::V26_2, 0x86, NO_PACKET_ID),
             (ProtocolVersion::V26_3, 0x89, 0x7B),
-            (ProtocolVersion::V26_4, 0x89, 0x7B),
+            (ProtocolVersion::V26_4, 0x8A, 0x7C),
         ];
 
         for &(ver, exp_tags, exp_swing) in expected {
             let cb = clientbound_ids_for(ver);
             assert_eq!(cb.update_tags, exp_tags, "update_tags mismatch for {ver}");
             assert_eq!(cb.swing_animation, exp_swing, "swing_animation mismatch for {ver}");
+        }
+    }
+
+    #[test]
+    fn static_packet_id_refs_match_builder_for_all_protocols() {
+        let mut protocols: Vec<i32> = (47..=ProtocolVersion::LATEST_KNOWN_PROTOCOL)
+            .filter(|&p| ProtocolVersion::is_known_protocol(p))
+            .collect();
+        protocols.push(ProtocolVersion::LATEST_KNOWN_PROTOCOL + 1);
+
+        for p in protocols {
+            let ver = ProtocolVersion::from_protocol(p).unwrap();
+            assert_eq!(
+                clientbound_ids_ref(ver),
+                &build_clientbound_ids(ver),
+                "static clientbound table mismatch for {ver}"
+            );
+            assert_eq!(
+                serverbound_ids_ref(ver),
+                &build_serverbound_ids(ver),
+                "static serverbound table mismatch for {ver}"
+            );
+            assert!(std::ptr::eq(ver.clientbound_ids_ref(), clientbound_ids_ref(ver)));
+            assert!(std::ptr::eq(ver.serverbound_ids_ref(), serverbound_ids_ref(ver)));
         }
     }
 }

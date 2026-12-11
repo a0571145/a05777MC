@@ -1,0 +1,149 @@
+# RustMC 100% Original BedWars Arena: 发条工坊 (Clockwork Foundry)
+# Theme: Steampunk brick-and-iron skyworks with giant interlocking cogwheels, glowing redstone-lamp reactor, and crane gantry diamond islands
+# Layout: 8-Team Ultra-Fast Rush | Mode: rush
+
+id = "rush_clockwork"
+display_name = "极速 · 发条工坊 (Clockwork Rush)"
+mode = "rush"
+min_players = 2
+max_players = 8
+team_size = 1
+world_name = "arena_rush_clockwork"
+world_dir = "maps/arenas/clockwork_foundry"
+void_y = 38.0
+
+[waiting_lobby]
+x = 0.5
+y = 116.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 88.0
+z = -27.5
+yaw = 0.0
+pitch = 34.2
+
+[bounds_min]
+x = -88
+y = 26
+z = -88
+
+[bounds_max]
+x = 88
+y = 110
+z = 88
+
+[[teams]]
+color = "red"
+spawn = { x = -27.5, y = 65.0, z = -62.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = -28, y = 65, z = -57 }
+bed_head = { x = -28, y = 65, z = -56 }
+forge = { x = -27.5, y = 65.0, z = -66.5 }
+shop_npc = { x = -22.5, y = 65.0, z = -63.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = -32.5, y = 65.0, z = -63.5, yaw = -68.2, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 28.5, y = 65.0, z = -62.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 28, y = 65, z = -57 }
+bed_head = { x = 28, y = 65, z = -56 }
+forge = { x = 28.5, y = 65.0, z = -66.5 }
+shop_npc = { x = 33.5, y = 65.0, z = -63.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = 23.5, y = 65.0, z = -63.5, yaw = -68.2, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 63.5, y = 65.0, z = -27.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 57, y = 65, z = -28 }
+bed_head = { x = 56, y = 65, z = -28 }
+forge = { x = 67.5, y = 65.0, z = -27.5 }
+shop_npc = { x = 64.5, y = 65.0, z = -22.5, yaw = 158.2, pitch = 0.0 }
+upgrade_npc = { x = 64.5, y = 65.0, z = -32.5, yaw = 21.8, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 63.5, y = 65.0, z = 28.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 57, y = 65, z = 28 }
+bed_head = { x = 56, y = 65, z = 28 }
+forge = { x = 67.5, y = 65.0, z = 28.5 }
+shop_npc = { x = 64.5, y = 65.0, z = 33.5, yaw = 158.2, pitch = 0.0 }
+upgrade_npc = { x = 64.5, y = 65.0, z = 23.5, yaw = 21.8, pitch = 0.0 }
+
+[[teams]]
+color = "aqua"
+spawn = { x = 28.5, y = 65.0, z = 63.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 28, y = 65, z = 57 }
+bed_head = { x = 28, y = 65, z = 56 }
+forge = { x = 28.5, y = 65.0, z = 67.5 }
+shop_npc = { x = 23.5, y = 65.0, z = 64.5, yaw = -111.8, pitch = 0.0 }
+upgrade_npc = { x = 33.5, y = 65.0, z = 64.5, yaw = 111.8, pitch = 0.0 }
+
+[[teams]]
+color = "white"
+spawn = { x = -27.5, y = 65.0, z = 63.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = -28, y = 65, z = 57 }
+bed_head = { x = -28, y = 65, z = 56 }
+forge = { x = -27.5, y = 65.0, z = 67.5 }
+shop_npc = { x = -32.5, y = 65.0, z = 64.5, yaw = -111.8, pitch = 0.0 }
+upgrade_npc = { x = -22.5, y = 65.0, z = 64.5, yaw = 111.8, pitch = 0.0 }
+
+[[teams]]
+color = "pink"
+spawn = { x = -62.5, y = 65.0, z = 28.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -57, y = 65, z = 28 }
+bed_head = { x = -56, y = 65, z = 28 }
+forge = { x = -66.5, y = 65.0, z = 28.5 }
+shop_npc = { x = -63.5, y = 65.0, z = 23.5, yaw = -21.8, pitch = 0.0 }
+upgrade_npc = { x = -63.5, y = 65.0, z = 33.5, yaw = -158.2, pitch = 0.0 }
+
+[[teams]]
+color = "gray"
+spawn = { x = -62.5, y = 65.0, z = -27.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -57, y = 65, z = -28 }
+bed_head = { x = -56, y = 65, z = -28 }
+forge = { x = -66.5, y = 65.0, z = -27.5 }
+shop_npc = { x = -63.5, y = 65.0, z = -32.5, yaw = -21.8, pitch = 0.0 }
+upgrade_npc = { x = -63.5, y = 65.0, z = -22.5, yaw = -158.2, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 0.5
+y = 66.0
+z = -45.5
+
+[[diamond_generators]]
+x = 46.5
+y = 66.0
+z = 0.5
+
+[[diamond_generators]]
+x = 0.5
+y = 66.0
+z = 46.5
+
+[[diamond_generators]]
+x = -45.5
+y = 66.0
+z = 0.5
+
+[[emerald_generators]]
+x = 10.5
+y = 65.0
+z = -9.5
+
+[[emerald_generators]]
+x = 10.5
+y = 65.0
+z = 10.5
+
+[[emerald_generators]]
+x = -9.5
+y = 65.0
+z = 10.5
+
+[[emerald_generators]]
+x = -9.5
+y = 65.0
+z = -9.5

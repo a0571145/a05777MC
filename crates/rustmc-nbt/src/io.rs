@@ -535,10 +535,31 @@ fn checked_nbt_len(len: usize) -> Result<i32, NbtError> {
 }
 
 fn write_string<W: Write>(w: &mut W, s: &str) -> Result<(), NbtError> {
+    let bytes = s.as_bytes();
+    if bytes.is_ascii() && !bytes.contains(&0) {
+        let len = u16::try_from(bytes.len()).map_err(|_| NbtError::StringTooLong(bytes.len()))?;
+        w.write_all(&len.to_be_bytes())?;
+        w.write_all(bytes)?;
+        return Ok(());
+    }
     let encoded = encode_modified_utf8(s)?;
     let len = u16::try_from(encoded.len()).map_err(|_| NbtError::StringTooLong(encoded.len()))?;
     w.write_all(&len.to_be_bytes())?;
     w.write_all(&encoded)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn write_byte_array<W: Write>(w: &mut W, arr: &[i8]) -> Result<(), NbtError> {
+    let len = checked_nbt_len(arr.len())?;
+    w.write_all(&len.to_be_bytes())?;
+    let mut buf = [0u8; ARRAY_READ_CHUNK_BYTES];
+    for chunk in arr.chunks(ARRAY_READ_CHUNK_BYTES) {
+        for (dst, &src) in buf.iter_mut().zip(chunk) {
+            *dst = src as u8;
+        }
+        w.write_all(&buf[..chunk.len()])?;
+    }
     Ok(())
 }
 
@@ -575,12 +596,7 @@ fn write_tag_payload<W: Write>(w: &mut W, tag: &NbtTag, depth: usize) -> Result<
         NbtTag::Long(v) => Ok(w.write_all(&v.to_be_bytes())?),
         NbtTag::Float(v) => Ok(w.write_all(&v.to_be_bytes())?),
         NbtTag::Double(v) => Ok(w.write_all(&v.to_be_bytes())?),
-        NbtTag::ByteArray(arr) => {
-            let len = checked_nbt_len(arr.len())?;
-            w.write_all(&len.to_be_bytes())?;
-            let bytes: Vec<u8> = arr.iter().map(|&b| b as u8).collect();
-            Ok(w.write_all(&bytes)?)
-        }
+        NbtTag::ByteArray(arr) => write_byte_array(w, arr),
         NbtTag::String(s) => write_string(w, s),
         NbtTag::List(items) => {
             if items.is_empty() {
@@ -635,7 +651,7 @@ pub fn read_named_tag_with_budget<R: Read>(
         return Err(NbtError::ExpectedRootCompound(root_id));
     }
     budget.charge_node(ROOT_COMPOUND_OVERHEAD)?;
-    let mut scratch = vec![0u8; ARRAY_READ_CHUNK_BYTES];
+    let mut scratch = [0u8; ARRAY_READ_CHUNK_BYTES];
     let name = read_string(reader, budget, &mut scratch)?;
     let compound = read_compound_payload(reader, 0, budget, &mut scratch)?;
     Ok((name, compound))
@@ -670,7 +686,7 @@ pub fn read_network_tag_with_budget<R: Read>(
         return Err(NbtError::ExpectedRootCompound(root_id));
     }
     budget.charge_node(ROOT_COMPOUND_OVERHEAD)?;
-    let mut scratch = vec![0u8; ARRAY_READ_CHUNK_BYTES];
+    let mut scratch = [0u8; ARRAY_READ_CHUNK_BYTES];
     read_compound_payload(reader, 0, budget, &mut scratch)
 }
 

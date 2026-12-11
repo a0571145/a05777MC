@@ -21,8 +21,10 @@ impl Default for BwAddonsConfig {
         Self {
             quick_deposit_enabled: true,
             rush: vec![
-                "rush_speedway".to_string(),
-                "rush_lighthouse".to_string(),
+                "rush_sunspire".to_string(),
+                "rush_clockwork".to_string(),
+                "rush_amber".to_string(),
+                "rush_oasis_4v4".to_string(),
             ],
             fast_bridge_max_blocks: 5,
             fast_bridge_period_ticks: 2,
@@ -84,14 +86,14 @@ mod tests {
     fn from_toml_str_sanitizes_and_parses_values() {
         let raw = r#"
             quick_deposit_enabled = false
-            rush = ["rush_speedway"]
+            rush = ["rush_sunspire"]
             fast_bridge_max_blocks = 7
             fast_bridge_period_ticks = 0
         "#;
         let cfg = BwAddonsConfig::from_toml_str(raw).unwrap();
         assert!(!cfg.quick_deposit_enabled);
-        assert!(cfg.is_rush("rush_speedway"));
-        assert!(!cfg.is_rush("rush_lighthouse"));
+        assert!(cfg.is_rush("rush_sunspire"));
+        assert!(!cfg.is_rush("rush_clockwork"));
         assert_eq!(cfg.fast_bridge_max_blocks, 7);
         assert_eq!(cfg.fast_bridge_period_ticks, 1);
     }

@@ -2,8 +2,25 @@
 //! Minecraft 1.8.9 (`0x21 ChunkData` / `0x26 MapChunkBulk`) binary serialization.
 
 use crate::block;
-use rustmc_types::{BlockState, ChunkPos};
+use rustmc_types::{BlockPos, BlockState, ChunkPos};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+/// Globally monotonic non-zero revision generator so unloading and reloading a chunk from
+/// Anvil never resets its revision back to `1` and collides with stale wire-cache entries.
+static NEXT_CHUNK_REVISION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_chunk_revision() -> u64 {
+    let r = NEXT_CHUNK_REVISION.fetch_add(1, Ordering::Relaxed);
+    if r == 0 {
+        NEXT_CHUNK_REVISION.fetch_add(1, Ordering::Relaxed)
+    } else {
+        r
+    }
+}
 
 /// Number of blocks along each axis of a chunk section (`16`).
 pub const SECTION_SIZE: usize = 16;
@@ -15,6 +32,98 @@ pub const NIBBLE_BYTES: usize = 2048;
 pub const NUM_SECTIONS: usize = 16;
 /// Maximum world Y height (`256`).
 pub const CHUNK_HEIGHT: usize = 256;
+const TOTAL_CHUNK_BLOCKS: usize = NUM_SECTIONS * SECTION_VOLUME;
+
+struct SkylightScratch {
+    opacities: Vec<u8>,
+    sky: Vec<u8>,
+    queue: VecDeque<u32>,
+}
+
+impl SkylightScratch {
+    fn new() -> Self {
+        Self {
+            opacities: vec![0u8; TOTAL_CHUNK_BLOCKS],
+            sky: vec![15u8; TOTAL_CHUNK_BLOCKS],
+            queue: VecDeque::with_capacity(512),
+        }
+    }
+}
+
+struct BlocklightScratch {
+    light: Vec<u8>,
+    queue: VecDeque<u32>,
+}
+
+impl BlocklightScratch {
+    fn new() -> Self {
+        Self {
+            light: vec![0u8; TOTAL_CHUNK_BLOCKS],
+            queue: VecDeque::with_capacity(256),
+        }
+    }
+}
+
+struct IncrementalLightScratch {
+    remove_q: VecDeque<(u8, u8, u8, u8)>,
+    add_q: VecDeque<(u8, u8, u8)>,
+}
+
+impl IncrementalLightScratch {
+    fn new() -> Self {
+        Self {
+            remove_q: VecDeque::with_capacity(256),
+            add_q: VecDeque::with_capacity(256),
+        }
+    }
+}
+
+thread_local! {
+    static SKYLIGHT_SCRATCH: RefCell<SkylightScratch> = RefCell::new(SkylightScratch::new());
+    static BLOCKLIGHT_SCRATCH: RefCell<BlocklightScratch> = RefCell::new(BlocklightScratch::new());
+    static INC_LIGHT_SCRATCH: RefCell<IncrementalLightScratch> =
+        RefCell::new(IncrementalLightScratch::new());
+}
+
+#[inline]
+const fn pack_light_node(x: usize, y: usize, z: usize, level: u8) -> u32 {
+    (x as u32) | ((z as u32) << 4) | ((y as u32) << 8) | ((level as u32) << 16)
+}
+
+#[inline]
+const fn unpack_light_node(packed: u32) -> (usize, usize, usize, u8) {
+    let x = (packed & 0x0F) as usize;
+    let z = ((packed >> 4) & 0x0F) as usize;
+    let y = ((packed >> 8) & 0xFF) as usize;
+    let level = ((packed >> 16) & 0xFF) as u8;
+    (x, y, z, level)
+}
+
+/// Returns the cached MC 1.8.9 `ground_up_continuous = true` payload for a pure empty-air chunk
+/// with default Plains (`1`) biomes (`primary_bit_mask = 0x0001`).
+pub(crate) fn empty_void_chunk_payload_1_8_9(sky_light: bool) -> (u16, Vec<u8>) {
+    static SKY_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+    static NO_SKY_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = if sky_light {
+        SKY_PAYLOAD.get_or_init(|| {
+            let total_bytes = SECTION_VOLUME * 2 + NIBBLE_BYTES + NIBBLE_BYTES + 256;
+            let mut data = Vec::with_capacity(total_bytes);
+            data.resize(SECTION_VOLUME * 2 + NIBBLE_BYTES, 0u8);
+            data.resize(data.len() + NIBBLE_BYTES, 0xFF);
+            data.resize(data.len() + 256, 1u8);
+            data
+        })
+    } else {
+        NO_SKY_PAYLOAD.get_or_init(|| {
+            let total_bytes = SECTION_VOLUME * 2 + NIBBLE_BYTES + 256;
+            let mut data = Vec::with_capacity(total_bytes);
+            data.resize(SECTION_VOLUME * 2 + NIBBLE_BYTES, 0u8);
+            data.resize(data.len() + 256, 1u8);
+            data
+        })
+    };
+    (0x0001, bytes.clone())
+}
 
 /// Packed 4-bit nibble array storing 4096 values in 2048 bytes.
 ///
@@ -180,7 +289,7 @@ pub struct ChunkBlockEntity {
 }
 
 /// A 16x256x16 world chunk column.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Chunk {
     pub pos: ChunkPos,
     pub sections: [Option<Box<ChunkSection>>; NUM_SECTIONS],
@@ -195,7 +304,24 @@ pub struct Chunk {
     /// Internal marker set by `World::unload_chunk` under the chunk write lock so concurrent
     /// mutators that already cloned the `Arc<RwLock<Chunk>>` retry against the live map.
     pub(crate) unloaded: bool,
+    /// Globally monotonic non-zero revision counter incremented on chunk creation and every
+    /// block, biome, block-entity, and lighting mutation (never `0`).
+    pub(crate) revision: u64,
 }
+
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.pos == other.pos
+            && self.sections == other.sections
+            && self.biomes == other.biomes
+            && self.dirty == other.dirty
+            && self.inhabited_time == other.inhabited_time
+            && self.block_entities == other.block_entities
+            && self.preserved_entities_nbt == other.preserved_entities_nbt
+    }
+}
+
+impl Eq for Chunk {}
 
 impl Chunk {
     /// Creates an empty [`Chunk`] at `pos` with Plains (`1`) biomes.
@@ -209,7 +335,47 @@ impl Chunk {
             block_entities: Vec::new(),
             preserved_entities_nbt: None,
             unloaded: false,
+            revision: next_chunk_revision(),
         }
+    }
+
+    /// Returns the chunk's globally monotonic non-zero mutation revision counter (`>= 1`).
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    pub(crate) fn bump_revision(&mut self) {
+        self.revision = next_chunk_revision();
+    }
+
+    /// Inserts or replaces a [`ChunkBlockEntity`] in this chunk, marking it dirty and bumping its revision.
+    pub fn set_block_entity(&mut self, be: ChunkBlockEntity) {
+        if let Some(existing) = self
+            .block_entities
+            .iter_mut()
+            .find(|cur| cur.x == be.x && cur.y == be.y && cur.z == be.z)
+        {
+            *existing = be;
+        } else {
+            self.block_entities.push(be);
+        }
+        self.dirty = true;
+        self.bump_revision();
+    }
+
+    /// Removes and returns the [`ChunkBlockEntity`] at world coordinates `pos`, if present,
+    /// marking the chunk dirty and bumping its revision.
+    pub fn remove_block_entity(&mut self, pos: BlockPos) -> Option<ChunkBlockEntity> {
+        let idx = self
+            .block_entities
+            .iter()
+            .position(|be| be.x == pos.x && be.y == pos.y && be.z == pos.z)?;
+        let removed = self.block_entities.remove(idx);
+        self.dirty = true;
+        self.bump_revision();
+        Some(removed)
     }
 
     /// Returns the [`BlockState`] at chunk-local `(x, y, z)`, or [`BlockState::AIR`] if
@@ -254,23 +420,32 @@ impl Chunk {
         let wz = self.pos.z.wrapping_mul(16).wrapping_add(z as i32);
 
         if state.is_air() {
+            let mut mutated = false;
             if !self.block_entities.is_empty() {
                 let before = self.block_entities.len();
                 self.block_entities
                     .retain(|be| !(be.x == wx && be.y == wy && be.z == wz));
                 if self.block_entities.len() != before {
-                    self.dirty = true;
+                    mutated = true;
                 }
             }
             let Some(sec) = &mut self.sections[sy] else {
+                if mutated {
+                    self.dirty = true;
+                    self.bump_revision();
+                }
                 return (BlockState::AIR, false);
             };
             let prev = sec.set_block(x, ly, z, BlockState::AIR);
             if !prev.is_air() {
-                self.dirty = true;
+                mutated = true;
             }
             if sec.is_empty() && !sec.has_block_light() {
                 self.sections[sy] = None;
+            }
+            if mutated {
+                self.dirty = true;
+                self.bump_revision();
             }
             return (prev, false);
         }
@@ -278,16 +453,18 @@ impl Chunk {
         let created_section = self.sections[sy].is_none();
         let sec = self.sections[sy].get_or_insert_with(|| Box::new(ChunkSection::new()));
         let prev = sec.set_block(x, ly, z, state);
-        if prev != state {
-            self.dirty = true;
-        }
+        let mut mutated = prev != state;
         if state.block_id() != prev.block_id() && !self.block_entities.is_empty() {
             let before = self.block_entities.len();
             self.block_entities
                 .retain(|be| !(be.x == wx && be.y == wy && be.z == wz));
             if self.block_entities.len() != before {
-                self.dirty = true;
+                mutated = true;
             }
+        }
+        if mutated {
+            self.dirty = true;
+            self.bump_revision();
         }
         let created_under_higher =
             created_section && self.sections[sy + 1..].iter().any(Option::is_some);
@@ -307,6 +484,7 @@ impl Chunk {
         if x < SECTION_SIZE && z < SECTION_SIZE {
             self.biomes[z * SECTION_SIZE + x] = biome;
             self.dirty = true;
+            self.bump_revision();
         }
     }
 
@@ -332,52 +510,13 @@ impl Chunk {
     /// Recomputes vertical skylight and intra-chunk light propagation across all 256 height levels,
     /// propagating cleanly across empty (`None`) sections.
     pub fn recalculate_skylight(&mut self) {
-        const TOTAL_BLOCKS: usize = NUM_SECTIONS * SECTION_VOLUME;
+        self.recalculate_skylight_inner(true);
+    }
+
+    fn recalculate_skylight_inner(&mut self, update_blocklight: bool) {
         #[inline]
         fn flat_idx(x: usize, y: usize, z: usize) -> usize {
             (y << 8) | (z << 4) | x
-        }
-
-        let Some(highest_sec) = self.sections.iter().rposition(Option::is_some) else {
-            return;
-        };
-
-        let mut opacities = vec![0u8; TOTAL_BLOCKS];
-        for (sy, maybe_sec) in self.sections.iter().enumerate() {
-            let Some(sec) = maybe_sec else {
-                continue;
-            };
-            let base_y = sy << 4;
-            for ly in 0..SECTION_SIZE {
-                let y = base_y | ly;
-                for z in 0..SECTION_SIZE {
-                    for x in 0..SECTION_SIZE {
-                        let block_id = sec.get_block(x, ly, z).block_id();
-                        let op = block::light_opacity(block_id);
-                        if op > 0 {
-                            opacities[flat_idx(x, y, z)] = op;
-                        }
-                    }
-                }
-            }
-        }
-
-        let top_y = ((highest_sec + 1) * SECTION_SIZE).min(CHUNK_HEIGHT) - 1;
-        let mut sky = vec![15u8; TOTAL_BLOCKS];
-
-        for x in 0..SECTION_SIZE {
-            for z in 0..SECTION_SIZE {
-                let mut light: u8 = 15;
-                for y in (0..=top_y).rev() {
-                    let idx = flat_idx(x, y, z);
-                    let opacity = opacities[idx];
-                    // Direct sky light (15) passes through 0-opacity blocks without loss;
-                    // once attenuated (< 15), it decays by at least 1 per block going downward.
-                    let step = if light == 15 { opacity } else { opacity.max(1) };
-                    light = light.saturating_sub(step);
-                    sky[idx] = light;
-                }
-            }
         }
 
         const DIRS: [(isize, isize, isize); 6] = [
@@ -389,79 +528,206 @@ impl Chunk {
             (0, 0, -1),
         ];
 
-        // Only enqueue boundary cells that can actually improve at least one neighbor's skylight.
-        let mut queue: VecDeque<(usize, usize, usize, u8)> = VecDeque::new();
-        let scan_top = (top_y + 1).min(CHUNK_HEIGHT - 1);
-        for y in 0..=scan_top {
-            for z in 0..SECTION_SIZE {
-                for x in 0..SECTION_SIZE {
-                    let level = sky[flat_idx(x, y, z)];
-                    if level <= 1 {
-                        continue;
-                    }
-                    for &(dx, dy, dz) in &DIRS {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        let nz = z as isize + dz;
-                        if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
-                            continue;
-                        }
-                        let n_idx = flat_idx(nx as usize, ny as usize, nz as usize);
-                        let min_step = opacities[n_idx].max(1);
-                        if level.saturating_sub(min_step) > sky[n_idx] {
-                            queue.push_back((x, y, z, level));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let Some(highest_sec) = self.sections.iter().rposition(Option::is_some) else {
+            return;
+        };
 
-        // Propagate skylight horizontally and downwards across all 16 vertical sections
-        // (including empty `None` air sections so overhangs/caves above/below empty gaps receive light).
-        while let Some((x, y, z, level)) = queue.pop_front() {
-            if level <= 1 {
-                continue;
-            }
-            for &(dx, dy, dz) in &DIRS {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                let nz = z as isize + dz;
-                if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
+        let top_y = ((highest_sec + 1) * SECTION_SIZE).min(CHUNK_HEIGHT) - 1;
+        let active_len = ((top_y + 2).min(CHUNK_HEIGHT)) << 8;
+
+        let any_opacity = SKYLIGHT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let SkylightScratch {
+                opacities,
+                sky,
+                queue,
+            } = &mut *scratch;
+
+            opacities[..active_len].fill(0);
+            let mut col_has_opacity = [0u16; SECTION_SIZE];
+            let mut col_top_opaque_y = [[0u8; SECTION_SIZE]; SECTION_SIZE];
+            let mut any_opacity = false;
+
+            for (sy, maybe_sec) in self.sections.iter().enumerate().take(highest_sec + 1) {
+                let Some(sec) = maybe_sec else {
+                    continue;
+                };
+                if sec.is_empty() {
                     continue;
                 }
-                let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                let n_idx = flat_idx(nx, ny, nz);
-                let opacity = opacities[n_idx].max(1);
-                let new_light = level.saturating_sub(opacity);
-                if new_light > sky[n_idx] {
-                    sky[n_idx] = new_light;
-                    if new_light > 1 {
-                        queue.push_back((nx, ny, nz, new_light));
+                let base_y = sy << 4;
+                let sec_base = sy << 12;
+                for (idx, &raw) in sec.blocks.iter().enumerate() {
+                    if raw == 0 {
+                        continue;
+                    }
+                    let op = block::light_opacity(BlockState(raw).block_id());
+                    if op > 0 {
+                        opacities[sec_base | idx] = op;
+                        let x = idx & 0x0F;
+                        let z = (idx >> 4) & 0x0F;
+                        let y = (base_y | (idx >> 8)) as u8;
+                        col_has_opacity[z] |= 1u16 << x;
+                        if y > col_top_opaque_y[z][x] {
+                            col_top_opaque_y[z][x] = y;
+                        }
+                        any_opacity = true;
                     }
                 }
             }
-        }
+
+            if !any_opacity {
+                return false;
+            }
+
+            sky[..active_len].fill(15);
+
+            // Vertical direct skylight pass — only touches columns containing at least one opaque block.
+            for z in 0..SECTION_SIZE {
+                let mut mask = col_has_opacity[z];
+                while mask != 0 {
+                    let x = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let col_top = col_top_opaque_y[z][x] as usize;
+                    let mut light: u8 = 15;
+                    for y in (0..=col_top).rev() {
+                        let idx = flat_idx(x, y, z);
+                        let opacity = opacities[idx];
+                        // Direct sky light (15) passes through 0-opacity blocks without loss;
+                        // once attenuated (< 15), it decays by at least 1 per block going downward.
+                        let step = if light == 15 { opacity } else { opacity.max(1) };
+                        light = light.saturating_sub(step);
+                        sky[idx] = light;
+                    }
+                }
+            }
+
+            // Only enqueue boundary cells adjacent to shadowed columns that can improve a neighbor.
+            queue.clear();
+            let scan_cap = (top_y + 1).min(CHUNK_HEIGHT - 1);
+            for z in 0..SECTION_SIZE {
+                for x in 0..SECTION_SIZE {
+                    let mut max_y: Option<usize> = None;
+                    if (col_has_opacity[z] & (1u16 << x)) != 0 {
+                        max_y = Some(((col_top_opaque_y[z][x] as usize) + 1).min(scan_cap));
+                    }
+                    if x > 0 && (col_has_opacity[z] & (1u16 << (x - 1))) != 0 {
+                        let ny = col_top_opaque_y[z][x - 1] as usize;
+                        max_y = Some(max_y.map_or(ny, |cur| cur.max(ny)));
+                    }
+                    if x + 1 < SECTION_SIZE && (col_has_opacity[z] & (1u16 << (x + 1))) != 0 {
+                        let ny = col_top_opaque_y[z][x + 1] as usize;
+                        max_y = Some(max_y.map_or(ny, |cur| cur.max(ny)));
+                    }
+                    if z > 0 && (col_has_opacity[z - 1] & (1u16 << x)) != 0 {
+                        let ny = col_top_opaque_y[z - 1][x] as usize;
+                        max_y = Some(max_y.map_or(ny, |cur| cur.max(ny)));
+                    }
+                    if z + 1 < SECTION_SIZE && (col_has_opacity[z + 1] & (1u16 << x)) != 0 {
+                        let ny = col_top_opaque_y[z + 1][x] as usize;
+                        max_y = Some(max_y.map_or(ny, |cur| cur.max(ny)));
+                    }
+                    let Some(col_scan_top) = max_y else {
+                        continue;
+                    };
+                    for y in 0..=col_scan_top {
+                        let level = sky[flat_idx(x, y, z)];
+                        if level <= 1 {
+                            continue;
+                        }
+                        for &(dx, dy, dz) in &DIRS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if !(0..16).contains(&nx)
+                                || ny < 0
+                                || ny > top_y as isize
+                                || !(0..16).contains(&nz)
+                            {
+                                continue;
+                            }
+                            let n_idx = flat_idx(nx as usize, ny as usize, nz as usize);
+                            let min_step = opacities[n_idx].max(1);
+                            if level.saturating_sub(min_step) > sky[n_idx] {
+                                queue.push_back(pack_light_node(x, y, z, level));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Propagate skylight horizontally and downwards across all vertical sections
+            // (including empty `None` air sections so overhangs/caves above/below empty gaps receive light).
+            while let Some(packed) = queue.pop_front() {
+                let (x, y, z, level) = unpack_light_node(packed);
+                if level <= 1 {
+                    continue;
+                }
+                for &(dx, dy, dz) in &DIRS {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    let nz = z as isize + dz;
+                    if !(0..16).contains(&nx)
+                        || ny < 0
+                        || ny > top_y as isize
+                        || !(0..16).contains(&nz)
+                    {
+                        continue;
+                    }
+                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                    let n_idx = flat_idx(nx, ny, nz);
+                    let opacity = opacities[n_idx].max(1);
+                    let new_light = level.saturating_sub(opacity);
+                    if new_light > sky[n_idx] {
+                        sky[n_idx] = new_light;
+                        if new_light > 1 {
+                            queue.push_back(pack_light_node(nx, ny, nz, new_light));
+                        }
+                    }
+                }
+            }
+
+            if queue.capacity() > 8192 {
+                queue.shrink_to(2048);
+            }
+            true
+        });
 
         // Compute block light BEFORE writing sky light back so any newly allocated
         // block-light-carrying air section also receives exact computed sky light values.
-        self.recalculate_blocklight_inner(false);
+        if update_blocklight {
+            self.recalculate_blocklight_inner(false);
+        }
 
-        for (sy, maybe_sec) in self.sections.iter_mut().enumerate() {
-            let Some(sec) = maybe_sec else {
-                continue;
-            };
-            let base_y = sy << 4;
-            for ly in 0..SECTION_SIZE {
-                let y = base_y | ly;
-                for z in 0..SECTION_SIZE {
-                    for x in 0..SECTION_SIZE {
-                        sec.sky_light
-                            .set(section_index(x, ly, z), sky[flat_idx(x, y, z)]);
-                    }
+        if !any_opacity {
+            for sec in self.sections.iter_mut().flatten() {
+                sec.sky_light.data.fill(0xFF);
+            }
+            self.bump_revision();
+            return;
+        }
+
+        SKYLIGHT_SCRATCH.with(|cell| {
+            let scratch = cell.borrow();
+            let sky = &scratch.sky;
+            for (sy, maybe_sec) in self.sections.iter_mut().enumerate() {
+                let Some(sec) = maybe_sec else {
+                    continue;
+                };
+                if sy > highest_sec {
+                    sec.sky_light.data.fill(0xFF);
+                    continue;
+                }
+                let base = sy << 12;
+                let src = &sky[base..base + SECTION_VOLUME];
+                let (pairs, _) = src.as_chunks::<2>();
+                for (byte, &[lo, hi]) in sec.sky_light.data.iter_mut().zip(pairs) {
+                    *byte = (lo & 0x0F) | ((hi & 0x0F) << 4);
                 }
             }
-        }
+        });
+        self.bump_revision();
     }
 
     /// Recomputes intra-chunk block light from emissive blocks, allocating/retaining air sections
@@ -471,65 +737,9 @@ impl Chunk {
     }
 
     fn recalculate_blocklight_inner(&mut self, init_sky_for_new_sections: bool) {
-        const TOTAL_BLOCKS: usize = NUM_SECTIONS * SECTION_VOLUME;
         #[inline]
         fn flat_idx(x: usize, y: usize, z: usize) -> usize {
             (y << 8) | (z << 4) | x
-        }
-
-        let mut queue: VecDeque<(usize, usize, usize, u8)> = VecDeque::new();
-        let mut has_emissive = false;
-
-        for (sy, maybe_sec) in self.sections.iter_mut().enumerate() {
-            let Some(sec) = maybe_sec else {
-                continue;
-            };
-            sec.block_light = NibbleArray::new();
-            for ly in 0..SECTION_SIZE {
-                for z in 0..SECTION_SIZE {
-                    for x in 0..SECTION_SIZE {
-                        let state = sec.get_block(x, ly, z);
-                        let emit = block::light_emission(state.block_id());
-                        if emit > 0 {
-                            has_emissive = true;
-                            if emit > 1 {
-                                queue.push_back((x, (sy << 4) | ly, z, emit));
-                            } else {
-                                sec.block_light.set(section_index(x, ly, z), emit);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !has_emissive {
-            for maybe_sec in &mut self.sections {
-                if let Some(sec) = maybe_sec {
-                    if sec.is_empty() {
-                        *maybe_sec = None;
-                    }
-                }
-            }
-            return;
-        }
-
-        let mut light = vec![0u8; TOTAL_BLOCKS];
-        for (sy, maybe_sec) in self.sections.iter().enumerate() {
-            let Some(sec) = maybe_sec else {
-                continue;
-            };
-            for ly in 0..SECTION_SIZE {
-                let y = (sy << 4) | ly;
-                for z in 0..SECTION_SIZE {
-                    for x in 0..SECTION_SIZE {
-                        let emit = block::light_emission(sec.get_block(x, ly, z).block_id());
-                        if emit > 0 {
-                            light[flat_idx(x, y, z)] = emit;
-                        }
-                    }
-                }
-            }
         }
 
         const DIRS: [(isize, isize, isize); 6] = [
@@ -541,69 +751,164 @@ impl Chunk {
             (0, 0, -1),
         ];
 
-        while let Some((x, y, z, level)) = queue.pop_front() {
-            if level <= 1 {
-                continue;
-            }
-            for &(dx, dy, dz) in &DIRS {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                let nz = z as isize + dz;
-                if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
+        BLOCKLIGHT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let BlocklightScratch { light, queue } = &mut *scratch;
+            queue.clear();
+            let mut has_emissive = false;
+            let mut min_em_sy = NUM_SECTIONS;
+            let mut max_em_sy = 0usize;
+
+            for (sy, maybe_sec) in self.sections.iter_mut().enumerate() {
+                let Some(sec) = maybe_sec else {
+                    continue;
+                };
+                sec.block_light = NibbleArray::new();
+                if sec.is_empty() {
                     continue;
                 }
-                let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                let opacity = if let Some(sec) = self.sections[ny >> 4].as_ref() {
-                    block::light_opacity(sec.get_block(nx, ny & 0x0F, nz).block_id()).max(1)
-                } else {
-                    1
+                let base_y = sy << 4;
+                for (idx, &raw) in sec.blocks.iter().enumerate() {
+                    if raw == 0 {
+                        continue;
+                    }
+                    let emit = block::light_emission(BlockState(raw).block_id());
+                    if emit > 0 {
+                        has_emissive = true;
+                        min_em_sy = min_em_sy.min(sy);
+                        max_em_sy = max_em_sy.max(sy);
+                        if emit > 1 {
+                            let x = idx & 0x0F;
+                            let z = (idx >> 4) & 0x0F;
+                            let ly = idx >> 8;
+                            queue.push_back(pack_light_node(x, base_y | ly, z, emit));
+                        } else {
+                            sec.block_light.set(idx, emit);
+                        }
+                    }
+                }
+            }
+
+            if !has_emissive {
+                for maybe_sec in &mut self.sections {
+                    if let Some(sec) = maybe_sec {
+                        if sec.is_empty() {
+                            *maybe_sec = None;
+                        }
+                    }
+                }
+                self.bump_revision();
+                return;
+            }
+
+            let lo_sy = min_em_sy.saturating_sub(1);
+            let hi_sy = (max_em_sy + 1).min(NUM_SECTIONS - 1);
+            let lo_y = lo_sy << 4;
+            let hi_y = ((hi_sy + 1) << 4) - 1;
+            light[(lo_sy << 12)..((hi_sy + 1) << 12)].fill(0);
+
+            for (sy, maybe_sec) in self
+                .sections
+                .iter()
+                .enumerate()
+                .take(max_em_sy + 1)
+                .skip(min_em_sy)
+            {
+                let Some(sec) = maybe_sec else {
+                    continue;
                 };
-                let new_light = level.saturating_sub(opacity);
-                let n_idx = flat_idx(nx, ny, nz);
-                if new_light > light[n_idx] {
-                    light[n_idx] = new_light;
-                    if new_light > 1 {
-                        queue.push_back((nx, ny, nz, new_light));
+                if sec.is_empty() {
+                    continue;
+                }
+                let sec_base = sy << 12;
+                for (idx, &raw) in sec.blocks.iter().enumerate() {
+                    if raw == 0 {
+                        continue;
+                    }
+                    let emit = block::light_emission(BlockState(raw).block_id());
+                    if emit > 0 {
+                        light[sec_base | idx] = emit;
                     }
                 }
             }
-        }
 
-        for sy in 0..NUM_SECTIONS {
-            let base_y = sy << 4;
-            let section_slice = &light[base_y * 256..(base_y + SECTION_SIZE) * 256];
-            let section_has_light = section_slice.iter().any(|&v| v != 0);
-
-            if !section_has_light {
-                if let Some(sec) = &mut self.sections[sy] {
-                    if sec.is_empty() {
-                        self.sections[sy] = None;
+            while let Some(packed) = queue.pop_front() {
+                let (x, y, z, level) = unpack_light_node(packed);
+                if level <= 1 {
+                    continue;
+                }
+                for &(dx, dy, dz) in &DIRS {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    let nz = z as isize + dz;
+                    if !(0..16).contains(&nx)
+                        || ny < lo_y as isize
+                        || ny > hi_y as isize
+                        || !(0..16).contains(&nz)
+                    {
+                        continue;
+                    }
+                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                    let opacity = if let Some(sec) = self.sections[ny >> 4].as_ref() {
+                        block::light_opacity(sec.get_block(nx, ny & 0x0F, nz).block_id()).max(1)
                     } else {
-                        sec.block_light = NibbleArray::new();
-                    }
-                }
-                continue;
-            }
-
-            if self.sections[sy].is_none() {
-                if init_sky_for_new_sections {
-                    let _ = self.ensure_section_for_block_light(sy);
-                } else {
-                    self.sections[sy] = Some(Box::new(ChunkSection::new()));
-                }
-            }
-
-            let sec = self.sections[sy].as_deref_mut().expect("section present");
-            for ly in 0..SECTION_SIZE {
-                let y = base_y | ly;
-                for z in 0..SECTION_SIZE {
-                    for x in 0..SECTION_SIZE {
-                        sec.block_light
-                            .set(section_index(x, ly, z), light[flat_idx(x, y, z)]);
+                        1
+                    };
+                    let new_light = level.saturating_sub(opacity);
+                    let n_idx = flat_idx(nx, ny, nz);
+                    if new_light > light[n_idx] {
+                        light[n_idx] = new_light;
+                        if new_light > 1 {
+                            queue.push_back(pack_light_node(nx, ny, nz, new_light));
+                        }
                     }
                 }
             }
-        }
+
+            if queue.capacity() > 4096 {
+                queue.shrink_to(1024);
+            }
+
+            for sy in 0..NUM_SECTIONS {
+                if sy < lo_sy || sy > hi_sy {
+                    if let Some(sec) = &mut self.sections[sy] {
+                        if sec.is_empty() {
+                            self.sections[sy] = None;
+                        }
+                    }
+                    continue;
+                }
+                let base = sy << 12;
+                let section_slice = &light[base..base + SECTION_VOLUME];
+                let section_has_light = section_slice.iter().any(|&v| v != 0);
+
+                if !section_has_light {
+                    if let Some(sec) = &mut self.sections[sy] {
+                        if sec.is_empty() {
+                            self.sections[sy] = None;
+                        } else {
+                            sec.block_light = NibbleArray::new();
+                        }
+                    }
+                    continue;
+                }
+
+                if self.sections[sy].is_none() {
+                    if init_sky_for_new_sections {
+                        let _ = self.ensure_section_for_block_light(sy);
+                    } else {
+                        self.sections[sy] = Some(Box::new(ChunkSection::new()));
+                    }
+                }
+
+                let sec = self.sections[sy].as_deref_mut().expect("section present");
+                let (pairs, _) = section_slice.as_chunks::<2>();
+                for (byte, &[lo, hi]) in sec.block_light.data.iter_mut().zip(pairs) {
+                    *byte = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                }
+            }
+            self.bump_revision();
+        });
     }
 
     #[inline]
@@ -737,138 +1042,206 @@ impl Chunk {
                     && self.sections[..s].iter().any(Option::is_some)
             });
             if has_empty_between_present {
-                self.recalculate_skylight();
-                return;
-            }
-            let mut direct_sky = [15u8; CHUNK_HEIGHT];
-            let mut sky = 15u8;
-            for cy in (0..CHUNK_HEIGHT).rev() {
-                let op = self.block_opacity_at(x, cy, z);
-                let step = if sky == 15 { op } else { op.max(1) };
-                sky = sky.saturating_sub(step);
-                direct_sky[cy] = sky;
-            }
-
-            let mut remove_q: VecDeque<(u8, u8, u8, u8)> = VecDeque::new();
-            let mut add_q: VecDeque<(u8, u8, u8)> = VecDeque::new();
-
-            if next_op > prev_op {
-                // Opacity increased (roof/wall closed): clear column from `y` down until opaque floor.
-                for cy in (0..=y).rev() {
-                    let old_sky = self.get_sky_at(x, cy, z);
-                    let new_direct = direct_sky[cy];
-                    if old_sky > new_direct {
-                        self.set_sky_at(x, cy, z, new_direct);
-                        remove_q.push_back((x as u8, cy as u8, z as u8, old_sky));
-                        if new_direct > 0 {
-                            add_q.push_back((x as u8, cy as u8, z as u8));
+                if prev_em == 0 && next_em == 0 {
+                    // Shadowed-column zero-alloc skylight recompute without redoing full blocklight;
+                    // step 2 below handles any nearby blocklight incrementally with O(1) early exit.
+                    self.recalculate_skylight_inner(false);
+                } else {
+                    self.recalculate_skylight();
+                    return;
+                }
+            } else if let Some(highest_sec) = self.sections.iter().rposition(Option::is_some) {
+                let mut direct_sky = [15u8; CHUNK_HEIGHT];
+                let mut sky = 15u8;
+                for s in (0..=highest_sec).rev() {
+                    let base_y = s << 4;
+                    if let Some(sec) = &self.sections[s] {
+                        for ly in (0..SECTION_SIZE).rev() {
+                            let op = block::light_opacity(sec.get_block(x, ly, z).block_id());
+                            let step = if sky == 15 { op } else { op.max(1) };
+                            sky = sky.saturating_sub(step);
+                            direct_sky[base_y | ly] = sky;
+                        }
+                    } else if sky < 15 {
+                        for ly in (0..SECTION_SIZE).rev() {
+                            sky = sky.saturating_sub(1);
+                            direct_sky[base_y | ly] = sky;
                         }
                     }
-                    if cy < y && self.block_opacity_at(x, cy, z) >= 15 {
-                        break;
-                    }
                 }
-                // If the modified block is still partially transparent, neighbors may still light it.
-                if next_op < 15 {
-                    for &(dx, dy, dz) in &DIRS {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        let nz = z as isize + dz;
-                        if (0..16).contains(&nx) && (0..256).contains(&ny) && (0..16).contains(&nz) {
+
+                INC_LIGHT_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let IncrementalLightScratch { remove_q, add_q } = &mut *scratch;
+                    remove_q.clear();
+                    add_q.clear();
+
+                    if next_op > prev_op {
+                        // Opacity increased (roof/wall closed): clear column from `y` down until opaque floor
+                        // or empty void below (since `!has_empty_between_present`, no present sections lie below).
+                        let mut cy = y;
+                        loop {
+                            let cur_s = cy >> 4;
+                            if self.sections[cur_s].is_none() {
+                                if cur_s == sy && cur_s > 0 {
+                                    cy = (cur_s << 4) - 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                            let old_sky = self.get_sky_at(x, cy, z);
+                            let new_direct = direct_sky[cy];
+                            if old_sky > new_direct {
+                                self.set_sky_at(x, cy, z, new_direct);
+                                remove_q.push_back((x as u8, cy as u8, z as u8, old_sky));
+                                if new_direct > 0 {
+                                    add_q.push_back((x as u8, cy as u8, z as u8));
+                                }
+                            }
+                            if cy < y && self.block_opacity_at(x, cy, z) >= 15 {
+                                break;
+                            }
+                            if cy == 0 {
+                                break;
+                            }
+                            cy -= 1;
+                        }
+                        // If the modified block is still partially transparent, neighbors may still light it.
+                        if next_op < 15 {
+                            for &(dx, dy, dz) in &DIRS {
+                                let nx = x as isize + dx;
+                                let ny = y as isize + dy;
+                                let nz = z as isize + dz;
+                                if (0..16).contains(&nx)
+                                    && (0..256).contains(&ny)
+                                    && (0..16).contains(&nz)
+                                {
+                                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                                    if self.get_sky_at(nx, ny, nz) > 1 {
+                                        add_q.push_back((nx as u8, ny as u8, nz as u8));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Opacity decreased (roof hole / wall opened): restore direct sky down column
+                        // and let adjacent skylight flood into `(x, y, z)`.
+                        let mut cy = y;
+                        loop {
+                            let cur_s = cy >> 4;
+                            if self.sections[cur_s].is_none() {
+                                if cur_s == sy && cur_s > 0 {
+                                    cy = (cur_s << 4) - 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                            let old_sky = self.get_sky_at(x, cy, z);
+                            let new_direct = direct_sky[cy];
+                            if new_direct > old_sky {
+                                self.set_sky_at(x, cy, z, new_direct);
+                                add_q.push_back((x as u8, cy as u8, z as u8));
+                            }
+                            if cy < y && self.block_opacity_at(x, cy, z) >= 15 {
+                                break;
+                            }
+                            if cy == 0 {
+                                break;
+                            }
+                            cy -= 1;
+                        }
+                        for &(dx, dy, dz) in &DIRS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if (0..16).contains(&nx)
+                                && (0..256).contains(&ny)
+                                && (0..16).contains(&nz)
+                            {
+                                let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                                if self.get_sky_at(nx, ny, nz) > 1 {
+                                    add_q.push_back((nx as u8, ny as u8, nz as u8));
+                                }
+                            }
+                        }
+                    }
+
+                    // Phase 1a: localized skylight darkness removal BFS.
+                    while let Some((cx, cy, cz, val)) = remove_q.pop_front() {
+                        for &(dx, dy, dz) in &DIRS {
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            let nz = cz as isize + dz;
+                            if !(0..16).contains(&nx)
+                                || !(0..256).contains(&ny)
+                                || !(0..16).contains(&nz)
+                            {
+                                continue;
+                            }
                             let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                            if self.get_sky_at(nx, ny, nz) > 1 {
+                            let n_sky = self.get_sky_at(nx, ny, nz);
+                            if n_sky == 0 {
+                                continue;
+                            }
+                            if self.sections[ny >> 4].is_some() && n_sky < val {
+                                let direct = self.column_skylight_from_above(nx, ny, nz);
+                                if direct < n_sky {
+                                    self.set_sky_at(nx, ny, nz, direct);
+                                    if direct > 0 {
+                                        add_q.push_back((nx as u8, ny as u8, nz as u8));
+                                    }
+                                    if n_sky > 1 {
+                                        remove_q.push_back((nx as u8, ny as u8, nz as u8, n_sky));
+                                    }
+                                } else {
+                                    add_q.push_back((nx as u8, ny as u8, nz as u8));
+                                }
+                            } else if n_sky >= val {
                                 add_q.push_back((nx as u8, ny as u8, nz as u8));
                             }
                         }
                     }
-                }
-            } else {
-                // Opacity decreased (roof hole / wall opened): restore direct sky down column
-                // and let adjacent skylight flood into `(x, y, z)`.
-                for cy in (0..=y).rev() {
-                    let old_sky = self.get_sky_at(x, cy, z);
-                    let new_direct = direct_sky[cy];
-                    if new_direct > old_sky {
-                        self.set_sky_at(x, cy, z, new_direct);
-                        add_q.push_back((x as u8, cy as u8, z as u8));
-                    }
-                    if cy < y && self.block_opacity_at(x, cy, z) >= 15 {
-                        break;
-                    }
-                }
-                for &(dx, dy, dz) in &DIRS {
-                    let nx = x as isize + dx;
-                    let ny = y as isize + dy;
-                    let nz = z as isize + dz;
-                    if (0..16).contains(&nx) && (0..256).contains(&ny) && (0..16).contains(&nz) {
-                        let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                        if self.get_sky_at(nx, ny, nz) > 1 {
-                            add_q.push_back((nx as u8, ny as u8, nz as u8));
-                        }
-                    }
-                }
-            }
 
-            // Phase 1a: localized skylight darkness removal BFS.
-            while let Some((cx, cy, cz, val)) = remove_q.pop_front() {
-                for &(dx, dy, dz) in &DIRS {
-                    let nx = cx as isize + dx;
-                    let ny = cy as isize + dy;
-                    let nz = cz as isize + dz;
-                    if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
-                        continue;
-                    }
-                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                    let n_sky = self.get_sky_at(nx, ny, nz);
-                    if n_sky == 0 {
-                        continue;
-                    }
-                    if self.sections[ny >> 4].is_some() && n_sky < val {
-                        let direct = self.column_skylight_from_above(nx, ny, nz);
-                        if direct < n_sky {
-                            self.set_sky_at(nx, ny, nz, direct);
-                            if direct > 0 {
-                                add_q.push_back((nx as u8, ny as u8, nz as u8));
-                            }
-                            if n_sky > 1 {
-                                remove_q.push_back((nx as u8, ny as u8, nz as u8, n_sky));
-                            }
-                        } else {
-                            add_q.push_back((nx as u8, ny as u8, nz as u8));
+                    // Phase 1b: localized skylight relight BFS (re-reads current sky level on pop).
+                    while let Some((cx, cy, cz)) = add_q.pop_front() {
+                        let (cx, cy, cz) = (cx as usize, cy as usize, cz as usize);
+                        let level = self.get_sky_at(cx, cy, cz);
+                        if level <= 1 {
+                            continue;
                         }
-                    } else if n_sky >= val {
-                        add_q.push_back((nx as u8, ny as u8, nz as u8));
+                        for &(dx, dy, dz) in &DIRS {
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            let nz = cz as isize + dz;
+                            if !(0..16).contains(&nx)
+                                || !(0..256).contains(&ny)
+                                || !(0..16).contains(&nz)
+                            {
+                                continue;
+                            }
+                            let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                            if self.sections[ny >> 4].is_none() {
+                                continue;
+                            }
+                            let op = self.block_opacity_at(nx, ny, nz).max(1);
+                            let new_light = level.saturating_sub(op);
+                            if new_light > self.get_sky_at(nx, ny, nz) {
+                                self.set_sky_at(nx, ny, nz, new_light);
+                                if new_light > 1 {
+                                    add_q.push_back((nx as u8, ny as u8, nz as u8));
+                                }
+                            }
+                        }
                     }
-                }
-            }
 
-            // Phase 1b: localized skylight relight BFS (re-reads current sky level on pop).
-            while let Some((cx, cy, cz)) = add_q.pop_front() {
-                let (cx, cy, cz) = (cx as usize, cy as usize, cz as usize);
-                let level = self.get_sky_at(cx, cy, cz);
-                if level <= 1 {
-                    continue;
-                }
-                for &(dx, dy, dz) in &DIRS {
-                    let nx = cx as isize + dx;
-                    let ny = cy as isize + dy;
-                    let nz = cz as isize + dz;
-                    if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
-                        continue;
+                    if remove_q.capacity() > 4096 {
+                        remove_q.shrink_to(1024);
                     }
-                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                    if self.sections[ny >> 4].is_none() {
-                        continue;
+                    if add_q.capacity() > 4096 {
+                        add_q.shrink_to(1024);
                     }
-                    let op = self.block_opacity_at(nx, ny, nz).max(1);
-                    let new_light = level.saturating_sub(op);
-                    if new_light > self.get_sky_at(nx, ny, nz) {
-                        self.set_sky_at(nx, ny, nz, new_light);
-                        if new_light > 1 {
-                            add_q.push_back((nx as u8, ny as u8, nz as u8));
-                        }
-                    }
-                }
+                });
+                self.bump_revision();
             }
         }
 
@@ -885,17 +1258,34 @@ impl Chunk {
             return;
         }
 
-        let mut remove_q: VecDeque<(u8, u8, u8, u8)> = VecDeque::new();
-        let mut add_q: VecDeque<(u8, u8, u8)> = VecDeque::new();
-        let mut touched_sections: u16 = 1u16 << (y >> 4);
+        INC_LIGHT_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let IncrementalLightScratch { remove_q, add_q } = &mut *scratch;
+            remove_q.clear();
+            add_q.clear();
+            let mut touched_sections: u16 = 1u16 << (y >> 4);
 
-        if cur_bl > next_em {
-            self.set_block_light_at(x, y, z, next_em);
-            remove_q.push_back((x as u8, y as u8, z as u8, cur_bl));
-            if next_em > 0 {
+            if cur_bl > next_em {
+                self.set_block_light_at(x, y, z, next_em);
+                remove_q.push_back((x as u8, y as u8, z as u8, cur_bl));
+                if next_em > 0 {
+                    add_q.push_back((x as u8, y as u8, z as u8));
+                }
+                if next_op < 15 {
+                    for &(dx, dy, dz) in &DIRS {
+                        let (nx, ny, nz) = (x as isize + dx, y as isize + dy, z as isize + dz);
+                        if (0..16).contains(&nx) && (0..256).contains(&ny) && (0..16).contains(&nz) {
+                            let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                            if self.get_block_light_at(nx, ny, nz) > 1 {
+                                add_q.push_back((nx as u8, ny as u8, nz as u8));
+                            }
+                        }
+                    }
+                }
+            } else if next_em > cur_bl {
+                self.set_block_light_at(x, y, z, next_em);
                 add_q.push_back((x as u8, y as u8, z as u8));
-            }
-            if next_op < 15 {
+            } else if next_op < prev_op {
                 for &(dx, dy, dz) in &DIRS {
                     let (nx, ny, nz) = (x as isize + dx, y as isize + dy, z as isize + dz);
                     if (0..16).contains(&nx) && (0..256).contains(&ny) && (0..16).contains(&nz) {
@@ -906,92 +1296,87 @@ impl Chunk {
                     }
                 }
             }
-        } else if next_em > cur_bl {
-            self.set_block_light_at(x, y, z, next_em);
-            add_q.push_back((x as u8, y as u8, z as u8));
-        } else if next_op < prev_op {
-            for &(dx, dy, dz) in &DIRS {
-                let (nx, ny, nz) = (x as isize + dx, y as isize + dy, z as isize + dz);
-                if (0..16).contains(&nx) && (0..256).contains(&ny) && (0..16).contains(&nz) {
-                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                    if self.get_block_light_at(nx, ny, nz) > 1 {
-                        add_q.push_back((nx as u8, ny as u8, nz as u8));
-                    }
-                }
-            }
-        }
 
-        // Phase 2a: localized blocklight darkness removal BFS (Manhattan radius <= 15).
-        while let Some((cx, cy, cz, val)) = remove_q.pop_front() {
-            for &(dx, dy, dz) in &DIRS {
-                let nx = cx as isize + dx;
-                let ny = cy as isize + dy;
-                let nz = cz as isize + dz;
-                if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
-                    continue;
-                }
-                let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                let n_bl = self.get_block_light_at(nx, ny, nz);
-                if n_bl == 0 {
-                    continue;
-                }
-                if n_bl < val {
-                    let n_em = block::light_emission(self.get_block(nx, ny, nz).block_id());
-                    if n_em < n_bl {
-                        self.set_block_light_at(nx, ny, nz, n_em);
-                        touched_sections |= 1u16 << (ny >> 4);
-                        if n_em > 0 {
+            // Phase 2a: localized blocklight darkness removal BFS (Manhattan radius <= 15).
+            while let Some((cx, cy, cz, val)) = remove_q.pop_front() {
+                for &(dx, dy, dz) in &DIRS {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    let nz = cz as isize + dz;
+                    if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
+                        continue;
+                    }
+                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                    let n_bl = self.get_block_light_at(nx, ny, nz);
+                    if n_bl == 0 {
+                        continue;
+                    }
+                    if n_bl < val {
+                        let n_em = block::light_emission(self.get_block(nx, ny, nz).block_id());
+                        if n_em < n_bl {
+                            self.set_block_light_at(nx, ny, nz, n_em);
+                            touched_sections |= 1u16 << (ny >> 4);
+                            if n_em > 0 {
+                                add_q.push_back((nx as u8, ny as u8, nz as u8));
+                            }
+                            if n_bl > 1 {
+                                remove_q.push_back((nx as u8, ny as u8, nz as u8, n_bl));
+                            }
+                        } else {
                             add_q.push_back((nx as u8, ny as u8, nz as u8));
-                        }
-                        if n_bl > 1 {
-                            remove_q.push_back((nx as u8, ny as u8, nz as u8, n_bl));
                         }
                     } else {
                         add_q.push_back((nx as u8, ny as u8, nz as u8));
                     }
-                } else {
-                    add_q.push_back((nx as u8, ny as u8, nz as u8));
                 }
             }
-        }
 
-        // Phase 2b: localized blocklight relight BFS (allocating air sections carrying non-zero light).
-        while let Some((cx, cy, cz)) = add_q.pop_front() {
-            let (cx, cy, cz) = (cx as usize, cy as usize, cz as usize);
-            let level = self.get_block_light_at(cx, cy, cz);
-            if level <= 1 {
-                continue;
-            }
-            for &(dx, dy, dz) in &DIRS {
-                let nx = cx as isize + dx;
-                let ny = cy as isize + dy;
-                let nz = cz as isize + dz;
-                if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
+            // Phase 2b: localized blocklight relight BFS (allocating air sections carrying non-zero light).
+            while let Some((cx, cy, cz)) = add_q.pop_front() {
+                let (cx, cy, cz) = (cx as usize, cy as usize, cz as usize);
+                let level = self.get_block_light_at(cx, cy, cz);
+                if level <= 1 {
                     continue;
                 }
-                let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
-                let op = self.block_opacity_at(nx, ny, nz).max(1);
-                let new_light = level.saturating_sub(op);
-                if new_light > self.get_block_light_at(nx, ny, nz) {
-                    self.set_block_light_at(nx, ny, nz, new_light);
-                    touched_sections |= 1u16 << (ny >> 4);
-                    if new_light > 1 {
-                        add_q.push_back((nx as u8, ny as u8, nz as u8));
+                for &(dx, dy, dz) in &DIRS {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    let nz = cz as isize + dz;
+                    if !(0..16).contains(&nx) || !(0..256).contains(&ny) || !(0..16).contains(&nz) {
+                        continue;
+                    }
+                    let (nx, ny, nz) = (nx as usize, ny as usize, nz as usize);
+                    let op = self.block_opacity_at(nx, ny, nz).max(1);
+                    let new_light = level.saturating_sub(op);
+                    if new_light > self.get_block_light_at(nx, ny, nz) {
+                        self.set_block_light_at(nx, ny, nz, new_light);
+                        touched_sections |= 1u16 << (ny >> 4);
+                        if new_light > 1 {
+                            add_q.push_back((nx as u8, ny as u8, nz as u8));
+                        }
                     }
                 }
             }
-        }
 
-        // Prune any touched sections that now have neither non-air blocks nor block light.
-        for (sy, maybe_sec) in self.sections.iter_mut().enumerate() {
-            if (touched_sections & (1u16 << sy)) != 0 {
-                if let Some(sec) = maybe_sec {
-                    if sec.is_empty() && !sec.has_block_light() {
-                        *maybe_sec = None;
+            // Prune any touched sections that now have neither non-air blocks nor block light.
+            for (sy, maybe_sec) in self.sections.iter_mut().enumerate() {
+                if (touched_sections & (1u16 << sy)) != 0 {
+                    if let Some(sec) = maybe_sec {
+                        if sec.is_empty() && !sec.has_block_light() {
+                            *maybe_sec = None;
+                        }
                     }
                 }
             }
-        }
+
+            if remove_q.capacity() > 4096 {
+                remove_q.shrink_to(1024);
+            }
+            if add_q.capacity() > 4096 {
+                add_q.shrink_to(1024);
+            }
+        });
+        self.bump_revision();
     }
 
     /// Serializes this chunk in the exact Minecraft 1.8.9 (`0x21 ChunkData` / `0x26 MapChunkBulk`)
@@ -1072,5 +1457,60 @@ impl Chunk {
     /// to unload a chunk column on a Minecraft 1.8.9 client.
     pub fn encode_1_8_9_unload() -> (u16, Vec<u8>) {
         (0, Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anvil::AnvilStorage;
+    use crate::generator::EmptyGenerator;
+    use crate::world::World;
+    use rustmc_types::{Difficulty, Dimension};
+    use std::sync::Arc;
+
+    #[test]
+    fn monotonic_chunk_revision_never_resets_across_unload_reload_and_never_zero() {
+        let mut a = Chunk::new(ChunkPos::new(0, 0));
+        let rev_a0 = a.revision();
+        assert!(rev_a0 >= 1);
+        a.set_block(1, 64, 1, BlockState::new(block::STONE, 0));
+        let rev_a1 = a.revision();
+        assert!(rev_a1 > rev_a0);
+
+        let b = Chunk::new(ChunkPos::new(0, 0));
+        assert!(b.revision() > rev_a1);
+        assert_ne!(b.revision(), 0);
+
+        // Save -> unload -> reload via AnvilStorage: reloaded revision must strictly exceed prior rev!
+        let dir = tempfile::tempdir().unwrap();
+        let world = World::new(
+            "rev_reload_test",
+            Arc::new(EmptyGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        assert!(world.has_storage());
+        assert!(!world.is_read_only());
+
+        let pos = BlockPos::new(32, 64, -16);
+        let cpos = pos.chunk_pos();
+        world.set_block(pos, BlockState::new(block::WOOL, 14));
+        let rev_before_unload = world.get_chunk_revision(cpos).expect("loaded");
+        assert!(rev_before_unload >= 1);
+
+        assert!(world.unload_chunk(cpos).unwrap());
+        assert_eq!(world.get_chunk_revision(cpos), None);
+
+        // Reload from disk via get_block: revision must be strictly greater (never reset to 1!).
+        assert_eq!(world.get_block(pos), BlockState::new(block::WOOL, 14));
+        let rev_after_reload = world.get_chunk_revision(cpos).expect("reloaded");
+        assert!(
+            rev_after_reload > rev_before_unload,
+            "reloaded chunk revision {rev_after_reload} must exceed prior {rev_before_unload}"
+        );
+        assert_ne!(rev_after_reload, 0);
+        assert_ne!(rev_after_reload, 1);
     }
 }

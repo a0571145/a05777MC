@@ -11,7 +11,7 @@ pub use config::{
     is_valid_mc_username, SkinsConfig, DEFAULT_CONFIG_PATH, DEFAULT_DATA_PATH, PERM_SKINS_ADMIN,
 };
 pub use provider::{MojangSkinProvider, SkinProvider, SkinTexture, MAX_SKIN_HTTP_BODY_BYTES};
-pub use storage::{CachedSkinEntry, SkinStorage, SkinStorageFile};
+pub use storage::{CachedSkinEntry, SkinStorage, SkinStorageFile, MAX_CACHE_ENTRIES};
 pub use worker::{FetchWaiter, SkinFetchWorker, SubmitStatus};
 
 use crate::command::SkinCommand;
@@ -23,9 +23,16 @@ use rustmc_plugin::{
 };
 use rustmc_types::ProfileProperty;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+
+/// Global monotonic sequence counter so removing a player's `player_seq` on quit is ABA-proof.
+static GLOBAL_SKIN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Periodic cleanup cadence (60 seconds at 20 Hz) for expired cooldowns & stale pre-login decisions.
+const CLEANUP_INTERVAL_TICKS: u64 = 1_200;
 
 /// Maximum retained pre-login decision entries to prevent leaks if connections drop before join.
 const MAX_PRE_LOGIN_DECISIONS: usize = 4096;
@@ -157,10 +164,10 @@ fn inject_textures_property(properties: &mut Vec<ProfileProperty>, tex: &SkinTex
     });
 }
 
-fn bump_seq(player_seq: &DashMap<Uuid, u64>, uuid: Uuid) -> u64 {
-    let mut entry = player_seq.entry(uuid).or_insert(0);
-    *entry = entry.saturating_add(1);
-    *entry
+pub(crate) fn bump_seq(player_seq: &DashMap<Uuid, u64>, uuid: Uuid) -> u64 {
+    let seq = GLOBAL_SKIN_SEQ.fetch_add(1, Ordering::Relaxed);
+    player_seq.insert(uuid, seq);
+    seq
 }
 
 fn record_pre_login_decision(
@@ -214,6 +221,8 @@ impl Plugin for SkinsPlugin {
             }
         }
 
+        self.storage
+            .set_cache_ttl_secs(self.config.read().cache_ttl_secs);
         self.storage.load_from_disk();
         self.storage.start_background_flusher();
 
@@ -417,13 +426,42 @@ impl Plugin for SkinsPlugin {
             });
         }
 
-        // 3. PlayerQuitEvent (Normal): invalidate in-flight fetch sequence and clean pre-login state.
+        // 3. PlayerQuitEvent (Normal): invalidate in-flight fetch sequence and free per-player entries.
         {
             let decisions = Arc::clone(&self.pre_login_decisions);
             let player_seq = Arc::clone(&self.player_seq);
+            let cooldowns = Arc::clone(&self.cooldowns);
+            let config = Arc::clone(&self.config);
             ctx.register_listener::<PlayerQuitEvent, _>(EventPriority::Normal, move |ev| {
                 decisions.remove(&ev.uuid);
-                bump_seq(&player_seq, ev.uuid);
+                player_seq.remove(&ev.uuid);
+                let cooldown_secs = config.read().command_cooldown_secs;
+                let now = Instant::now();
+                cooldowns.remove_if(&ev.uuid, |_, ts| {
+                    cooldown_secs == 0
+                        || now.saturating_duration_since(*ts).as_secs() >= cooldown_secs
+                });
+            });
+        }
+
+        // 3b. Periodic sweep of expired cooldowns, stale pre-login decisions, and expired cached skins.
+        {
+            let decisions = Arc::clone(&self.pre_login_decisions);
+            let cooldowns = Arc::clone(&self.cooldowns);
+            let config = Arc::clone(&self.config);
+            let storage = Arc::clone(&self.storage);
+            ctx.schedule_timer(CLEANUP_INTERVAL_TICKS, CLEANUP_INTERVAL_TICKS, move |_srv| {
+                let now = Instant::now();
+                decisions.retain(|_, (_, ts)| now.saturating_duration_since(*ts).as_secs() < 60);
+                let cooldown_secs = config.read().command_cooldown_secs;
+                if cooldown_secs == 0 {
+                    cooldowns.clear();
+                } else {
+                    cooldowns.retain(|_, ts| {
+                        now.saturating_duration_since(*ts).as_secs() < cooldown_secs
+                    });
+                }
+                let _ = storage.prune_expired();
             });
         }
 
@@ -447,6 +485,8 @@ impl Plugin for SkinsPlugin {
         }
         self.storage.stop_and_flush();
         self.pre_login_decisions.clear();
+        self.player_seq.clear();
+        self.cooldowns.clear();
         Ok(())
     }
 }
@@ -1255,6 +1295,76 @@ mod tests {
             .collect();
         assert!(cd_msgs.iter().any(|m| m.contains("[Skins] Please wait")));
         assert!(cd_msgs.iter().all(|m| !has_cjk(m)), "cd_msgs: {cd_msgs:?}");
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn cache_pruning_and_quit_cleanup_prevent_unbounded_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("prune_cache.json");
+        let storage = Arc::new(SkinStorage::new(data_path.clone()));
+        storage.set_cache_ttl_secs(60);
+        storage.start_background_flusher();
+
+        let now = storage::unix_now_secs();
+        storage.put_cached_with_timestamp(
+            "ExpiredSkin",
+            SkinTexture {
+                value: "OLD_V".to_string(),
+                signature: "OLD_S".to_string(),
+            },
+            now.saturating_sub(3600),
+        );
+        storage.put_cached_with_timestamp(
+            "FreshSkin",
+            SkinTexture {
+                value: "NEW_V".to_string(),
+                signature: "NEW_S".to_string(),
+            },
+            now,
+        );
+
+        let removed = storage.prune_expired();
+        assert_eq!(removed, 1);
+        let names = storage.cached_skin_names();
+        assert_eq!(names, vec!["freshskin".to_string()]);
+        storage.stop_and_flush();
+        let disk: SkinStorageFile =
+            serde_json::from_str(&std::fs::read_to_string(&data_path).unwrap()).unwrap();
+        assert_eq!(disk.skin_cache.len(), 1);
+        assert!(disk.skin_cache.contains_key("freshskin"));
+
+        // Verify PlayerQuitEvent frees `player_seq` entry instead of leaking it
+        let provider = Arc::new(MockSkinProvider::new());
+        let plugin = SkinsPlugin::with_config_and_provider(
+            SkinsConfig::default(),
+            dir.path().join("quit_cleanup.json"),
+            provider,
+        );
+        let player_seq = Arc::clone(&plugin.player_seq);
+        let server = Arc::new(MockServerHandle::new());
+        let mut manager = PluginManager::new();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let u = Uuid::new_v4();
+        let seq1 = bump_seq(&player_seq, u);
+        assert!(player_seq.contains_key(&u));
+        manager.events().fire(&mut PlayerQuitEvent {
+            uuid: u,
+            username: "Leaver".to_string(),
+            quit_message: None,
+        });
+        assert!(
+            !player_seq.contains_key(&u),
+            "PlayerQuitEvent must remove player_seq entry to avoid leaks"
+        );
+        // Rejoining immediately generates a strictly higher global seq (ABA-safe!)
+        let seq2 = bump_seq(&player_seq, u);
+        assert!(seq2 > seq1);
 
         manager.disable_all();
     }

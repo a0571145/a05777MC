@@ -1,4 +1,4 @@
-//! Auto-generated Mojang registry lookup tables across all 26 epochs (`1.13`..=`26.3+`):
+//! Auto-generated Mojang registry lookup tables across all 27 epochs (`1.13`..=`26.4+`):
 //! entity types, attributes, particles, mob effects, enchantments, potions, and menus.
 //!
 //! Do not edit by hand; regenerate via `emit_rust_tables.py`.
@@ -59,6 +59,7 @@ const ENTITY_IDS: [[i32; 71]; EPOCH_COUNT] = [
     [3, 5, 6, 10, 14, 89, 22, 25, 26, 29, 30, 32, 36, 39, 40, 45, 43, 44, 41, 42, 48, 49, 50, 51, 52, 53, 156, 56, 57, 59, 63, 65, 66, 70, 71, 73, 76, 77, 80, 85, 86, 87, 91, 93, 100, 155, 105, 108, 111, 114, 115, 116, 117, 118, 121, 120, 122, 124, 127, 132, 133, 139, 144, 145, 146, 147, 148, 150, 151, 153, 154],
     [3, 5, 6, 10, 14, 89, 22, 25, 26, 29, 30, 32, 36, 39, 40, 45, 43, 44, 41, 42, 48, 49, 50, 51, 52, 53, 157, 56, 57, 59, 63, 65, 66, 70, 71, 73, 76, 77, 80, 85, 86, 87, 91, 93, 100, 156, 105, 108, 111, 114, 115, 116, 117, 118, 121, 120, 122, 124, 127, 133, 134, 140, 145, 146, 147, 148, 149, 151, 152, 154, 155],
     [3, 5, 6, 10, 14, 90, 22, 25, 26, 29, 30, 32, 37, 40, 41, 46, 44, 45, 42, 43, 49, 50, 51, 52, 53, 54, 160, 57, 58, 60, 64, 66, 67, 71, 72, 74, 77, 78, 81, 86, 87, 88, 92, 94, 101, 159, 108, 111, 114, 117, 118, 119, 120, 121, 124, 123, 125, 127, 130, 136, 137, 143, 148, 149, 150, 151, 152, 154, 155, 157, 158],
+    [3, 5, 6, 10, 14, 92, 22, 25, 26, 29, 30, 32, 37, 40, 41, 46, 44, 45, 42, 43, 49, 50, 51, 52, 53, 54, 162, 58, 59, 61, 65, 67, 68, 73, 74, 76, 79, 80, 83, 88, 89, 90, 94, 96, 103, 161, 110, 113, 116, 119, 120, 121, 122, 123, 126, 125, 127, 129, 132, 138, 139, 145, 150, 151, 152, 153, 154, 156, 157, 159, 160],
 ];
 
 /// Returns the Mojang `minecraft:player` entity type protocol ID for `protocol` (`>= 393`).
@@ -191,6 +192,7 @@ const ATTRIBUTE_IDS: [[i32; 41]; EPOCH_COUNT] = [
     [-1, 0, 1, 2, 3, 4, -1, 5, 6, -1, 7, 8, 10, 9, 11, 12, 13, -1, 14, -1, 15, 16, 17, 18, 19, 20, 21, 22, -1, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34, 33],
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12, 14, 15, 16, 17, 18, -1, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39, 38],
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12, 14, 15, 16, 17, 18, -1, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39, 38],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12, 14, 15, 16, 17, 18, -1, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39, 38],
 ];
 
 /// Looks up the exact Mojang `minecraft:attribute` registry protocol ID for `canonical_short_name`
@@ -241,6 +243,7 @@ const LEGACY_PARTICLE_IDS: [[i32; 42]; EPOCH_COUNT] = [
     [59, 23, 22, 30, 3, 70, 31, 69, 57, 6, 18, 62, 55, 16, 46, 21, 21, 71, 12, 9, 0, 43, 57, 58, 60, 19, 32, 56, -1, 4, 14, 54, 59, 52, 45, 2, 47, 1, 1, 61, -1, 17],
     [66, 30, 29, 37, 3, 77, 38, 76, 64, 13, 25, 69, 62, 23, 53, 28, 28, 78, 19, 16, 0, 50, 64, 65, 67, 26, 39, 63, -1, 11, 21, 61, 66, 59, 52, 2, 54, 1, 1, 68, -1, 24],
     [69, 30, 29, 37, 3, 80, 38, 79, 67, 13, 25, 72, 65, 23, 56, 28, 28, 81, 19, 16, 0, 53, 67, 68, 70, 26, 39, 66, -1, 11, 21, 64, 69, 62, 55, 2, 57, 1, 1, 71, -1, 24],
+    [69, 30, 29, 38, 3, 80, 39, 79, 67, 13, 25, 72, 65, 23, 57, 28, 28, 81, 19, 16, 0, 54, 67, 68, 70, 26, 40, 66, -1, 11, 21, 104, 69, 63, 56, 2, 58, 1, 1, 71, -1, 24],
 ];
 
 const PARTICLE_NAMES: [&str; 45] = [
@@ -274,6 +277,7 @@ const PARTICLE_BY_NAME_IDS: [[i32; 45]; EPOCH_COUNT] = [
     [21, 0, 2, 1, 2, 3, 4, 6, 7, 8, 9, 12, 14, 16, 17, 19, 18, 20, 21, 23, 22, 29, 30, 31, 32, 43, 45, 46, 47, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 65, 70, 67, 68, 69, 71],
     [28, 0, 2, 1, 2, 3, 11, 13, 14, 15, 16, 19, 21, 23, 24, 26, 25, 27, 28, 30, 29, 36, 37, 38, 39, 50, 52, 53, 54, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 72, 77, 74, 75, 76, 78],
     [28, 0, 2, 1, 2, 3, 11, 13, 14, 15, 16, 19, 21, 23, 24, 26, 25, 27, 28, 30, 29, 36, 37, 38, 39, 53, 55, 56, 57, 62, 64, 65, 66, 67, 68, 69, 70, 71, 72, 75, 80, 77, 78, 79, 81],
+    [-1, 0, -1, 1, 2, 3, 11, 13, 14, 15, 16, 19, 21, 23, 24, 26, 25, 27, 28, 30, 29, 37, 38, 39, 40, 54, 56, 57, 58, 63, 104, 65, 66, 67, 68, 69, 70, 71, 72, 75, 80, 77, 78, 79, 81],
 ];
 
 /// Translates a 1.8.9 numeric particle ID (`0..=41`) to the Mojang particle type ID for `protocol`.
@@ -328,6 +332,7 @@ const LEGACY_MOB_EFFECT_IDS: [[i32; 23]; EPOCH_COUNT] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
 ];
 
 const MOB_EFFECT_NAMES: [&str; 23] = [
@@ -347,6 +352,7 @@ const MOB_EFFECT_BY_NAME_IDS: [[i32; 23]; EPOCH_COUNT] = [
     [22, 15, 12, 3, 21, 17, 7, 6, 14, 8, 4, 9, 16, 19, 10, 11, 23, 2, 1, 5, 13, 18, 20],
     [22, 15, 12, 3, 21, 17, 7, 6, 14, 8, 4, 9, 16, 19, 10, 11, 23, 2, 1, 5, 13, 18, 20],
     [22, 15, 12, 3, 21, 17, 7, 6, 14, 8, 4, 9, 16, 19, 10, 11, 23, 2, 1, 5, 13, 18, 20],
+    [21, 14, 11, 2, 20, 16, 6, 5, 13, 7, 3, 8, 15, 18, 9, 10, 22, 1, 0, 4, 12, 17, 19],
     [21, 14, 11, 2, 20, 16, 6, 5, 13, 7, 3, 8, 15, 18, 9, 10, 22, 1, 0, 4, 12, 17, 19],
     [21, 14, 11, 2, 20, 16, 6, 5, 13, 7, 3, 8, 15, 18, 9, 10, 22, 1, 0, 4, 12, 17, 19],
     [21, 14, 11, 2, 20, 16, 6, 5, 13, 7, 3, 8, 15, 18, 9, 10, 22, 1, 0, 4, 12, 17, 19],
@@ -417,6 +423,7 @@ const ENCHANTMENT_WIRE_IDS: [[i32; 25]; EPOCH_COUNT] = [
     [27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21],
     [27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21],
     [27, 11, 9, 3, 26, 30, 0, 38, 7, 32, 34, 1, 17, 10, 18, 8, 33, 39, 13, 25, 28, 12, 16, 20, 21],
+    [28, 11, 9, 3, 27, 31, 0, 39, 7, 33, 35, 1, 17, 10, 18, 8, 34, 40, 13, 26, 29, 12, 16, 20, 22],
     [28, 11, 9, 3, 27, 31, 0, 39, 7, 33, 35, 1, 17, 10, 18, 8, 34, 40, 13, 26, 29, 12, 16, 20, 22],
     [28, 11, 9, 3, 27, 31, 0, 39, 7, 33, 35, 1, 17, 10, 18, 8, 34, 40, 13, 26, 29, 12, 16, 20, 22],
     [28, 11, 9, 3, 27, 31, 0, 39, 7, 33, 35, 1, 17, 10, 18, 8, 34, 40, 13, 26, 29, 12, 16, 20, 22],
@@ -594,14 +601,17 @@ const POTION_IDS: [[i32; 47]; EPOCH_COUNT] = [
     [3, -1, 11, 26, 24, 45, 6, 8, 12, 7, 9, 5, 29, 32, 41, 17, 35, 14, 20, 23, 38, 39, 1, 4, 44, 28, 31, 40, 16, 34, 27, 25, 10, 30, 33, 18, 36, 15, 21, 13, 2, 19, 0, 22, 37, 43, 42],
     [3, -1, 11, 26, 24, 45, 6, 8, 12, 7, 9, 5, 29, 32, 41, 17, 35, 14, 20, 23, 38, 39, 1, 4, 44, 28, 31, 40, 16, 34, 27, 25, 10, 30, 33, 18, 36, 15, 21, 13, 2, 19, 0, 22, 37, 43, 42],
     [3, -1, 11, 26, 24, 45, 6, 8, 12, 7, 9, 5, 29, 32, 41, 17, 35, 14, 20, 23, 38, 39, 1, 4, 44, 28, 31, 40, 16, 34, 27, 25, 10, 30, 33, 18, 36, 15, 21, 13, 2, 19, 0, 22, 37, 43, 42],
+    [3, -1, 11, 26, 24, 45, 6, 8, 12, 7, 9, 5, 29, 32, 41, 17, 35, 14, 20, 23, 38, 39, 1, 4, 44, 28, 31, 40, 16, 34, 27, 25, 10, 30, 33, 18, 36, 15, 21, 13, 2, 19, 0, 22, 37, 43, 42],
 ];
 
 const POTION_ORDERED_0: &[&str] = &[];
 const POTION_ORDERED_1: &[&str] = &["empty", "water", "mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility", "long_invisibility", "leaping", "long_leaping", "strong_leaping", "fire_resistance", "long_fire_resistance", "swiftness", "long_swiftness", "strong_swiftness", "slowness", "long_slowness", "strong_slowness", "turtle_master", "long_turtle_master", "strong_turtle_master", "water_breathing", "long_water_breathing", "healing", "strong_healing", "harming", "strong_harming", "poison", "long_poison", "strong_poison", "regeneration", "long_regeneration", "strong_regeneration", "strength", "long_strength", "strong_strength", "weakness", "long_weakness", "luck", "slow_falling", "long_slow_falling"];
 const POTION_ORDERED_2: &[&str] = &["water", "mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility", "long_invisibility", "leaping", "long_leaping", "strong_leaping", "fire_resistance", "long_fire_resistance", "swiftness", "long_swiftness", "strong_swiftness", "slowness", "long_slowness", "strong_slowness", "turtle_master", "long_turtle_master", "strong_turtle_master", "water_breathing", "long_water_breathing", "healing", "strong_healing", "harming", "strong_harming", "poison", "long_poison", "strong_poison", "regeneration", "long_regeneration", "strong_regeneration", "strength", "long_strength", "strong_strength", "weakness", "long_weakness", "luck", "slow_falling", "long_slow_falling", "wind_charged", "weaving", "oozing", "infested"];
 
+const POTION_ORDERED_3: &[&str] = &["water", "mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility", "long_invisibility", "leaping", "long_leaping", "strong_leaping", "fire_resistance", "long_fire_resistance", "swiftness", "long_swiftness", "strong_swiftness", "slowness", "long_slowness", "strong_slowness", "turtle_master", "long_turtle_master", "strong_turtle_master", "water_breathing", "long_water_breathing", "healing", "strong_healing", "harming", "strong_harming", "poison", "long_poison", "strong_poison", "regeneration", "long_regeneration", "strong_regeneration", "strength", "long_strength", "strong_strength", "weakness", "long_weakness", "luck", "slow_falling", "long_slow_falling", "wind_charged", "weaving", "oozing", "infested", "freezing", "long_freezing"];
+
 const POTION_ORDERED_BY_EPOCH: [&[&str]; EPOCH_COUNT] = [
-    POTION_ORDERED_0, POTION_ORDERED_0, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2
+    POTION_ORDERED_0, POTION_ORDERED_0, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_1, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_2, POTION_ORDERED_3
 ];
 
 /// Normalizes a 1.8.9 potion damage value (including splash potions with bit `0x4000`)
@@ -803,6 +813,7 @@ const MENU_IDS: [[i32; 27]; EPOCH_COUNT] = [
     [8, 9, 10, 11, -1, 23, 7, 12, 13, 14, 6, 0, 1, 2, 3, 4, 5, 15, 16, 17, -1, 18, 19, 20, 21, 22, 24],
     [8, 9, 10, 11, -1, 23, 7, 12, 13, 14, 6, 0, 1, 2, 3, 4, 5, 15, 16, 17, -1, 18, 19, 20, 21, 22, 24],
     [8, 9, 10, 11, -1, 23, 7, 12, 13, 14, 6, 0, 1, 2, 3, 4, 5, 15, 16, 17, -1, 18, 19, 20, 21, 22, 24],
+    [9, 10, 11, 12, -1, 24, 7, 13, 14, 15, 6, 0, 1, 2, 3, 4, 5, 16, 17, 18, -1, 19, 20, 21, 22, 23, 25],
 ];
 
 /// Looks up the exact Mojang `minecraft:menu` registry protocol ID by name (e.g., `"generic_9x3"`,
@@ -1076,6 +1087,8 @@ const POTTED_PLANT_STATES: [[i32; 21]; EPOCH_COUNT] = [
     [10643, 10641, 10631, 10632, 10633, 10634, 10655, 10656, 10658, 10657, 10640, 10635, 10637, 10644, 10645, 10646, 10647, 10648, 10649, 10650, 10651],
     // V26_3
     [12386, 12384, 12373, 12374, 12375, 12376, 12398, 12399, 12401, 12400, 12383, 12377, 12379, 12387, 12388, 12389, 12390, 12391, 12392, 12393, 12394],
+    // V26_4
+    [12799, 12797, 12786, 12787, 12788, 12789, 12811, 12812, 12814, 12813, 12796, 12790, 12792, 12800, 12801, 12802, 12803, 12804, 12805, 12806, 12807],
 ];
 
 /// Resolves a 1.8.9 `FlowerPot` block entity `(Item, Data)` into the exact `1.13–26.4+` Mojang

@@ -528,8 +528,8 @@ async fn legacy_1_8_9_bw_lobby_production_config_void_surrounding_chunks_and_pla
     Ok(())
 }
 
-/// 2. Same-dimension Overworld -> Overworld world transfers (`bw_lobby` <-> `arena_lighthouse`
-///    <-> `arena_acropolis`) MUST unload old chunks BEFORE sending new chunks (0 in-place
+/// 2. Same-dimension Overworld -> Overworld world transfers (`bw_lobby` <-> `arena_sunspire`
+///    <-> `arena_jade_pagoda`) MUST unload old chunks BEFORE sending new chunks (0 in-place
 ///    overwrites, 0 orphaned entities) and render players visibly in overlapping chunk (0, 0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_1_8_9_same_dimension_world_transfers_unload_before_load_and_preserve_visibility()
@@ -540,8 +540,8 @@ async fn legacy_1_8_9_same_dimension_world_transfers_unload_before_load_and_pres
     let addr = server.local_addr();
     let handle = server.server_handle();
 
-    handle.load_world_readonly("arena_lighthouse", &repo.join("maps/arenas/lighthouse"), "empty")?;
-    handle.load_world_readonly("arena_acropolis", &repo.join("maps/arenas/acropolis"), "empty")?;
+    handle.load_world_readonly("arena_sunspire", &repo.join("maps/arenas/sunspire"), "empty")?;
+    handle.load_world_readonly("arena_jade_pagoda", &repo.join("maps/arenas/jade_pagoda"), "empty")?;
 
     let (mut c_a, mut sim_a) = login_and_sim(addr, "Xfer189A").await?;
     let (mut c_b, mut sim_b) = login_and_sim(addr, "Xfer189B").await?;
@@ -552,10 +552,10 @@ async fn legacy_1_8_9_same_dimension_world_transfers_unload_before_load_and_pres
     let snap_b = handle.get_player_by_name("Xfer189B").expect("B");
 
     let hops = [
-        ("arena_lighthouse", Location::new(0.5, 140.0, 0.5, 0.0, 0.0, false)),
-        ("arena_acropolis", Location::new(0.5, 148.0, 0.5, 0.0, 0.0, false)),
+        ("arena_sunspire", Location::new(0.5, 140.0, 0.5, 0.0, 0.0, false)),
+        ("arena_jade_pagoda", Location::new(0.5, 148.0, 0.5, 0.0, 0.0, false)),
         ("world", Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true)),
-        ("arena_lighthouse", Location::new(16.5, 70.0, -16.5, 90.0, 0.0, false)),
+        ("arena_sunspire", Location::new(16.5, 70.0, -16.5, 90.0, 0.0, false)),
     ];
 
     for (world_name, loc) in hops {

@@ -8,4 +8,6 @@ plugins/*.so
 plugins/*.dylib
 plugins/*.dll
 maps/downloaded/
+maps/hypixel_archive/
+
 

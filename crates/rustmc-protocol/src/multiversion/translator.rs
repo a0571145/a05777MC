@@ -12,14 +12,15 @@ use crate::multiversion::chunk_translator::{
     translate_chunk_data_with_block_entities, translate_chunk_data_with_sky_light,
 };
 use crate::multiversion::config_phase::{
-    build_legacy_registry_codec_nbt_for_version, dimension_type_named_nbt_for_version,
+    build_legacy_registry_codec_nbt_for_version_cached,
+    dimension_type_named_nbt_for_version_cached,
 };
 use crate::multiversion::generated;
 use crate::multiversion::items::{
     chat_component_to_legacy_str, decode_slot, decode_untrusted_slot, encode_slot,
 };
 use crate::multiversion::nbt_text::{write_text_component, NbtValue};
-use crate::multiversion::packet_ids::NO_PACKET_ID;
+use crate::multiversion::packet_ids::{ClientboundPacketIds, ServerboundPacketIds, NO_PACKET_ID};
 use crate::multiversion::version::ProtocolVersion;
 use crate::packets::{
     steer_flags, BlockChangeRecord, ChatPosition, ClientStatusAction, EntityActionKind,
@@ -29,13 +30,18 @@ use crate::packets::{
 };
 use crate::state::ConnectionState;
 use crate::varint::{PacketReader, PacketWriter};
+use bytes::{Bytes, BytesMut};
 use rustmc_types::{
     format_uuid_hyphenated, BlockPos, BlockState, ChatComponent, Dimension, EntityId, ItemStack,
     Location, PlayerAbilities, ProfileProperty,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+static GLOBAL_SOUND_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 const LP_VEC3_MAX_QUANTIZED: f64 = 32_766.0;
 const LP_VEC3_ABS_MAX: f64 = 1.717_986_918_3e10; // ((1u64 << 34) - 1) as f64
@@ -178,6 +184,184 @@ pub fn translate_channel_inbound(channel: &str) -> String {
     }
 }
 
+/// Returns `true` if `pkt` can be translated identically for every viewer on the same
+/// [`ProtocolVersion`] without reading or mutating per-connection [`VersionTranslator`] state.
+///
+/// Stateful packets (`JoinGame`, `Respawn`, `SpawnPosition`, `PlayerPositionAndLook`,
+/// `HeldItemChange`, `SpawnPlayer`, `SpawnObject`, `SpawnMob`, `DestroyEntities`,
+/// `EntityMetadata`, `AttachEntity`, `ChunkData`, `ChunkDataWithBlockEntities`, `MapChunkBulk`,
+/// `OpenWindow`, `CloseWindow`, `SetSlot`, `WindowItems`, `ConfirmTransaction`, `TabComplete`)
+/// return `false` so per-player translator tracking remains consistent.
+pub const fn is_stateless_play_clientbound(pkt: &PlayClientbound) -> bool {
+    matches!(
+        pkt,
+        PlayClientbound::KeepAlive { .. }
+            | PlayClientbound::ChatMessage { .. }
+            | PlayClientbound::TimeUpdate { .. }
+            | PlayClientbound::EntityEquipment { .. }
+            | PlayClientbound::UpdateHealth { .. }
+            | PlayClientbound::Animation { .. }
+            | PlayClientbound::CollectItem { .. }
+            | PlayClientbound::EntityVelocity { .. }
+            | PlayClientbound::EntityRelativeMove { .. }
+            | PlayClientbound::EntityLook { .. }
+            | PlayClientbound::EntityLookAndRelativeMove { .. }
+            | PlayClientbound::EntityTeleport { .. }
+            | PlayClientbound::EntityHeadLook { .. }
+            | PlayClientbound::EntityStatus { .. }
+            | PlayClientbound::EntityEffect { .. }
+            | PlayClientbound::RemoveEntityEffect { .. }
+            | PlayClientbound::SetExperience { .. }
+            | PlayClientbound::EntityProperties { .. }
+            | PlayClientbound::UpdateBlockEntity { .. }
+            | PlayClientbound::BlockAction { .. }
+            | PlayClientbound::UpdateSign { .. }
+            | PlayClientbound::MultiBlockChange { .. }
+            | PlayClientbound::BlockChange { .. }
+            | PlayClientbound::SoundEffect { .. }
+            | PlayClientbound::Particle { .. }
+            | PlayClientbound::ChangeGameState { .. }
+            | PlayClientbound::PlayerListItem(_)
+            | PlayClientbound::PlayerAbilities(_)
+            | PlayClientbound::ScoreboardObjective { .. }
+            | PlayClientbound::UpdateScore { .. }
+            | PlayClientbound::DisplayScoreboard { .. }
+            | PlayClientbound::Teams { .. }
+            | PlayClientbound::PluginMessage { .. }
+            | PlayClientbound::Disconnect { .. }
+            | PlayClientbound::ServerDifficulty { .. }
+            | PlayClientbound::Title(_)
+            | PlayClientbound::PlayerListHeaderAndFooter { .. }
+            | PlayClientbound::BlockChangedAck { .. }
+            | PlayClientbound::SetCenterChunk { .. }
+            | PlayClientbound::ChunkBatchStart
+            | PlayClientbound::ChunkBatchFinished { .. }
+            | PlayClientbound::PongResponse { .. }
+            | PlayClientbound::UpdateTags
+    ) || matches!(
+        pkt,
+        PlayClientbound::Explosion {
+            player_vx,
+            player_vy,
+            player_vz,
+            ..
+        } if *player_vx == 0.0 && *player_vy == 0.0 && *player_vz == 0.0
+    )
+}
+
+thread_local! {
+    static TLS_STATELESS_TRANSLATOR: RefCell<VersionTranslator> =
+        RefCell::new(VersionTranslator::new(ProtocolVersion::V1_8_9));
+}
+
+/// Translates a stateless [`PlayClientbound`] packet into raw `(packet_id, payload)` wire frames
+/// for `version`, or returns `None` for stateful packets that depend on per-connection
+/// [`VersionTranslator`] state.
+pub fn encode_play_clientbound_raw_stateless(
+    version: ProtocolVersion,
+    pkt: &PlayClientbound,
+) -> Option<Vec<(i32, Vec<u8>)>> {
+    if !is_stateless_play_clientbound(pkt) {
+        return None;
+    }
+    TLS_STATELESS_TRANSLATOR.with(|cell| {
+        let mut translator = cell.borrow_mut();
+        translator.version = version;
+        translator.cb_ids = version.clientbound_ids_ref();
+        translator.sb_ids = version.serverbound_ids_ref();
+        if matches!(pkt, PlayClientbound::SoundEffect { .. }) {
+            translator.sound_seed_state =
+                GLOBAL_SOUND_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        }
+        translator.encode_play_clientbound(pkt).ok()
+    })
+}
+
+/// Encodes AND pre-frames one or more stateless broadcast [`PlayClientbound`] packets sequentially
+/// into a single unencrypted wire buffer `out` for `(version, compression_threshold)` so all
+/// viewers on that protocol/threshold can send all concatenated frames via ONE
+/// [`crate::MinecraftStream::buffer_preframed`] call.
+///
+/// Returns `None` if any packet in `packets` is stateful or exceeds wire limits, leaving `out`
+/// truncated back to its original length. Pass `compression_threshold < 0` for uncompressed framing.
+pub fn preframe_stateless_packets_into(
+    version: ProtocolVersion,
+    compression_threshold: i32,
+    packets: &[&PlayClientbound],
+    out: &mut BytesMut,
+) -> Option<()> {
+    for pkt in packets {
+        if !is_stateless_play_clientbound(pkt) {
+            return None;
+        }
+    }
+    let start_len = out.len();
+    TLS_STATELESS_TRANSLATOR.with(|cell| {
+        let mut translator = cell.borrow_mut();
+        translator.version = version;
+        translator.cb_ids = version.clientbound_ids_ref();
+        translator.sb_ids = version.serverbound_ids_ref();
+        for pkt in packets {
+            if matches!(pkt, PlayClientbound::SoundEffect { .. }) {
+                translator.sound_seed_state =
+                    GLOBAL_SOUND_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+            }
+            let Ok(raw_frames) = translator.encode_play_clientbound(pkt) else {
+                out.truncate(start_len);
+                return None;
+            };
+            for (packet_id, payload) in raw_frames {
+                if crate::frame::try_preframe_packet_into(
+                    compression_threshold,
+                    packet_id,
+                    &payload,
+                    out,
+                )
+                .is_err()
+                {
+                    out.truncate(start_len);
+                    return None;
+                }
+            }
+        }
+        Some(())
+    })
+}
+
+/// Convenience wrapper around [`preframe_stateless_packets_into`] encoding 1 or more stateless
+/// [`PlayClientbound`] packets into a single concatenated [`Bytes`] wire buffer.
+pub fn preframe_stateless_broadcast_batch(
+    version: ProtocolVersion,
+    compression_threshold: i32,
+    packets: &[&PlayClientbound],
+) -> Option<Bytes> {
+    let mut buf = BytesMut::with_capacity(packets.len() * 32);
+    preframe_stateless_packets_into(version, compression_threshold, packets, &mut buf)?;
+    Some(buf.freeze())
+}
+
+/// Encodes AND pre-frames (length prefix + optional zlib compression via the thread-local pooled
+/// compressor) a stateless broadcast [`PlayClientbound`] packet once per
+/// `(version, compression_threshold)` so all viewers can send the resulting [`Bytes`] frames via
+/// [`crate::MinecraftStream::buffer_preframed`] with zero per-viewer translation or compression.
+///
+/// Returns `None` for stateful packets that require per-player [`VersionTranslator`] state (or if
+/// a frame exceeds wire limits). Pass `compression_threshold < 0` for uncompressed framing.
+pub fn preframe_stateless_broadcast(
+    version: ProtocolVersion,
+    compression_threshold: i32,
+    pkt: &PlayClientbound,
+) -> Option<Vec<Bytes>> {
+    let raw_frames = encode_play_clientbound_raw_stateless(version, pkt)?;
+    let mut framed = Vec::with_capacity(raw_frames.len());
+    for (packet_id, payload) in raw_frames {
+        let frame =
+            crate::frame::try_preframe_packet(compression_threshold, packet_id, &payload).ok()?;
+        framed.push(frame);
+    }
+    Some(framed)
+}
+
 #[allow(dead_code)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum SpawnedEntityKind {
@@ -240,9 +424,12 @@ impl SpawnedEntityKind {
 pub struct VersionTranslator {
     pub version: ProtocolVersion,
     pub legacy_pvp_1_8: bool,
+    cb_ids: &'static ClientboundPacketIds,
+    sb_ids: &'static ServerboundPacketIds,
     current_dimension: Dimension,
     view_distance: i32,
     online_mode: bool,
+    compression_enabled: bool,
     next_teleport_id: i32,
     pending_teleports: VecDeque<(i32, Location)>,
     confirmed_teleports: VecDeque<(i32, Location, Option<Location>)>,
@@ -280,9 +467,12 @@ impl VersionTranslator {
         Self {
             version,
             legacy_pvp_1_8,
+            cb_ids: version.clientbound_ids_ref(),
+            sb_ids: version.serverbound_ids_ref(),
             current_dimension: Dimension::Overworld,
             view_distance: 8,
             online_mode: false,
+            compression_enabled: false,
             next_teleport_id: 1,
             pending_teleports: VecDeque::new(),
             confirmed_teleports: VecDeque::new(),
@@ -334,6 +524,16 @@ impl VersionTranslator {
     /// Configures whether `26.2+` (`>= 776`) `JoinGame` reports `online_mode = true`.
     pub fn set_online_mode(&mut self, online: bool) {
         self.online_mode = online;
+    }
+
+    pub const fn compression_enabled(&self) -> bool {
+        self.compression_enabled
+    }
+
+    /// Configures whether `26.4+` (`>= 778`) `LoginFinished` sets `FLAG_COMPRESSION (0x02)` in its
+    /// trailing connection options byte so the client activates previously negotiated compression.
+    pub fn set_compression_enabled(&mut self, enabled: bool) {
+        self.compression_enabled = enabled;
     }
 
     pub fn pending_teleport_count(&self) -> usize {
@@ -522,7 +722,7 @@ impl VersionTranslator {
             .map(|(name, uuid, _)| (name, uuid))
     }
 
-    /// Encodes `EncryptionRequest (0x01)` for `self.version`.
+    /// Encodes `EncryptionRequest (0x01)` for `self.version` (`1.8.9–26.3`, RSA-1024).
     pub fn encode_encryption_request(
         &self,
         server_id: &str,
@@ -538,6 +738,90 @@ impl VersionTranslator {
             w.write_bool(should_authenticate);
         }
         (0x01, w.into_inner())
+    }
+
+    /// Encodes `26.4+` (`>= 778`) `ClientboundKeyPacket (0x01)` for X25519 `SessionKeyExchange`:
+    /// `salt (i64)`, `server_id (String <= 20)`, `server_key (X509_XDH byte array)`, `should_authenticate (bool)`.
+    pub fn encode_v26_4_key_request(
+        &self,
+        salt: i64,
+        server_id: &str,
+        server_spki: &[u8],
+        should_authenticate: bool,
+    ) -> (i32, Vec<u8>) {
+        let mut w = PacketWriter::new();
+        w.write_i64(salt);
+        w.write_string(server_id);
+        w.write_byte_array(server_spki);
+        w.write_bool(should_authenticate);
+        (0x01, w.into_inner())
+    }
+
+    /// Decodes `26.4+` (`>= 778`) `ServerboundKeyPacket (0x01)`:
+    /// `client_key (X509_XDH byte array <= 384)` + fixed 32-byte `signature` (NO length prefix).
+    pub fn decode_v26_4_key_response(
+        &self,
+        packet_id: i32,
+        payload: &[u8],
+    ) -> Result<(Vec<u8>, [u8; 32]), ProtocolError> {
+        if packet_id != 0x01 {
+            return Err(ProtocolError::UnknownPacketId {
+                state: ConnectionState::Login,
+                id: packet_id,
+            });
+        }
+        let mut r = PacketReader::new(payload);
+        let key_len = r.read_varint()?;
+        if key_len < 0 {
+            return Err(ProtocolError::NegativeLength(key_len));
+        }
+        let key_len_usize = key_len as usize;
+        if key_len_usize > crate::multiversion::session_crypto::MAX_X509_XDH_PUBLIC_KEY_LEN {
+            return Err(ProtocolError::InvalidFrame(format!(
+                "ServerboundKeyPacket XDH public key length {key_len_usize} exceeds maximum {}",
+                crate::multiversion::session_crypto::MAX_X509_XDH_PUBLIC_KEY_LEN
+            )));
+        }
+        let client_spki = r.read_vec(key_len_usize)?;
+        let sig_slice = r.read_bytes(32)?;
+        let mut signature = [0u8; 32];
+        signature.copy_from_slice(sig_slice);
+        if !r.is_empty() {
+            return Err(ProtocolError::InvalidFrame(format!(
+                "trailing {} bytes in 26.4 ServerboundKeyPacket",
+                r.remaining()
+            )));
+        }
+        Ok((client_spki, signature))
+    }
+
+    /// Encodes `26.4+` (`>= 778`) `ClientboundApplyOptionsPacket (0x06)` (`options: u8`).
+    pub fn encode_v26_4_apply_options(&self, options: u8) -> (i32, Vec<u8>) {
+        (
+            crate::multiversion::session_crypto::CLIENTBOUND_APPLY_OPTIONS_PACKET_ID,
+            vec![options],
+        )
+    }
+
+    /// Decodes `26.4+` (`>= 778`) `ServerboundOptionsAppliedPacket (0x05)` (empty unit payload).
+    pub fn decode_v26_4_options_applied(
+        &self,
+        packet_id: i32,
+        payload: &[u8],
+    ) -> Result<(), ProtocolError> {
+        if packet_id != crate::multiversion::session_crypto::SERVERBOUND_OPTIONS_APPLIED_PACKET_ID {
+            return Err(ProtocolError::UnknownPacketId {
+                state: ConnectionState::Login,
+                id: packet_id,
+            });
+        }
+        if !payload.is_empty() {
+            return Err(ProtocolError::InvalidFrame(format!(
+                "trailing {} bytes in 26.4 ServerboundOptionsAppliedPacket",
+                payload.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Decodes `EncryptionResponse (0x01)` for `self.version` into `(shared_secret, verify_challenge)`.
@@ -633,6 +917,10 @@ impl VersionTranslator {
         }
         if self.version.uses_26_2_session_id() {
             w.write_uuid(&uuid); // session_id (26.2+ / protocol >= 776)
+        }
+        if self.version.uses_26_4_deferred_connection_options() {
+            // 26.4+ (`>= 778`): ConnectionOptionsPacket flags (0x01=encryption, 0x02=compression).
+            w.write_u8(if self.compression_enabled { 0x02 } else { 0x00 });
         }
         (0x02, w.into_inner())
     }
@@ -857,6 +1145,13 @@ impl VersionTranslator {
                     slot_count,
                     entity_id,
                 } => {
+                    if *window_id > 0 {
+                        self.window_slot_cache.retain(|&wid, _| wid == 0);
+                        self.window_top_slots.clear();
+                        self.brewing_stand_windows.clear();
+                    } else {
+                        self.window_slot_cache.remove(window_id);
+                    }
                     let mut w = PacketWriter::new();
                     w.write_u8(*window_id);
                     w.write_string(window_type);
@@ -876,8 +1171,7 @@ impl VersionTranslator {
                     return Ok(vec![(0x33, w.into_inner())]);
                 }
                 PlayClientbound::PlayerListItem(action) => {
-                    let ids = self.version.clientbound_ids();
-                    return Ok(encode_player_list_modern(action, self.version, &ids));
+                    return Ok(encode_player_list_modern(action, self.version, self.cb_ids));
                 }
                 PlayClientbound::UpdateScore {
                     score_name,
@@ -943,7 +1237,7 @@ impl VersionTranslator {
             return Ok(vec![(pkt.packet_id(), w.into_inner())]);
         }
 
-        let ids = self.version.clientbound_ids();
+        let ids = self.cb_ids;
         let ver = self.version;
         let mut out = Vec::new();
 
@@ -1532,8 +1826,17 @@ impl VersionTranslator {
             } => {
                 let mut w = PacketWriter::new();
                 w.write_varint(entity_id.0);
-                if ver.protocol >= 777 {
-                    // 26.3+ (>= 777): flags (bit0=on_ground, bit1=SINGLE_STEP), interpolation_steps(3), dx, dy, dz.
+                if ver.uses_26_4_entity_movement() {
+                    // 26.4+ (>= 778): flags (bit0=on_ground, bit1..=stepCount=1), start_immediately(bool),
+                    // ticks(3), dx, dy, dz.
+                    w.write_varint(i32::from(*on_ground) | 2);
+                    w.write_bool(false); // start_immediately
+                    w.write_varint(3);
+                    w.write_i16((*delta_x as i16) * 128);
+                    w.write_i16((*delta_y as i16) * 128);
+                    w.write_i16((*delta_z as i16) * 128);
+                } else if ver.protocol >= 777 {
+                    // 26.3 (777): flags (bit0=on_ground, bit1=SINGLE_STEP), interpolation_steps(3), dx, dy, dz.
                     w.write_varint(i32::from(*on_ground) | 2);
                     w.write_varint(3);
                     w.write_i16((*delta_x as i16) * 128);
@@ -1578,8 +1881,19 @@ impl VersionTranslator {
             } => {
                 let mut w = PacketWriter::new();
                 w.write_varint(entity_id.0);
-                if ver.protocol >= 777 {
-                    // 26.3+ (>= 777): flags (bit0=on_ground, bit1=SINGLE_STEP), interpolation_steps(3), dx, dy, dz, yaw, pitch.
+                if ver.uses_26_4_entity_movement() {
+                    // 26.4+ (>= 778): flags (bit0=on_ground, bit1..=stepCount=1), start_immediately(bool),
+                    // ticks(3), dx, dy, dz, yaw, pitch.
+                    w.write_varint(i32::from(*on_ground) | 2);
+                    w.write_bool(false); // start_immediately
+                    w.write_varint(3);
+                    w.write_i16((*delta_x as i16) * 128);
+                    w.write_i16((*delta_y as i16) * 128);
+                    w.write_i16((*delta_z as i16) * 128);
+                    w.write_i8(*yaw);
+                    w.write_i8(*pitch);
+                } else if ver.protocol >= 777 {
+                    // 26.3 (777): flags (bit0=on_ground, bit1=SINGLE_STEP), interpolation_steps(3), dx, dy, dz, yaw, pitch.
                     w.write_varint(i32::from(*on_ground) | 2);
                     w.write_varint(3);
                     w.write_i16((*delta_x as i16) * 128);
@@ -1609,8 +1923,25 @@ impl VersionTranslator {
                 let fx = *x as f64 / 32.0;
                 let fy = *y as f64 / 32.0;
                 let fz = *z as f64 / 32.0;
-                if ver.protocol >= 777 && ids.entity_position_sync != NO_PACKET_ID {
-                    // 26.3+ (>= 777): stepped EntityPositionSync (no delta velocity).
+                if ver.uses_26_4_entity_movement() && ids.entity_position_sync != NO_PACKET_ID {
+                    // 26.4+ (>= 778): PositionPath::Stepped (+ start_immediately bool) + y_head_rot f32.
+                    let mut w = PacketWriter::new();
+                    w.write_varint(entity_id.0);
+                    w.write_varint(1); // PositionPath::Type::STEPPED
+                    w.write_varint(1); // 1 step
+                    w.write_f64(fx);
+                    w.write_f64(fy);
+                    w.write_f64(fz);
+                    w.write_varint(3); // tickOffset
+                    w.write_bool(false); // startImmediately
+                    let yaw_deg = (*yaw as f32) * 360.0 / 256.0;
+                    w.write_f32(yaw_deg);
+                    w.write_f32((*pitch as f32) * 360.0 / 256.0);
+                    w.write_f32(yaw_deg); // yHeadRot
+                    w.write_bool(*on_ground);
+                    out.push((ids.entity_position_sync, w.into_inner()));
+                } else if ver.protocol >= 777 && ids.entity_position_sync != NO_PACKET_ID {
+                    // 26.3 (777): stepped EntityPositionSync (no delta velocity).
                     let mut w = PacketWriter::new();
                     w.write_varint(entity_id.0);
                     w.write_varint(1); // Stepped
@@ -2141,10 +2472,30 @@ impl VersionTranslator {
                 player_vz,
             } => {
                 let mut w = PacketWriter::new();
-                if ver.protocol >= 768 {
+                if ver.uses_26_4_explosion_format() {
+                    // 26.4+ (>= 778): center f64x3, radius f32, blockCount i32,
+                    // Optional<ParticleOptions>, Optional<Holder<SoundEvent>>, WeightedList blockParticles.
+                    w.write_f64(*x as f64);
+                    w.write_f64(*y as f64);
+                    w.write_f64(*z as f64);
+                    w.write_f32(*radius);
+                    w.write_i32(records.len() as i32);
+                    let (particle_name, fallback_legacy) = if *radius >= 2.0 {
+                        ("minecraft:explosion_emitter", 2)
+                    } else {
+                        ("minecraft:explosion", 1)
+                    };
+                    let particle_id = generated::particle_by_name(ver.protocol, particle_name)
+                        .unwrap_or_else(|| translate_particle_id(fallback_legacy, ver));
+                    w.write_bool(true); // explosionParticle present
+                    w.write_varint(particle_id);
+                    w.write_bool(true); // explosionSound present
+                    write_inline_sound_event(&mut w, "minecraft:entity.generic.explode");
+                    w.write_varint(0); // blockParticles WeightedList
+                } else if ver.protocol >= 768 {
                     // 1.21.2 - 1.21.8: center f64x3, optional knockback vec3, particle, Holder<SoundEvent>
                     // 1.21.9 - 26.2: + radius f32, block_count i32, block_particles WeightedList
-                    // 26.3+: + trailing play_sound bool
+                    // 26.3: + trailing play_sound bool
                     w.write_f64(*x as f64);
                     w.write_f64(*y as f64);
                     w.write_f64(*z as f64);
@@ -2218,6 +2569,22 @@ impl VersionTranslator {
                     }
                 }
                 out.push((ids.explosion, w.into_inner()));
+                if ver.uses_26_4_explosion_format()
+                    && ids.add_entity_motion != NO_PACKET_ID
+                    && (*player_vx != 0.0 || *player_vy != 0.0 || *player_vz != 0.0)
+                {
+                    if let Some(self_id) = self.self_entity_id {
+                        let mut mw = PacketWriter::new();
+                        mw.write_varint(self_id);
+                        write_lp_vec3(
+                            &mut mw,
+                            *player_vx as f64,
+                            *player_vy as f64,
+                            *player_vz as f64,
+                        );
+                        out.push((ids.add_entity_motion, mw.into_inner()));
+                    }
+                }
                 if ver.protocol >= 768 && !records.is_empty() {
                     type SectionBlockOffsets = BTreeMap<(i32, i32, i32), BTreeSet<(u8, u8, u8)>>;
                     let base_x = x.floor() as i32;
@@ -2392,12 +2759,14 @@ impl VersionTranslator {
                 slot_count,
                 entity_id,
             } => {
-                self.window_slot_cache.remove(window_id);
                 if *window_id > 0 {
+                    // Only one non-zero container window can be open at a time; purge stale
+                    // non-zero container caches while keeping player inventory (window 0).
+                    self.window_slot_cache.retain(|&wid, _| wid == 0);
+                    self.window_top_slots.clear();
+                    self.brewing_stand_windows.clear();
                     if window_type == "minecraft:brewing_stand" {
                         self.brewing_stand_windows.insert(*window_id);
-                    } else {
-                        self.brewing_stand_windows.remove(window_id);
                     }
                     let top_slots: i16 = match window_type.as_str() {
                         "minecraft:dispenser" | "minecraft:dropper" => 9,
@@ -2410,6 +2779,8 @@ impl VersionTranslator {
                         _ => (*slot_count as i16).max(9),
                     };
                     self.window_top_slots.insert(*window_id, top_slots);
+                } else {
+                    self.window_slot_cache.remove(window_id);
                 }
                 let mut w = PacketWriter::new();
                 if ver.protocol >= 477 {
@@ -2639,7 +3010,7 @@ impl VersionTranslator {
                 }
             }
             PlayClientbound::PlayerListItem(action) => {
-                out.extend(encode_player_list_modern(action, ver, &ids));
+                out.extend(encode_player_list_modern(action, ver, ids));
             }
             PlayClientbound::PlayerAbilities(abilities) => {
                 let mut w = PacketWriter::new();
@@ -2998,7 +3369,7 @@ impl VersionTranslator {
         }
 
         let ver = self.version;
-        let ids = ver.serverbound_ids();
+        let ids = self.sb_ids;
 
         // Clear right-click burst deduplication windows on any unrelated packet.
         if packet_id != ids.use_item
@@ -4939,11 +5310,11 @@ fn encode_join_game(
         w.write_string("minecraft:overworld");
         w.write_string("minecraft:the_nether");
         w.write_string("minecraft:the_end");
-        w.write_bytes(&build_legacy_registry_codec_nbt_for_version(ver));
+        w.write_bytes(&build_legacy_registry_codec_nbt_for_version_cached(ver));
         if ver.protocol >= 759 || ver.protocol < 751 {
             w.write_string(world_name); // String identifier in 1.16-1.16.1 (735-736) and 1.19-1.20.1 (759-763)
         } else {
-            w.write_bytes(&dimension_type_named_nbt_for_version(ver, dimension));
+            w.write_bytes(&dimension_type_named_nbt_for_version_cached(ver, dimension));
         }
         w.write_string(world_name);
         w.write_i64(0); // hashed_seed
@@ -4985,7 +5356,9 @@ fn encode_join_game(
             w.write_string(world_name);
         }
         w.write_string(world_name);
-        w.write_i64(0); // hashed_seed
+        if !ver.uses_26_4_spawn_info_format() {
+            w.write_i64(0); // hashed_seed (removed in 26.4 / protocol >= 778)
+        }
         if ver.uses_26_3_varint_gamemode() {
             w.write_varint(gamemode.as_u8() as i32);
             w.write_varint(0); // previous_gamemode OptionalVarInt (0 = None)
@@ -4993,7 +5366,9 @@ fn encode_join_game(
             w.write_u8(gamemode.as_u8());
             w.write_i8(-1); // previous_gamemode
         }
-        w.write_bool(false); // is_debug
+        if !ver.uses_26_4_spawn_info_format() {
+            w.write_bool(false); // is_debug (removed in 26.4 / protocol >= 778)
+        }
         w.write_bool(level_type == "flat");
         w.write_bool(false); // has_death_location
         w.write_varint(0); // portal_cooldown
@@ -5036,7 +5411,7 @@ fn encode_respawn(
         if ver.protocol >= 759 || ver.protocol < 751 {
             w.write_string(world_name);
         } else {
-            w.write_bytes(&dimension_type_named_nbt_for_version(ver, dimension));
+            w.write_bytes(&dimension_type_named_nbt_for_version_cached(ver, dimension));
         }
         w.write_string(world_name);
         w.write_i64(0);
@@ -5062,7 +5437,9 @@ fn encode_respawn(
             w.write_string(world_name);
         }
         w.write_string(world_name);
-        w.write_i64(0);
+        if !ver.uses_26_4_spawn_info_format() {
+            w.write_i64(0);
+        }
         if ver.uses_26_3_varint_gamemode() {
             w.write_varint(gamemode.as_u8() as i32);
             w.write_varint(0); // previous_gamemode OptionalVarInt (0 = None)
@@ -5070,7 +5447,9 @@ fn encode_respawn(
             w.write_u8(gamemode.as_u8());
             w.write_i8(-1);
         }
-        w.write_bool(false);
+        if !ver.uses_26_4_spawn_info_format() {
+            w.write_bool(false);
+        }
         w.write_bool(level_type == "flat");
         w.write_bool(false); // has_death_location
         w.write_varint(0); // portal_cooldown
@@ -5088,7 +5467,7 @@ fn encode_multi_block_change(
     records: &[BlockChangeRecord],
     ver: ProtocolVersion,
 ) -> Vec<(i32, Vec<u8>)> {
-    let ids = ver.clientbound_ids();
+    let ids = ver.clientbound_ids_ref();
     if ver.protocol < 751 {
         let mut w = PacketWriter::new();
         w.write_i32(chunk_x);
@@ -5709,7 +6088,13 @@ fn encode_entity_metadata_entries(
                                 5 => 11, // nitwit
                                 _ => 0,  // none
                             };
-                            w.write_u8(armor_stand_flags_index(ver) + 3);
+                            // 26.4+ (`>= 778`): AgeableMob added AGE_LOCKED at 17, shifting VillagerData 18 -> 19.
+                            let villager_data_idx = if ver.protocol >= 778 {
+                                armor_stand_flags_index(ver) + 4
+                            } else {
+                                armor_stand_flags_index(ver) + 3
+                            };
+                            w.write_u8(villager_data_idx);
                             w.write_varint(modern_pose_type_id(ver) - 2); // VILLAGER_DATA serializer
                             w.write_varint(2); // plains
                             w.write_varint(modern_prof);
@@ -5734,9 +6119,14 @@ fn encode_entity_metadata_entries(
                         w.write_varint(f);
                     }
                 } else if index == 16 && kind == SpawnedEntityKind::Sheep {
-                    // Sheep wool color + sheared bitfield: Byte at Mob + 2
+                    // Sheep wool color + sheared bitfield: Byte at Mob + 2 (Mob + 3 in 26.4+ due to AgeableMob.AGE_LOCKED)
                     if let MetadataValue::Byte(v) = val {
-                        w.write_u8(armor_stand_flags_index(ver) + 2);
+                        let wool_idx = if ver.protocol >= 778 {
+                            armor_stand_flags_index(ver) + 3
+                        } else {
+                            armor_stand_flags_index(ver) + 2
+                        };
+                        w.write_u8(wool_idx);
                         w.write_varint(0);
                         w.write_i8(*v);
                     }
@@ -6142,12 +6532,8 @@ mod tests {
             assert!(r.is_empty(), "trailing bytes for {ver}");
         }
 
-        // 776, 777, 778 (26.2+): appends 16-byte session_id UUID
-        for ver in [
-            ProtocolVersion::V26_2,
-            ProtocolVersion::V26_3,
-            ProtocolVersion::V26_4,
-        ] {
+        // 776, 777 (26.2–26.3): appends 16-byte session_id UUID (no trailing options byte).
+        for ver in [ProtocolVersion::V26_2, ProtocolVersion::V26_3] {
             let (_, p) = VersionTranslator::new(ver).encode_login_success(uuid, "Notch", &props);
             let mut r = PacketReader::new(&p);
             assert_eq!(r.read_uuid().unwrap(), uuid);
@@ -6159,6 +6545,25 @@ mod tests {
             r.read_string().unwrap();
             assert_eq!(r.read_uuid().unwrap(), uuid); // session_id
             assert!(r.is_empty(), "trailing bytes for {ver}");
+        }
+
+        // 778+ (26.4+): appends 16-byte session_id UUID + 1-byte connection options bitmask
+        // (`0x00` uncompressed, `0x02` when deferred compression was negotiated).
+        for (comp, expected_opts) in [(false, 0x00u8), (true, 0x02u8)] {
+            let mut tr = VersionTranslator::new(ProtocolVersion::V26_4);
+            tr.set_compression_enabled(comp);
+            let (_, p) = tr.encode_login_success(uuid, "Notch", &props);
+            let mut r = PacketReader::new(&p);
+            assert_eq!(r.read_uuid().unwrap(), uuid);
+            assert_eq!(r.read_string().unwrap(), "Notch");
+            assert_eq!(r.read_varint().unwrap(), 1);
+            r.read_string().unwrap();
+            r.read_string().unwrap();
+            assert!(r.read_bool().unwrap());
+            r.read_string().unwrap();
+            assert_eq!(r.read_uuid().unwrap(), uuid); // session_id
+            assert_eq!(r.read_u8().unwrap(), expected_opts); // options
+            assert!(r.is_empty(), "trailing bytes for 26.4 (comp={comp})");
         }
     }
 
@@ -6739,7 +7144,7 @@ mod tests {
             (ProtocolVersion::V1_21_11, 0x69),
             (ProtocolVersion::V26_1, 0x6B),
             (ProtocolVersion::V26_3, 0x6D),
-            (ProtocolVersion::V26_4, 0x6D),
+            (ProtocolVersion::V26_4, 0x6E),
         ];
 
         for (ver, expected_id) in expected_set_passengers_ids {
@@ -11606,5 +12011,500 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn open_window_purges_stale_nonzero_window_caches_without_dropping_player_inventory() {
+        let mut tr = VersionTranslator::new(ProtocolVersion::V1_21_5);
+
+        // Populate player inventory (window 0)
+        tr.encode_play_clientbound(&PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: 36,
+            item: Some(ItemStack::new(276, 1, 0)),
+        })
+        .unwrap();
+
+        // Repeatedly open new GUI windows (1..=30) without CloseWindow — e.g. BedWars shop menus!
+        for wid in 1u8..=30 {
+            let wtype = if wid % 2 == 0 {
+                "minecraft:brewing_stand"
+            } else {
+                "minecraft:chest"
+            };
+            tr.encode_play_clientbound(&PlayClientbound::OpenWindow {
+                window_id: wid,
+                window_type: wtype.to_string(),
+                window_title: ChatComponent::text(format!("Shop #{wid}")),
+                slot_count: 27,
+                entity_id: None,
+            })
+            .unwrap();
+            tr.encode_play_clientbound(&PlayClientbound::SetSlot {
+                window_id: wid as i8,
+                slot: 0,
+                item: Some(ItemStack::new(35, 16, 14)),
+            })
+            .unwrap();
+        }
+
+        // Only window 0 (player inventory) and the latest open window (30) should remain cached!
+        assert_eq!(tr.window_slot_cache.len(), 2);
+        assert!(tr.window_slot_cache.contains_key(&0));
+        assert!(tr.window_slot_cache.contains_key(&30));
+        assert_eq!(tr.window_top_slots.len(), 1);
+        assert!(tr.window_top_slots.contains_key(&30));
+        assert_eq!(tr.brewing_stand_windows.len(), 1);
+        assert!(tr.brewing_stand_windows.contains(&30));
+        assert_eq!(
+            tr.window_slot_cache.get(&0).and_then(|m| m.get(&36)),
+            Some(&Some(ItemStack::new(276, 1, 0)))
+        );
+    }
+
+    #[test]
+    fn preframe_stateless_broadcast_handles_stateless_and_rejects_stateful_packets() {
+        use crate::frame::PacketCodec;
+        use bytes::BytesMut;
+
+        let stateless_packets = [
+            PlayClientbound::KeepAlive { keep_alive_id: 42 },
+            PlayClientbound::EntityRelativeMove {
+                entity_id: EntityId(7),
+                delta_x: 4,
+                delta_y: -2,
+                delta_z: 8,
+                on_ground: true,
+            },
+            PlayClientbound::EntityHeadLook {
+                entity_id: EntityId(7),
+                head_yaw: 64,
+            },
+            PlayClientbound::ChatMessage {
+                message: ChatComponent::text("BedWars match starting in 5s!"),
+                position: ChatPosition::Chat,
+            },
+            PlayClientbound::BlockChange {
+                location: BlockPos::new(10, 64, -5),
+                block_state: BlockState::new(35, 14),
+            },
+            PlayClientbound::TimeUpdate {
+                world_age: 1200,
+                time_of_day: 6000,
+            },
+            PlayClientbound::SoundEffect {
+                sound_name: "random.explode".to_string(),
+                effect_x: 80,
+                effect_y: 512,
+                effect_z: -40,
+                volume: 1.0,
+                pitch: 63,
+            },
+        ];
+
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_3,
+        ] {
+            let mut dec = PacketCodec::new();
+            dec.set_compression(32);
+
+            for pkt in &stateless_packets {
+                assert!(is_stateless_play_clientbound(pkt));
+                let frames = preframe_stateless_broadcast(ver, 32, pkt)
+                    .expect("stateless packet must preframe");
+                assert!(!frames.is_empty());
+
+                let mut ref_tr = VersionTranslator::new(ver);
+                let expected = ref_tr.encode_play_clientbound(pkt).unwrap();
+                assert_eq!(frames.len(), expected.len());
+                for (wire, (exp_id, exp_payload)) in frames.iter().zip(expected.iter()) {
+                    let mut buf = BytesMut::from(wire.as_ref());
+                    let (got_id, got_payload) = dec.try_decode_frame(&mut buf).unwrap().unwrap();
+                    assert_eq!(got_id, *exp_id);
+                    if !matches!(pkt, PlayClientbound::SoundEffect { .. } if ver.protocol >= 759) {
+                        assert_eq!(got_payload, *exp_payload);
+                    }
+                    assert!(buf.is_empty());
+                }
+            }
+
+            // Stateful packets MUST return None so per-connection translator state is never bypassed!
+            let stateful_packets = [
+                PlayClientbound::OpenWindow {
+                    window_id: 1,
+                    window_type: "minecraft:chest".to_string(),
+                    window_title: ChatComponent::text("Shop"),
+                    slot_count: 27,
+                    entity_id: None,
+                },
+                PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 36,
+                    item: None,
+                },
+                PlayClientbound::WindowItems {
+                    window_id: 0,
+                    slots: vec![None; 45],
+                },
+                PlayClientbound::HeldItemChange { slot: 2 },
+                PlayClientbound::DestroyEntities {
+                    entity_ids: vec![EntityId(9)],
+                },
+                PlayClientbound::EntityMetadata {
+                    entity_id: EntityId(9),
+                    metadata: EntityMetadata::new(),
+                },
+                PlayClientbound::PlayerPositionAndLook {
+                    x: 0.0,
+                    y: 64.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    flags: 0,
+                },
+            ];
+            for pkt in &stateful_packets {
+                assert!(!is_stateless_play_clientbound(pkt));
+                assert!(preframe_stateless_broadcast(ver, 32, pkt).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn preframe_stateless_packets_into_combines_move_and_head_look_compressed_and_uncompressed() {
+        let move_pkt = PlayClientbound::EntityLookAndRelativeMove {
+            entity_id: EntityId(77),
+            delta_x: 16,
+            delta_y: -4,
+            delta_z: 8,
+            yaw: 64,
+            pitch: -12,
+            on_ground: true,
+        };
+        let head_pkt = PlayClientbound::EntityHeadLook {
+            entity_id: EntityId(77),
+            head_yaw: 64,
+        };
+
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_3,
+        ] {
+            let mut ref_tr = VersionTranslator::new(ver);
+            let mut expected = ref_tr.encode_play_clientbound(&move_pkt).unwrap();
+            expected.extend(ref_tr.encode_play_clientbound(&head_pkt).unwrap());
+            assert_eq!(expected.len(), 2);
+
+            for threshold in [-1, 0, 8, 256] {
+                let combined = preframe_stateless_broadcast_batch(
+                    ver,
+                    threshold,
+                    &[&move_pkt, &head_pkt],
+                )
+                .expect("combined batch must preframe");
+
+                let mut codec = crate::frame::PacketCodec::new();
+                if threshold >= 0 {
+                    codec.set_compression(threshold);
+                }
+                let mut buf = BytesMut::from(&combined[..]);
+                let mut decoded = Vec::new();
+                while let Some(frame) = codec.try_decode_frame(&mut buf).unwrap() {
+                    decoded.push(frame);
+                }
+                assert!(buf.is_empty(), "all concatenated frame bytes must be consumed");
+                assert_eq!(decoded, expected, "mismatch for ver={ver} threshold={threshold}");
+            }
+        }
+
+        // Rejecting a batch containing a stateful packet must leave `out` unmodified.
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        let stateful = PlayClientbound::HeldItemChange { slot: 1 };
+        assert!(preframe_stateless_packets_into(
+            ProtocolVersion::V1_8_9,
+            -1,
+            &[&move_pkt, &stateful],
+            &mut out
+        )
+        .is_none());
+        assert_eq!(&out[..], b"prefix");
+    }
+
+    #[test]
+    fn preframe_stateless_1_8_9_preserves_normalization_handlers() {
+        let long_score = PlayClientbound::UpdateScore {
+            score_name: "A".repeat(64),
+            action: UpdateScoreAction::CreateOrUpdate,
+            objective_name: "very_long_objective_name_12345".to_string(),
+            value: Some(7),
+        };
+        let action_bar = PlayClientbound::ChatMessage {
+            message: ChatComponent::text("Action").color(rustmc_types::ChatColor::Gold),
+            position: ChatPosition::ActionBar,
+        };
+        let mut ref_tr = VersionTranslator::new(ProtocolVersion::V1_8_9);
+        let mut expected = ref_tr.encode_play_clientbound(&long_score).unwrap();
+        expected.extend(ref_tr.encode_play_clientbound(&action_bar).unwrap());
+
+        let combined = preframe_stateless_broadcast_batch(
+            ProtocolVersion::V1_8_9,
+            -1,
+            &[&long_score, &action_bar],
+        )
+        .expect("1.8.9 stateless batch must preframe");
+
+        let mut codec = crate::frame::PacketCodec::new();
+        let mut buf = BytesMut::from(&combined[..]);
+        let mut decoded = Vec::new();
+        while let Some(frame) = codec.try_decode_frame(&mut buf).unwrap() {
+            decoded.push(frame);
+        }
+        assert!(buf.is_empty());
+        assert_eq!(
+            decoded, expected,
+            "1.8.9 stateless pre-framing must preserve UpdateScore clamping and ActionBar legacy normalization"
+        );
+    }
+
+    #[test]
+    fn v26_4_codecs_and_26_3_regression_guard() {
+        // 1. JoinGame & Respawn: 26.4 omits `hashed_seed` (i64) & `is_debug` (bool); 26.3 keeps them.
+        let join_pkt = PlayClientbound::JoinGame {
+            entity_id: EntityId(42),
+            gamemode: GameMode::Survival,
+            hardcore: false,
+            dimension: Dimension::Overworld,
+            difficulty: Difficulty::Normal,
+            max_players: 100,
+            level_type: "flat".to_string(),
+            reduced_debug_info: false,
+        };
+        let respawn_pkt = PlayClientbound::Respawn {
+            dimension: Dimension::Overworld,
+            difficulty: Difficulty::Normal,
+            gamemode: GameMode::Adventure,
+            level_type: "flat".to_string(),
+        };
+        let mut tr263 = VersionTranslator::new(ProtocolVersion::V26_3);
+        let mut tr264 = VersionTranslator::new(ProtocolVersion::V26_4);
+
+        let j263 = tr263.encode_play_clientbound(&join_pkt).unwrap();
+        let j264 = tr264.encode_play_clientbound(&join_pkt).unwrap();
+        assert_eq!(j263[0].0, 0x32);
+        assert_eq!(j264[0].0, 0x33);
+        assert_eq!(
+            j263[0].1.len() - j264[0].1.len(),
+            9,
+            "26.4 JoinGame must omit 8-byte hashed_seed + 1-byte is_debug (9 bytes shorter than 26.3)"
+        );
+
+        let r263 = tr263.encode_play_clientbound(&respawn_pkt).unwrap();
+        let r264 = tr264.encode_play_clientbound(&respawn_pkt).unwrap();
+        assert_eq!(r263[0].0, 0x54);
+        assert_eq!(r264[0].0, 0x55);
+        assert_eq!(
+            r263[0].1.len() - r264[0].1.len(),
+            9,
+            "26.4 Respawn must omit 8-byte hashed_seed + 1-byte is_debug (9 bytes shorter than 26.3)"
+        );
+
+        // 2. EntityRelativeMove & EntityLookAndRelativeMove: 26.4 adds `start_immediately: bool = false`.
+        let rel = PlayClientbound::EntityRelativeMove {
+            entity_id: EntityId(7),
+            delta_x: 16,
+            delta_y: 0,
+            delta_z: -8,
+            on_ground: true,
+        };
+        let rel263 = tr263.encode_play_clientbound(&rel).unwrap();
+        let rel264 = tr264.encode_play_clientbound(&rel).unwrap();
+        assert_eq!(rel263[0].0, 0x36);
+        assert_eq!(rel264[0].0, 0x37);
+        assert_eq!(rel264[0].1.len() - rel263[0].1.len(), 1);
+        {
+            let mut r = PacketReader::new(&rel264[0].1);
+            assert_eq!(r.read_varint().unwrap(), 7);
+            assert_eq!(r.read_varint().unwrap(), 0x03); // onGround=1 | (stepCount=1 << 1)
+            assert!(!r.read_bool().unwrap()); // VecDelta.startImmediately = false
+            assert_eq!(r.read_varint().unwrap(), 3); // ticks = 3
+            assert_eq!(r.read_i16().unwrap(), 16 * 128);
+            assert_eq!(r.read_i16().unwrap(), 0);
+            assert_eq!(r.read_i16().unwrap(), -8 * 128);
+            assert!(r.is_empty());
+        }
+
+        // 3. EntityTeleport -> EntityPositionSync: 26.4 adds `start_immediately: bool` & `y_head_rot: f32`.
+        let tp = PlayClientbound::EntityTeleport {
+            entity_id: EntityId(9),
+            x: 320,
+            y: 2048,
+            z: -160,
+            yaw: 64,
+            pitch: 16,
+            on_ground: true,
+        };
+        let tp263 = tr263.encode_play_clientbound(&tp).unwrap();
+        let tp264 = tr264.encode_play_clientbound(&tp).unwrap();
+        assert_eq!(tp263[0].0, 0x23);
+        assert_eq!(tp264[0].0, 0x24);
+        assert_eq!(
+            tp264[0].1.len() - tp263[0].1.len(),
+            5,
+            "26.4 EntityPositionSync adds 1-byte start_immediately + 4-byte y_head_rot"
+        );
+        {
+            let mut r = PacketReader::new(&tp264[0].1);
+            assert_eq!(r.read_varint().unwrap(), 9);
+            assert_eq!(r.read_varint().unwrap(), 1); // Stepped
+            assert_eq!(r.read_varint().unwrap(), 1); // 1 step
+            assert!((r.read_f64().unwrap() - 10.0).abs() < 1e-6);
+            assert!((r.read_f64().unwrap() - 64.0).abs() < 1e-6);
+            assert!((r.read_f64().unwrap() + 5.0).abs() < 1e-6);
+            assert_eq!(r.read_varint().unwrap(), 3); // PositionStep.ticks = 3
+            assert!(!r.read_bool().unwrap()); // PositionPath::Stepped.startImmediately = false
+            let y_rot = r.read_f32().unwrap();
+            let x_rot = r.read_f32().unwrap();
+            let y_head_rot = r.read_f32().unwrap();
+            assert!((y_rot - 90.0).abs() < 0.01);
+            assert!((x_rot - 22.5).abs() < 0.01);
+            assert!((y_head_rot - y_rot).abs() < 0.01);
+            assert!(r.read_bool().unwrap());
+            assert!(r.is_empty());
+        }
+
+        // 4. Explosion: 26.4 omits player_knockback & trailing play_sound, wraps particle & sound in Optional,
+        //    and emits a separate `add_entity_motion` (0x02) when knockback != 0!
+        let exp_kb = PlayClientbound::Explosion {
+            x: 12.5,
+            y: 65.0,
+            z: -4.5,
+            radius: 3.0,
+            records: Vec::new(),
+            player_vx: 0.5,
+            player_vy: 0.4,
+            player_vz: -0.25,
+        };
+        let exp264 = tr264.encode_play_clientbound(&exp_kb).unwrap();
+        assert_eq!(exp264.len(), 2, "26.4 Explosion with knockback must emit Explode + AddEntityMotion");
+        assert_eq!(exp264[0].0, 0x25); // explode on 26.4
+        assert_eq!(exp264[1].0, 0x02); // add_entity_motion on 26.4
+        {
+            let mut r = PacketReader::new(&exp264[0].1);
+            assert!((r.read_f64().unwrap() - 12.5).abs() < 1e-6);
+            assert!((r.read_f64().unwrap() - 65.0).abs() < 1e-6);
+            assert!((r.read_f64().unwrap() + 4.5).abs() < 1e-6);
+            assert!((r.read_f32().unwrap() - 3.0).abs() < 1e-6);
+            assert_eq!(r.read_i32().unwrap(), 0); // block_count
+            assert!(r.read_bool().unwrap()); // Optional<ParticleOptions> present
+            let _particle_id = r.read_varint().unwrap();
+            assert!(r.read_bool().unwrap()); // Optional<Holder<SoundEvent>> present
+            assert_eq!(r.read_varint().unwrap(), 0); // inline SoundEvent
+            assert_eq!(r.read_string().unwrap(), "minecraft:entity.generic.explode");
+            assert!(!r.read_bool().unwrap()); // no fixed_range
+            assert_eq!(r.read_varint().unwrap(), 0); // empty WeightedList
+            assert!(r.is_empty(), "trailing bytes in 26.4 Explosion");
+        }
+        {
+            let mut r = PacketReader::new(&exp264[1].1);
+            assert_eq!(r.read_varint().unwrap(), 42); // self_entity_id from JoinGame above
+            assert!(!r.is_empty()); // LpVec3 bytes present
+        }
+        let exp_zero = PlayClientbound::Explosion {
+            x: 12.5,
+            y: 65.0,
+            z: -4.5,
+            radius: 3.0,
+            records: Vec::new(),
+            player_vx: 0.0,
+            player_vy: 0.0,
+            player_vz: 0.0,
+        };
+        let exp264_zero = tr264.encode_play_clientbound(&exp_zero).unwrap();
+        assert_eq!(exp264_zero.len(), 1, "26.4 zero-knockback Explosion emits only Explode");
+        assert!(is_stateless_play_clientbound(&exp_zero));
+        assert!(!is_stateless_play_clientbound(&exp_kb));
+
+        // 5. Villager & Sheep metadata index shifts (+1 on 26.4 due to AgeableMob.AGE_LOCKED at 17).
+        let spawn_villager = PlayClientbound::SpawnMob {
+            entity_id: EntityId(500),
+            mob_type: 120,
+            x: 0,
+            y: 2048,
+            z: 0,
+            yaw: 0,
+            pitch: 0,
+            head_pitch: 0,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            metadata: EntityMetadata::new(),
+        };
+        tr263.encode_play_clientbound(&spawn_villager).unwrap();
+        tr264.encode_play_clientbound(&spawn_villager).unwrap();
+        let mut vmeta = EntityMetadata::new();
+        vmeta.set(16, MetadataValue::Int(1)); // 1.8.9 Villager profession = Librarian
+        let vpkt = PlayClientbound::EntityMetadata {
+            entity_id: EntityId(500),
+            metadata: vmeta,
+        };
+        let vm263 = tr263.encode_play_clientbound(&vpkt).unwrap();
+        let vm264 = tr264.encode_play_clientbound(&vpkt).unwrap();
+        {
+            let mut r3 = PacketReader::new(&vm263[0].1);
+            assert_eq!(r3.read_varint().unwrap(), 500);
+            assert_eq!(r3.read_u8().unwrap(), 18, "26.3 Villager DATA_VILLAGER_DATA must stay index 18");
+
+            let mut r4 = PacketReader::new(&vm264[0].1);
+            assert_eq!(r4.read_varint().unwrap(), 500);
+            assert_eq!(r4.read_u8().unwrap(), 19, "26.4 Villager DATA_VILLAGER_DATA must be index 19");
+        }
+
+        // 6. 26.4 Login key exchange & apply-options wire codecs
+        let kp = crate::X25519KeyPair::from_private_bytes([0x42u8; 32]);
+        let (kreq_id, kreq_payload) = tr264.encode_v26_4_key_request(
+            0x0102_0304_0506_0708,
+            crate::DEFAULT_SERVER_NAME,
+            kp.public_key_spki(),
+            true,
+        );
+        assert_eq!(kreq_id, 0x01);
+        {
+            let mut kr = PacketReader::new(&kreq_payload);
+            assert_eq!(kr.read_i64().unwrap(), 0x0102_0304_0506_0708);
+            assert_eq!(kr.read_string().unwrap(), "server");
+            assert_eq!(kr.read_byte_array().unwrap(), kp.public_key_spki());
+            assert!(kr.read_bool().unwrap());
+            assert!(kr.is_empty());
+        }
+
+        let mut kresp_w = PacketWriter::new();
+        kresp_w.write_byte_array(kp.public_key_spki());
+        let sig = [0xABu8; 32];
+        kresp_w.write_bytes(&sig); // fixedSizeByteArray(32): NO VarInt length prefix!
+        let (dec_spki, dec_sig) = tr264
+            .decode_v26_4_key_response(0x01, kresp_w.as_slice())
+            .unwrap();
+        assert_eq!(dec_spki.as_slice(), kp.public_key_spki());
+        assert_eq!(dec_sig, sig);
+        // Reject trailing bytes & wrong packet ID
+        let mut bad_resp = kresp_w.into_inner();
+        bad_resp.push(0x00);
+        assert!(tr264.decode_v26_4_key_response(0x01, &bad_resp).is_err());
+        assert!(tr264.decode_v26_4_key_response(0x02, &[]).is_err());
+
+        let (ao_id, ao_payload) =
+            tr264.encode_v26_4_apply_options(crate::LOGIN_OPTION_ENCRYPTION);
+        assert_eq!(ao_id, 0x06);
+        assert_eq!(ao_payload, vec![0x01]);
+        assert!(tr264.decode_v26_4_options_applied(0x05, &[]).is_ok());
+        assert!(tr264.decode_v26_4_options_applied(0x05, &[0x00]).is_err());
+        assert!(tr264.decode_v26_4_options_applied(0x03, &[]).is_err());
     }
 }

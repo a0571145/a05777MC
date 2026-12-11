@@ -1,5 +1,5 @@
 //! Exhaustive multi-version (1.8.9..=26.4) real-map E2E verification suite covering:
-//! 1. Real Hypixel arenas (`lighthouse`, `amazon`, `solace`, `easter_basket_doubles`) across ALL 28
+//! 1. Real Hypixel arenas (`sunspire`, `jade_pagoda`, `sakura_shrine`, `clockwork_foundry_doubles`) across ALL 28
 //!    protocol epochs (`47..=778`): bed/chest/ender_chest/skull/flower_pot block entities, 1.12.2
 //!    dynamic bed restoration (`BlockChange` + `UpdateBlockEntity`), and `<= 40` UTF-16 scoreboard safety.
 //! 2. Live TCP block placement (ladders/torches/stairs/slabs/chests/logs), Survival instant-break
@@ -606,11 +606,11 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
 ) -> anyhow::Result<()> {
     let repo = repo_root();
     let env = prepare_full_env(&[
-        ("lighthouse.toml", "maps/arenas/lighthouse"),
-        ("amazon.toml", "maps/arenas/amazon"),
-        ("solace.toml", "maps/arenas/solace"),
-        ("cauldron_quads.toml", "maps/arenas/cauldron"),
-        ("easter_basket_doubles.toml", "maps/arenas/easter_basket"),
+        ("sunspire.toml", "maps/arenas/sunspire"),
+        ("jade_pagoda.toml", "maps/arenas/jade_pagoda"),
+        ("sakura_shrine.toml", "maps/arenas/sakura_shrine"),
+        ("emerald_ruins_quads.toml", "maps/arenas/emerald_ruins"),
+        ("clockwork_foundry_doubles.toml", "maps/arenas/clockwork_foundry"),
     ])?;
 
     let srv_cfg = base_server_config(&env.plugins_dir, 6, false);
@@ -635,32 +635,32 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
 
     // Pre-scan real Hypixel maps for exact chest, ender_chest, skull, and flower_pot positions.
     let lh_cfg: ArenaConfig =
-        toml::from_str(&std::fs::read_to_string(repo.join("config/bedwars/arenas/lighthouse.toml"))?)?;
+        toml::from_str(&std::fs::read_to_string(repo.join("config/bedwars/arenas/sunspire.toml"))?)?;
     let amz_cfg: ArenaConfig =
-        toml::from_str(&std::fs::read_to_string(repo.join("config/bedwars/arenas/amazon.toml"))?)?;
+        toml::from_str(&std::fs::read_to_string(repo.join("config/bedwars/arenas/jade_pagoda.toml"))?)?;
     let sol_cfg: ArenaConfig =
-        toml::from_str(&std::fs::read_to_string(repo.join("config/bedwars/arenas/solace.toml"))?)?;
+        toml::from_str(&std::fs::read_to_string(repo.join("config/bedwars/arenas/sakura_shrine.toml"))?)?;
     let caul_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo.join("config/bedwars/arenas/cauldron_quads.toml"),
+        repo.join("config/bedwars/arenas/emerald_ruins_quads.toml"),
     )?)?;
     let eb_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo.join("config/bedwars/arenas/easter_basket_doubles.toml"),
+        repo.join("config/bedwars/arenas/clockwork_foundry_doubles.toml"),
     )?)?;
 
-    let lh_chests = scan_mca_blocks(&repo.join("maps/arenas/lighthouse"), |id| id == 54)?;
-    let lh_echests = scan_mca_blocks(&repo.join("maps/arenas/lighthouse"), |id| id == 130)?;
-    let amz_chests = scan_mca_blocks(&repo.join("maps/arenas/amazon"), |id| id == 54)?;
-    let amz_echests = scan_mca_blocks(&repo.join("maps/arenas/amazon"), |id| id == 130)?;
-    let sol_pots = scan_mca_blocks(&repo.join("maps/arenas/solace"), |id| id == 140)?;
-    let caul_skulls = scan_mca_blocks(&repo.join("maps/arenas/cauldron"), |id| id == 144)?;
-    let caul_pots = scan_mca_blocks(&repo.join("maps/arenas/cauldron"), |id| id == 140)?;
-    let caul_signs = scan_mca_blocks(&repo.join("maps/arenas/cauldron"), |id| {
+    let lh_chests = scan_mca_blocks(&repo.join("maps/arenas/sunspire"), |id| id == 54)?;
+    let lh_echests = scan_mca_blocks(&repo.join("maps/arenas/sunspire"), |id| id == 130)?;
+    let amz_chests = scan_mca_blocks(&repo.join("maps/arenas/jade_pagoda"), |id| id == 54)?;
+    let amz_echests = scan_mca_blocks(&repo.join("maps/arenas/jade_pagoda"), |id| id == 130)?;
+    let sol_pots = scan_mca_blocks(&repo.join("maps/arenas/sakura_shrine"), |id| id == 140)?;
+    let caul_skulls = scan_mca_blocks(&repo.join("maps/arenas/emerald_ruins"), |id| id == 144)?;
+    let caul_pots = scan_mca_blocks(&repo.join("maps/arenas/emerald_ruins"), |id| id == 140)?;
+    let caul_signs = scan_mca_blocks(&repo.join("maps/arenas/emerald_ruins"), |id| {
         matches!(id, 63 | 68)
     })?;
 
-    assert!(!lh_chests.is_empty() && !lh_echests.is_empty(), "lighthouse must have chests & echests");
-    assert!(!amz_chests.is_empty() && !amz_echests.is_empty(), "amazon must have chests & echests");
-    assert!(!sol_pots.is_empty(), "solace must have flower pots (140)");
+    assert!(!lh_chests.is_empty() && !lh_echests.is_empty(), "sunspire must have chests & echests");
+    assert!(!amz_chests.is_empty() && !amz_echests.is_empty(), "jade_pagoda must have chests & echests");
+    assert!(!sol_pots.is_empty(), "sakura_shrine must have flower pots (140)");
     assert!(!caul_skulls.is_empty(), "cauldron must have custom Hypixel skulls (144)");
     assert!(!caul_pots.is_empty(), "cauldron must have flower pots (140)");
     assert!(!caul_signs.is_empty(), "cauldron must have signs (63/68)");
@@ -672,17 +672,17 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
             let h = t.bed_head.to_block_pos();
             (f.x.div_euclid(16), f.z.div_euclid(16)) != (h.x.div_euclid(16), h.z.div_euclid(16))
         }),
-        "amazon must have chunk-border beds"
+        "jade_pagoda must have chunk-border beds"
     );
 
     // -----------------------------------------------------------------------
-    // Part A & B: Run ALL 28 protocol epochs on BOTH `lighthouse` AND `amazon`
-    // (4 batches of 7 clients per arena; Batch 0 on `lighthouse` ALSO verifies
+    // Part A & B: Run ALL 28 protocol epochs on BOTH `sunspire` AND `jade_pagoda`
+    // (4 batches of 7 clients per arena; Batch 0 on `sunspire` ALSO verifies
     //  1.12.2 dynamic bed break + arena reset `BlockChange` + `UpdateBlockEntity`!)
     // -----------------------------------------------------------------------
     for &(arena_id, arena_cfg, chests, echests, test_1_12_reset) in &[
-        ("lighthouse", &lh_cfg, &lh_chests, &lh_echests, true),
-        ("amazon", &amz_cfg, &amz_chests, &amz_echests, false),
+        ("sunspire", &lh_cfg, &lh_chests, &lh_echests, true),
+        ("jade_pagoda", &amz_cfg, &amz_chests, &amz_echests, false),
     ] {
         let waiting_y = arena_cfg.waiting_lobby.y;
         let spawn_ys: Vec<f64> = arena_cfg.teams.iter().map(|t| t.spawn.y).collect();
@@ -955,7 +955,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
     }
 
     // -----------------------------------------------------------------------
-    // Part D: `easter_basket_doubles` (formerly 41-char scoreboard crash!)
+    // Part D: `clockwork_foundry_doubles` (formerly 41-char scoreboard crash!)
     // Connect 1.8.9 (47) and 1.12.2 (340), join & start match, assert EVERY
     // `UpdateScore` packet has `score_name.encode_utf16().count() <= 40`!
     // -----------------------------------------------------------------------
@@ -982,7 +982,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
             (&mut c189, &mut t189, "EbV189"),
             (&mut c112, &mut t112, "EbV1122"),
         ] {
-            client.send_command("bw join easter_basket_doubles").await?;
+            client.send_command("bw join clockwork_foundry_doubles").await?;
             let (_, seen) = client
                 .recv_until_with_meta(Duration::from_secs(5), true, |d| {
                     matches!(
@@ -993,7 +993,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
                     .then_some(())
                 })
                 .await
-                .with_context(|| format!("{label} joining easter_basket_doubles"))?;
+                .with_context(|| format!("{label} joining clockwork_foundry_doubles"))?;
             tracker.ingest(&seen);
         }
 
@@ -1002,7 +1002,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
         t112.ingest(&strict_collect_for_with_meta(&mut c112, Duration::from_millis(600)).await?);
 
         // Force-start match!
-        c189.send_command("bw forcestart easter_basket_doubles").await?;
+        c189.send_command("bw forcestart clockwork_foundry_doubles").await?;
         for (client, tracker, label) in [
             (&mut c189, &mut t189, "EbV189"),
             (&mut c112, &mut t112, "EbV1122"),
@@ -1017,7 +1017,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
                     .then_some(())
                 })
                 .await
-                .with_context(|| format!("{label} starting easter_basket_doubles"))?;
+                .with_context(|| format!("{label} starting clockwork_foundry_doubles"))?;
             tracker.ingest(&seen);
         }
 
@@ -1031,7 +1031,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
         ] {
             assert!(
                 tracker.update_scores.len() >= 10,
-                "{label} ({ver}): expected >= 10 UpdateScore packets on easter_basket_doubles, got {}",
+                "{label} ({ver}): expected >= 10 UpdateScore packets on clockwork_foundry_doubles, got {}",
                 tracker.update_scores.len()
             );
             for score in &tracker.update_scores {
@@ -1047,14 +1047,14 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
             }
         }
 
-        c189.send_command("bw forcestop easter_basket_doubles").await?;
+        c189.send_command("bw forcestop clockwork_foundry_doubles").await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         c189.disconnect().await?;
         c112.disconnect().await?;
     }
 
     // -----------------------------------------------------------------------
-    // Part E: `solace` (real Hypixel flower pots!) & `cauldron_quads` (real
+    // Part E: `sakura_shrine` (real Hypixel flower pots!) & `emerald_ruins_quads` (real
     // Hypixel custom skulls + signs + flower pots!)
     // Connect 1.8.9, 1.12.2, 1.16.4 (754), 1.20.4, 1.21.4, 26.4; verify:
     //   - 1.8.9 receives UpdateBlockEntity(action=4) for Skulls & action=5 for FlowerPots!
@@ -1081,7 +1081,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
             let _ = strict_collect_for_with_meta(&mut client, Duration::from_millis(120)).await?;
 
             let mut tracker = ChunkTracker::default();
-            client.send_command("bw join solace").await?;
+            client.send_command("bw join sakura_shrine").await?;
             let (_, seen) = client
                 .recv_until_with_meta(Duration::from_secs(5), true, |d| {
                     matches!(
@@ -1092,7 +1092,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
                     .then_some(())
                 })
                 .await
-                .with_context(|| format!("{name} ({ver}) joining solace"))?;
+                .with_context(|| format!("{name} ({ver}) joining sakura_shrine"))?;
             tracker.ingest(&seen);
 
             handle.teleport_player(
@@ -1119,7 +1119,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
                     .any(|(loc, action, nbt)| *loc == sol_pot_pos && *action == 5 && !nbt.is_empty());
                 assert!(
                     saw_pot_ube,
-                    "1.8.9 on solace must receive UpdateBlockEntity(action=5) for FlowerPot at {sol_pot_pos:?}"
+                    "1.8.9 on sakura_shrine must receive UpdateBlockEntity(action=5) for FlowerPot at {sol_pot_pos:?}"
                 );
             } else if ver.protocol >= 393 {
                 assert!(
@@ -1148,7 +1148,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
             let _ = strict_collect_for_with_meta(&mut client, Duration::from_millis(120)).await?;
 
             let mut tracker = ChunkTracker::default();
-            client.send_command("bw join cauldron_quads").await?;
+            client.send_command("bw join emerald_ruins_quads").await?;
             let (_, seen) = client
                 .recv_until_with_meta(Duration::from_secs(5), true, |d| {
                     matches!(
@@ -1159,7 +1159,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
                     .then_some(())
                 })
                 .await
-                .with_context(|| format!("{name} ({ver}) joining cauldron_quads"))?;
+                .with_context(|| format!("{name} ({ver}) joining emerald_ruins_quads"))?;
             tracker.ingest(&seen);
 
             for target_pos in [skull_pos, sign_pos, caul_pot_pos] {
@@ -1271,7 +1271,7 @@ async fn bedwars_beds_chests_skulls_signs_block_entities_all_protocol_epochs_e2e
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
 ) -> anyhow::Result<()> {
-    let env = prepare_full_env(&[("lighthouse.toml", "maps/arenas/lighthouse")])?;
+    let env = prepare_full_env(&[("sunspire.toml", "maps/arenas/sunspire")])?;
     // Enable anticheat to strictly prove Survival instant-break NEVER false-flags FastBreak!
     let srv_cfg = base_server_config(&env.plugins_dir, 4, true);
 
@@ -1677,17 +1677,17 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         );
 
         // Join BedWars -> joining clears ender chest!
-        client0.send_command("bw join lighthouse").await?;
+        client0.send_command("bw join sunspire").await?;
         client0
             .recv_until_with_meta(Duration::from_secs(4), true, |d| {
                 matches!(
                     d.packet,
-                    PlayClientbound::PlayerPositionAndLook { y, .. } if (y - 118.0).abs() < 1.5
+                    PlayClientbound::PlayerPositionAndLook { y, .. } if (y - 116.0).abs() < 1.5
                 )
                 .then_some(())
             })
             .await
-            .context("T2V47 joining lighthouse for ender chest clear test")?;
+            .context("T2V47 joining sunspire for ender chest clear test")?;
         let _ = strict_collect_for_with_meta(client0, Duration::from_millis(100)).await?;
 
         // Open ender chest inside arena and confirm ALL 27 slots were cleared on join!
@@ -1761,12 +1761,12 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         );
 
         // Re-join and leave BedWars -> must return to the UPDATED `/setlobby` spawn!
-        client0.send_command("bw join lighthouse").await?;
+        client0.send_command("bw join sunspire").await?;
         client0
             .recv_until_with_meta(Duration::from_secs(4), true, |d| {
                 matches!(
                     d.packet,
-                    PlayClientbound::PlayerPositionAndLook { y, .. } if (y - 118.0).abs() < 1.5
+                    PlayClientbound::PlayerPositionAndLook { y, .. } if (y - 116.0).abs() < 1.5
                 )
                 .then_some(())
             })
@@ -1800,19 +1800,19 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
     // -----------------------------------------------------------------------
     {
         for (ver, name, client, _uuid) in &mut clients {
-            client.send_command("bw join lighthouse").await?;
+            client.send_command("bw join sunspire").await?;
             client
                 .recv_until_with_meta(Duration::from_secs(4), true, |d| {
                     matches!(
                         d.packet,
-                        PlayClientbound::PlayerPositionAndLook { y, .. } if (y - 118.0).abs() < 1.5
+                        PlayClientbound::PlayerPositionAndLook { y, .. } if (y - 116.0).abs() < 1.5
                     )
                     .then_some(())
                 })
                 .await
-                .with_context(|| format!("{name} ({ver}) joining lighthouse for potion cleanup"))?;
+                .with_context(|| format!("{name} ({ver}) joining sunspire for potion cleanup"))?;
         }
-        clients[0].2.send_command("bw forcestart lighthouse").await?;
+        clients[0].2.send_command("bw forcestart sunspire").await?;
         for (ver, name, client, _uuid) in &mut clients {
             client
                 .recv_until_with_meta(Duration::from_secs(5), true, |d| {
@@ -2241,11 +2241,21 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
             handle.teleport_player(*uuid, loc)?;
             handle.set_player_slot(*uuid, 36, None); // empty hand so right-click opens containers
             client.send_held_item_change(0).await?;
-            let _ = strict_collect_for_with_meta(client, Duration::from_millis(120)).await?;
+            let _ = client
+                .recv_until_with_meta(Duration::from_secs(3), true, |d| {
+                    matches!(
+                        d.packet,
+                        PlayClientbound::PlayerPositionAndLook { x, z, .. }
+                            if (x - loc.x).abs() < 0.5 && (z - loc.z).abs() < 0.5
+                    )
+                    .then_some(())
+                })
+                .await?;
+            let _ = strict_collect_for_with_meta(client, Duration::from_millis(60)).await?;
             client
                 .send_position_and_look(loc.x, loc.y, loc.z, 180.0, 0.0, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
 
         // Test opening/deposit-sync/closing for EVERY one of the 5 versions as opener (Player A),
@@ -2463,17 +2473,17 @@ fn all_72_worlds_multiversion_chunk_translation_full_corpus_audit() -> anyhow::R
 
     assert_eq!(
         arena_dirs.len(),
-        71,
-        "expected exactly 71 arena worlds under maps/arenas/"
+        18,
+        "expected exactly 18 original arena worlds under maps/arenas/"
     );
     assert!(lobby_dir.is_dir(), "expected maps/bw_lobby directory");
 
-    let mut all_worlds: Vec<(String, PathBuf, bool)> = Vec::with_capacity(72);
+    let mut all_worlds: Vec<(String, PathBuf, bool)> = Vec::with_capacity(19);
     all_worlds.push(("bw_lobby".to_string(), lobby_dir, false));
     for (name, path) in arena_dirs {
         all_worlds.push((name, path, true));
     }
-    assert_eq!(all_worlds.len(), 72, "expected exactly 72 total .mca worlds");
+    assert_eq!(all_worlds.len(), 19, "expected exactly 19 total .mca worlds (18 arenas + bw_lobby)");
 
     const AUDIT_PROTOCOLS: [i32; 17] = [
         47, 110, 340, 404, 498, 754, 756, 758, 761, 764, 766, 768, 770, 774, 775, 776, 778,
@@ -2695,12 +2705,12 @@ fn all_72_worlds_multiversion_chunk_translation_full_corpus_audit() -> anyhow::R
     }
 
     assert_eq!(
-        total_arena_bed_blocks, 848,
-        "expected exactly 848 bed blocks (424 beds) across all 71 arena worlds, got {total_arena_bed_blocks}"
+        total_arena_bed_blocks, 192,
+        "expected exactly 192 bed blocks (96 beds) across all 18 original arena worlds, got {total_arena_bed_blocks}"
     );
     assert!(
-        total_audited_chunks >= 500 && total_frames_decoded >= 8500,
-        "sanity check: audited {total_audited_chunks} chunks and decoded {total_frames_decoded} frames across 72 worlds"
+        total_audited_chunks >= 100 && total_frames_decoded >= 1700,
+        "sanity check: audited {total_audited_chunks} chunks and decoded {total_frames_decoded} frames across 19 worlds"
     );
 
     Ok(())

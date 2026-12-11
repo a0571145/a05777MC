@@ -1089,7 +1089,7 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bedwars_offline_rejoin_invis_chat_spectator_and_quickbuy_e2e() -> anyhow::Result<()> {
-    let env = prepare_arena_env(&["lighthouse"], 1)?;
+    let env = prepare_arena_env(&["sunspire"], 1)?;
     let cfg = bedwars_server_config(&env.plugins_dir);
 
     let mgr_holder: Arc<Mutex<Option<Arc<BedwarsManager>>>> = Arc::new(Mutex::new(None));
@@ -1178,7 +1178,7 @@ async fn bedwars_offline_rejoin_invis_chat_spectator_and_quickbuy_e2e() -> anyho
     qb_user.send_close_window(QUICK_BUY_EDITOR_WINDOW_ID).await?;
     qb_user.disconnect().await?;
 
-    // Start 3-player BedWars match on lighthouse + 1 spectator
+    // Start 3-player BedWars match on sunspire + 1 spectator
     let red_uuid = offline_uuid("BwRed");
     server.permission_manager().add_op(red_uuid);
     server
@@ -1195,19 +1195,19 @@ async fn bedwars_offline_rejoin_invis_chat_spectator_and_quickbuy_e2e() -> anyho
     let spec_uuid = p_spec.uuid().unwrap();
 
     let arena_cfg: rustmc_bedwars_api::ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     let lh_wl_y = arena_cfg.waiting_lobby.y;
 
     for p in [&mut p_red, &mut p_blue, &mut p_yellow] {
-        p.send_command("bw join lighthouse").await?;
+        p.send_command("bw join sunspire").await?;
         p.recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - lh_wl_y).abs() < 2.0)
                 .then_some(())
         })
         .await?;
     }
-    p_red.send_command("bw forcestart lighthouse").await?;
+    p_red.send_command("bw forcestart sunspire").await?;
     for p in [&mut p_red, &mut p_blue, &mut p_yellow] {
         p.recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 66.0).abs() < 2.5)
@@ -1226,7 +1226,7 @@ async fn bedwars_offline_rejoin_invis_chat_spectator_and_quickbuy_e2e() -> anyho
         .to_block_pos();
 
     // BW-08: Spectator combat & shop blocked
-    bw_api.spectate_arena(spec_uuid, "lighthouse")?;
+    bw_api.spectate_arena(spec_uuid, "sunspire")?;
     p_spec
         .recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }).then_some(())
@@ -1380,7 +1380,7 @@ async fn bedwars_offline_rejoin_invis_chat_spectator_and_quickbuy_e2e() -> anyho
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bwaddons_and_killtitle_exact_regressions_e2e() -> anyhow::Result<()> {
-    let env = prepare_arena_env(&["rush_speedway"], 1)?;
+    let env = prepare_arena_env(&["rush_sunspire"], 1)?;
     let cfg = bedwars_server_config(&env.plugins_dir);
 
     let addons_cfg = BwAddonsConfig::load_or_default(&env.bwaddons_toml)?;
@@ -1450,13 +1450,13 @@ async fn bwaddons_and_killtitle_exact_regressions_e2e() -> anyhow::Result<()> {
     })
     .await?;
 
-    // 2. BA-02 + BA-03 + KT-01 on rush_speedway (p1 vs p2)
+    // 2. BA-02 + BA-03 + KT-01 on rush_sunspire (p1 vs p2)
     let rush_cfg: rustmc_bedwars_api::ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/rush_speedway.toml"),
+        repo_root().join("config/bedwars/arenas/rush_sunspire.toml"),
     )?)?;
     let rush_wl_y = rush_cfg.waiting_lobby.y;
     for p in [&mut p1, &mut p2] {
-        p.send_command("bw join rush_speedway").await?;
+        p.send_command("bw join rush_sunspire").await?;
         p.recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - rush_wl_y).abs() < 2.0)
                 .then_some(())
@@ -1464,7 +1464,7 @@ async fn bwaddons_and_killtitle_exact_regressions_e2e() -> anyhow::Result<()> {
         .await?;
     }
     let _ = p2.collect_for(Duration::from_millis(50), true).await?;
-    p1.send_command("bw forcestart rush_speedway").await?;
+    p1.send_command("bw forcestart rush_sunspire").await?;
     for p in [&mut p1, &mut p2] {
         p.recv_until(PACKET_WAIT, true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 66.0).abs() < 2.5)
@@ -1493,7 +1493,7 @@ async fn bwaddons_and_killtitle_exact_regressions_e2e() -> anyhow::Result<()> {
     // BA-02: Fast Bridge consumes matching wool from inventory (10 -> 4) & blocks Obsidian (49)
     let p1_team = bw_api.player_team(p1_uuid).expect("p1 team");
     let p2_team = bw_api.player_team(p2_uuid).expect("p2 team");
-    let rush_world = "arena_rush_speedway";
+    let rush_world = "arena_rush_sunspire";
 
     handle.clear_inventory(p1_uuid);
     assert!(handle.set_player_slot(
@@ -1666,8 +1666,8 @@ async fn bwaddons_and_killtitle_exact_regressions_e2e() -> anyhow::Result<()> {
     .await?;
     assert!(handle.get_player_slot(p1_uuid, 38).is_none());
 
-    // Reset rush_speedway -> KT-01 restores kt_* tablist on return to lobby
-    bw_api.force_stop("rush_speedway")?;
+    // Reset rush_sunspire -> KT-01 restores kt_* tablist on return to lobby
+    bw_api.force_stop("rush_sunspire")?;
     p3.recv_until(PACKET_WAIT, true, |pkt| match pkt {
         PlayClientbound::Teams {
             team_name,
@@ -1831,15 +1831,15 @@ async fn all_6_dynamic_cdylib_plugins_and_lobby_hub_quickbuy_e2e() -> anyhow::Re
         .get::<Arc<dyn BedwarsApi>>()
         .expect("cross-cdylib BedwarsApi");
     let arena_cfg: rustmc_bedwars_api::ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     bw_api.register_arena(arena_cfg)?;
-    assert!(bw_api.arenas().iter().any(|a| a.id == "lighthouse"));
+    assert!(bw_api.arenas().iter().any(|a| a.id == "sunspire"));
     owner.send_command("bw list").await?;
     owner
         .recv_until(PACKET_WAIT, true, |pkt| match pkt {
             PlayClientbound::ChatMessage { message, .. }
-                if message.to_plain_text().contains("lighthouse") =>
+                if message.to_plain_text().contains("sunspire") =>
             {
                 Some(())
             }

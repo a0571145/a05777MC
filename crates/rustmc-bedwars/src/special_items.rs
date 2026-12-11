@@ -49,13 +49,29 @@ impl ArenaBlockTracker {
     /// Restores every modified block in `world` back to its initial pre-match state.
     /// Returns the number of restored blocks.
     pub fn rollback(&mut self, world: &str, server: &dyn ServerHandle) -> usize {
-        if self.original_blocks.is_empty() {
+        let restored = if self.original_blocks.is_empty() {
             self.player_placed.clear();
-            return 0;
+            0
+        } else {
+            let batch: Vec<(BlockPos, BlockState)> = self.original_blocks.drain().collect();
+            self.player_placed.clear();
+            server.set_blocks_batch(world, &batch)
+        };
+        if self.original_blocks.capacity() > 256 {
+            self.original_blocks.shrink_to(0);
         }
-        let batch: Vec<(BlockPos, BlockState)> = self.original_blocks.drain().collect();
+        if self.player_placed.capacity() > 256 {
+            self.player_placed.shrink_to(0);
+        }
+        restored
+    }
+
+    /// Clears and releases all backing memory (used when unloading idle arenas).
+    pub fn shrink_to_zero(&mut self) {
+        self.original_blocks.clear();
+        self.original_blocks.shrink_to(0);
         self.player_placed.clear();
-        server.set_blocks_batch(world, &batch)
+        self.player_placed.shrink_to(0);
     }
 
     /// Returns how many unique block coordinates have been modified in this match.

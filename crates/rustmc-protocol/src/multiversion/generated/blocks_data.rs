@@ -1,4 +1,4 @@
-//! Auto-generated Mojang block state lookup tables (`1.13` / `393` through `26.3+` / `777+`).
+//! Auto-generated Mojang block state lookup tables (`1.13` / `393` through `26.4+` / `778+`).
 //!
 //! Do not edit by hand; regenerate via `emit_rust_tables.py`.
 
@@ -42,11 +42,12 @@ const BLOCKS_REV_RANGES: [(usize, usize); EPOCH_COUNT] = [
     (30359, 1320),
     (31679, 1320),
     (32999, 1320),
+    (34319, 1320),
 ];
 
 /// Maximum Mojang block state ID in each epoch (for direct palette bit-width calculations).
 const MAX_BLOCK_STATE_IDS: [u32; EPOCH_COUNT] = [
-    8581, 8598, 11270, 11336, 17103, 17111, 20341, 20341, 21447, 23231, 23724, 24134, 24275, 26643, 26683, 26683, 27317, 27865, 27913, 27945, 27945, 29670, 29670, 29872, 32365, 35722
+    8581, 8598, 11270, 11336, 17103, 17111, 20341, 20341, 21447, 23231, 23724, 24134, 24275, 26643, 26683, 26683, 27317, 27865, 27913, 27945, 27945, 29670, 29670, 29872, 32365, 35722, 37839
 ];
 
 /// Returns the maximum Mojang block state ID for `protocol` (`>= 393`).

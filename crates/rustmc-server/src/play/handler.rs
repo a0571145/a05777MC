@@ -2,13 +2,13 @@
 //! and commercial gameplay events.
 
 use crate::anticheat_bridge::{
-    process_violations, process_violations_with_movement, WorldManagerBlockLookup,
+    process_violations, process_violations_with_movement, SingleWorldBlockLookup,
 };
 use crate::combat::{self, HurtFrameDecision, MeleeAttackInput};
 use crate::entities::ArrowEntry;
 use crate::server::{
-    chunk_data_packet_for, chunks_in_radius, deposit_into_container_slots, ActiveItemUse,
-    ActiveItemUseKind, ConnectedPlayer, OpenContainer, ServerInner, CONTAINER_CHEST_SLOTS,
+    chunks_in_radius, deposit_into_container_slots, ActiveItemUse, ActiveItemUseKind,
+    ConnectedPlayer, OpenContainer, ServerInner, CONTAINER_CHEST_SLOTS,
 };
 use rand::Rng;
 use rustmc_plugin::{
@@ -20,11 +20,10 @@ use rustmc_plugin::{
 };
 use rustmc_protocol::{
     decode_mc_brand, steer_flags, ClientStatusAction, EntityActionKind, PlayClientbound,
-    PlayServerbound, PlayerListAction, UseEntityAction, MC_BRAND_CHANNEL,
+    PlayServerbound, ProtocolVersion, UseEntityAction, MC_BRAND_CHANNEL,
 };
 use rustmc_types::{
-    BlockPos, BlockState, ChatComponent, ChunkPos, Dimension, Direction, GameMode, ItemStack,
-    Location, Slot,
+    BlockPos, BlockState, ChatComponent, ChunkPos, Direction, GameMode, ItemStack, Location, Slot,
 };
 use rustmc_world::block;
 use rustmc_world::entity::HOTBAR_START;
@@ -558,13 +557,26 @@ pub fn handle_play_packet(
                     let mut last = player.last_client_settings_stream.lock();
                     if last.is_none_or(|ts| now.duration_since(ts) >= cooldown) {
                         *last = Some(now);
-                        *player.chunk_resync_due.lock() = None;
+                        if player.chunk_resync_due.lock().take().is_some() {
+                            let _ = server.pending_chunk_resync_count.try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| Some(cur.saturating_sub(1)),
+                            );
+                        }
                         true
                     } else {
                         // Coalesce throttled view-distance updates so the 20 TPS tick loop
                         // ALWAYS streams the missing chunks once the 500ms cooldown elapses.
                         if let Some(prev_ts) = *last {
-                            *player.chunk_resync_due.lock() = Some(prev_ts + cooldown);
+                            let mut due = player.chunk_resync_due.lock();
+                            let was_none = due.is_none();
+                            *due = Some(prev_ts + cooldown);
+                            if was_none {
+                                server
+                                    .pending_chunk_resync_count
+                                    .fetch_add(1, Ordering::Release);
+                            }
                         }
                         false
                     }
@@ -677,12 +689,20 @@ pub fn handle_play_packet(
                 let dest_chunk = dest_loc.chunk_pos();
                 let view_distance = player.state.read().view_distance;
                 let radius = (view_distance as i32).clamp(2, 16);
-                let sky_light = target_w.dimension() == Dimension::Overworld;
                 let respawn_chunks = chunks_in_radius(dest_chunk, radius);
+                let player_ver = ProtocolVersion {
+                    protocol: player.protocol_version,
+                };
                 let mut prepared = Vec::with_capacity(respawn_chunks.len());
                 for cpos in &respawn_chunks {
-                    let pkt = chunk_data_packet_for(&target_w, *cpos, sky_light);
-                    prepared.push((*cpos, pkt));
+                    if let Some(frames) = server.get_or_encode_chunk_wire_frames(
+                        &target_w,
+                        *cpos,
+                        player_ver,
+                        player.compression_threshold,
+                    ) {
+                        prepared.push((*cpos, frames));
+                    }
                 }
 
                 let concurrent_world_move = {
@@ -694,8 +714,13 @@ pub fn handle_play_packet(
                     if live_world != cur_world {
                         Some((live_world, player.state.read().location))
                     } else {
-                        player.teleport_seq.fetch_add(1, Ordering::Release);
-                        *player.chunk_resync_due.lock() = None;
+                        if player.chunk_resync_due.lock().take().is_some() {
+                            let _ = server.pending_chunk_resync_count.try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| Some(cur.saturating_sub(1)),
+                            );
+                        }
                         let client_clears_world = player.protocol_version >= 735;
                         server.clear_viewer_tracking(player, &cur_world, !client_clears_world);
 
@@ -712,6 +737,7 @@ pub fn handle_play_packet(
                             let mut st = player.state.write();
                             let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
                             st.location = dest_loc;
+                            player.teleport_seq.fetch_add(1, Ordering::Release);
                             (
                                 old,
                                 st.gamemode,
@@ -726,6 +752,7 @@ pub fn handle_play_packet(
                         server
                             .anticheat
                             .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
+                        player.mark_movement_synced(&cur_world, dest_loc);
                         player.reset_hurt_frames();
                         player.is_dead.store(false, Ordering::Release);
 
@@ -785,7 +812,7 @@ pub fn handle_play_packet(
                             }
                         }
 
-                        let sent_chunks = player.send_chunk_batch(Some(dest_chunk), prepared);
+                        let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared);
                         if !sent_chunks.is_empty() {
                             let mut st = player.state.write();
                             for cpos in sent_chunks {
@@ -801,6 +828,7 @@ pub fn handle_play_packet(
                             pitch: dest_loc.pitch,
                             flags: 0,
                         });
+                        player.mark_movement_synced(&cur_world, dest_loc);
 
                         // Re-sync world players, NPCs, holograms, dropped items, mobs, and passenger links
                         // into the freshly loaded respawn chunks.
@@ -926,9 +954,10 @@ fn handle_keep_alive(
             next
         };
         server.anticheat.on_player_ping(player.profile.uuid, ac_ping);
-        server.broadcast_packet(PlayClientbound::PlayerListItem(
-            PlayerListAction::UpdateLatency(vec![(player.profile.uuid, ping)]),
-        ));
+        let prev_sent = player.last_broadcast_ping.load(Ordering::Relaxed);
+        if prev_sent == i32::MIN || (ping - prev_sent).abs() >= 3 {
+            server.ping_dirty_players.insert(player.profile.uuid);
+        }
     }
 }
 
@@ -1103,8 +1132,9 @@ fn object_aabb_for(kind: i8, loc: Location) -> rustmc_anticheat::Aabb {
     )
 }
 
-/// Checks server-authoritative ground support beneath `loc`'s `±0.3` footprint using only
-/// already-loaded chunks (`get_block_if_loaded`) and protocol-aware collision shelf heights.
+/// Checks server-authoritative ground support beneath `loc`'s `±0.3` footprint using a single
+/// [`rustmc_world::World::sample_block_box`] call (at most 1 chunk read lock per touched chunk)
+/// and protocol-aware collision shelf heights.
 pub(crate) fn is_server_supported_on_ground(
     world: &rustmc_world::World,
     loc: Location,
@@ -1117,15 +1147,34 @@ pub(crate) fn is_server_supported_on_ground(
     let min_by = (loc.y - 1.65).floor() as i32;
     let max_by = loc.y.floor() as i32;
 
-    for bx in min_bx..=max_bx {
-        for bz in min_bz..=max_bz {
-            for by in min_by..=max_by {
-                if !(0..256).contains(&by) {
+    let dx = (max_bx - min_bx + 1) as usize;
+    let dy = (max_by - min_by + 1) as usize;
+    let dz = (max_bz - min_bz + 1) as usize;
+    let total = dx * dy * dz;
+
+    let mut stack_buf = [BlockState::AIR; 32];
+    let mut heap_buf = Vec::new();
+    let samples: &mut [BlockState] = if total <= stack_buf.len() {
+        &mut stack_buf[..total]
+    } else {
+        heap_buf.resize(total, BlockState::AIR);
+        &mut heap_buf[..]
+    };
+    world.sample_block_box(min_bx, min_by, min_bz, dx, dy, dz, samples);
+
+    for iy in 0..dy {
+        let by = min_by + iy as i32;
+        if !(0..256).contains(&by) {
+            continue;
+        }
+        let y_off = iy * dz;
+        for iz in 0..dz {
+            let row = (y_off + iz) * dx;
+            for ix in 0..dx {
+                let state = samples[row + ix];
+                if state.is_air() {
                     continue;
                 }
-                let Some(state) = world.get_block_if_loaded(BlockPos::new(bx, by, bz)) else {
-                    continue;
-                };
                 if state.block_id() == block::LADDER
                     && (loc.y - (by as f64 + 1.0)).abs() <= 0.125
                 {
@@ -1160,7 +1209,8 @@ fn handle_use_entity(
     // Always evaluate self-attack BadPackets even in non-PvP worlds or Spectator/Creative/Dead.
     if target_entity_id == player.entity_id {
         if is_attack {
-            let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+            let world_name = player.world.read().clone();
+            let lookup = SingleWorldBlockLookup::new(&server.worlds, &world_name);
             let victim_loc = player.state.read().location;
             let violations = server.anticheat.check_attack(
                 player.profile.uuid,
@@ -1201,11 +1251,10 @@ fn handle_use_entity(
     };
     let hard_reach_sq = hard_reach * hard_reach;
 
-    // Resolve target strictly within `attacker_world`: Player, NPC, Mob, or Object.
+    // Resolve target strictly within `attacker_world`: Player (O(1) index), NPC, Mob, or Object.
     let target_player = server
-        .players_in_world(&attacker_world)
-        .into_iter()
-        .find(|p| p.entity_id == target_entity_id);
+        .player_by_entity_id(target_entity_id)
+        .filter(|p| *p.world.read() == attacker_world);
 
     let npc_target = server.npcs.get(&target_entity_id).and_then(|entry| {
         if entry.spec.world == attacker_world {
@@ -1269,7 +1318,7 @@ fn handle_use_entity(
         // Out of hard server reach: never fire PlayerInteractEntityEvent or deal damage.
         // Still record Reach violation for attacks against live same-world players/mobs/objects.
         if is_attack {
-            let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+            let lookup = SingleWorldBlockLookup::new(&server.worlds, &attacker_world);
             if let Some(ref victim) = target_player {
                 let (vloc, vgm, vinvuln) = {
                     let st = victim.state.read();
@@ -1310,7 +1359,7 @@ fn handle_use_entity(
     // Run anticheat combat checks for attackable non-player mobs/objects BEFORE firing plugin events.
     if is_attack {
         if let Some((tloc, taabb)) = non_player_attack_target {
-            let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+            let lookup = SingleWorldBlockLookup::new(&server.worlds, &attacker_world);
             let violations = server.anticheat.check_attack_with_aabb(
                 player.profile.uuid,
                 None,
@@ -1362,7 +1411,7 @@ fn handle_use_entity(
         return;
     }
 
-    let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+    let lookup = SingleWorldBlockLookup::new(&server.worlds, &attacker_world);
     let violations = server.anticheat.check_attack(
         player.profile.uuid,
         Some(victim.profile.uuid),
@@ -1598,6 +1647,7 @@ fn rollback_player_movement(
         pitch: from.pitch,
         flags: 0,
     });
+    player.mark_movement_synced(world_name, from);
     let (fx, fy, fz) = from.fixed_point_xyz();
     let yaw_b = from.yaw_byte();
     let pitch_b = from.pitch_byte();
@@ -1655,6 +1705,8 @@ fn handle_movement(
         || (from.z - to.z).abs() > f64::EPSILON;
     let rot_changed =
         (from.yaw - to.yaw).abs() > f32::EPSILON || (from.pitch - to.pitch).abs() > f32::EPSILON;
+    let rot_quantized_changed =
+        from.yaw_byte() != to.yaw_byte() || from.pitch_byte() != to.pitch_byte();
 
     // While riding another player/vehicle, skip movement anticheat & fall accumulation,
     // validate pitch/yaw bounds (flagging BadPackets if invalid), sync look to anticheat,
@@ -1667,8 +1719,8 @@ fn handle_movement(
             || to.pitch.abs() > 90.001
             || to.yaw.abs() > 10_000_000.0
         {
-            let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
-            let violations = server.anticheat.check_movement_with_pos_flag(
+            let lookup = SingleWorldBlockLookup::new(&server.worlds, &world_name);
+            let res = server.anticheat.check_movement_detailed(
                 player.profile.uuid,
                 &world_name,
                 to,
@@ -1677,12 +1729,10 @@ fn handle_movement(
                 server.current_tick(),
                 false,
             );
-            let _ = process_violations(server, player, violations);
+            let _ = process_violations(server, player, res.violations);
             return;
         }
         if rot_changed {
-            let yaw_b = to.yaw_byte();
-            let pitch_b = to.pitch_byte();
             {
                 let mut st = player.state.write();
                 st.location.yaw = to.yaw;
@@ -1691,34 +1741,22 @@ fn handle_movement(
             server
                 .anticheat
                 .update_player_look(player.profile.uuid, to.yaw, to.pitch);
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityLook {
-                    entity_id: player.entity_id,
-                    yaw: yaw_b,
-                    pitch: pitch_b,
-                    on_ground: false,
-                },
-            );
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityHeadLook {
-                    entity_id: player.entity_id,
-                    head_yaw: yaw_b,
-                },
-            );
+            if rot_quantized_changed
+                && player.teleport_seq.load(Ordering::Acquire) == tp_seq_before
+            {
+                player.movement_dirty.store(true, Ordering::Release);
+            }
         }
         return;
     }
 
+    let mut ac_pending_teleport: Option<bool> = None;
     if check_anticheat_always || non_finite_or_oob || pos_changed || rot_changed {
         if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before {
             return;
         }
-        let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
-        let violations = server.anticheat.check_movement_with_pos_flag(
+        let lookup = SingleWorldBlockLookup::new(&server.worlds, &world_name);
+        let res = server.anticheat.check_movement_detailed(
             player.profile.uuid,
             &world_name,
             to,
@@ -1727,10 +1765,11 @@ fn handle_movement(
             server.current_tick(),
             has_position,
         );
+        ac_pending_teleport = Some(res.pending_teleport);
         let outcome = process_violations_with_movement(
             server,
             player,
-            violations,
+            res.violations,
             (!non_finite_or_oob).then_some(to),
         );
         if outcome.kicked {
@@ -1752,7 +1791,9 @@ fn handle_movement(
     if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before {
         return;
     }
-    if server.anticheat.has_pending_teleport(player.profile.uuid) {
+    let has_pending_tp = ac_pending_teleport
+        .unwrap_or_else(|| server.anticheat.has_pending_teleport(player.profile.uuid));
+    if has_pending_tp {
         return;
     }
 
@@ -1823,105 +1864,19 @@ fn handle_movement(
     if crossed_chunk {
         sync_chunks_around_current_state(server, player);
         server.sync_player_visibility_for_target(player);
+        player.mark_force_teleport_sync();
     }
 
-    let (old_fx, old_fy, old_fz) = from.fixed_point_xyz();
-    let (new_fx, new_fy, new_fz) = ev.to.fixed_point_xyz();
-    let dx = i64::from(new_fx) - i64::from(old_fx);
-    let dy = i64::from(new_fy) - i64::from(old_fy);
-    let dz = i64::from(new_fz) - i64::from(old_fz);
-    let yaw_b = ev.to.yaw_byte();
-    let pitch_b = ev.to.pitch_byte();
-
-    let fixed_moved = dx != 0 || dy != 0 || dz != 0;
-    if fixed_moved {
-        let sync_step = player.move_sync_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let force_absolute_teleport = crossed_chunk
-            || sync_step.is_multiple_of(crate::server::ENTITY_TELEPORT_RESYNC_INTERVAL);
-        if !force_absolute_teleport
-            && (-128..=127).contains(&dx)
-            && (-128..=127).contains(&dy)
-            && (-128..=127).contains(&dz)
-        {
-            if rot_changed {
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityLookAndRelativeMove {
-                        entity_id: player.entity_id,
-                        delta_x: dx as i8,
-                        delta_y: dy as i8,
-                        delta_z: dz as i8,
-                        yaw: yaw_b,
-                        pitch: pitch_b,
-                        on_ground: ev.to.on_ground,
-                    },
-                );
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityHeadLook {
-                        entity_id: player.entity_id,
-                        head_yaw: yaw_b,
-                    },
-                );
-            } else {
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityRelativeMove {
-                        entity_id: player.entity_id,
-                        delta_x: dx as i8,
-                        delta_y: dy as i8,
-                        delta_z: dz as i8,
-                        on_ground: ev.to.on_ground,
-                    },
-                );
-            }
-        } else {
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityTeleport {
-                    entity_id: player.entity_id,
-                    x: new_fx,
-                    y: new_fy,
-                    z: new_fz,
-                    yaw: yaw_b,
-                    pitch: pitch_b,
-                    on_ground: ev.to.on_ground,
-                },
-            );
-            if rot_changed {
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityHeadLook {
-                        entity_id: player.entity_id,
-                        head_yaw: yaw_b,
-                    },
-                );
-            }
-        }
-    } else if rot_changed {
-        server.broadcast_world_except(
-            &world_name,
-            player.profile.uuid,
-            PlayClientbound::EntityLook {
-                entity_id: player.entity_id,
-                yaw: yaw_b,
-                pitch: pitch_b,
-                on_ground: ev.to.on_ground,
-            },
-        );
-        server.broadcast_world_except(
-            &world_name,
-            player.profile.uuid,
-            PlayClientbound::EntityHeadLook {
-                entity_id: player.entity_id,
-                head_yaw: yaw_b,
-            },
-        );
+    // Quantized wire-delta check: only enqueue a 20 Hz coalesced broadcast when fixed-point
+    // position `(x*32, y*32, z*32)` or quantized `(yaw_byte, pitch_byte)` actually changed
+    // and no concurrent teleport / setback / world switch intervened.
+    let wire_pos_changed = from.fixed_point_xyz() != ev.to.fixed_point_xyz();
+    let wire_rot_changed =
+        from.yaw_byte() != ev.to.yaw_byte() || from.pitch_byte() != ev.to.pitch_byte();
+    if (wire_pos_changed || wire_rot_changed || crossed_chunk)
+        && player.teleport_seq.load(Ordering::Acquire) == tp_seq_before
+    {
+        player.movement_dirty.store(true, Ordering::Release);
     }
 }
 
@@ -1965,13 +1920,22 @@ pub(crate) fn sync_chunks_around_current_state(
         .filter(|c| !loaded_snapshot.contains(c))
         .collect();
 
-    // Pre-encode new chunks BEFORE sending unloads so the client receives unloads and
-    // replacements in one tight burst without waiting on Anvil disk I/O mid-transition.
+    // Pre-encode new chunks via shared ChunkWireCache BEFORE sending unloads so the client
+    // receives unloads and replacements in one tight burst without per-viewer re-compression.
     let prepared = if !to_load.is_empty() {
-        let sky_light = world.dimension() == Dimension::Overworld;
+        let player_ver = ProtocolVersion {
+            protocol: player.protocol_version,
+        };
         let mut buf = Vec::with_capacity(to_load.len());
         for cpos in &to_load {
-            buf.push((*cpos, chunk_data_packet_for(&world, *cpos, sky_light)));
+            if let Some(frames) = server.get_or_encode_chunk_wire_frames(
+                &world,
+                *cpos,
+                player_ver,
+                player.compression_threshold,
+            ) {
+                buf.push((*cpos, frames));
+            }
         }
         buf
     } else {
@@ -2024,7 +1988,7 @@ pub(crate) fn sync_chunks_around_current_state(
     // 2. Load new chunks (updating `SetCenterChunk` for 1.14+ clients) and record only chunks
     //    whose packets actually enqueued.
     if !prepared.is_empty() {
-        let sent_chunks = player.send_chunk_batch(Some(center), prepared);
+        let sent_chunks = player.send_preframed_chunk_batch(Some(center), prepared);
         if !sent_chunks.is_empty() {
             let mut st = player.state.write();
             for cpos in sent_chunks {
@@ -2322,8 +2286,9 @@ fn handle_digging(
                         && shoot_ev.force.is_finite()
                         && shoot_ev.force > 0.0
                     {
-                        let infinite = gamemode == GameMode::Creative
-                            || combat::enchant_level(Some(&shoot_ev.bow), 51) > 0;
+                        let (power_level, punch_level, has_infinity) =
+                            combat::bow_enchants(Some(&shoot_ev.bow));
+                        let infinite = gamemode == GameMode::Creative || has_infinity;
                         if infinite || consume_one_arrow(server, player, &world_name) {
                             let eye_h = if sneaking {
                                 if player.protocol_version >= 477 {
@@ -2359,8 +2324,8 @@ fn handle_digging(
                                 vy: dy * speed,
                                 vz: dz * speed,
                                 is_crit: shoot_ev.force >= 0.99,
-                                power_level: combat::enchant_level(Some(&shoot_ev.bow), 48),
-                                punch_level: combat::enchant_level(Some(&shoot_ev.bow), 49),
+                                power_level,
+                                punch_level,
                                 in_ground: false,
                                 in_ground_block: None,
                                 age_ticks: 0,
@@ -2488,7 +2453,11 @@ fn handle_digging(
     // Forward unknown/extended statuses (e.g. 26.1+ STAB status=7 or invalid status) solely to
     // anticheat BadPackets validation without touching world chunks.
     if status > 2 {
-        let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+        let lookup = SingleWorldBlockLookup::from_world(
+            &server.worlds,
+            &world_name,
+            Arc::clone(&world),
+        );
         let violations = server.anticheat.check_dig_with_tool(
             player.profile.uuid,
             &world_name,
@@ -2561,7 +2530,11 @@ fn handle_digging(
     if block_center_dist_sq(eye, location) > max_reach * max_reach {
         if let Some(existing) = world.get_block_if_loaded(location) {
             if gamemode == GameMode::Survival && !existing.is_air() {
-                let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+                let lookup = SingleWorldBlockLookup::from_world(
+                    &server.worlds,
+                    &world_name,
+                    Arc::clone(&world),
+                );
                 let violations = server.anticheat.check_dig_with_tool(
                     player.profile.uuid,
                     &world_name,
@@ -2625,7 +2598,11 @@ fn handle_digging(
 
     let skip_ac_dig = gamemode == GameMode::Adventure;
     if !skip_ac_dig {
-        let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+        let lookup = SingleWorldBlockLookup::from_world(
+            &server.worlds,
+            &world_name,
+            Arc::clone(&world),
+        );
         let violations = server.anticheat.check_dig_with_tool(
             player.profile.uuid,
             &world_name,
@@ -3104,7 +3081,7 @@ fn handle_block_placement(
     let clicked_block = if face >= 0 { Some(location) } else { None };
     let face_dir = u8::try_from(face).ok().and_then(Direction::from_u8);
     if face != -1 && face_dir.is_none() {
-        let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+        let lookup = SingleWorldBlockLookup::new(&server.worlds, &world_name);
         let violations = server.anticheat.check_block_place(
             player.profile.uuid,
             &world_name,
@@ -3197,7 +3174,11 @@ fn handle_block_placement(
                                 .as_ref()
                                 .is_some_and(|i| !i.is_empty() && i.item_id > 0 && i.item_id < 256)
                         {
-                            let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+                            let lookup = SingleWorldBlockLookup::from_world(
+                                &server.worlds,
+                                &world_name,
+                                Arc::clone(&w),
+                            );
                             let violations = server.anticheat.check_block_place_ext(
                                 player.profile.uuid,
                                 &world_name,
@@ -3603,7 +3584,11 @@ fn handle_block_placement(
         }
     }
 
-    let lookup = WorldManagerBlockLookup(Arc::clone(&server.worlds));
+    let lookup = SingleWorldBlockLookup::from_world(
+        &server.worlds,
+        &world_name,
+        Arc::clone(&world),
+    );
     let violations = server.anticheat.check_block_place_ext(
         player.profile.uuid,
         &world_name,
@@ -3832,32 +3817,91 @@ pub(crate) fn update_fall_damage(
         return;
     };
 
-    let server_on_ground = is_server_supported_on_ground(&world, to, player.protocol_version);
-
-    let mut landing_on_slime = false;
-    let mut landing_on_hay = false;
-    let mut landing_on_bed = false;
+    // Sample the entire ±0.3 footprint vertical box `[min_by..=head_y]` in ONE single
+    // `World::sample_block_box` call (locking each touched chunk at most once instead of ~24×).
     let min_bx = (to.x - 0.3).floor() as i32;
     let max_bx = (to.x + 0.3).floor() as i32;
+    let ground_max_bx = ((to.x + 0.3 - 1e-6).floor() as i32).max(min_bx);
     let min_bz = (to.z - 0.3).floor() as i32;
     let max_bz = (to.z + 0.3).floor() as i32;
+    let ground_max_bz = ((to.z + 0.3 - 1e-6).floor() as i32).max(min_bz);
+    let min_ground_by = (to.y - 1.65).floor() as i32;
+    let max_ground_by = to.y.floor() as i32;
     let feet_y = to.y.floor() as i32;
     let head_y = (to.y + 1.0).floor() as i32;
     let below_y = (to.y - 0.2).floor() as i32;
 
+    let min_by = min_ground_by.min(below_y).min(feet_y);
+    let max_by = max_ground_by.max(head_y);
+    let dx = (max_bx - min_bx + 1) as usize;
+    let dy = (max_by - min_by + 1) as usize;
+    let dz = (max_bz - min_bz + 1) as usize;
+    let total = dx * dy * dz;
+
+    let mut stack_buf = [BlockState::AIR; 48];
+    let mut heap_buf = Vec::new();
+    let samples: &mut [BlockState] = if total <= stack_buf.len() {
+        &mut stack_buf[..total]
+    } else {
+        heap_buf.resize(total, BlockState::AIR);
+        &mut heap_buf[..]
+    };
+    world.sample_block_box(min_bx, min_by, min_bz, dx, dy, dz, samples);
+
+    let sample_at = |bx: i32, by: i32, bz: i32| -> BlockState {
+        let ix = (bx - min_bx) as usize;
+        let iy = (by - min_by) as usize;
+        let iz = (bz - min_bz) as usize;
+        samples[(iy * dz + iz) * dx + ix]
+    };
+
+    let mut server_on_ground = false;
+    'ground: for by in min_ground_by..=max_ground_by {
+        if !(0..256).contains(&by) {
+            continue;
+        }
+        for bz in min_bz..=ground_max_bz {
+            for bx in min_bx..=ground_max_bx {
+                let state = sample_at(bx, by, bz);
+                if state.is_air() {
+                    continue;
+                }
+                if state.block_id() == block::LADDER
+                    && (to.y - (by as f64 + 1.0)).abs() <= 0.125
+                {
+                    server_on_ground = true;
+                    break 'ground;
+                }
+                for rel_h in rustmc_anticheat::block_collision_heights_for_protocol(
+                    state,
+                    player.protocol_version,
+                )
+                .into_iter()
+                .flatten()
+                {
+                    let surface_y = by as f64 + rel_h;
+                    if (to.y - surface_y).abs() <= 0.125 {
+                        server_on_ground = true;
+                        break 'ground;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut landing_on_slime = false;
+    let mut landing_on_hay = false;
+    let mut landing_on_bed = false;
+
     for bx in min_bx..=max_bx {
         for bz in min_bz..=max_bz {
             let feet_id = if (0..256).contains(&feet_y) {
-                world
-                    .get_block_if_loaded(BlockPos::new(bx, feet_y, bz))
-                    .map_or(0, |s| s.block_id())
+                sample_at(bx, feet_y, bz).block_id()
             } else {
                 0
             };
             let head_id = if (0..256).contains(&head_y) {
-                world
-                    .get_block_if_loaded(BlockPos::new(bx, head_y, bz))
-                    .map_or(0, |s| s.block_id())
+                sample_at(bx, head_y, bz).block_id()
             } else {
                 0
             };
@@ -3872,9 +3916,7 @@ pub(crate) fn update_fall_damage(
             }
             if server_on_ground {
                 let below_id = if (0..256).contains(&below_y) {
-                    world
-                        .get_block_if_loaded(BlockPos::new(bx, below_y, bz))
-                        .map_or(0, |s| s.block_id())
+                    sample_at(bx, below_y, bz).block_id()
                 } else {
                     0
                 };

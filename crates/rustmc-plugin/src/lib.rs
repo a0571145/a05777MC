@@ -68,31 +68,57 @@ thread_local! {
 }
 
 #[inline]
-pub(crate) fn track_held_counter(counter: &AtomicUsize) {
+pub(crate) fn track_held_counter_in(
+    list: &mut Vec<(*const AtomicUsize, usize)>,
+    counter: &AtomicUsize,
+    delta: usize,
+) {
+    if delta == 0 {
+        return;
+    }
     let ptr = std::ptr::from_ref(counter);
+    if let Some((_, count)) = list.iter_mut().find(|(p, _)| *p == ptr) {
+        *count += delta;
+    } else {
+        list.push((ptr, delta));
+    }
+}
+
+#[inline]
+pub(crate) fn untrack_held_counter_in(
+    list: &mut Vec<(*const AtomicUsize, usize)>,
+    counter: &AtomicUsize,
+    delta: usize,
+) {
+    if delta == 0 {
+        return;
+    }
+    let ptr = std::ptr::from_ref(counter);
+    if let Some(pos) = list.iter().position(|(p, _)| *p == ptr) {
+        if list[pos].1 > delta {
+            list[pos].1 -= delta;
+        } else {
+            list.swap_remove(pos);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn with_held_counters<R>(f: impl FnOnce(&mut Vec<(*const AtomicUsize, usize)>) -> R) -> R {
     HELD_IN_FLIGHT_COUNTERS.with(|cell| {
         let mut list = cell.borrow_mut();
-        if let Some((_, count)) = list.iter_mut().find(|(p, _)| *p == ptr) {
-            *count += 1;
-        } else {
-            list.push((ptr, 1));
-        }
-    });
+        f(&mut list)
+    })
+}
+
+#[inline]
+pub(crate) fn track_held_counter(counter: &AtomicUsize) {
+    with_held_counters(|list| track_held_counter_in(list, counter, 1));
 }
 
 #[inline]
 pub(crate) fn untrack_held_counter(counter: &AtomicUsize) {
-    let ptr = std::ptr::from_ref(counter);
-    HELD_IN_FLIGHT_COUNTERS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        if let Some(pos) = list.iter().position(|(p, _)| *p == ptr) {
-            if list[pos].1 > 1 {
-                list[pos].1 -= 1;
-            } else {
-                list.swap_remove(pos);
-            }
-        }
-    });
+    with_held_counters(|list| untrack_held_counter_in(list, counter, 1));
 }
 
 #[inline]
@@ -108,8 +134,9 @@ pub(crate) fn current_thread_held_count(counter: &AtomicUsize) -> usize {
 
 /// Race-free atomic + condvar drain gate shared by host registry backends.
 ///
-/// The hot path (callback completion) performs only a single `SeqCst` atomic load when no
-/// thread is waiting to drain, avoiding mutex contention.
+/// The hot path (callback completion) performs a `SeqCst` fence followed by a relaxed load
+/// of `waiters` when no thread is waiting to drain, avoiding mutex contention while preserving
+/// exact Dekker ordering with [`Self::wait_until_zero`].
 pub(crate) struct DrainGate {
     waiters: AtomicUsize,
     mutex: parking_lot::Mutex<()>,
@@ -133,7 +160,8 @@ impl DrainGate {
 
     #[inline]
     pub(crate) fn notify_if_waiters(&self) {
-        if self.waiters.load(Ordering::SeqCst) > 0 {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) > 0 {
             let _guard = self.mutex.lock();
             self.condvar.notify_all();
         }

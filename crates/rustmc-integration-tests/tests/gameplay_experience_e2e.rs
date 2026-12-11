@@ -58,7 +58,7 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let repo = repo_root();
 
     let maps_lobby = repo.join("maps/bw_lobby");
-    let maps_lighthouse = repo.join("maps/arenas/lighthouse");
+    let maps_sunspire = repo.join("maps/arenas/sunspire");
 
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
@@ -95,11 +95,11 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
         );
     std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
 
-    for name in ["lighthouse.toml", "lighthouse_doubles.toml"] {
+    for name in ["sunspire.toml", "sunspire_doubles.toml"] {
         let arena_raw = std::fs::read_to_string(repo.join("config/bedwars/arenas").join(name))?;
         let arena_rewritten = arena_raw.replace(
-            "world_dir = \"maps/arenas/lighthouse\"",
-            &format!("world_dir = \"{}\"", maps_lighthouse.display()),
+            "world_dir = \"maps/arenas/sunspire\"",
+            &format!("world_dir = \"{}\"", maps_sunspire.display()),
         );
         std::fs::write(arenas_dir.join(name), arena_rewritten)?;
     }
@@ -357,17 +357,17 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     let u_264 = p_264.uuid().expect("26.4 uuid");
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
 
-    bw_api.join_arena(u_189, "lighthouse")?;
-    bw_api.join_arena(u_1215, "lighthouse")?;
-    bw_api.join_arena(u_264, "lighthouse")?;
+    bw_api.join_arena(u_189, "sunspire")?;
+    bw_api.join_arena(u_1215, "sunspire")?;
+    bw_api.join_arena(u_264, "sunspire")?;
     wait_pos_near(&mut p_189, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_1215, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_264, lh_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     wait_pos_near(&mut p_189, 65.0).await?;
     wait_pos_near(&mut p_1215, 65.0).await?;
     wait_pos_near(&mut p_264, 65.0).await?;
@@ -377,7 +377,7 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     let pad_z = -52_i32;
     build_sky_pad(
         &handle,
-        "arena_lighthouse",
+        "arena_sunspire",
         pad_x - 4,
         pad_x + 12,
         pad_y,
@@ -424,8 +424,8 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
             set_player_placed(
                 &handle,
                 &bw_api,
-                "lighthouse",
-                "arena_lighthouse",
+                "sunspire",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z + 18),
                 BlockState::new(35, 14),
             );
@@ -433,7 +433,7 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     }
     let long_target = BlockPos::new(pad_x, pad_y + 2, pad_z + 18);
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", long_target).block_id(),
+        handle.get_block_in("arena_sunspire", long_target).block_id(),
         35
     );
 
@@ -515,7 +515,7 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     );
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", long_target),
+        handle.get_block_in("arena_sunspire", long_target),
         BlockState::AIR,
         "18-block-away player-placed wool must be destroyed by flying fireball"
     );
@@ -532,8 +532,8 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
             set_player_placed(
                 &handle,
                 &bw_api,
-                "lighthouse",
-                "arena_lighthouse",
+                "sunspire",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z + 6),
                 BlockState::new(121, 0),
             );
@@ -545,16 +545,16 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         wool_behind_endstone,
         BlockState::new(35, 14),
     );
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         exposed_wool_1,
         BlockState::new(35, 14),
     );
@@ -577,20 +577,20 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", endstone_center)
+            .get_block_in("arena_sunspire", endstone_center)
             .block_id(),
         121,
         "player-placed Endstone must survive Fireball blast"
     );
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", wool_behind_endstone)
+            .get_block_in("arena_sunspire", wool_behind_endstone)
             .block_id(),
         35,
         "Wool behind Endstone must survive due to ray occlusion"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", exposed_wool_1),
+        handle.get_block_in("arena_sunspire", exposed_wool_1),
         BlockState::AIR,
         "unshielded Wool in front of Endstone must be destroyed"
     );
@@ -601,8 +601,8 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
             set_player_placed(
                 &handle,
                 &bw_api,
-                "lighthouse",
-                "arena_lighthouse",
+                "sunspire",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z + 6),
                 BlockState::new(95, 14),
             );
@@ -614,16 +614,16 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         wool_behind_glass,
         BlockState::new(35, 14),
     );
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         exposed_wool_2,
         BlockState::new(35, 14),
     );
@@ -646,20 +646,20 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", glass_center)
+            .get_block_in("arena_sunspire", glass_center)
             .block_id(),
         95,
         "player-placed Stained Glass must survive Fireball blast"
     );
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", wool_behind_glass)
+            .get_block_in("arena_sunspire", wool_behind_glass)
             .block_id(),
         35,
         "Wool behind Stained Glass must survive due to ray occlusion"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", exposed_wool_2),
+        handle.get_block_in("arena_sunspire", exposed_wool_2),
         BlockState::AIR,
         "unshielded Wool in front of Stained Glass must be destroyed"
     );
@@ -669,17 +669,17 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     for dx in -1..=1 {
         for dy in 1..=4 {
             handle.set_block_in(
-                "arena_lighthouse",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z + 6),
                 BlockState::AIR,
             );
             handle.set_block_in(
-                "arena_lighthouse",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z + 7),
                 BlockState::AIR,
             );
             handle.set_block_in(
-                "arena_lighthouse",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z - 3),
                 BlockState::new(1, 0),
             );
@@ -790,7 +790,7 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     for dx in -1..=1 {
         for dy in 1..=4 {
             handle.set_block_in(
-                "arena_lighthouse",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, pad_y + dy, pad_z - 3),
                 BlockState::AIR,
             );
@@ -889,8 +889,8 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
         "legitimate Fireball jump arc must trigger ZERO anticheat violations, got: {fb_jump_viols:?}"
     );
 
-    // ---- 1E. Teammate Immunity & 1.20.3+ No-Double-Explosion-Sound (`lighthouse_doubles`) ----
-    bw_api.force_stop("lighthouse")?;
+    // ---- 1E. Teammate Immunity & 1.20.3+ No-Double-Explosion-Sound (`sunspire_doubles`) ----
+    bw_api.force_stop("sunspire")?;
     let _ = drain_three(
         &mut p_189,
         &mut p_1215,
@@ -903,14 +903,14 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
         a: u_189,
         b: u_1215,
     }));
-    bw_api.join_arena(u_189, "lighthouse_doubles")?;
-    bw_api.join_arena(u_1215, "lighthouse_doubles")?;
-    bw_api.join_arena(u_264, "lighthouse_doubles")?;
+    bw_api.join_arena(u_189, "sunspire_doubles")?;
+    bw_api.join_arena(u_1215, "sunspire_doubles")?;
+    bw_api.join_arena(u_264, "sunspire_doubles")?;
     wait_pos_near(&mut p_189, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_1215, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_264, lh_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse_doubles")?;
+    bw_api.force_start("sunspire_doubles")?;
     wait_pos_near(&mut p_189, 65.0).await?;
     wait_pos_near(&mut p_1215, 65.0).await?;
     wait_pos_near(&mut p_264, 65.0).await?;
@@ -929,7 +929,7 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
 
     build_sky_pad(
         &handle,
-        "arena_lighthouse_doubles",
+        "arena_sunspire_doubles",
         pad_x - 4,
         pad_x + 8,
         pad_y,
@@ -938,12 +938,12 @@ async fn fireball_flight_deflection_jump_anticheat_occlusion_and_teammate_e2e() 
     );
     // Solid impact pillar right next to teammate `p_1215`
     handle.set_block_in(
-        "arena_lighthouse_doubles",
+        "arena_sunspire_doubles",
         BlockPos::new(pad_x, pad_y + 1, pad_z + 3),
         BlockState::new(1, 0),
     );
     handle.set_block_in(
-        "arena_lighthouse_doubles",
+        "arena_sunspire_doubles",
         BlockPos::new(pad_x, pad_y + 2, pad_z + 3),
         BlockState::new(1, 0),
     );
@@ -1120,17 +1120,17 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     let u_1215 = p_1215.uuid().expect("1.21.5 uuid");
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
 
-    bw_api.join_arena(u_189, "lighthouse")?;
-    bw_api.join_arena(u_1122, "lighthouse")?;
-    bw_api.join_arena(u_1215, "lighthouse")?;
+    bw_api.join_arena(u_189, "sunspire")?;
+    bw_api.join_arena(u_1122, "sunspire")?;
+    bw_api.join_arena(u_1215, "sunspire")?;
     wait_pos_near(&mut p_189, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_1122, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_1215, lh_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     wait_pos_near(&mut p_189, 65.0).await?;
     wait_pos_near(&mut p_1122, 65.0).await?;
     wait_pos_near(&mut p_1215, 65.0).await?;
@@ -1140,7 +1140,7 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     let pad_z = -52_i32;
     build_sky_pad(
         &handle,
-        "arena_lighthouse",
+        "arena_sunspire",
         pad_x - 4,
         pad_x + 12,
         pad_y,
@@ -1185,7 +1185,7 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     let tnt_z = pad_z + 3;
     // Raised player-placed base at y = 82 (stone support at y = 81)
     handle.set_block_in(
-        "arena_lighthouse",
+        "arena_sunspire",
         BlockPos::new(tnt_x, pad_y + 1, tnt_z),
         BlockState::new(1, 0),
     );
@@ -1199,24 +1199,24 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         tnt_support,
         BlockState::new(35, 14),
     );
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         exposed_wool,
         BlockState::new(35, 14),
     );
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         exposed_endstone,
         BlockState::new(121, 0),
     );
@@ -1226,8 +1226,8 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
             set_player_placed(
                 &handle,
                 &bw_api,
-                "lighthouse",
-                "arena_lighthouse",
+                "sunspire",
+                "arena_sunspire",
                 BlockPos::new(tnt_x + dx, pad_y + dy, tnt_z + 1),
                 BlockState::new(95, 14),
             );
@@ -1236,8 +1236,8 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     set_player_placed(
         &handle,
         &bw_api,
-        "lighthouse",
-        "arena_lighthouse",
+        "sunspire",
+        "arena_sunspire",
         wool_behind_glass,
         BlockState::new(35, 14),
     );
@@ -1282,7 +1282,7 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     let tnt_eid = tnt_eid.expect("Primed TNT SpawnObject { kind: 50 } required");
     // Assert NO static block 46 remains at placement pos (cannot be 1-punch defused!)
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", tnt_place_pos),
+        handle.get_block_in("arena_sunspire", tnt_place_pos),
         BlockState::AIR,
         "TNT must spawn as PRIMED_TNT entity with NO static block 46 left behind"
     );
@@ -1345,30 +1345,30 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     );
 
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", tnt_support),
+        handle.get_block_in("arena_sunspire", tnt_support),
         BlockState::AIR,
         "TNT must destroy exposed Wool directly under it"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", exposed_wool),
+        handle.get_block_in("arena_sunspire", exposed_wool),
         BlockState::AIR,
         "TNT must destroy exposed Wool beside it"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", exposed_endstone),
+        handle.get_block_in("arena_sunspire", exposed_endstone),
         BlockState::AIR,
         "TNT must destroy player-placed Endstone"
     );
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", glass_center)
+            .get_block_in("arena_sunspire", glass_center)
             .block_id(),
         95,
         "blast-proof Stained Glass must survive TNT"
     );
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", wool_behind_glass)
+            .get_block_in("arena_sunspire", wool_behind_glass)
             .block_id(),
         35,
         "Wool shielded behind Stained Glass must survive TNT"
@@ -1380,7 +1380,7 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
         for dy in 1..=5 {
             for dz in 0..=10 {
                 handle.set_block_in(
-                    "arena_lighthouse",
+                    "arena_sunspire",
                     BlockPos::new(pad_x + dx, pad_y + dy, pad_z + dz),
                     BlockState::AIR,
                 );
@@ -1509,10 +1509,10 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
             }
         }
     }
-    handle.set_blocks_batch("arena_lighthouse", &clear_void);
+    handle.set_blocks_batch("arena_sunspire", &clear_void);
     // Launch pad 7 blocks in front of the vertical wall
     handle.set_block_in(
-        "arena_lighthouse",
+        "arena_sunspire",
         BlockPos::new(wall_x, pad_y, wall_z - 7),
         BlockState::new(1, 0),
     );
@@ -1520,7 +1520,7 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     for dx in -1..=1 {
         for dy in -1..=4 {
             handle.set_block_in(
-                "arena_lighthouse",
+                "arena_sunspire",
                 BlockPos::new(wall_x + dx, pad_y + dy, wall_z),
                 BlockState::new(1, 0),
             );
@@ -1619,7 +1619,7 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     );
     let below_clutch = BlockPos::new(cl_x.floor() as i32, cl_y.floor() as i32 - 1, cl_z.floor() as i32);
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", below_clutch),
+        handle.get_block_in("arena_sunspire", below_clutch),
         BlockState::AIR,
         "wall clutch landing must succeed with pure void (AIR) directly underneath"
     );
@@ -1660,14 +1660,14 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
             }
         }
     }
-    handle.set_blocks_batch("arena_lighthouse", &clear_egg_lane);
+    handle.set_blocks_batch("arena_sunspire", &clear_egg_lane);
     handle.set_block_in(
-        "arena_lighthouse",
+        "arena_sunspire",
         BlockPos::new(egg_x, pad_y, egg_z),
         BlockState::new(1, 0),
     );
     handle.set_block_in(
-        "arena_lighthouse",
+        "arena_sunspire",
         BlockPos::new(egg_x + 1, pad_y, egg_z),
         BlockState::new(1, 0),
     );
@@ -1709,22 +1709,22 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
 
     // Assert zero thrower suffocation (thrower's feet/head remain AIR)
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", BlockPos::new(egg_x, pad_y + 1, egg_z)),
+        handle.get_block_in("arena_sunspire", BlockPos::new(egg_x, pad_y + 1, egg_z)),
         BlockState::AIR,
         "Bridge Egg must never place wool inside thrower's feet"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", BlockPos::new(egg_x, pad_y + 2, egg_z)),
+        handle.get_block_in("arena_sunspire", BlockPos::new(egg_x, pad_y + 2, egg_z)),
         BlockState::AIR,
         "Bridge Egg must never place wool inside thrower's head"
     );
     // Assert continuous wool bridge from z = egg_z + 1 through egg_z + 10 at y = pad_y
     for dz in 1..=10 {
         let b0 = handle
-            .get_block_in("arena_lighthouse", BlockPos::new(egg_x, pad_y, egg_z + dz))
+            .get_block_in("arena_sunspire", BlockPos::new(egg_x, pad_y, egg_z + dz))
             .block_id();
         let b1 = handle
-            .get_block_in("arena_lighthouse", BlockPos::new(egg_x + 1, pad_y, egg_z + dz))
+            .get_block_in("arena_sunspire", BlockPos::new(egg_x + 1, pad_y, egg_z + dz))
             .block_id();
         assert_eq!(
             (b0, b1),
@@ -1855,15 +1855,15 @@ async fn pvp_1_8_9_iframes_redflash_wtap_block_armor_jumpv_gapple_regen_e2e() ->
     let u_1215 = p_1215.uuid().expect("1.21.5 uuid");
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
 
-    bw_api.join_arena(u_189, "lighthouse")?;
-    bw_api.join_arena(u_1215, "lighthouse")?;
+    bw_api.join_arena(u_189, "sunspire")?;
+    bw_api.join_arena(u_1215, "sunspire")?;
     wait_pos_near(&mut p_189, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_1215, lh_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     wait_pos_near(&mut p_189, 65.0).await?;
     wait_pos_near(&mut p_1215, 65.0).await?;
 
@@ -1872,7 +1872,7 @@ async fn pvp_1_8_9_iframes_redflash_wtap_block_armor_jumpv_gapple_regen_e2e() ->
     let pad_z = -52_i32;
     build_sky_pad(
         &handle,
-        "arena_lighthouse",
+        "arena_sunspire",
         pad_x - 3,
         pad_x + 4,
         pad_y,
@@ -2207,7 +2207,7 @@ async fn pvp_1_8_9_iframes_redflash_wtap_block_armor_jumpv_gapple_regen_e2e() ->
     handle.remove_potion_effect(u_189, 10);
     let team_189 = bw_api.player_team(u_189).expect("1.8.9 team");
     let own_spawn = bw_api
-        .arena_team_spawns("lighthouse")
+        .arena_team_spawns("sunspire")
         .into_iter()
         .find(|(c, _, _)| *c == team_189)
         .map(|(_, s, _)| s)
@@ -2216,7 +2216,7 @@ async fn pvp_1_8_9_iframes_redflash_wtap_block_armor_jumpv_gapple_regen_e2e() ->
     handle.set_health(u_189, 12.0, 16);
     let _ = drain_two(&mut p_189, &mut p_1215, Duration::from_millis(100)).await?;
 
-    assert!(bw_api.set_team_upgrade_level("lighthouse", team_189, "heal_pool", 1));
+    assert!(bw_api.set_team_upgrade_level("sunspire", team_189, "heal_pool", 1));
     let mut saw_happy_villager = false;
     let mut saw_heal_pool_regen = false;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2297,15 +2297,15 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
     let u_264 = p_264.uuid().expect("26.4 uuid");
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
 
-    bw_api.join_arena(u_189, "lighthouse")?;
-    bw_api.join_arena(u_264, "lighthouse")?;
+    bw_api.join_arena(u_189, "sunspire")?;
+    bw_api.join_arena(u_264, "sunspire")?;
     wait_pos_near(&mut p_189, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_264, lh_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     wait_pos_near(&mut p_189, 65.0).await?;
     wait_pos_near(&mut p_264, 65.0).await?;
 
@@ -2318,7 +2318,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
     let own_spawn = own_team_cfg.spawn.to_location();
 
     // ---- 4A. Own Chest + Fireball Safety ----
-    // Locate the real team chest near own_spawn in arena_lighthouse
+    // Locate the real team chest near own_spawn in arena_sunspire
     let base_bp = own_spawn.block_pos();
     let mut chest_pos = None;
     'find_chest: for dy in -2..=3 {
@@ -2326,7 +2326,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
             for dz in -12..=12 {
                 let bp = BlockPos::new(base_bp.x + dx, base_bp.y + dy, base_bp.z + dz);
                 if matches!(
-                    handle.get_block_in("arena_lighthouse", bp).block_id(),
+                    handle.get_block_in("arena_sunspire", bp).block_id(),
                     54 | 146
                 ) {
                     chest_pos = Some(bp);
@@ -2337,7 +2337,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
     }
     let chest_pos = chest_pos.unwrap_or_else(|| {
         let fallback = BlockPos::new(base_bp.x + 2, base_bp.y, base_bp.z);
-        handle.set_block_in("arena_lighthouse", fallback, BlockState::new(54, 2));
+        handle.set_block_in("arena_sunspire", fallback, BlockState::new(54, 2));
         fallback
     });
     // Ensure player is within 6.5 blocks of own team chest
@@ -2404,7 +2404,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
     let pad_z = -52_i32;
     build_sky_pad(
         &handle,
-        "arena_lighthouse",
+        "arena_sunspire",
         pad_x - 4,
         pad_x + 14,
         pad_y,
@@ -2606,7 +2606,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
                 for dz in 0..=4 {
                     match h
                         .get_block_in(
-                            "arena_lighthouse",
+                            "arena_sunspire",
                             BlockPos::new(tower_x + dx, pad_y + dy, tower_z + dz),
                         )
                         .block_id()
@@ -2624,7 +2624,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_ne!(
         handle
-            .get_block_in("arena_lighthouse", BlockPos::new(tower_x, pad_y + 1, tower_z))
+            .get_block_in("arena_sunspire", BlockPos::new(tower_x, pad_y + 1, tower_z))
             .block_id(),
         54,
         "Pop-Up Tower must NOT leave a static chest block"
@@ -2670,17 +2670,17 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
     // Wait ~550ms for bounded 4 Hz water spread
     let _ = drain_two(&mut p_189, &mut p_264, Duration::from_millis(550)).await?;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_src).block_id(),
+        handle.get_block_in("arena_sunspire", w_src).block_id(),
         9,
         "Water source (9) must be placed"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_flow_e).block_id(),
+        handle.get_block_in("arena_sunspire", w_flow_e).block_id(),
         8,
         "Water must spread horizontally into neighboring air block (8)"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_flow_n).block_id(),
+        handle.get_block_in("arena_sunspire", w_flow_n).block_id(),
         8,
         "Water must spread horizontally in all cardinal directions"
     );
@@ -2704,23 +2704,23 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", sponge_pos).block_id(),
+        handle.get_block_in("arena_sunspire", sponge_pos).block_id(),
         19,
         "Sponge must appear initially on placement"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_src),
+        handle.get_block_in("arena_sunspire", w_src),
         BlockState::AIR,
         "Sponge must absorb water source"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_flow_e),
+        handle.get_block_in("arena_sunspire", w_flow_e),
         BlockState::AIR,
         "Sponge must absorb flowing water"
     );
     let _ = drain_two(&mut p_189, &mut p_264, Duration::from_millis(1250)).await?;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", sponge_pos),
+        handle.get_block_in("arena_sunspire", sponge_pos),
         BlockState::AIR,
         "Sponge must auto-remove back to AIR after 20 ticks (~1.0s)"
     );
@@ -2740,7 +2740,7 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
         )
         .await?;
     let _ = drain_two(&mut p_189, &mut p_264, Duration::from_millis(350)).await?;
-    assert_eq!(handle.get_block_in("arena_lighthouse", w_src).block_id(), 9);
+    assert_eq!(handle.get_block_in("arena_sunspire", w_src).block_id(), 9);
     assert_eq!(
         handle.get_player_slot(u_189, 36).map(|s| s.item_id),
         Some(325)
@@ -2764,12 +2764,12 @@ async fn bedbug_golem_ai_popup_tower_water_sponge_shop_ux_and_chest_safety_e2e(
         "scooping placed water with Empty Bucket (325) must restore Water Bucket (326)"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_src),
+        handle.get_block_in("arena_sunspire", w_src),
         BlockState::AIR,
         "scooped water source must return to AIR"
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", w_flow_e),
+        handle.get_block_in("arena_sunspire", w_flow_e),
         BlockState::AIR,
         "unfed flowing water must drain back to AIR after source is scooped"
     );

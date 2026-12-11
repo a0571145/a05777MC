@@ -2,7 +2,7 @@
 
 use crate::anvil::{AnvilError, AnvilStorage};
 use crate::block;
-use crate::chunk::{Chunk, ChunkBlockEntity};
+use crate::chunk::{empty_void_chunk_payload_1_8_9, Chunk, ChunkBlockEntity};
 use crate::generator::WorldGenerator;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -82,6 +82,12 @@ impl World {
         self.read_only.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if this world is backed by on-disk [`AnvilStorage`].
+    #[inline]
+    pub fn has_storage(&self) -> bool {
+        self.storage.is_some()
+    }
+
     /// Sets whether this world is read-only.
     pub fn set_read_only(&self, read_only: bool) {
         self.read_only.store(read_only, Ordering::Release);
@@ -98,6 +104,120 @@ impl World {
         self.chunks.contains_key(&pos)
     }
 
+    /// Returns the monotonically increasing revision counter of the loaded chunk at `cpos`,
+    /// or `None` if the chunk is not currently loaded in memory.
+    pub fn get_chunk_revision(&self, cpos: ChunkPos) -> Option<u64> {
+        let chunk_lock = self.chunks.get(&cpos).map(|entry| Arc::clone(entry.value()))?;
+        let rev = chunk_lock.read().revision();
+        Some(rev)
+    }
+
+    /// Samples all blocks in the axis-aligned box `[min_x..min_x+dx) x [min_y..min_y+dy) x [min_z..min_z+dz)`
+    /// from currently loaded chunks into `out`, locking each touched [`Chunk`] at most once.
+    ///
+    /// Entries are stored in Y-Z-X order: `out[(iy * dz + iz) * dx + ix]` where
+    /// `ix = x - min_x`, `iy = y - min_y`, `iz = z - min_z`. Unloaded chunks and coordinates
+    /// outside `0..256` are populated with [`BlockState::AIR`] without triggering disk I/O or generation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_block_box(
+        &self,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        let Some(total) = dx.checked_mul(dy).and_then(|v| v.checked_mul(dz)) else {
+            return;
+        };
+        if total == 0 || out.len() < total {
+            return;
+        }
+
+        let min_x_i64 = i64::from(min_x);
+        let min_y_i64 = i64::from(min_y);
+        let min_z_i64 = i64::from(min_z);
+        let max_x_i64 = min_x_i64 + (dx as i64) - 1;
+        let max_z_i64 = min_z_i64 + (dz as i64) - 1;
+
+        let min_cx = min_x_i64.div_euclid(16);
+        let max_cx = max_x_i64.div_euclid(16);
+        let min_cz = min_z_i64.div_euclid(16);
+        let max_cz = max_z_i64.div_euclid(16);
+
+        for cx in min_cx..=max_cx {
+            let chunk_min_x = cx * 16;
+            let x_lo = min_x_i64.max(chunk_min_x);
+            let x_hi = max_x_i64.min(chunk_min_x + 15);
+            let ix_lo = (x_lo - min_x_i64) as usize;
+            let ix_hi = (x_hi - min_x_i64) as usize;
+
+            for cz in min_cz..=max_cz {
+                let chunk_min_z = cz * 16;
+                let z_lo = min_z_i64.max(chunk_min_z);
+                let z_hi = max_z_i64.min(chunk_min_z + 15);
+                let iz_lo = (z_lo - min_z_i64) as usize;
+                let iz_hi = (z_hi - min_z_i64) as usize;
+
+                let chunk_lock = match (i32::try_from(cx), i32::try_from(cz)) {
+                    (Ok(cxi), Ok(czi)) => self
+                        .chunks
+                        .get(&ChunkPos::new(cxi, czi))
+                        .map(|entry| Arc::clone(entry.value())),
+                    _ => None,
+                };
+
+                let Some(chunk_lock) = chunk_lock else {
+                    for iy in 0..dy {
+                        let y_off = iy * dz;
+                        for iz in iz_lo..=iz_hi {
+                            let row = (y_off + iz) * dx;
+                            out[row + ix_lo..=row + ix_hi].fill(BlockState::AIR);
+                        }
+                    }
+                    continue;
+                };
+
+                let guard = chunk_lock.read();
+                let lx_lo = (x_lo - chunk_min_x) as usize;
+                let lx_len = ix_hi - ix_lo + 1;
+
+                for iy in 0..dy {
+                    let wy = min_y_i64 + (iy as i64);
+                    let y_off = iy * dz;
+                    if !(0..256).contains(&wy) {
+                        for iz in iz_lo..=iz_hi {
+                            let row = (y_off + iz) * dx;
+                            out[row + ix_lo..=row + ix_hi].fill(BlockState::AIR);
+                        }
+                        continue;
+                    }
+                    let sy = (wy as usize) >> 4;
+                    let ly = (wy as usize) & 0x0F;
+                    let Some(sec) = &guard.sections[sy] else {
+                        for iz in iz_lo..=iz_hi {
+                            let row = (y_off + iz) * dx;
+                            out[row + ix_lo..=row + ix_hi].fill(BlockState::AIR);
+                        }
+                        continue;
+                    };
+                    let ly_off = ly << 8;
+                    for iz in iz_lo..=iz_hi {
+                        let bz = min_z_i64 + (iz as i64);
+                        let lz = (bz - chunk_min_z) as usize;
+                        let src_start = ly_off | (lz << 4) | lx_lo;
+                        let dst_start = (y_off + iz) * dx + ix_lo;
+                        for off in 0..lx_len {
+                            out[dst_start + off] = BlockState(sec.blocks[src_start + off]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Returns the [`BlockState`] at world coordinates `pos` ONLY if its owning chunk is already
     /// loaded in memory; returns `None` if the chunk is not loaded.
     ///
@@ -111,6 +231,28 @@ impl World {
         let (lx, _, lz) = pos.local_coords();
         let guard = chunk_lock.read();
         Some(guard.get_block(lx, pos.y as usize, lz))
+    }
+
+    /// Returns `(sky_light, block_light)` at `pos` from loaded chunk section nibbles
+    /// (`(15, 0)` if outside loaded chunks or in an empty all-air section).
+    pub fn get_light_levels(&self, pos: BlockPos) -> (u8, u8) {
+        if !(0..256).contains(&pos.y) {
+            return (15, 0);
+        }
+        let cpos = pos.chunk_pos();
+        let Some(chunk_lock) = self.chunks.get(&cpos).map(|entry| Arc::clone(entry.value())) else {
+            return (15, 0);
+        };
+        let (lx, _, lz) = pos.local_coords();
+        let y = pos.y as usize;
+        let sy = y >> 4;
+        let ly = y & 0x0F;
+        let idx = crate::chunk::section_index(lx, ly, lz);
+        let guard = chunk_lock.read();
+        match &guard.sections[sy] {
+            Some(sec) => (sec.sky_light.get(idx), sec.block_light.get(idx)),
+            None => (15, 0),
+        }
     }
 
     /// Preloads all chunks already stored in the underlying [`AnvilStorage`] without generating
@@ -170,19 +312,52 @@ impl World {
         Ok(arc)
     }
 
+    /// Loads an existing chunk from memory or Anvil storage; for non-empty generators falls back
+    /// to generating and inserting a new chunk. For [`WorldGenerator::is_empty_void`] generators,
+    /// returns `Ok(None)` when absent on disk WITHOUT allocating or inserting an empty [`Chunk`].
+    fn get_or_load_chunk_if_present(
+        &self,
+        pos: ChunkPos,
+    ) -> Result<Option<Arc<RwLock<Chunk>>>, AnvilError> {
+        if let Some(entry) = self.chunks.get(&pos) {
+            return Ok(Some(Arc::clone(entry.value())));
+        }
+        if self.generator.is_empty_void() {
+            let Some(storage) = &self.storage else {
+                return Ok(None);
+            };
+            let _load_guard = self.load_lock(pos).lock();
+            if let Some(entry) = self.chunks.get(&pos) {
+                return Ok(Some(Arc::clone(entry.value())));
+            }
+            if let Some(chunk) = storage.load_chunk(pos)? {
+                let arc = Arc::new(RwLock::new(chunk));
+                self.chunks.insert(pos, Arc::clone(&arc));
+                return Ok(Some(arc));
+            }
+            return Ok(None);
+        }
+        self.get_or_load_chunk(pos).map(Some)
+    }
+
     /// Loads or generates the chunk at `pos` and encodes its Minecraft 1.8.9 chunk data payload
     /// (`ground_up_continuous = true`).
+    ///
+    /// For pure empty-void worlds ([`WorldGenerator::is_empty_void`]), if no chunk exists in memory
+    /// or Anvil storage, returns the cached empty air chunk payload (`primary_bit_mask = 0x0001`)
+    /// directly without inserting an empty [`Chunk`] struct into memory.
     ///
     /// If reading an existing `.mca` chunk fails with [`AnvilError`], logs the error and returns a
     /// synthesized valid empty air chunk payload (`primary_bit_mask = 0x0001`) instead of an empty
     /// unload payload `(0, [])` (without mutating disk or caching a corrupt replacement), so 1.8.9
     /// clients do not stay stuck with an unloaded `EmptyChunk` hole.
     pub fn get_or_load_chunk_payload_1_8_9(&self, pos: ChunkPos, sky_light: bool) -> (u16, Vec<u8>) {
-        match self.get_or_load_chunk(pos) {
-            Ok(chunk_lock) => {
+        match self.get_or_load_chunk_if_present(pos) {
+            Ok(Some(chunk_lock)) => {
                 let guard = chunk_lock.read();
                 guard.encode_1_8_9_chunk_data(true, sky_light)
             }
+            Ok(None) => empty_void_chunk_payload_1_8_9(sky_light),
             Err(err) => {
                 tracing::error!(
                     world = %self.name,
@@ -191,19 +366,21 @@ impl World {
                     error = %err,
                     "Anvil 区块加载失败，回退下发空区块以避免 1.8.9 客户端区块缺失"
                 );
-                Chunk::new(pos).encode_1_8_9_chunk_data(true, sky_light)
+                empty_void_chunk_payload_1_8_9(sky_light)
             }
         }
     }
 
     /// Returns the [`BlockState`] at world coordinates `pos`, loading/generating the chunk if needed.
+    /// For empty-void worlds, unloaded chunks absent from disk return [`BlockState::AIR`] directly
+    /// without inserting an empty [`Chunk`] into memory.
     /// Returns [`BlockState::AIR`] if `pos.y` is outside `0..256` or chunk loading fails.
     pub fn get_block(&self, pos: BlockPos) -> BlockState {
         if !(0..256).contains(&pos.y) {
             return BlockState::AIR;
         }
         let cpos = pos.chunk_pos();
-        let Ok(chunk_lock) = self.get_or_load_chunk(cpos) else {
+        let Ok(Some(chunk_lock)) = self.get_or_load_chunk_if_present(cpos) else {
             return BlockState::AIR;
         };
         let (lx, _, lz) = pos.local_coords();
@@ -401,25 +578,10 @@ impl World {
                 for (pos, maybe_be) in chunk_entities {
                     match maybe_be {
                         Some(be) => {
-                            if let Some(existing) = guard
-                                .block_entities
-                                .iter_mut()
-                                .find(|cur| cur.x == be.x && cur.y == be.y && cur.z == be.z)
-                            {
-                                *existing = be;
-                            } else {
-                                guard.block_entities.push(be);
-                            }
-                            guard.dirty = true;
+                            guard.set_block_entity(be);
                         }
                         None => {
-                            let before = guard.block_entities.len();
-                            guard.block_entities.retain(|cur| {
-                                !(cur.x == pos.x && cur.y == pos.y && cur.z == pos.z)
-                            });
-                            if guard.block_entities.len() != before {
-                                guard.dirty = true;
-                            }
+                            let _ = guard.remove_block_entity(pos);
                         }
                     }
                 }
@@ -436,9 +598,10 @@ impl World {
     }
 
     /// Returns all parsed [`ChunkBlockEntity`] entries for the chunk at `pos`,
-    /// loading/generating the chunk if needed.
+    /// loading/generating the chunk if needed (returning an empty `Vec` without allocating
+    /// a chunk in memory for pure empty-void worlds absent from disk).
     pub fn get_chunk_block_entities(&self, pos: ChunkPos) -> Vec<ChunkBlockEntity> {
-        let Ok(chunk_lock) = self.get_or_load_chunk(pos) else {
+        let Ok(Some(chunk_lock)) = self.get_or_load_chunk_if_present(pos) else {
             return Vec::new();
         };
         let guard = chunk_lock.read();
@@ -451,7 +614,7 @@ impl World {
             return None;
         }
         let cpos = pos.chunk_pos();
-        let Ok(chunk_lock) = self.get_or_load_chunk(cpos) else {
+        let Ok(Some(chunk_lock)) = self.get_or_load_chunk_if_present(cpos) else {
             return None;
         };
         let guard = chunk_lock.read();
@@ -470,16 +633,7 @@ impl World {
         let pos = BlockPos::new(be.x, be.y, be.z);
         let cpos = pos.chunk_pos();
         let _ = self.with_loaded_chunk_mut(cpos, |guard| {
-            if let Some(existing) = guard
-                .block_entities
-                .iter_mut()
-                .find(|cur| cur.x == be.x && cur.y == be.y && cur.z == be.z)
-            {
-                *existing = be;
-            } else {
-                guard.block_entities.push(be);
-            }
-            guard.dirty = true;
+            guard.set_block_entity(be);
         });
     }
 
@@ -490,17 +644,15 @@ impl World {
             return None;
         }
         let cpos = pos.chunk_pos();
-        self.with_loaded_chunk_mut(cpos, |guard| {
-            let idx = guard
-                .block_entities
-                .iter()
-                .position(|be| be.x == pos.x && be.y == pos.y && be.z == pos.z)?;
-            let removed = guard.block_entities.remove(idx);
-            guard.dirty = true;
-            Some(removed)
-        })
-        .ok()
-        .flatten()
+        loop {
+            let chunk_lock = self.get_or_load_chunk_if_present(cpos).ok()??;
+            let mut guard = chunk_lock.write();
+            if guard.unloaded {
+                drop(guard);
+                continue;
+            }
+            return guard.remove_block_entity(pos);
+        }
     }
 
     /// Unloads the chunk at `pos`, saving it to Anvil storage first if dirty (unless the world
@@ -647,6 +799,21 @@ impl World {
                 chunk.recalculate_skylight();
                 chunk.dirty = true;
             }
+        }
+    }
+
+    /// Sets every column's biome ID across all currently loaded chunks and marks them dirty.
+    pub fn fill_biome(&self, biome_id: u8) {
+        let snapshot: Vec<Arc<RwLock<Chunk>>> = self
+            .chunks
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+        for chunk_lock in snapshot {
+            let mut chunk = chunk_lock.write();
+            chunk.biomes.fill(biome_id);
+            chunk.dirty = true;
+            chunk.bump_revision();
         }
     }
 

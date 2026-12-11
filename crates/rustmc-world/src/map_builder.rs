@@ -1,29 +1,47 @@
-//! Deterministic builder and importer for RustMC's Minecraft 1.8.9 `.mca` world assets:
-//! - `bw_lobby`: BedWars Main Hub Lobby with 6-NPC Plaza, parkour, and leaderboard hall
-//! - `arenas/lighthouse`: Imported & enriched 8-team Hypixel Lighthouse `.mca` arena + Waiting Lobby
-//! - `arenas/invasion`: 4-team space-themed Invasion `.mca` arena + Waiting Lobby
+//! Deterministic builder for RustMC's 100% original Minecraft 1.8.9 `.mca` world assets:
+//! - `bw_lobby`: BedWars Main Hub Lobby with 7-NPC Plaza, 11-step parkour, and leaderboard hall
+//! - `arenas/<slug>`: All 18 original themed BedWars `.mca` worlds generating 36 arena configs
+//!   across `Solo`, `Doubles`, `Trios`, `Quads`, `4v4`, and `Rush`!
 
 use crate::anvil::{AnvilError, AnvilStorage};
 use crate::block;
 use crate::generator::EmptyGenerator;
+use crate::original_maps::{
+    build_all_original_arenas, build_original_world, write_all_original_arena_configs,
+    BuiltWorldReport, ALL_ORIGINAL_WORLDS,
+};
 use crate::world::World;
-use rustmc_types::{BlockPos, BlockState, Difficulty, Dimension, Direction};
+use rustmc_types::{BlockPos, BlockState, Difficulty, Dimension};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Builds and persists all three playable `.mca` worlds under `maps_root` (`bw_lobby`,
-/// `arenas/lighthouse`, and `arenas/invasion`), importing the downloaded Lighthouse `.mca`
-/// region files from `maps_root/downloaded/lighthouse`.
-pub fn build_all_maps(maps_root: impl AsRef<Path>) -> Result<(), AnvilError> {
+/// Builds and persists `bw_lobby` and all 18 original themed BedWars `.mca` worlds under
+/// `maps_root` (writing all 36 arena TOML configs when `configs_arenas_dir` is `Some`).
+pub fn build_all_maps_with_configs(
+    maps_root: impl AsRef<Path>,
+    configs_arenas_dir: Option<&Path>,
+) -> Result<Vec<BuiltWorldReport>, AnvilError> {
     let root = maps_root.as_ref();
     build_bw_lobby(root.join("bw_lobby"))?;
-    import_and_enrich_lighthouse(
-        root.join("downloaded/lighthouse"),
-        root.join("arenas/lighthouse"),
-    )?;
-    build_invasion_arena(root.join("arenas/invasion"))?;
+    build_all_original_arenas(root.join("arenas"), configs_arenas_dir)
+}
+
+/// Builds and persists `bw_lobby` and all 18 original themed BedWars `.mca` worlds under
+/// `maps_root` (`maps/bw_lobby` and `maps/arenas/<slug>`).
+pub fn build_all_maps(maps_root: impl AsRef<Path>) -> Result<(), AnvilError> {
+    let _ = build_all_maps_with_configs(maps_root, None)?;
     Ok(())
+}
+
+/// Re-exports `write_all_original_arena_configs` for writing all 36 arena TOML configs.
+pub fn write_all_arena_configs(configs_arenas_dir: impl AsRef<Path>) -> Result<usize, AnvilError> {
+    write_all_original_arena_configs(configs_arenas_dir)
+}
+
+/// Returns the canonical list of all 18 original arena world slugs.
+pub fn original_arena_slugs() -> Vec<&'static str> {
+    ALL_ORIGINAL_WORLDS.iter().map(|w| w.slug).collect()
 }
 
 /// Geometric specification of a single stepping platform in the `bw_lobby` East Parkour course.
@@ -623,289 +641,11 @@ pub fn import_and_enrich_lighthouse(
     Ok(())
 }
 
-/// Builds the 4-Team Space-Themed "Invasion" BedWars Arena (`maps/arenas/invasion`) with:
-/// - 4 large team space-station bases (`Red` -Z, `Blue` +X, `Green` +Z, `Yellow` -X)
-/// - Real 2-block Bed (`ID 26`) per team via `place_bed_blocks`
-/// - 4 Diamond asteroid islands at `(±42, 65, ±42)`
-/// - Central Alien Mothership Emerald Mid island with 4 Emerald generators
-/// - Glass-walled Waiting Lobby at `y = 115`
+/// Builds the upgraded 4-Team Sci-Fi Orbital Station "Invasion" BedWars Arena (`maps/arenas/invasion`)
+/// with tapered asteroid crag undersides, curved cyan-glass command domes, hovering multi-ring UFO
+/// mothership, elevated skywalk ring, 4 emerald landing bays, and themed Waiting Lobby.
 pub fn build_invasion_arena(out_dir: impl AsRef<Path>) -> Result<(), AnvilError> {
-    let out_dir = out_dir.as_ref();
-    clear_region_dir(out_dir)?;
-    let storage = AnvilStorage::new(out_dir);
-    let world = World::new(
-        "arena_invasion",
-        Arc::new(EmptyGenerator::new()),
-        Some(storage),
-        Difficulty::Normal,
-        Dimension::Overworld,
-    );
-
-    let quartz = BlockState::new(block::QUARTZ_BLOCK, 0);
-    let obsidian = BlockState::new(block::OBSIDIAN, 0);
-    let stone_brick = BlockState::new(block::STONE_BRICK, 0);
-    let end_stone = BlockState::new(block::END_STONE, 0);
-    let prismarine = BlockState::new(block::PRISMARINE, 1);
-    let sea_lantern = BlockState::new(block::SEA_LANTERN, 0);
-    let glowstone = BlockState::new(block::GLOWSTONE, 0);
-    let diamond = BlockState::new(block::DIAMOND_BLOCK, 0);
-    let emerald = BlockState::new(block::EMERALD_BLOCK, 0);
-    let iron = BlockState::new(block::IRON_BLOCK, 0);
-    let gold = BlockState::new(block::GOLD_BLOCK, 0);
-    let beacon = BlockState::new(block::BEACON, 0);
-    let glass_purple = BlockState::new(block::STAINED_GLASS, 10);
-    let clay_cyan = BlockState::new(block::STAINED_HARDENED_CLAY, 9);
-
-    // 1. Central Alien Mothership Emerald Mid Island (radius 18 around (0, 64, 0))
-    for x in -18i32..=18 {
-        for z in -18i32..=18 {
-            let r2 = x * x + z * z;
-            if r2 > 18 * 18 {
-                continue;
-            }
-            let r = (r2 as f64).sqrt();
-            // Sci-fi saucer base
-            let floor_mat = if r <= 4.5 {
-                obsidian
-            } else if r <= 9.5 {
-                if (x + z).rem_euclid(4) == 0 {
-                    sea_lantern
-                } else {
-                    quartz
-                }
-            } else if r >= 16.0 {
-                clay_cyan
-            } else {
-                stone_brick
-            };
-            world.set_block(BlockPos::new(x, 64, z), floor_mat);
-            if r <= 14.0 {
-                world.set_block(BlockPos::new(x, 63, z), obsidian);
-            }
-            if r <= 8.0 {
-                world.set_block(BlockPos::new(x, 62, z), end_stone);
-            }
-        }
-    }
-
-    // Hovering UFO / Alien Reactor Spire above Mid (y = 78..90)
-    for x in -7i32..=7 {
-        for z in -7i32..=7 {
-            let r = ((x * x + z * z) as f64).sqrt();
-            if r <= 7.0 {
-                world.set_block(BlockPos::new(x, 82, z), obsidian);
-                if r <= 5.0 {
-                    world.set_block(BlockPos::new(x, 83, z), clay_cyan);
-                }
-                if r <= 3.0 {
-                    world.set_block(BlockPos::new(x, 84, z), glass_purple);
-                }
-            }
-        }
-    }
-    for y in 65..=85 {
-        if y >= 72 || y <= 66 {
-            world.set_block(BlockPos::new(0, y, 0), glass_purple);
-        }
-    }
-    for (px, pz) in [(-4, -4), (4, -4), (4, 4), (-4, 4)] {
-        for y in 65..=70 {
-            world.set_block(BlockPos::new(px, y, pz), prismarine);
-        }
-        world.set_block(BlockPos::new(px, 71, pz), sea_lantern);
-    }
-    world.set_block(BlockPos::new(0, 86, 0), beacon);
-
-    // 4 Emerald Generator Pedestals at (±11, 64, ±11)
-    for (ex, ez) in [(-11, -11), (11, -11), (11, 11), (-11, 11)] {
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                world.set_block(
-                    BlockPos::new(ex + dx, 64, ez + dz),
-                    if dx == 0 && dz == 0 { emerald } else { quartz },
-                );
-                world.set_block(BlockPos::new(ex + dx, 65, ez + dz), BlockState::AIR);
-                world.set_block(BlockPos::new(ex + dx, 66, ez + dz), BlockState::AIR);
-            }
-        }
-    }
-
-    // 2. 4 Diamond Asteroid Islands at (±42, 65, ±42)
-    for (ax, az) in [(-42, -42), (42, -42), (42, 42), (-42, 42)] {
-        for dx in -5i32..=5 {
-            for dz in -5i32..=5 {
-                let r = ((dx * dx + dz * dz) as f64).sqrt();
-                if r > 5.2 {
-                    continue;
-                }
-                let mat = if dx == 0 && dz == 0 {
-                    diamond
-                } else if r <= 2.2 {
-                    quartz
-                } else {
-                    end_stone
-                };
-                world.set_block(BlockPos::new(ax + dx, 65, az + dz), mat);
-                world.set_block(BlockPos::new(ax + dx, 64, az + dz), obsidian);
-                if r <= 3.0 {
-                    world.set_block(BlockPos::new(ax + dx, 63, az + dz), end_stone);
-                }
-            }
-        }
-        world.set_block(BlockPos::new(ax, 66, az), BlockState::AIR);
-        world.set_block(BlockPos::new(ax, 67, az), BlockState::AIR);
-        // Floating crystalline ring accent
-        for (ox, oz) in [(-3, 0), (3, 0), (0, -3), (0, 3)] {
-            world.set_block(BlockPos::new(ax + ox, 66, az + oz), prismarine);
-            world.set_block(BlockPos::new(ax + ox, 67, az + oz), sea_lantern);
-        }
-    }
-
-    // 3. 4 Team Space-Station Bases (distance 72 along cardinal axes):
-    // Red (-Z, facing South), Blue (+X, facing West), Green (+Z, facing North), Yellow (-X, facing East)
-    struct TeamSpec {
-        color: &'static str,
-        center: (i32, i32),
-        inward: Direction, // direction toward (0, 0)
-    }
-
-    let teams = [
-        TeamSpec {
-            color: "red",
-            center: (0, -72),
-            inward: Direction::South,
-        },
-        TeamSpec {
-            color: "blue",
-            center: (72, 0),
-            inward: Direction::West,
-        },
-        TeamSpec {
-            color: "green",
-            center: (0, 72),
-            inward: Direction::North,
-        },
-        TeamSpec {
-            color: "yellow",
-            center: (-72, 0),
-            inward: Direction::East,
-        },
-    ];
-
-    for t in &teams {
-        let (cx, cz) = t.center;
-        let wool_meta = block::wool_meta_for_color(t.color);
-        let team_wool = BlockState::new(block::WOOL, wool_meta);
-        let team_clay = BlockState::new(block::STAINED_HARDENED_CLAY, wool_meta);
-        let team_glass = BlockState::new(block::STAINED_GLASS, wool_meta);
-
-        let (ix, _, iz) = t.inward.offset();
-        // Perpendicular tangent vector (tx, tz)
-        let (tx, tz) = (-iz, ix);
-
-        // Main 19x21 landing deck centered at (cx, 64, cz), oriented along inward/tangent axes.
-        for f in -9i32..=9 {
-            for s in -8i32..=8 {
-                let wx = cx + ix * f + tx * s;
-                let wz = cz + iz * f + tz * s;
-                let is_edge = f.abs() == 9 || s.abs() == 8;
-                let floor = if is_edge {
-                    team_clay
-                } else if s.abs() <= 1 && f >= 0 {
-                    team_wool
-                } else if (f + s).rem_euclid(4) == 0 {
-                    quartz
-                } else {
-                    stone_brick
-                };
-                world.set_block(BlockPos::new(wx, 64, wz), floor);
-                if f.abs() <= 7 && s.abs() <= 6 {
-                    world.set_block(BlockPos::new(wx, 63, wz), obsidian);
-                }
-                if f.abs() <= 4 && s.abs() <= 4 {
-                    world.set_block(BlockPos::new(wx, 62, wz), clay_cyan);
-                }
-            }
-        }
-
-        // Back bay arch & dome roof at f = -8..=-3
-        for s in -7i32..=7 {
-            for y in 65..=70 {
-                let wx = cx + ix * -8 + tx * s;
-                let wz = cz + iz * -8 + tz * s;
-                let mat = if s.abs() >= 6 || y == 70 {
-                    team_clay
-                } else if y == 65 {
-                    quartz
-                } else {
-                    team_glass
-                };
-                world.set_block(BlockPos::new(wx, y, wz), mat);
-            }
-        }
-        // Corner pillars with sea lanterns
-        for f in [-8, 8] {
-            for s in [-7, 7] {
-                let wx = cx + ix * f + tx * s;
-                let wz = cz + iz * f + tz * s;
-                for y in 65..=69 {
-                    world.set_block(BlockPos::new(wx, y, wz), team_clay);
-                }
-                world.set_block(BlockPos::new(wx, 70, wz), sea_lantern);
-            }
-        }
-
-        // Forge floor basin at f = -6, s = 0 (iron/gold accent, open air at y=65..=66)
-        let fx = cx + ix * -6;
-        let fz = cz + iz * -6;
-        world.set_block(BlockPos::new(fx, 64, fz), iron);
-        world.set_block(BlockPos::new(fx + tx, 64, fz + tz), gold);
-        world.set_block(BlockPos::new(fx - tx, 64, fz - tz), gold);
-
-        // Team spawn at f = -3, s = 0 (standing y = 65.0)
-        // Shop NPC pedestal at f = -4, s = -5 (y=64 solid, NPC standing y=65.0)
-        // Upgrade NPC pedestal at f = -4, s = +5 (y=64 solid, NPC standing y=65.0)
-        let sx = cx + ix * -4 + tx * -5;
-        let sz = cz + iz * -4 + tz * -5;
-        world.set_block(BlockPos::new(sx, 64, sz), glowstone);
-        let ux = cx + ix * -4 + tx * 5;
-        let uz = cz + iz * -4 + tz * 5;
-        world.set_block(BlockPos::new(ux, 64, uz), glowstone);
-
-        // Ender chest & Team chest flanking spawn (valid 1.8.9 wall-facing metadata 2..=5 facing inward)
-        let chest_meta = match t.inward {
-            Direction::North => 2,
-            Direction::South => 3,
-            Direction::West => 4,
-            Direction::East => 5,
-            _ => 2,
-        };
-        world.set_block(
-            BlockPos::new(cx + ix * -5 + tx * -3, 65, cz + iz * -5 + tz * -3),
-            BlockState::new(block::ENDER_CHEST, chest_meta),
-        );
-        world.set_block(
-            BlockPos::new(cx + ix * -5 + tx * 3, 65, cz + iz * -5 + tz * 3),
-            BlockState::new(block::CHEST, chest_meta),
-        );
-
-        // Bed pedestal at f = +4..=+5, s = 0 -> Bed placed at y = 65 (standing on solid y=64)!
-        // Foot at f = +4, head at f = +5 (facing inward toward mid)
-        let bed_foot = BlockPos::new(cx + ix * 4, 65, cz + iz * 4);
-        block::place_bed_blocks(&world, bed_foot, t.inward);
-        // Clear air above bed
-        world.set_block(bed_foot.offset(Direction::Up), BlockState::AIR);
-        world.set_block(
-            bed_foot.offset(t.inward).offset(Direction::Up),
-            BlockState::AIR,
-        );
-    }
-
-    // 4. Glass-walled Waiting Lobby at y = 115 (cleanly above arena spire at y <= 90)
-    build_waiting_lobby(&world, 0, 115, 0, 10, 10);
-
-    world.recalculate_all_lighting();
-    world.save_all_dirty()?;
+    let _ = build_original_world("invasion", out_dir)?;
     Ok(())
 }
 

@@ -5,13 +5,11 @@ use crate::error::ProtocolError;
 use crate::packets::{PacketDecode, PacketEncode};
 use crate::varint::{peek_varint, varint_len, write_varint, PacketReader};
 use aes::Aes128;
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cipher::generic_array::GenericArray;
 use cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
-use std::io::{Read, Write};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use std::cell::RefCell;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Maximum uncompressed or decompressed packet size (8 MiB, matching vanilla 1.17.1+
@@ -21,6 +19,310 @@ pub const MAX_PACKET_SIZE: usize = 8 * 1024 * 1024;
 /// Maximum outer wire frame size (`2^21 - 1 = 2_097_151` bytes, matching Minecraft's 3-byte
 /// `VarInt21FrameDecoder` wire limit).
 pub const MAX_WIRE_FRAME_SIZE: usize = 2_097_151;
+
+const TLS_SCRATCH_SHRINK_THRESHOLD: usize = 256 * 1024;
+const TLS_SCRATCH_IDLE_CAP: usize = 16 * 1024;
+const WRITE_BUF_SHRINK_THRESHOLD: usize = 32 * 1024;
+const WRITE_BUF_IDLE_CAP: usize = 8192;
+const READ_BUF_SHRINK_THRESHOLD: usize = 16 * 1024;
+const READ_BUF_IDLE_CAP: usize = 4096;
+
+thread_local! {
+    static TLS_COMPRESS: RefCell<Compress> =
+        RefCell::new(Compress::new(Compression::fast(), true));
+    static TLS_DECOMPRESS: RefCell<Decompress> = RefCell::new(Decompress::new(true));
+    static TLS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn write_varint_slice(buf: &mut [u8; 5], value: i32) -> usize {
+    let mut val = value as u32;
+    let mut i = 0usize;
+    loop {
+        let mut byte = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        buf[i] = byte;
+        i += 1;
+        if val == 0 {
+            return i;
+        }
+    }
+}
+
+#[inline]
+fn maybe_shrink_scratch(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > TLS_SCRATCH_SHRINK_THRESHOLD {
+        *buf = Vec::with_capacity(TLS_SCRATCH_IDLE_CAP);
+    }
+}
+
+fn compress_two_slices(a: &[u8], b: &[u8], out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+    out.clear();
+    let initial = (a.len() + b.len()).clamp(64, 65_536);
+    if out.capacity() < initial {
+        out.reserve(initial);
+    }
+
+    TLS_COMPRESS.with(|cell| {
+        let mut comp = cell.borrow_mut();
+        comp.reset();
+
+        for slice in [a, b] {
+            let mut pos = 0usize;
+            while pos < slice.len() {
+                if out.capacity() - out.len() < 256 {
+                    let grow = out.len().clamp(1024, 65_536);
+                    out.reserve(grow);
+                }
+                let before_in = comp.total_in();
+                let before_out = comp.total_out();
+                let status = comp
+                    .compress_vec(&slice[pos..], out, FlushCompress::None)
+                    .map_err(|e| ProtocolError::Io(std::io::Error::other(e)))?;
+                let consumed = (comp.total_in() - before_in) as usize;
+                let produced = (comp.total_out() - before_out) as usize;
+                pos += consumed;
+                if status == Status::BufError || (consumed == 0 && produced == 0) {
+                    let grow = out.len().clamp(4096, 65_536);
+                    out.reserve((out.capacity() - out.len()).saturating_add(grow));
+                }
+            }
+        }
+
+        loop {
+            if out.capacity() - out.len() < 256 {
+                let grow = out.len().clamp(1024, 65_536);
+                out.reserve(grow);
+            }
+            let before_out = comp.total_out();
+            let status = comp
+                .compress_vec(&[], out, FlushCompress::Finish)
+                .map_err(|e| ProtocolError::Io(std::io::Error::other(e)))?;
+            let produced = (comp.total_out() - before_out) as usize;
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    if produced == 0 {
+                        let grow = out.len().clamp(4096, 65_536);
+                        out.reserve((out.capacity() - out.len()).saturating_add(grow));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn decompress_exact_bounded(
+    input: &[u8],
+    expected_len: usize,
+    max_size: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    if expected_len > max_size {
+        return Err(ProtocolError::DecompressedTooLarge {
+            size: expected_len,
+            max: max_size,
+        });
+    }
+    let limit = expected_len.saturating_add(1);
+    let mut out = Vec::with_capacity(expected_len.min(65_536));
+    let mut chunk = [0u8; 8192];
+
+    TLS_DECOMPRESS.with(|cell| {
+        let mut decomp = cell.borrow_mut();
+        decomp.reset(true);
+
+        let mut in_pos = 0usize;
+        loop {
+            if out.len() >= limit {
+                break;
+            }
+            let chunk_cap = chunk.len().min(limit - out.len());
+            let before_in = decomp.total_in();
+            let before_out = decomp.total_out();
+            let status = decomp
+                .decompress(&input[in_pos..], &mut chunk[..chunk_cap], FlushDecompress::Sync)
+                .map_err(|e| {
+                    ProtocolError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })?;
+            let consumed = (decomp.total_in() - before_in) as usize;
+            let produced = (decomp.total_out() - before_out) as usize;
+            in_pos += consumed;
+            if produced > 0 {
+                out.extend_from_slice(&chunk[..produced]);
+            }
+            match status {
+                Status::StreamEnd => break,
+                Status::Ok | Status::BufError => {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return Err(ProtocolError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated or corrupt zlib packet stream",
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    if out.len() > max_size {
+        return Err(ProtocolError::DecompressedTooLarge {
+            size: out.len(),
+            max: max_size,
+        });
+    }
+    if out.len() != expected_len {
+        return Err(ProtocolError::InvalidFrame(format!(
+            "decompressed length {} does not match header data_length {}",
+            out.len(),
+            expected_len
+        )));
+    }
+    Ok(out)
+}
+
+fn encode_unencrypted_frame_into(
+    compression_threshold: Option<i32>,
+    max_outbound_packet_size: usize,
+    packet_id: i32,
+    payload: &[u8],
+    dst: &mut BytesMut,
+) -> Result<(), ProtocolError> {
+    let mut id_buf = [0u8; 5];
+    let id_len = write_varint_slice(&mut id_buf, packet_id);
+    let raw_len = id_len
+        .checked_add(payload.len())
+        .ok_or(ProtocolError::PacketTooLarge {
+            size: usize::MAX,
+            max: max_outbound_packet_size,
+        })?;
+    if raw_len > max_outbound_packet_size {
+        return Err(ProtocolError::PacketTooLarge {
+            size: raw_len,
+            max: max_outbound_packet_size,
+        });
+    }
+
+    let max_wire_size = max_outbound_packet_size.min(MAX_WIRE_FRAME_SIZE);
+
+    match compression_threshold {
+        None => {
+            if raw_len > max_wire_size {
+                return Err(ProtocolError::PacketTooLarge {
+                    size: raw_len,
+                    max: max_wire_size,
+                });
+            }
+            let body_len = raw_len as i32;
+            dst.reserve(varint_len(body_len) + raw_len);
+            write_varint(dst, body_len);
+            dst.put_slice(&id_buf[..id_len]);
+            dst.put_slice(payload);
+            Ok(())
+        }
+        Some(threshold) if raw_len < threshold as usize => {
+            let body_len_usize = 1 + raw_len;
+            if body_len_usize > max_wire_size {
+                return Err(ProtocolError::PacketTooLarge {
+                    size: body_len_usize,
+                    max: max_wire_size,
+                });
+            }
+            let body_len = body_len_usize as i32;
+            dst.reserve(varint_len(body_len) + body_len_usize);
+            write_varint(dst, body_len);
+            dst.put_u8(0);
+            dst.put_slice(&id_buf[..id_len]);
+            dst.put_slice(payload);
+            Ok(())
+        }
+        Some(_) => {
+            let data_len = i32::try_from(raw_len).map_err(|_| ProtocolError::PacketTooLarge {
+                size: raw_len,
+                max: max_outbound_packet_size,
+            })?;
+            TLS_SCRATCH.with(|scratch_cell| {
+                let mut compressed = scratch_cell.borrow_mut();
+                if let Err(err) = compress_two_slices(&id_buf[..id_len], payload, &mut compressed) {
+                    maybe_shrink_scratch(&mut compressed);
+                    return Err(err);
+                }
+                let body_len_usize = varint_len(data_len) + compressed.len();
+                if body_len_usize > max_wire_size {
+                    maybe_shrink_scratch(&mut compressed);
+                    return Err(ProtocolError::PacketTooLarge {
+                        size: body_len_usize,
+                        max: max_wire_size,
+                    });
+                }
+                let body_len = body_len_usize as i32;
+                dst.reserve(varint_len(body_len) + body_len_usize);
+                write_varint(dst, body_len);
+                write_varint(dst, data_len);
+                dst.put_slice(&compressed);
+                maybe_shrink_scratch(&mut compressed);
+                Ok(())
+            })
+        }
+    }
+}
+
+/// Appends `(packet_id, payload)` as an unencrypted, ready-to-send wire frame directly into `dst`
+/// with `VarInt` length prefix and optional zlib compression applied via the thread-local
+/// pooled compressor.
+///
+/// Pass `compression_threshold < 0` to disable compression (matching [`PacketCodec::set_compression`]).
+/// Leaves `dst` unmodified on error.
+pub fn try_preframe_packet_into(
+    compression_threshold: i32,
+    packet_id: i32,
+    payload: &[u8],
+    dst: &mut BytesMut,
+) -> Result<(), ProtocolError> {
+    let threshold = (compression_threshold >= 0).then_some(compression_threshold);
+    let start = dst.len();
+    if let Err(err) =
+        encode_unencrypted_frame_into(threshold, MAX_PACKET_SIZE, packet_id, payload, dst)
+    {
+        dst.truncate(start);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Encodes `(packet_id, payload)` into an unencrypted, ready-to-send wire frame (`Bytes`)
+/// with `VarInt` length prefix and optional zlib compression applied via the thread-local
+/// pooled compressor.
+///
+/// Pass `compression_threshold < 0` to disable compression (matching [`PacketCodec::set_compression`]).
+pub fn try_preframe_packet(
+    compression_threshold: i32,
+    packet_id: i32,
+    payload: &[u8],
+) -> Result<Bytes, ProtocolError> {
+    let mut dst = BytesMut::new();
+    try_preframe_packet_into(compression_threshold, packet_id, payload, &mut dst)?;
+    Ok(dst.freeze())
+}
+
+/// Encodes `(packet_id, payload)` into an unencrypted, ready-to-send wire frame (`Bytes`)
+/// with `VarInt` length prefix and optional zlib compression applied via the thread-local
+/// pooled compressor.
+///
+/// Pass `compression_threshold < 0` to disable compression. Returns an empty [`Bytes`] if the
+/// packet exceeds [`MAX_PACKET_SIZE`] or [`MAX_WIRE_FRAME_SIZE`]; use [`try_preframe_packet`]
+/// if explicit error handling is needed.
+pub fn preframe_packet(compression_threshold: i32, packet_id: i32, payload: &[u8]) -> Bytes {
+    try_preframe_packet(compression_threshold, packet_id, payload).unwrap_or_default()
+}
 
 type Aes128Cfb8Enc = cfb8::Encryptor<Aes128>;
 type Aes128Cfb8Dec = cfb8::Decryptor<Aes128>;
@@ -66,10 +368,34 @@ impl PacketCodec {
         self.compression_threshold
     }
 
-    /// Enables AES-128/CFB8 stream encryption using `secret` as both key and IV.
+    /// Enables AES-128/CFB8 stream encryption using `secret` as both key and IV (`1.8.9–26.3`).
     pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        self.encryptor = Some(Aes128Cfb8Enc::new(secret.into(), secret.into()));
-        self.decryptor = Some(Aes128Cfb8Dec::new(secret.into(), secret.into()));
+        self.enable_encryption_with_keys(secret, secret, secret, secret);
+    }
+
+    /// Enables AES-128/CFB8 stream encryption with distinct outbound (encrypt) and inbound
+    /// (decrypt) keys and IVs (`26.4+` `SessionKeyExchange` + `StreamCryptoUtils$IVGenerator`).
+    pub fn enable_encryption_with_keys(
+        &mut self,
+        encrypt_key: &[u8; 16],
+        encrypt_iv: &[u8; 16],
+        decrypt_key: &[u8; 16],
+        decrypt_iv: &[u8; 16],
+    ) {
+        self.encryptor = Some(Aes128Cfb8Enc::new(encrypt_key.into(), encrypt_iv.into()));
+        self.decryptor = Some(Aes128Cfb8Dec::new(decrypt_key.into(), decrypt_iv.into()));
+    }
+
+    /// Enables ONLY inbound AES-128/CFB8 decryption (used by `26.4+` clients between receiving
+    /// `ApplyOptions` and sending `OptionsApplied`).
+    pub fn enable_inbound_encryption(&mut self, decrypt_key: &[u8; 16], decrypt_iv: &[u8; 16]) {
+        self.decryptor = Some(Aes128Cfb8Dec::new(decrypt_key.into(), decrypt_iv.into()));
+    }
+
+    /// Enables ONLY outbound AES-128/CFB8 encryption (used by `26.4+` clients immediately after
+    /// sending `OptionsApplied`).
+    pub fn enable_outbound_encryption(&mut self, encrypt_key: &[u8; 16], encrypt_iv: &[u8; 16]) {
+        self.encryptor = Some(Aes128Cfb8Enc::new(encrypt_key.into(), encrypt_iv.into()));
     }
 
     /// Returns `true` if AES-128/CFB8 encryption is active.
@@ -113,68 +439,43 @@ impl PacketCodec {
         }
     }
 
+    /// Encodes `(packet_id, payload)` directly into `dst` (with VarInt length prefix, optional
+    /// threshold compression via the thread-local pooled compressor, and in-place AES-128/CFB8
+    /// encryption of ONLY the newly appended slice).
+    ///
+    /// Leaves `dst` unmodified on error.
+    pub fn encode_frame_into(
+        &mut self,
+        packet_id: i32,
+        payload: &[u8],
+        dst: &mut BytesMut,
+    ) -> Result<(), ProtocolError> {
+        let start = dst.len();
+        encode_unencrypted_frame_into(
+            self.compression_threshold,
+            self.max_outbound_packet_size,
+            packet_id,
+            payload,
+            dst,
+        )?;
+        self.encrypt_in_place(&mut dst[start..]);
+        Ok(())
+    }
+
     /// Encodes `(packet_id, payload)` into a framed (optionally compressed & encrypted) wire buffer.
     pub fn encode_frame(
         &mut self,
         packet_id: i32,
         payload: &[u8],
     ) -> Result<Vec<u8>, ProtocolError> {
-        let id_len = varint_len(packet_id);
-        let raw_len = id_len
-            .checked_add(payload.len())
-            .ok_or(ProtocolError::PacketTooLarge {
-                size: usize::MAX,
-                max: self.max_outbound_packet_size,
-            })?;
-        if raw_len > self.max_outbound_packet_size {
-            return Err(ProtocolError::PacketTooLarge {
-                size: raw_len,
-                max: self.max_outbound_packet_size,
-            });
-        }
-
-        let mut inner = Vec::with_capacity(raw_len);
-        write_varint(&mut inner, packet_id);
-        inner.extend_from_slice(payload);
-
-        let body = if let Some(threshold) = self.compression_threshold {
-            if raw_len >= threshold as usize {
-                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(&inner)?;
-                let compressed = encoder.finish()?;
-                let data_len = i32::try_from(raw_len).map_err(|_| ProtocolError::PacketTooLarge {
-                    size: raw_len,
-                    max: self.max_outbound_packet_size,
-                })?;
-                let mut frame_body = Vec::with_capacity(varint_len(data_len) + compressed.len());
-                write_varint(&mut frame_body, data_len);
-                frame_body.extend_from_slice(&compressed);
-                frame_body
-            } else {
-                let mut frame_body = Vec::with_capacity(1 + inner.len());
-                write_varint(&mut frame_body, 0);
-                frame_body.extend_from_slice(&inner);
-                frame_body
-            }
+        let init_cap = if self.compression_threshold.is_some() && payload.len() >= 1024 {
+            (payload.len() / 2).min(65_536)
         } else {
-            inner
+            varint_len(packet_id) + payload.len() + 10
         };
-
-        let max_wire_size = self.max_outbound_packet_size.min(MAX_WIRE_FRAME_SIZE);
-        if body.len() > max_wire_size {
-            return Err(ProtocolError::PacketTooLarge {
-                size: body.len(),
-                max: max_wire_size,
-            });
-        }
-
-        let body_len = body.len() as i32;
-        let mut wire = Vec::with_capacity(varint_len(body_len) + body.len());
-        write_varint(&mut wire, body_len);
-        wire.extend_from_slice(&body);
-
-        self.encrypt_in_place(&mut wire);
-        Ok(wire)
+        let mut dst = BytesMut::with_capacity(init_cap);
+        self.encode_frame_into(packet_id, payload, &mut dst)?;
+        Ok(dst.to_vec())
     }
 
     /// Attempts to decode one packet from an already-decrypted `src` buffer.
@@ -212,58 +513,50 @@ impl PacketCodec {
             return Ok(None);
         }
 
-        src.advance(len_bytes);
-        let frame = src.split_to(packet_length);
-
-        if let Some(threshold) = self.compression_threshold {
-            let mut frame_reader = PacketReader::new(&frame);
-            let data_length = frame_reader.read_varint()?;
-            if data_length < 0 {
-                return Err(ProtocolError::NegativeLength(data_length));
-            }
-            if data_length == 0 {
-                let mut inner = PacketReader::new(frame_reader.as_slice());
-                let packet_id = inner.read_varint()?;
-                Ok(Some((packet_id, inner.read_remaining_vec())))
+        let decoded = {
+            let frame = &src[len_bytes..total_len];
+            if let Some(threshold) = self.compression_threshold {
+                let mut frame_reader = PacketReader::new(frame);
+                match frame_reader.read_varint() {
+                    Err(e) => Err(e),
+                    Ok(data_length) if data_length < 0 => {
+                        Err(ProtocolError::NegativeLength(data_length))
+                    }
+                    Ok(0) => {
+                        let mut inner = PacketReader::new(frame_reader.as_slice());
+                        inner
+                            .read_varint()
+                            .map(|packet_id| Some((packet_id, inner.read_remaining_vec())))
+                    }
+                    Ok(data_length) if data_length < threshold => Err(ProtocolError::InvalidFrame(
+                        format!(
+                            "compressed packet data_length {data_length} is below compression threshold {threshold}"
+                        ),
+                    )),
+                    Ok(data_length) => {
+                        let expected_len = data_length as usize;
+                        decompress_exact_bounded(
+                            frame_reader.as_slice(),
+                            expected_len,
+                            self.max_inbound_packet_size,
+                        )
+                        .and_then(|decompressed| {
+                            let mut inner = PacketReader::new(&decompressed);
+                            let packet_id = inner.read_varint()?;
+                            Ok(Some((packet_id, inner.read_remaining_vec())))
+                        })
+                    }
+                }
             } else {
-                if data_length < threshold {
-                    return Err(ProtocolError::InvalidFrame(format!(
-                        "compressed packet data_length {data_length} is below compression threshold {threshold}"
-                    )));
-                }
-                let expected_len = data_length as usize;
-                if expected_len > self.max_inbound_packet_size {
-                    return Err(ProtocolError::DecompressedTooLarge {
-                        size: expected_len,
-                        max: self.max_inbound_packet_size,
-                    });
-                }
-                let mut decoder = ZlibDecoder::new(frame_reader.as_slice())
-                    .take((expected_len as u64).saturating_add(1));
-                let mut decompressed = Vec::with_capacity(expected_len.min(65_536));
-                decoder.read_to_end(&mut decompressed)?;
-                if decompressed.len() > self.max_inbound_packet_size {
-                    return Err(ProtocolError::DecompressedTooLarge {
-                        size: decompressed.len(),
-                        max: self.max_inbound_packet_size,
-                    });
-                }
-                if decompressed.len() != expected_len {
-                    return Err(ProtocolError::InvalidFrame(format!(
-                        "decompressed length {} does not match header data_length {}",
-                        decompressed.len(),
-                        expected_len
-                    )));
-                }
-                let mut inner = PacketReader::new(&decompressed);
-                let packet_id = inner.read_varint()?;
-                Ok(Some((packet_id, inner.read_remaining_vec())))
+                let mut inner = PacketReader::new(frame);
+                inner
+                    .read_varint()
+                    .map(|packet_id| Some((packet_id, inner.read_remaining_vec())))
             }
-        } else {
-            let mut inner = PacketReader::new(&frame);
-            let packet_id = inner.read_varint()?;
-            Ok(Some((packet_id, inner.read_remaining_vec())))
-        }
+        };
+
+        src.advance(total_len);
+        decoded
     }
 }
 
@@ -281,7 +574,7 @@ impl<S> MinecraftStream<S> {
         Self {
             stream,
             codec: PacketCodec::new(),
-            read_buf: BytesMut::with_capacity(4096),
+            read_buf: BytesMut::with_capacity(READ_BUF_IDLE_CAP),
             write_buf: BytesMut::new(),
         }
     }
@@ -321,7 +614,7 @@ impl<S> MinecraftStream<S> {
         self.write_buf.len()
     }
 
-    /// Encodes and encrypts a raw `(packet_id, payload)` frame into the internal `write_buf`
+    /// Encodes and encrypts a raw `(packet_id, payload)` frame directly into `write_buf`
     /// without immediately flushing to the underlying transport.
     ///
     /// Call [`Self::flush_pending_writes`] afterwards to deliver buffered frames cleanly while
@@ -331,9 +624,22 @@ impl<S> MinecraftStream<S> {
         packet_id: i32,
         payload: &[u8],
     ) -> Result<(), ProtocolError> {
-        let wire = self.codec.encode_frame(packet_id, payload)?;
-        self.write_buf.extend_from_slice(&wire);
-        Ok(())
+        self.codec
+            .encode_frame_into(packet_id, payload, &mut self.write_buf)
+    }
+
+    /// Appends an already-framed, unencrypted wire frame (such as one produced by
+    /// [`preframe_packet`]) directly into `write_buf` and encrypts ONLY the newly appended
+    /// slice in-place if AES-128/CFB8 encryption is enabled.
+    ///
+    /// Zero framing, zero zlib compression, and zero intermediate allocation per viewer.
+    pub fn buffer_preframed(&mut self, unencrypted_frame: &[u8]) {
+        if unencrypted_frame.is_empty() {
+            return;
+        }
+        let start = self.write_buf.len();
+        self.write_buf.extend_from_slice(unencrypted_frame);
+        self.codec.encrypt_in_place(&mut self.write_buf[start..]);
     }
 
     /// Configures zlib compression threshold (`threshold >= 0` enables; `< 0` disables).
@@ -351,15 +657,44 @@ impl<S> MinecraftStream<S> {
         self.codec.set_max_outbound_packet_size(max_size);
     }
 
-    /// Enables AES-128/CFB8 encryption using `secret` as both key and IV.
+    /// Enables AES-128/CFB8 encryption using `secret` as both key and IV (`1.8.9–26.3`).
     ///
     /// Any already-buffered unread bytes in the read buffer are decrypted immediately
     /// so pipelined encrypted packets arriving right after `EncryptionResponse` decode cleanly.
     pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        self.codec.enable_encryption(secret);
+        self.enable_encryption_with_keys(secret, secret, secret, secret);
+    }
+
+    /// Enables AES-128/CFB8 encryption with distinct outbound (encrypt) and inbound (decrypt)
+    /// keys and IVs (`26.4+` `SessionKeyExchange` + `StreamCryptoUtils$IVGenerator`).
+    ///
+    /// Any already-buffered unread bytes in the read buffer are decrypted immediately so
+    /// pipelined encrypted packets arriving right after `OptionsApplied` decode cleanly.
+    pub fn enable_encryption_with_keys(
+        &mut self,
+        encrypt_key: &[u8; 16],
+        encrypt_iv: &[u8; 16],
+        decrypt_key: &[u8; 16],
+        decrypt_iv: &[u8; 16],
+    ) {
+        self.codec
+            .enable_encryption_with_keys(encrypt_key, encrypt_iv, decrypt_key, decrypt_iv);
         if !self.read_buf.is_empty() {
             self.codec.decrypt_in_place(&mut self.read_buf);
         }
+    }
+
+    /// Enables ONLY inbound AES-128/CFB8 decryption, immediately decrypting any buffered read bytes.
+    pub fn enable_inbound_encryption(&mut self, decrypt_key: &[u8; 16], decrypt_iv: &[u8; 16]) {
+        self.codec.enable_inbound_encryption(decrypt_key, decrypt_iv);
+        if !self.read_buf.is_empty() {
+            self.codec.decrypt_in_place(&mut self.read_buf);
+        }
+    }
+
+    /// Enables ONLY outbound AES-128/CFB8 encryption.
+    pub fn enable_outbound_encryption(&mut self, encrypt_key: &[u8; 16], encrypt_iv: &[u8; 16]) {
+        self.codec.enable_outbound_encryption(encrypt_key, encrypt_iv);
     }
 }
 
@@ -368,6 +703,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MinecraftStream<S> {
     pub async fn read_raw_packet(&mut self) -> Result<(i32, Vec<u8>), ProtocolError> {
         loop {
             if let Some(pkt) = self.codec.try_decode_frame(&mut self.read_buf)? {
+                if self.read_buf.is_empty() && self.read_buf.capacity() > READ_BUF_SHRINK_THRESHOLD
+                {
+                    self.read_buf = BytesMut::with_capacity(READ_BUF_IDLE_CAP);
+                }
                 return Ok(pkt);
             }
             let old_len = self.read_buf.len();
@@ -394,6 +733,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MinecraftStream<S> {
                 )));
             }
         }
+        if self.write_buf.is_empty() && self.write_buf.capacity() > WRITE_BUF_SHRINK_THRESHOLD {
+            self.write_buf = BytesMut::with_capacity(WRITE_BUF_IDLE_CAP);
+        }
         self.stream.flush().await?;
         Ok(())
     }
@@ -411,8 +753,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MinecraftStream<S> {
         if !self.write_buf.is_empty() {
             self.flush_pending_writes().await?;
         }
-        let wire = self.codec.encode_frame(packet_id, payload)?;
-        self.write_buf.extend_from_slice(&wire);
+        self.codec
+            .encode_frame_into(packet_id, payload, &mut self.write_buf)?;
         self.flush_pending_writes().await
     }
 
@@ -435,7 +777,9 @@ mod tests {
     use super::*;
     use crate::packets::{LoginClientbound, PlayClientbound, PlayServerbound};
     use crate::varint::PacketWriter;
+    use flate2::write::ZlibEncoder;
     use rustmc_types::{offline_uuid, ChatComponent};
+    use std::io::Write;
 
     #[test]
     fn codec_compression_below_and_above_threshold() {
@@ -801,6 +1145,127 @@ mod tests {
         assert_eq!((id1, p1.as_slice()), (0x01, &b"first encrypted packet"[..]));
         assert_eq!((id2, p2.as_slice()), (0x02, &b"second encrypted packet"[..]));
         assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn pooled_zlib_reset_round_trip_across_varied_payloads() {
+        let mut enc = PacketCodec::new();
+        let mut dec = PacketCodec::new();
+        enc.set_compression(64);
+        dec.set_compression(64);
+
+        // Mix below-threshold, exact-threshold, compressible, pseudo-random, and large (> 256 KiB
+        // to exercise TLS scratch shrinking) payloads sequentially on the same thread.
+        let mut prng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_byte = || {
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            (prng & 0xFF) as u8
+        };
+        let random_4k: Vec<u8> = (0..4096).map(|_| next_byte()).collect();
+        let large_512k: Vec<u8> = (0..512 * 1024).map(|i| ((i * 31) & 0xFF) as u8).collect();
+        let cases: Vec<(i32, Vec<u8>)> = vec![
+            (0x00, vec![]),
+            (0x01, vec![0x11; 10]),
+            (0x02, vec![0x22; 63]),
+            (0x03, vec![0x33; 64]),
+            (0x21, vec![0xAB; 1024]),
+            (0x22, random_4k),
+            (0x23, large_512k),
+            (0x04, b"small trailing packet after huge frame".to_vec()),
+            (0x05, vec![0x7E; 2048]),
+        ];
+
+        for (id, payload) in &cases {
+            let mut dst = BytesMut::new();
+            enc.encode_frame_into(*id, payload, &mut dst).unwrap();
+            let (dec_id, dec_payload) = dec.try_decode_frame(&mut dst).unwrap().unwrap();
+            assert_eq!(dec_id, *id);
+            assert_eq!(&dec_payload, payload);
+            assert!(dst.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn preframe_packet_and_buffer_preframed_encrypted_compressed_multi_viewer_round_trip() {
+        let secret_a = *b"0123456789abcdef";
+        let secret_b = *b"fedcba9876543210";
+
+        let (sa, ca) = tokio::io::duplex(64 * 1024);
+        let (sb, cb) = tokio::io::duplex(64 * 1024);
+        let mut server_a = MinecraftStream::new(sa);
+        let mut client_a = MinecraftStream::new(ca);
+        let mut server_b = MinecraftStream::new(sb);
+        let mut client_b = MinecraftStream::new(cb);
+
+        for s in [&mut server_a, &mut client_a, &mut server_b, &mut client_b] {
+            s.set_compression(64);
+        }
+        server_a.enable_encryption(&secret_a);
+        client_a.enable_encryption(&secret_a);
+        server_b.enable_encryption(&secret_b);
+        client_b.enable_encryption(&secret_b);
+
+        let small_payload = b"short move".to_vec();
+        let big_payload = vec![0x5Cu8; 1024]; // triggers zlib compression (>= 64)
+        let pre_small = preframe_packet(64, 0x15, &small_payload);
+        let pre_big = preframe_packet(64, 0x21, &big_payload);
+
+        // Share identical preframed Bytes across two viewers with distinct AES-128/CFB8 keys,
+        // interleaved with a direct buffer_raw_packet call.
+        for s in [&mut server_a, &mut server_b] {
+            s.buffer_preframed(&pre_small);
+            s.buffer_raw_packet(0x00, b"direct-mid").unwrap();
+            s.buffer_preframed(&pre_big);
+            assert!(s.pending_write_bytes() > 0);
+            s.flush_pending_writes().await.unwrap();
+            assert_eq!(s.pending_write_bytes(), 0);
+        }
+
+        for c in [&mut client_a, &mut client_b] {
+            assert_eq!(c.read_raw_packet().await.unwrap(), (0x15, small_payload.clone()));
+            assert_eq!(c.read_raw_packet().await.unwrap(), (0x00, b"direct-mid".to_vec()));
+            assert_eq!(c.read_raw_packet().await.unwrap(), (0x21, big_payload.clone()));
+        }
+
+        // Also verify uncompressed preframe_packet (threshold < 0)
+        let plain_frame = preframe_packet(-1, 0x03, b"uncompressed");
+        let mut plain_codec = PacketCodec::new();
+        let mut buf = BytesMut::from(plain_frame.as_ref());
+        assert_eq!(
+            plain_codec.try_decode_frame(&mut buf).unwrap().unwrap(),
+            (0x03, b"uncompressed".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn minecraft_stream_shrinks_oversized_idle_read_and_write_buffers() {
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let mut server = MinecraftStream::new(a);
+        let mut client = MinecraftStream::new(b);
+
+        // Send an uncompressed 64 KiB payload so BOTH write_buf (> 32 KiB) and read_buf (> 16 KiB) grow.
+        let big = vec![0x3Du8; 64 * 1024];
+        server.buffer_raw_packet(0x21, &big).unwrap();
+        assert!(server.write_buf.capacity() > WRITE_BUF_SHRINK_THRESHOLD);
+        server.flush_pending_writes().await.unwrap();
+        assert!(server.write_buf.is_empty());
+        assert!(
+            server.write_buf.capacity() <= WRITE_BUF_IDLE_CAP,
+            "expected write_buf to shrink to <= {WRITE_BUF_IDLE_CAP}, got {}",
+            server.write_buf.capacity()
+        );
+
+        let (id, recv) = client.read_raw_packet().await.unwrap();
+        assert_eq!(id, 0x21);
+        assert_eq!(recv.len(), big.len());
+        assert!(client.read_buf.is_empty());
+        assert!(
+            client.read_buf.capacity() <= READ_BUF_IDLE_CAP,
+            "expected read_buf to shrink to <= {READ_BUF_IDLE_CAP}, got {}",
+            client.read_buf.capacity()
+        );
     }
 
     fn futures_noop_waker() -> std::task::Waker {

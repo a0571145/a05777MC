@@ -219,9 +219,10 @@ fn verify_all_bedwars_arenas_and_configs() {
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
         .collect();
     arena_files.sort();
-    assert!(
-        arena_files.len() >= 139,
-        "expected >=139 arena TOML configs (70 Hypixel maps + Invasion + 2 Rush arenas), got {}",
+    assert_eq!(
+        arena_files.len(),
+        36,
+        "expected exactly 36 original arena TOML configs across 18 worlds (all 6 modes), got {}",
         arena_files.len()
     );
 
@@ -276,9 +277,10 @@ fn verify_all_bedwars_arenas_and_configs() {
     });
 
     let loaded_worlds = cache.into_inner().unwrap();
-    assert!(
-        loaded_worlds.len() >= 71,
-        "expected >=71 unique arena worlds, got {}",
+    assert_eq!(
+        loaded_worlds.len(),
+        18,
+        "expected exactly 18 unique original arena worlds, got {}",
         loaded_worlds.len()
     );
 
@@ -323,8 +325,8 @@ fn verify_all_bedwars_arenas_and_configs() {
             arena.id
         );
         assert!(
-            *unique_id_count >= 15,
-            "arena {} must have >=15 unique block IDs, got {unique_id_count}",
+            *unique_id_count >= 18,
+            "arena {} must have >=18 unique block IDs, got {unique_id_count}",
             arena.id
         );
 
@@ -444,15 +446,11 @@ fn verify_all_bedwars_arenas_and_configs() {
         }
 
         // Verify all diamond & emerald generators sit above solid blocks
-        // Authentic Hypixel counts:
+        // Balanced symmetrical generator counts across all 18 original worlds:
         // - Diamonds: 4 for 8-team & 4-team maps, 2 for 2-team 4v4 maps
-        // - Emeralds: 4 for 8-team Solo/Doubles (and custom Invasion), 2 for 4-team Trios/Quads & 2-team 4v4
+        // - Emeralds: 4 for 8-team & 4-team maps, 2 for 2-team 4v4 maps
         let expected_diamonds = if arena.teams.len() <= 2 { 2 } else { 4 };
-        let expected_emeralds = if arena.teams.len() == 8 || arena.id == "invasion" {
-            4
-        } else {
-            2
-        };
+        let expected_emeralds = if arena.teams.len() <= 2 { 2 } else { 4 };
         assert_eq!(
             arena.diamond_generators.len(),
             expected_diamonds,
@@ -501,8 +499,10 @@ fn verify_all_bedwars_arenas_and_configs() {
         .map(|a| (a.id.as_str(), a.mode.as_str()))
         .collect();
     for (id, expected_mode) in [
-        ("rush_speedway", "rush"),
-        ("rush_lighthouse", "rush"),
+        ("rush_sunspire", "rush"),
+        ("rush_clockwork", "rush"),
+        ("rush_amber", "rush"),
+        ("rush_oasis_4v4", "rush"),
     ] {
         assert_eq!(
             arena_modes.get(id).copied(),
@@ -531,7 +531,15 @@ fn verify_special_plugin_configs_integrity() {
     let addons_str = fs::read_to_string(root.join("config/bwaddons.toml")).unwrap();
     let addons: BwAddonsTomlCheck = toml::from_str(&addons_str).unwrap();
     assert!(addons.quick_deposit_enabled);
-    assert_eq!(addons.rush, vec!["rush_speedway", "rush_lighthouse"]);
+    assert_eq!(
+        addons.rush,
+        vec![
+            "rush_sunspire",
+            "rush_clockwork",
+            "rush_amber",
+            "rush_oasis_4v4"
+        ]
+    );
     assert_eq!(addons.fast_bridge_max_blocks, 5);
     assert_eq!(addons.fast_bridge_period_ticks, 2);
 

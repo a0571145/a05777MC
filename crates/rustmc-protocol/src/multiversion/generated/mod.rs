@@ -1,5 +1,5 @@
 //! Authoritative Mojang registry, block-state, item, and data-component lookup tables
-//! compiled across all 26 distinct Minecraft Java Edition epochs (`1.13` / `393` ..= `26.3+` / `777+`).
+//! compiled across all 27 distinct Minecraft Java Edition epochs (`1.13` / `393` ..= `26.4+` / `778+`).
 //!
 //! Do not edit by hand; regenerate via `emit_rust_tables.py`.
 
@@ -36,10 +36,10 @@ pub use update_tags::{
     block_tag_ids, fluid_tag_ids, ALL_BLOCK_TAG_NAMES, ALL_FLUID_TAG_NAMES,
 };
 
-/// Total number of distinct Mojang registry/block-state epochs (`1.13` ..= `26.3+`).
-pub const EPOCH_COUNT: usize = 26;
+/// Total number of distinct Mojang registry/block-state epochs (`1.13` ..= `26.4+`).
+pub const EPOCH_COUNT: usize = 27;
 
-/// Distinct Mojang Java Edition registry & block-state epoch (`0..26`).
+/// Distinct Mojang Java Edition registry & block-state epoch (`0..27`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum Epoch {
@@ -95,16 +95,18 @@ pub enum Epoch {
     V26_2 = 24,
     /// Minecraft 26.3 (protocols 777..=777).
     V26_3 = 25,
+    /// Minecraft 26.4 (protocols 778..=778).
+    V26_4 = 26,
 }
 
 impl Epoch {
-    /// Returns the zero-based table index (`0..26`) for this epoch.
+    /// Returns the zero-based table index (`0..27`) for this epoch.
     pub const fn index(self) -> usize {
         self as usize
     }
 }
 
-/// Maps any modern protocol number (`>= 393`, clamping lower values to `V1_13` and future values to `V26_3`)
+/// Maps any modern protocol number (`>= 393`, clamping lower values to `V1_13` and future values to `V26_4`)
 /// to its exact [`Epoch`].
 pub const fn epoch_for_protocol(protocol: i32) -> Epoch {
     match protocol {
@@ -133,11 +135,12 @@ pub const fn epoch_for_protocol(protocol: i32) -> Epoch {
         774 => Epoch::V1_21_11,
         775 => Epoch::V26_1,
         776 => Epoch::V26_2,
-        777.. => Epoch::V26_3,
+        777 => Epoch::V26_3,
+        778.. => Epoch::V26_4,
     }
 }
 
-/// Maps any modern protocol number (`>= 393`) to its exact zero-based epoch index (`0..26`).
+/// Maps any modern protocol number (`>= 393`) to its exact zero-based epoch index (`0..27`).
 pub const fn epoch_index(protocol: i32) -> usize {
     epoch_for_protocol(protocol).index()
 }

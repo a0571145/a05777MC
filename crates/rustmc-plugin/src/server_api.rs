@@ -76,6 +76,19 @@ pub trait ServerHandle: Send + Sync {
     /// Returns snapshots of all currently online players.
     fn online_players(&self) -> Vec<PlayerSnapshot>;
 
+    /// Returns the number of currently online players without cloning player snapshots.
+    fn online_player_count(&self) -> usize {
+        self.online_players().len()
+    }
+
+    /// Returns snapshots of all currently online players located in `world`.
+    fn online_players_in_world(&self, world: &str) -> Vec<PlayerSnapshot> {
+        self.online_players()
+            .into_iter()
+            .filter(|p| p.world == world)
+            .collect()
+    }
+
     /// Looks up an online player by UUID.
     fn get_player(&self, uuid: Uuid) -> Option<PlayerSnapshot>;
 
@@ -162,6 +175,11 @@ pub trait ServerHandle: Send + Sync {
     /// without persisting modifications back to disk.
     fn load_world_readonly(&self, name: &str, dir: &Path, generator: &str) -> anyhow::Result<()> {
         self.load_world(name, dir, generator)
+    }
+
+    /// Unloads a registered world named `name`, returning `true` if it was loaded and removed.
+    fn unload_world(&self, _name: &str) -> bool {
+        false
     }
 
     /// Transfers player `uuid` into `world` at `location`.
@@ -476,6 +494,19 @@ pub trait ServerHandle: Send + Sync {
     /// Hides or reveals `target` from `viewer`'s perspective.
     fn set_player_hidden(&self, _viewer: Uuid, _target: Uuid, _hidden: bool) -> bool {
         false
+    }
+
+    /// Hides or reveals a batch of `targets` from `viewer`'s perspective.
+    fn set_players_hidden_batch(
+        &self,
+        viewer: Uuid,
+        targets: &[Uuid],
+        hidden: bool,
+    ) -> anyhow::Result<()> {
+        for &target in targets {
+            let _ = self.set_player_hidden(viewer, target, hidden);
+        }
+        Ok(())
     }
 
     /// Applies a potion effect to `uuid`.
@@ -1674,6 +1705,19 @@ pub mod testing {
             self.players.read().clone()
         }
 
+        fn online_player_count(&self) -> usize {
+            self.players.read().len()
+        }
+
+        fn online_players_in_world(&self, world: &str) -> Vec<PlayerSnapshot> {
+            self.players
+                .read()
+                .iter()
+                .filter(|p| p.world == world)
+                .cloned()
+                .collect()
+        }
+
         fn get_player(&self, uuid: Uuid) -> Option<PlayerSnapshot> {
             self.players.read().iter().find(|p| p.uuid == uuid).cloned()
         }
@@ -1802,6 +1846,15 @@ pub mod testing {
                 .entry(name.to_string())
                 .or_default();
             Ok(())
+        }
+
+        fn unload_world(&self, name: &str) -> bool {
+            let removed = self.worlds.write().remove(name);
+            if removed {
+                self.world_blocks.write().remove(name);
+                self.world_chests.write().retain(|(w, _), _| w != name);
+            }
+            removed
         }
 
         fn transfer_player_world(&self, uuid: Uuid, world: &str, location: Location) -> bool {
@@ -2301,6 +2354,26 @@ pub mod testing {
                 pairs.remove(&(viewer, target));
             }
             true
+        }
+
+        fn set_players_hidden_batch(
+            &self,
+            viewer: Uuid,
+            targets: &[Uuid],
+            hidden: bool,
+        ) -> anyhow::Result<()> {
+            let mut pairs = self.hidden_pairs.write();
+            for &target in targets {
+                if viewer == target {
+                    continue;
+                }
+                if hidden {
+                    pairs.insert((viewer, target));
+                } else {
+                    pairs.remove(&(viewer, target));
+                }
+            }
+            Ok(())
         }
 
         fn add_potion_effect(&self, uuid: Uuid, effect_id: i8, amplifier: i8, duration_ticks: i32) {

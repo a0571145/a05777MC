@@ -898,6 +898,34 @@ pub const fn is_locked_bedwars_item(item_id: i16) -> bool {
     )
 }
 
+/// Counts total `[Iron, Gold, Diamond, Emerald]` balances in a single inventory scan.
+pub fn count_all_currencies(server: &dyn ServerHandle, uuid: Uuid) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for stack in server.get_player_inventory(uuid).into_iter().flatten() {
+        if stack.count <= 0 {
+            continue;
+        }
+        let qty = stack.count as usize;
+        match stack.item_id {
+            265 => counts[0] += qty, // Iron
+            266 => counts[1] += qty, // Gold
+            264 => counts[2] += qty, // Diamond
+            388 => counts[3] += qty, // Emerald
+            _ => {}
+        }
+    }
+    counts
+}
+
+const fn currency_index(currency: Currency) -> usize {
+    match currency {
+        Currency::Iron => 0,
+        Currency::Gold => 1,
+        Currency::Diamond => 2,
+        Currency::Emerald => 3,
+    }
+}
+
 /// Counts total currency items of `currency` across all slots of `uuid`'s inventory.
 pub fn count_currency(server: &dyn ServerHandle, uuid: Uuid, currency: Currency) -> usize {
     let target_id = currency.item_id();
@@ -1015,6 +1043,7 @@ pub fn build_shop_gui_items(
     }
 
     if let Some(active) = categories.iter().find(|c| c.id == category_id) {
+        let balances = count_all_currencies(server, player_uuid);
         let mut next_auto_slot = 19usize;
         for def in &active.items {
             let slot = def.slot.unwrap_or_else(|| {
@@ -1038,7 +1067,7 @@ pub fn build_shop_gui_items(
                     "axe_upgrade" => gear.axe_tier >= 4,
                     _ => false,
                 };
-                let balance = count_currency(server, player_uuid, def.currency);
+                let balance = balances[currency_index(def.currency)];
                 let cost = usize::from(def.cost);
                 let can_afford = balance >= cost;
                 let clean_name = strip_leading_legacy_codes(&def.display_name);

@@ -279,6 +279,148 @@ impl MockMcClient {
         .await
     }
 
+    /// Connects and completes full `26.4+` (`>= 778`) `online_mode = true` Login using X25519
+    /// `SessionKeyExchange`, HKDF-SHA256, separate-key/IV AES-128-CFB8, `ApplyOptions`/`OptionsApplied`,
+    /// optional deferred Zlib compression, and `Configuration`.
+    pub async fn connect_and_login_v26_4_online<F>(
+        addr: SocketAddr,
+        version: ProtocolVersion,
+        username: &str,
+        client_private_key: [u8; 32],
+        mut on_auth_digest: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnMut(&str),
+    {
+        let mut client = Self::connect_version(addr, version).await?;
+        client.empty_known_packs = false;
+        client
+            .stream
+            .write_packet(&HandshakingServerbound::Handshake {
+                protocol_version: version.protocol,
+                server_address: "127.0.0.1".to_string(),
+                server_port: addr.port(),
+                next_state: NextState::Login,
+            })
+            .await?;
+
+        let start_payload = encode_login_start(version, username, offline_uuid(username));
+        client.stream.write_raw_packet(0x00, &start_payload).await?;
+
+        let mut pending_keys: Option<(rustmc_protocol::SessionKeys, rustmc_protocol::IvPair)> =
+            None;
+        let mut pending_compression: Option<i32> = None;
+
+        loop {
+            let (pkt_id, payload) = timeout(DEFAULT_TIMEOUT, client.stream.read_raw_packet())
+                .await
+                .context("timed out waiting for 26.4 online LoginClientbound packet")??;
+
+            match decode_login_clientbound(version, pkt_id, &payload)? {
+                DecodedLoginPacket::V26_4KeyRequest {
+                    salt,
+                    server_id,
+                    server_key,
+                    should_authenticate,
+                } => {
+                    let cli_kp = rustmc_protocol::X25519KeyPair::from_private_bytes(
+                        client_private_key,
+                    );
+                    let keys = rustmc_protocol::SessionKeys::derive(
+                        rustmc_protocol::SessionSide::Client,
+                        &cli_kp,
+                        username,
+                        &server_key,
+                        &server_id,
+                        rustmc_protocol::SessionCommonInfo {
+                            protocol_version: version.protocol,
+                            salt,
+                            authentication_requested: should_authenticate,
+                        },
+                    )?;
+                    let sig = keys.compute_integrity_digest();
+                    let ivs = keys.derive_iv_pair();
+                    if should_authenticate {
+                        on_auth_digest(&keys.compute_keys_authentication_digest());
+                    }
+                    let mut resp = rustmc_protocol::PacketWriter::new();
+                    resp.write_byte_array(cli_kp.public_key_spki());
+                    resp.write_bytes(&sig);
+                    client
+                        .stream
+                        .write_raw_packet(0x01, resp.as_slice())
+                        .await?;
+                    pending_keys = Some((keys, ivs));
+                }
+                DecodedLoginPacket::ApplyOptions { options } => {
+                    if (options & rustmc_protocol::LOGIN_OPTION_ENCRYPTION) != 0 {
+                        let (keys, ivs) = pending_keys
+                            .take()
+                            .context("ApplyOptions(ENCRYPTION) before V26_4KeyRequest")?;
+                        client.stream.enable_inbound_encryption(
+                            &keys.inbound_stream_key(rustmc_protocol::SessionSide::Client),
+                            &ivs.inbound_iv(rustmc_protocol::SessionSide::Client),
+                        );
+                        client
+                            .stream
+                            .write_raw_packet(
+                                rustmc_protocol::SERVERBOUND_OPTIONS_APPLIED_PACKET_ID,
+                                &[],
+                            )
+                            .await?;
+                        client.stream.enable_outbound_encryption(
+                            &keys.outbound_stream_key(rustmc_protocol::SessionSide::Client),
+                            &ivs.outbound_iv(rustmc_protocol::SessionSide::Client),
+                        );
+                    } else {
+                        client
+                            .stream
+                            .write_raw_packet(
+                                rustmc_protocol::SERVERBOUND_OPTIONS_APPLIED_PACKET_ID,
+                                &[],
+                            )
+                            .await?;
+                    }
+                }
+                DecodedLoginPacket::SetCompression { threshold } => {
+                    pending_compression = Some(threshold);
+                }
+                DecodedLoginPacket::Disconnect(reason) => {
+                    bail!(
+                        "26.4 online login rejected for '{username}': {}",
+                        reason.to_plain_text()
+                    );
+                }
+                DecodedLoginPacket::EncryptionRequest { .. } => {
+                    bail!("unexpected legacy RSA EncryptionRequest on 26.4 client");
+                }
+                DecodedLoginPacket::LoginSuccess {
+                    uuid,
+                    username: assigned_name,
+                    properties,
+                    session_id,
+                    options,
+                } => {
+                    client.uuid = Some(uuid);
+                    client.username = Some(assigned_name);
+                    client.login_properties = properties;
+                    client.login_session_id = session_id;
+                    let apply_comp = options
+                        .is_some_and(|o| (o & rustmc_protocol::LOGIN_OPTION_COMPRESSION) != 0)
+                        .then_some(pending_compression)
+                        .flatten();
+                    if let Some(reason) = client.run_configuration_phase(apply_comp).await? {
+                        bail!(
+                            "disconnected during 26.4 online configuration: {}",
+                            reason.to_plain_text()
+                        );
+                    }
+                    return Ok(client);
+                }
+            }
+        }
+    }
+
     /// Connects and performs a direct offline login for `version`, replying with an empty
     /// `ServerboundKnownPacks` list on `1.20.5+` to exercise the inline-NBT fallback path.
     pub async fn login_direct_version_empty_known_packs(
@@ -315,6 +457,8 @@ impl MockMcClient {
         let start_payload = encode_login_start(version, username, offline_uuid(username));
         client.stream.write_raw_packet(0x00, &start_payload).await?;
 
+        let mut pending_compression: Option<i32> = None;
+
         loop {
             let (pkt_id, payload) = timeout(DEFAULT_TIMEOUT, client.stream.read_raw_packet())
                 .await
@@ -322,19 +466,26 @@ impl MockMcClient {
 
             match decode_login_clientbound(version, pkt_id, &payload)? {
                 DecodedLoginPacket::SetCompression { threshold } => {
-                    client.stream.set_compression(threshold);
+                    if version.uses_26_4_deferred_connection_options() {
+                        pending_compression = Some(threshold);
+                    } else {
+                        client.stream.set_compression(threshold);
+                    }
                 }
                 DecodedLoginPacket::Disconnect(reason) => {
                     return Ok(LoginOutcome::Disconnected(reason));
                 }
-                DecodedLoginPacket::EncryptionRequest { .. } => {
-                    bail!("unexpected EncryptionRequest in offline/BungeeCord mock login");
+                DecodedLoginPacket::EncryptionRequest { .. }
+                | DecodedLoginPacket::V26_4KeyRequest { .. }
+                | DecodedLoginPacket::ApplyOptions { .. } => {
+                    bail!("unexpected encryption packet in offline/BungeeCord mock login");
                 }
                 DecodedLoginPacket::LoginSuccess {
                     uuid,
                     username: assigned_name,
                     properties,
                     session_id,
+                    options: _,
                 } => {
                     client.uuid = Some(uuid);
                     client.username = Some(assigned_name.clone());
@@ -342,7 +493,9 @@ impl MockMcClient {
                     client.login_session_id = session_id;
 
                     if version.uses_configuration_state() {
-                        if let Some(reason) = client.run_configuration_phase().await? {
+                        if let Some(reason) =
+                            client.run_configuration_phase(pending_compression).await?
+                        {
                             return Ok(LoginOutcome::Disconnected(reason));
                         }
                     }
@@ -357,10 +510,16 @@ impl MockMcClient {
         }
     }
 
-    async fn run_configuration_phase(&mut self) -> anyhow::Result<Option<ChatComponent>> {
+    async fn run_configuration_phase(
+        &mut self,
+        pending_compression: Option<i32>,
+    ) -> anyhow::Result<Option<ChatComponent>> {
         self.stream
             .write_raw_packet(LOGIN_ACKNOWLEDGED_PACKET_ID, &[])
             .await?;
+        if let Some(threshold) = pending_compression {
+            self.stream.set_compression(threshold);
+        }
 
         let client_info = ConfigServerbound::ClientInformation {
             locale: "en_US".to_string(),

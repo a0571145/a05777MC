@@ -153,11 +153,13 @@ fn config_and_workspace_toml_schema_compatibility() {
         .join("config/bwaddons.toml");
     let cfg = BwAddonsConfig::load_or_default(&workspace_toml).unwrap();
     assert!(cfg.quick_deposit_enabled);
-    assert_eq!(cfg.rush.len(), 2);
-    assert!(cfg.is_rush("rush_speedway"));
-    assert!(cfg.is_rush("rush_lighthouse"));
-    assert!(!cfg.is_rush("speedway"));
-    assert!(!cfg.is_rush("lighthouse"));
+    assert_eq!(cfg.rush.len(), 4);
+    assert!(cfg.is_rush("rush_sunspire"));
+    assert!(cfg.is_rush("rush_clockwork"));
+    assert!(cfg.is_rush("rush_amber"));
+    assert!(cfg.is_rush("rush_oasis_4v4"));
+    assert!(!cfg.is_rush("sunspire"));
+    assert!(!cfg.is_rush("clockwork_foundry"));
     assert_eq!(cfg.fast_bridge_max_blocks, 5);
     assert_eq!(cfg.fast_bridge_period_ticks, 2);
 }
@@ -322,42 +324,42 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
         bw,
     } = setup_stack(BwAddonsConfig::default());
     let cfg = test_arena(
-        "rush_speedway",
+        "rush_sunspire",
         BedwarsMode::Custom("rush".into()),
-        "arena_rush_speedway",
+        "arena_rush_sunspire",
     );
     seed_bed_and_floor(&mock, &cfg);
     bw.register_arena(cfg.clone()).unwrap();
 
     let p1 = add_player(&mock, 1, "Alice", 0.0, 0.0);
     let p2 = add_player(&mock, 2, "Bob", 0.0, 0.0);
-    bw.join_arena(p1, "rush_speedway").unwrap();
-    bw.join_arena(p2, "rush_speedway").unwrap();
-    bw.force_start("rush_speedway").unwrap();
+    bw.join_arena(p1, "rush_sunspire").unwrap();
+    bw.join_arena(p2, "rush_sunspire").unwrap();
+    bw.force_start("rush_sunspire").unwrap();
 
     // 1. Verify 3-layer bed protection placed & registered, beds preserved, below-bed untouched
-    for (team, foot, head) in bw.arena_team_beds("rush_speedway") {
+    for (team, foot, head) in bw.arena_team_beds("rush_sunspire") {
         let wm = team.wool_meta();
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway", foot).block_id(),
+            mock.get_block_in("arena_rush_sunspire", foot).block_id(),
             26
         );
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway", head).block_id(),
+            mock.get_block_in("arena_rush_sunspire", head).block_id(),
             26
         );
         // Layer 1 (directly above bed) = Oak Planks (5)
         let l1 = BlockPos::new(foot.x, foot.y + 1, foot.z);
-        assert_eq!(mock.get_block_in("arena_rush_speedway", l1), BlockState::new(5, 0));
+        assert_eq!(mock.get_block_in("arena_rush_sunspire", l1), BlockState::new(5, 0));
         // Layer 2 (+2 above bed) = Team Wool (35:wm)
         let l2 = BlockPos::new(foot.x, foot.y + 2, foot.z);
-        assert_eq!(mock.get_block_in("arena_rush_speedway", l2), BlockState::new(35, wm));
+        assert_eq!(mock.get_block_in("arena_rush_sunspire", l2), BlockState::new(35, wm));
         // Layer 3 (+3 above bed) = Team Glass (95:wm)
         let l3 = BlockPos::new(foot.x, foot.y + 3, foot.z);
-        assert_eq!(mock.get_block_in("arena_rush_speedway", l3), BlockState::new(95, wm));
+        assert_eq!(mock.get_block_in("arena_rush_sunspire", l3), BlockState::new(95, wm));
         // Beneath bed remains stone (not overwritten!)
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway", BlockPos::new(foot.x, foot.y - 1, foot.z)),
+            mock.get_block_in("arena_rush_sunspire", BlockPos::new(foot.x, foot.y - 1, foot.z)),
             BlockState::new(1, 0)
         );
     }
@@ -368,13 +370,13 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
     let drops: Vec<_> = mock.active_drops().into_values().collect();
     assert!(drops
         .iter()
-        .any(|d| d.world == "arena_rush_speedway" && d.item.item_id == 265 && d.item.count == 4));
+        .any(|d| d.world == "arena_rush_sunspire" && d.item.item_id == 265 && d.item.count == 4));
     assert!(drops
         .iter()
-        .any(|d| d.world == "arena_rush_speedway" && d.item.item_id == 266 && d.item.count == 4));
+        .any(|d| d.world == "arena_rush_sunspire" && d.item.item_id == 266 && d.item.count == 4));
     assert!(drops
         .iter()
-        .any(|d| d.world == "arena_rush_speedway" && d.item.item_id == 388 && d.item.count == 2));
+        .any(|d| d.world == "arena_rush_sunspire" && d.item.item_id == 388 && d.item.count == 2));
 
     // 3. Fast Bridge toggle ON via left-click air with Wool (give p1 64 wool blocks to consume!)
     let p1_team = bw.player_team(p1).unwrap();
@@ -401,7 +403,7 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
     // Place a wool block at (0, 68, 0) against (-1, 68, 0) -> extends 5 blocks at x = 1..=5
     let placed_origin = BlockPos::new(0, 68, 0);
     let against = BlockPos::new(-1, 68, 0);
-    mock.set_block_in("arena_rush_speedway", placed_origin, wool_state);
+    mock.set_block_in("arena_rush_sunspire", placed_origin, wool_state);
     let mut place_ev = BlockPlaceEvent {
         uuid: p1,
         pos: placed_origin,
@@ -415,23 +417,23 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
     tick_n(&pm, &mock, &mut cursor, 12);
     for x in 1..=5 {
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway", BlockPos::new(x, 68, 0)),
+            mock.get_block_in("arena_rush_sunspire", BlockPos::new(x, 68, 0)),
             wool_state
         );
     }
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(6, 68, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(6, 68, 0)),
         BlockState::AIR
     );
 
     // Obstacle stop: stone block at (2, 72, 0) stops bridge at step 1 (1, 72, 0)
     mock.set_block_in(
-        "arena_rush_speedway",
+        "arena_rush_sunspire",
         BlockPos::new(2, 72, 0),
         BlockState::new(1, 0),
     );
     let obs_origin = BlockPos::new(0, 72, 0);
-    mock.set_block_in("arena_rush_speedway", obs_origin, wool_state);
+    mock.set_block_in("arena_rush_sunspire", obs_origin, wool_state);
     let mut obs_place = BlockPlaceEvent {
         uuid: p1,
         pos: obs_origin,
@@ -442,11 +444,11 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
     pm.events().fire(&mut obs_place);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(1, 72, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(1, 72, 0)),
         wool_state
     );
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(3, 72, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(3, 72, 0)),
         BlockState::AIR
     );
 
@@ -454,7 +456,7 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
     mock.teleport_player(p2, Location::new(2.5, 76.0, 0.5, 0.0, 0.0, true))
         .unwrap();
     let aabb_origin = BlockPos::new(0, 76, 0);
-    mock.set_block_in("arena_rush_speedway", aabb_origin, wool_state);
+    mock.set_block_in("arena_rush_sunspire", aabb_origin, wool_state);
     let mut aabb_place = BlockPlaceEvent {
         uuid: p1,
         pos: aabb_origin,
@@ -465,22 +467,22 @@ fn rush_bed_protection_tier4_forge_and_fast_bridge_with_rollback() {
     pm.events().fire(&mut aabb_place);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(1, 76, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(1, 76, 0)),
         wool_state
     );
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(2, 76, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(2, 76, 0)),
         BlockState::AIR
     );
 
     // Rollback cleans up BOTH bed protection blocks AND fast-bridged blocks
-    bw.force_stop("rush_speedway").unwrap();
+    bw.force_stop("rush_sunspire").unwrap();
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(-15, 66, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(-15, 66, 0)),
         BlockState::AIR
     );
     assert_eq!(
-        mock.get_block_in("arena_rush_speedway", BlockPos::new(3, 68, 0)),
+        mock.get_block_in("arena_rush_sunspire", BlockPos::new(3, 68, 0)),
         BlockState::AIR
     );
 
@@ -522,37 +524,37 @@ fn dynamic_cdylib_load_and_end_to_end_interop() {
     let bw = pm.services().get::<Arc<dyn BedwarsApi>>().unwrap();
 
     let cfg = test_arena(
-        "rush_speedway",
+        "rush_sunspire",
         BedwarsMode::Custom("rush".into()),
-        "arena_rush_speedway_dyn",
+        "arena_rush_sunspire_dyn",
     );
     seed_bed_and_floor(&mock, &cfg);
     bw.register_arena(cfg).unwrap();
 
     let p1 = add_player(&mock, 21, "DynA", 0.0, 0.0);
     let p2 = add_player(&mock, 22, "DynB", 0.0, 0.0);
-    bw.join_arena(p1, "rush_speedway").unwrap();
-    bw.join_arena(p2, "rush_speedway").unwrap();
-    bw.force_start("rush_speedway").unwrap();
+    bw.join_arena(p1, "rush_sunspire").unwrap();
+    bw.join_arena(p2, "rush_sunspire").unwrap();
+    bw.force_start("rush_sunspire").unwrap();
 
     // Rush 3-layer bed protection & Tier-4 forge registered by `.so` `librustmc_bwaddons.so`
     // interoperating with `.so` `librustmc_bedwars.so`!
-    let beds = bw.arena_team_beds("rush_speedway");
+    let beds = bw.arena_team_beds("rush_sunspire");
     assert_eq!(beds.len(), 2);
     for (team, foot, _head) in beds {
         let wm = team.wool_meta();
         let l1 = BlockPos::new(foot.x, foot.y + 1, foot.z);
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway_dyn", l1),
+            mock.get_block_in("arena_rush_sunspire_dyn", l1),
             BlockState::new(5, 0)
         );
-        assert!(bw.is_block_player_placed("rush_speedway", l1));
+        assert!(bw.is_block_player_placed("rush_sunspire", l1));
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway_dyn", BlockPos::new(foot.x, foot.y + 2, foot.z)),
+            mock.get_block_in("arena_rush_sunspire_dyn", BlockPos::new(foot.x, foot.y + 2, foot.z)),
             BlockState::new(35, wm)
         );
         assert_eq!(
-            mock.get_block_in("arena_rush_speedway_dyn", BlockPos::new(foot.x, foot.y + 3, foot.z)),
+            mock.get_block_in("arena_rush_sunspire_dyn", BlockPos::new(foot.x, foot.y + 3, foot.z)),
             BlockState::new(95, wm)
         );
     }
@@ -562,13 +564,13 @@ fn dynamic_cdylib_load_and_end_to_end_interop() {
     let drops: Vec<_> = mock.active_drops().into_values().collect();
     assert!(drops
         .iter()
-        .any(|d| d.world == "arena_rush_speedway_dyn" && d.item.item_id == 265 && d.item.count == 4));
+        .any(|d| d.world == "arena_rush_sunspire_dyn" && d.item.item_id == 265 && d.item.count == 4));
     assert!(drops
         .iter()
-        .any(|d| d.world == "arena_rush_speedway_dyn" && d.item.item_id == 266 && d.item.count == 4));
+        .any(|d| d.world == "arena_rush_sunspire_dyn" && d.item.item_id == 266 && d.item.count == 4));
     assert!(drops
         .iter()
-        .any(|d| d.world == "arena_rush_speedway_dyn" && d.item.item_id == 388 && d.item.count == 2));
+        .any(|d| d.world == "arena_rush_sunspire_dyn" && d.item.item_id == 388 && d.item.count == 2));
 
     pm.disable_all();
 }
@@ -583,7 +585,7 @@ fn bwaddons_audit_fixes_deposit_and_rush() {
     } = setup_stack(BwAddonsConfig::default());
 
     let cfg = test_arena(
-        "rush_speedway",
+        "rush_sunspire",
         BedwarsMode::Custom("rush".into()),
         "arena_rush_audit",
     );
@@ -594,9 +596,9 @@ fn bwaddons_audit_fixes_deposit_and_rush() {
 
     let p1 = add_player(&mock, 1, "Alice", 0.0, 0.0);
     let p2 = add_player(&mock, 2, "Bob", 0.0, 0.0);
-    bw.join_arena(p1, "rush_speedway").unwrap();
-    bw.join_arena(p2, "rush_speedway").unwrap();
-    bw.force_start("rush_speedway").unwrap();
+    bw.join_arena(p1, "rush_sunspire").unwrap();
+    bw.join_arena(p2, "rush_sunspire").unwrap();
+    bw.force_start("rush_sunspire").unwrap();
 
     // BA-05: stone wall at (16, 65, 0) must remain stone, and (17, 65, 0) behind wall must stay AIR
     assert_eq!(mock.get_block_in("arena_rush_audit", BlockPos::new(16, 65, 0)), BlockState::new(1, 0));
@@ -799,18 +801,18 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
         bw,
     } = setup_stack(BwAddonsConfig::default());
     let cfg = test_arena(
-        "rush_lighthouse",
+        "rush_clockwork",
         BedwarsMode::Custom("rush".into()),
-        "arena_rush_lighthouse",
+        "arena_rush_clockwork",
     );
     seed_bed_and_floor(&mock, &cfg);
     bw.register_arena(cfg.clone()).unwrap();
 
     let p1 = add_player(&mock, 1, "Alice", 0.0, 0.0);
     let p2 = add_player(&mock, 2, "Bob", 0.0, 0.0);
-    bw.join_arena(p1, "rush_lighthouse").unwrap();
-    bw.join_arena(p2, "rush_lighthouse").unwrap();
-    bw.force_start("rush_lighthouse").unwrap();
+    bw.join_arena(p1, "rush_clockwork").unwrap();
+    bw.join_arena(p2, "rush_clockwork").unwrap();
+    bw.force_start("rush_clockwork").unwrap();
 
     let p1_team = bw.player_team(p1).unwrap();
     let wool_meta = i16::from(p1_team.wool_meta());
@@ -951,7 +953,7 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     mock.clear_inventory(p1);
     mock.set_player_slot(p1, 36, Some(ItemStack::new(35, 64, wool_meta)));
     let mut cursor = 0_u64;
-    mock.set_block_in("arena_rush_lighthouse", BlockPos::new(0, 70, 0), wool_state);
+    mock.set_block_in("arena_rush_clockwork", BlockPos::new(0, 70, 0), wool_state);
     let mut floor_place = BlockPlaceEvent {
         uuid: p1,
         pos: BlockPos::new(0, 70, 0),
@@ -962,12 +964,12 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     pm.events().fire(&mut floor_place);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(0, 71, 0)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(0, 71, 0)),
         BlockState::AIR,
         "floor placement (dy == +1) must not build vertical pillars"
     );
 
-    mock.set_block_in("arena_rush_lighthouse", BlockPos::new(0, 75, 0), wool_state);
+    mock.set_block_in("arena_rush_clockwork", BlockPos::new(0, 75, 0), wool_state);
     let mut ceiling_place = BlockPlaceEvent {
         uuid: p1,
         pos: BlockPos::new(0, 75, 0),
@@ -978,13 +980,13 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     pm.events().fire(&mut ceiling_place);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(0, 74, 0)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(0, 74, 0)),
         BlockState::AIR,
         "ceiling placement (dy == -1) must not build vertical pillars"
     );
 
     // 4. Protected zones: Fast Bridge stops before Emerald generator (0.5, 66.0, 0.5) & Shop NPC (-20.5, 65.0, -3.5)
-    mock.set_block_in("arena_rush_lighthouse", BlockPos::new(-3, 66, 0), wool_state);
+    mock.set_block_in("arena_rush_clockwork", BlockPos::new(-3, 66, 0), wool_state);
     let mut toward_emerald = BlockPlaceEvent {
         uuid: p1,
         pos: BlockPos::new(-3, 66, 0),
@@ -995,20 +997,20 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     pm.events().fire(&mut toward_emerald);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(-2, 66, 0)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(-2, 66, 0)),
         wool_state
     );
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(-1, 66, 0)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(-1, 66, 0)),
         BlockState::AIR,
         "Fast Bridge must stop before Emerald generator protected radius"
     );
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(0, 66, 0)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(0, 66, 0)),
         BlockState::AIR
     );
 
-    mock.set_block_in("arena_rush_lighthouse", BlockPos::new(-23, 65, -4), wool_state);
+    mock.set_block_in("arena_rush_clockwork", BlockPos::new(-23, 65, -4), wool_state);
     let mut toward_shop_npc = BlockPlaceEvent {
         uuid: p1,
         pos: BlockPos::new(-23, 65, -4),
@@ -1019,7 +1021,7 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     pm.events().fire(&mut toward_shop_npc);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(-21, 65, -4)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(-21, 65, -4)),
         BlockState::AIR,
         "Fast Bridge must not bury Shop NPC"
     );
@@ -1034,7 +1036,7 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     mock.set_player_slot(p1, 39, Some(ItemStack::new(35, 3, wool_meta)));
     mock.clear_recorded();
 
-    mock.set_block_in("arena_rush_lighthouse", BlockPos::new(0, 84, 0), wool_state);
+    mock.set_block_in("arena_rush_clockwork", BlockPos::new(0, 84, 0), wool_state);
     let mut wool_bridge = BlockPlaceEvent {
         uuid: p1,
         pos: BlockPos::new(0, 84, 0),
@@ -1059,7 +1061,7 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     let ac_placed: Vec<BlockPos> = mock
         .anticheat_placed_blocks()
         .into_iter()
-        .filter(|(w, _)| w == "arena_rush_lighthouse")
+        .filter(|(w, _)| w == "arena_rush_clockwork")
         .flat_map(|(_, ps)| ps)
         .collect();
     for x in 1..=5 {
@@ -1071,14 +1073,14 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     assert!(mock
         .sounds()
         .iter()
-        .any(|s| s.world.as_deref() == Some("arena_rush_lighthouse") && s.sound == "dig.cloth"));
+        .any(|s| s.world.as_deref() == Some("arena_rush_clockwork") && s.sound == "dig.cloth"));
 
     // End Stone (121) bridge plays "dig.stone"
     mock.clear_recorded();
     mock.clear_inventory(p1);
     mock.set_player_slot(p1, 39, Some(ItemStack::new(121, 2, 0)));
     mock.set_block_in(
-        "arena_rush_lighthouse",
+        "arena_rush_clockwork",
         BlockPos::new(0, 88, 0),
         BlockState::new(121, 0),
     );
@@ -1092,13 +1094,13 @@ fn rush_fast_bridge_arm_swing_suppression_no_vertical_pillar_protected_zones_and
     pm.events().fire(&mut stone_bridge);
     tick_n(&pm, &mock, &mut cursor, 12);
     assert_eq!(
-        mock.get_block_in("arena_rush_lighthouse", BlockPos::new(2, 88, 0)),
+        mock.get_block_in("arena_rush_clockwork", BlockPos::new(2, 88, 0)),
         BlockState::new(121, 0)
     );
     assert!(mock
         .sounds()
         .iter()
-        .any(|s| s.world.as_deref() == Some("arena_rush_lighthouse") && s.sound == "dig.stone"));
+        .any(|s| s.world.as_deref() == Some("arena_rush_clockwork") && s.sound == "dig.stone"));
 
     pm.disable_all();
 }
@@ -1258,7 +1260,7 @@ fn rush_fast_bridge_single_active_task_anchor_break_stop_and_death_cancel() {
         bw,
     } = setup_stack(BwAddonsConfig::default());
     let cfg = test_arena(
-        "rush_speedway",
+        "rush_sunspire",
         BedwarsMode::Custom("rush".into()),
         "arena_rush_hardened",
     );
@@ -1267,9 +1269,9 @@ fn rush_fast_bridge_single_active_task_anchor_break_stop_and_death_cancel() {
 
     let p1 = add_player(&mock, 81, "Alice", 0.0, 0.0);
     let p2 = add_player(&mock, 82, "Bob", 0.0, 0.0);
-    bw.join_arena(p1, "rush_speedway").unwrap();
-    bw.join_arena(p2, "rush_speedway").unwrap();
-    bw.force_start("rush_speedway").unwrap();
+    bw.join_arena(p1, "rush_sunspire").unwrap();
+    bw.join_arena(p2, "rush_sunspire").unwrap();
+    bw.force_start("rush_sunspire").unwrap();
 
     let p1_team = bw.player_team(p1).unwrap();
     let wool_meta = i16::from(p1_team.wool_meta());

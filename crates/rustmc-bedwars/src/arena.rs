@@ -172,6 +172,7 @@ struct DiamondEmeraldGenRuntime {
     location: Location,
     initial_tier: u8,
     tier: u8,
+    last_rendered_tier: u8,
     countdown_secs: u64,
     hologram_ids: Vec<EntityId>,
 }
@@ -189,6 +190,9 @@ pub struct PendingGeneratorSpawn {
     pub nearby_recipients: Vec<Uuid>,
 }
 
+/// Per-player cached sidebar `(title, lines)` used to suppress redundant scoreboard packets.
+pub type SidebarCache = Arc<Mutex<HashMap<Uuid, (String, Vec<String>)>>>;
+
 /// Snapshot batch prepared under lock so custom `ScoreboardProvider::build_sidebar` can execute
 /// outside `Mutex<ArenaRuntime>`.
 #[derive(Clone)]
@@ -199,6 +203,7 @@ pub struct ScoreboardRenderBatch {
     pub phase: GamePhase,
     pub players: Vec<(Uuid, Option<TeamColor>, u32, u32, u32)>,
     pub custom_provider: Option<Arc<dyn ScoreboardProvider>>,
+    pub last_rendered_sidebar: SidebarCache,
 }
 
 /// Outcome of validating a block break under arena lock.
@@ -368,6 +373,10 @@ pub enum DeferredEffect {
     ArenaReset(BedwarsArenaResetEvent),
 }
 
+/// Number of consecutive idle ticks (120 seconds at 20 Hz) before an empty loaded arena
+/// despawns static entities, unloads its world, and shrinks transient collections.
+pub const IDLE_WORLD_UNLOAD_TICKS: u64 = 2_400;
+
 /// Complete runtime instance for a single BedWars arena.
 pub struct ArenaRuntime {
     pub config: ArenaConfig,
@@ -375,6 +384,13 @@ pub struct ArenaRuntime {
     pub phase: GamePhase,
     world_loaded: bool,
     tick_counter: u64,
+    idle_ticks: u64,
+    phase_offset: u64,
+    dirty_membership: bool,
+    dirty_snapshot: bool,
+    last_indexed_players: Vec<(Uuid, Option<TeamColor>)>,
+    last_indexed_disconnected: Vec<Uuid>,
+    last_rendered_sidebar: SidebarCache,
     match_elapsed_secs: u64,
     countdown_secs: Option<u64>,
     ending_secs_left: u64,
@@ -424,6 +440,13 @@ impl ArenaRuntime {
             phase: GamePhase::Initial,
             world_loaded: false,
             tick_counter: 0,
+            idle_ticks: 0,
+            phase_offset: 0,
+            dirty_membership: true,
+            dirty_snapshot: true,
+            last_indexed_players: Vec::new(),
+            last_indexed_disconnected: Vec::new(),
+            last_rendered_sidebar: Arc::new(Mutex::new(HashMap::new())),
             match_elapsed_secs: 0,
             countdown_secs: None,
             ending_secs_left: 0,
@@ -470,6 +493,51 @@ impl ArenaRuntime {
         std::mem::take(&mut self.transfer_epoch_bumps)
     }
 
+    /// Sets this arena's 1 Hz stagger phase offset (`0..20`).
+    pub fn set_phase_offset(&mut self, offset: u64) {
+        self.phase_offset = offset % 20;
+    }
+
+    /// Returns this arena's 1 Hz stagger phase offset (`0..20`).
+    pub fn phase_offset(&self) -> u64 {
+        self.phase_offset
+    }
+
+    #[inline]
+    pub(crate) fn mark_membership_dirty(&mut self) {
+        self.dirty_membership = true;
+        self.dirty_snapshot = true;
+    }
+
+    #[inline]
+    pub(crate) fn mark_snapshot_dirty(&mut self) {
+        self.dirty_snapshot = true;
+    }
+
+    pub(crate) fn take_dirty_flags(&mut self) -> (bool, bool) {
+        let m = self.dirty_membership;
+        let s = self.dirty_snapshot;
+        self.dirty_membership = false;
+        self.dirty_snapshot = false;
+        (m, s)
+    }
+
+    pub(crate) fn take_last_indexed(&mut self) -> (Vec<(Uuid, Option<TeamColor>)>, Vec<Uuid>) {
+        (
+            std::mem::take(&mut self.last_indexed_players),
+            std::mem::take(&mut self.last_indexed_disconnected),
+        )
+    }
+
+    pub(crate) fn set_last_indexed(
+        &mut self,
+        players: Vec<(Uuid, Option<TeamColor>)>,
+        disconnected: Vec<Uuid>,
+    ) {
+        self.last_indexed_players = players;
+        self.last_indexed_disconnected = disconnected;
+    }
+
     /// Returns `true` if `uuid` is a currently alive, non-spectator combatant in this arena.
     pub fn is_alive_player(&self, uuid: Uuid) -> bool {
         !self.spectators.contains(&uuid)
@@ -513,6 +581,7 @@ impl ArenaRuntime {
         config_root: &Path,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
+        self.idle_ticks = 0;
         if !self.world_loaded {
             if !server.world_names().contains(&self.config.world_name) {
                 let raw_dir = Path::new(&self.config.world_dir);
@@ -553,6 +622,78 @@ impl ArenaRuntime {
     /// Advances the internal tick counter for an idle arena without cloning snapshots.
     pub fn bump_idle_tick(&mut self) {
         self.tick_counter += 1;
+    }
+
+    /// Advances an idle arena by 1 tick; after [`IDLE_WORLD_UNLOAD_TICKS`] (120s) of being empty
+    /// with a loaded world, despawns static NPCs/holograms, unloads the world, and shrinks maps.
+    pub fn tick_idle(&mut self, server: &dyn ServerHandle) {
+        self.tick_counter += 1;
+        if !self.world_loaded {
+            return;
+        }
+        self.idle_ticks += 1;
+        if self.idle_ticks >= IDLE_WORLD_UNLOAD_TICKS {
+            self.despawn_static_entities(server);
+            let _ = server.unload_world(&self.config.world_name);
+            self.world_loaded = false;
+            self.idle_ticks = 0;
+            self.teams.clear();
+            self.generators.clear();
+            self.shrink_transient_collections();
+        }
+    }
+
+    fn shrink_transient_collections(&mut self) {
+        self.players.clear();
+        self.players.shrink_to(0);
+        self.spectators.clear();
+        self.spectators.shrink_to(0);
+        self.disconnected.clear();
+        self.disconnected.shrink_to(0);
+        self.teams.shrink_to(0);
+        self.generators.shrink_to(0);
+        self.npc_roles.clear();
+        self.npc_roles.shrink_to(0);
+        self.npc_holograms.clear();
+        self.npc_holograms.shrink_to(0);
+        self.spawned_entities.clear();
+        self.spawned_entities.shrink_to(0);
+        self.open_guis.clear();
+        self.open_guis.shrink_to(0);
+        self.block_tracker.shrink_to_zero();
+        self.active_fireballs.clear();
+        self.active_fireballs.shrink_to(0);
+        self.last_fireball_tick.clear();
+        self.last_fireball_tick.shrink_to(0);
+        self.active_tnts.clear();
+        self.active_tnts.shrink_to(0);
+        self.active_pearls.clear();
+        self.active_pearls.shrink_to(0);
+        self.active_eggs.clear();
+        self.active_eggs.shrink_to(0);
+        self.active_towers.clear();
+        self.active_towers.shrink_to(0);
+        self.active_sponges.clear();
+        self.active_sponges.shrink_to(0);
+        self.water_sources.clear();
+        self.water_sources.shrink_to(0);
+        self.managed_water_blocks.clear();
+        self.managed_water_blocks.shrink_to(0);
+        self.pending_water_spread.clear();
+        self.pending_water_spread.shrink_to(0);
+        self.active_bedbugs.clear();
+        self.active_bedbugs.shrink_to(0);
+        self.active_mobs.clear();
+        self.active_mobs.shrink_to(0);
+        self.active_dragons.clear();
+        self.active_dragons.shrink_to(0);
+        self.forge_split_eids.clear();
+        self.forge_split_eids.shrink_to(0);
+        self.last_shout_tick.clear();
+        self.last_shout_tick.shrink_to(0);
+        let mut sb = self.last_rendered_sidebar.lock();
+        sb.clear();
+        sb.shrink_to(0);
     }
 
     fn init_teams_and_entities(&mut self, server: &dyn ServerHandle) {
@@ -669,6 +810,7 @@ impl ArenaRuntime {
                 location: loc,
                 initial_tier: init_tier,
                 tier: init_tier,
+                last_rendered_tier: init_tier,
                 countdown_secs: countdown,
                 hologram_ids: holo_ids,
             });
@@ -690,10 +832,12 @@ impl ArenaRuntime {
                 location: loc,
                 initial_tier: init_tier,
                 tier: init_tier,
+                last_rendered_tier: init_tier,
                 countdown_secs: countdown,
                 hologram_ids: holo_ids,
             });
         }
+        self.mark_snapshot_dirty();
     }
 
     /// Returns a live [`ArenaSnapshot`] of this arena.
@@ -1009,6 +1153,7 @@ impl ArenaRuntime {
         server.set_invisible(player_uuid, false);
         server.clear_player_ender_chest(player_uuid);
 
+        self.idle_ticks = 0;
         self.players.insert(
             player_uuid,
             MatchPlayerState {
@@ -1030,6 +1175,7 @@ impl ArenaRuntime {
                 loss_recorded: false,
             },
         );
+        self.mark_membership_dirty();
 
         self.pending_effects.push(DeferredEffect::TransferWorld {
             uuid: player_uuid,
@@ -1161,7 +1307,9 @@ impl ArenaRuntime {
         self.force_close_and_clear_inventory(player_uuid, server);
         clear_player_potion_effects(server, player_uuid);
         server.set_invisible(player_uuid, false);
+        self.idle_ticks = 0;
         self.spectators.insert(player_uuid);
+        self.mark_membership_dirty();
         self.refresh_tablist(server);
         self.pending_effects.push(DeferredEffect::TransferWorld {
             uuid: player_uuid,
@@ -1194,7 +1342,32 @@ impl ArenaRuntime {
         server: &dyn ServerHandle,
     ) -> bool {
         let world = self.config.world_name.clone();
-        let current = server.get_block_in(&world, pos);
+        self.register_placed_block_in_world(&world, pos, server);
+        true
+    }
+
+    /// Registers a batch of plugin/player-placed blocks under a single arena lock acquisition.
+    pub fn register_placed_blocks_batch_with_server(
+        &mut self,
+        positions: &[BlockPos],
+        server: &dyn ServerHandle,
+    ) {
+        if positions.is_empty() {
+            return;
+        }
+        let world = self.config.world_name.clone();
+        for &pos in positions {
+            self.register_placed_block_in_world(&world, pos, server);
+        }
+    }
+
+    fn register_placed_block_in_world(
+        &mut self,
+        world: &str,
+        pos: BlockPos,
+        server: &dyn ServerHandle,
+    ) {
+        let current = server.get_block_in(world, pos);
         let original = if matches!(
             current.block_id(),
             0 | 8 | 9 | 10 | 11 | 31 | 32 | 51 | 78 | 106
@@ -1207,9 +1380,8 @@ impl ArenaRuntime {
         let removed_source = self.water_sources.remove(&pos);
         let removed_managed = self.managed_water_blocks.remove(&pos).is_some();
         if removed_source || removed_managed {
-            self.drain_unfed_water(&world, pos, server);
+            self.drain_unfed_water(world, pos, server);
         }
-        true
     }
 
     /// Returns `(team_color, bed_foot, bed_head)` for all active teams whose bed is still alive.
@@ -1314,6 +1486,7 @@ impl ArenaRuntime {
                 equip_team_armor_with_prot(server, mate, team, armor_tier, prot);
             }
         }
+        self.mark_snapshot_dirty();
         true
     }
 
@@ -1430,7 +1603,9 @@ impl ArenaRuntime {
         server: &dyn ServerHandle,
     ) {
         self.clear_player_pearls(player_uuid, server);
+        self.last_rendered_sidebar.lock().remove(&player_uuid);
         if self.spectators.remove(&player_uuid) && !self.players.contains_key(&player_uuid) {
+            self.mark_membership_dirty();
             self.force_close_and_clear_inventory(player_uuid, server);
             self.pending_effects.push(DeferredEffect::PlayerLeave(
                 BedwarsPlayerLeaveArenaEvent {
@@ -1459,6 +1634,7 @@ impl ArenaRuntime {
             self.force_close_and_clear_inventory(player_uuid, server);
             return;
         };
+        self.mark_membership_dirty();
 
         let was_playing = self.state == ArenaState::Playing && !player.spectator;
         let bed_alive = player
@@ -1688,6 +1864,7 @@ impl ArenaRuntime {
                 lang.tr("未找到有效的重连保留席位", "No active reconnect slot found")
             );
         };
+        self.mark_membership_dirty();
         if self.tick_counter > reservation.expires_at_tick {
             let team = reservation.team;
             Self::evict_disconnected_player(player_uuid, reservation, hooks, server);
@@ -1725,6 +1902,7 @@ impl ArenaRuntime {
         clear_player_potion_effects(server, player_uuid);
         server.set_invisible(player_uuid, false);
 
+        self.idle_ticks = 0;
         self.players.insert(
             player_uuid,
             MatchPlayerState {
@@ -1875,6 +2053,7 @@ impl ArenaRuntime {
         self.forge_split_eids.clear();
 
         self.assign_teams_party_aware(hooks);
+        self.mark_membership_dirty();
 
         let mut active_teams = Vec::new();
         let world = self.config.world_name.clone();
@@ -2082,6 +2261,7 @@ impl ArenaRuntime {
         server: &dyn ServerHandle,
     ) -> (Vec<PendingTrapTrigger>, Vec<PendingGeneratorSpawn>) {
         self.tick_counter += 1;
+        self.idle_ticks = 0;
         if self.state != ArenaState::Playing {
             return (Vec::new(), Vec::new());
         }
@@ -2170,6 +2350,9 @@ impl ArenaRuntime {
                     *rem -= 1;
                 }
             }
+        }
+        if !respawn_ready.is_empty() {
+            self.mark_snapshot_dirty();
         }
         for pid in respawn_ready {
             if let Some((team, gear)) = self.players.get_mut(&pid).map(|p| {
@@ -2282,85 +2465,87 @@ impl ArenaRuntime {
             self.tick_compass_trackers(&world, server);
         }
 
-        // 13. Collect candidate trap triggers (event + custom handler run outside arena lock)
-        let custom_traps = hooks.read().trap_handlers.clone();
-        let snapshots: Vec<(Uuid, String, Option<TeamColor>, bool, Location)> = self
-            .players
-            .values()
-            .filter(|p| !p.spectator && p.alive)
-            .filter_map(|p| {
-                let snap = server.get_player(p.uuid)?;
-                (snap.world == world).then_some((
-                    p.uuid,
-                    p.username.clone(),
-                    p.team,
-                    p.trap_immune_ticks > 0,
-                    snap.location,
-                ))
-            })
-            .collect();
-
-        let team_colors: Vec<TeamColor> = self.teams.keys().copied().collect();
+        // 13. Collect candidate trap triggers (event + custom handler run outside arena lock).
+        // Decrement trap cooldowns first and collect ONLY armed teams so arenas without active
+        // traps skip `hooks.read()`, `server.get_player()`, and the proximity loop entirely.
+        let mut armed_teams: Vec<(TeamColor, Location)> = Vec::new();
         for team_rt in self.teams.values_mut() {
             if team_rt.trap_cooldown_ticks > 0 {
                 team_rt.trap_cooldown_ticks -= 1;
             }
-        }
-        let mut trap_candidates = Vec::new();
-        let mut triggered_teams: HashSet<TeamColor> = HashSet::new();
-        for (pid, pname, p_team, immune, loc) in snapshots {
-            if immune {
-                continue;
-            }
-            for target_color in &team_colors {
-                if Some(*target_color) == p_team || triggered_teams.contains(target_color) {
-                    continue;
-                }
-                let defenders: Vec<Uuid> = self
-                    .players
-                    .values()
-                    .filter(|m| m.team == Some(*target_color) && !m.spectator)
-                    .map(|m| m.uuid)
-                    .collect();
-                if defenders.is_empty() {
-                    continue;
-                }
-                if let Some(team) = self.teams.get(target_color) {
-                    // Authentic Hypixel: traps still trigger as long as the team is not eliminated
-                    if team.eliminated
-                        || team.trap_cooldown_ticks > 0
-                        || team.upgrades.trap_queue.is_empty()
-                    {
-                        continue;
-                    }
-                    let bed_loc = Location::new(
-                        f64::from(team.bed_foot.x) + 0.5,
-                        f64::from(team.bed_foot.y) + 0.5,
-                        f64::from(team.bed_foot.z) + 0.5,
+            if !team_rt.eliminated
+                && team_rt.trap_cooldown_ticks == 0
+                && !team_rt.upgrades.trap_queue.is_empty()
+            {
+                armed_teams.push((
+                    team_rt.color,
+                    Location::new(
+                        f64::from(team_rt.bed_foot.x) + 0.5,
+                        f64::from(team_rt.bed_foot.y) + 0.5,
+                        f64::from(team_rt.bed_foot.z) + 0.5,
                         0.0,
                         0.0,
                         true,
-                    );
-                    if bed_loc.distance_squared(&loc) <= 64.0 {
+                    ),
+                ));
+            }
+        }
+
+        let mut trap_candidates = Vec::new();
+        if !armed_teams.is_empty() && self.tick_counter.is_multiple_of(4) {
+            let mut triggered_teams: HashSet<TeamColor> = HashSet::new();
+            let mut custom_traps_cache: Option<Vec<Arc<dyn CustomTrapHandler>>> = None;
+
+            for p in self.players.values() {
+                if p.spectator || !p.alive || p.trap_immune_ticks > 0 {
+                    continue;
+                }
+                let Some(snap) = server.get_player(p.uuid) else {
+                    continue;
+                };
+                if snap.world != world {
+                    continue;
+                }
+                let loc = snap.location;
+                for &(target_color, bed_loc) in &armed_teams {
+                    if Some(target_color) == p.team || triggered_teams.contains(&target_color) {
+                        continue;
+                    }
+                    // Check distance FIRST before collecting defenders or cloning trap handlers.
+                    if bed_loc.distance_squared(&loc) > 64.0 {
+                        continue;
+                    }
+                    let defenders: Vec<Uuid> = self
+                        .players
+                        .values()
+                        .filter(|m| m.team == Some(target_color) && !m.spectator)
+                        .map(|m| m.uuid)
+                        .collect();
+                    if defenders.is_empty() {
+                        continue;
+                    }
+                    if let Some(team) = self.teams.get(&target_color) {
                         let trap = team.upgrades.trap_queue[0].clone();
                         let custom_handler = match &trap {
                             rustmc_bedwars_api::TrapType::Custom(cid) => {
-                                custom_traps.iter().find(|t| t.id() == cid).cloned()
+                                let handlers = custom_traps_cache
+                                    .get_or_insert_with(|| hooks.read().trap_handlers.clone());
+                                handlers.iter().find(|t| t.id() == cid).cloned()
                             }
                             _ => None,
                         };
                         trap_candidates.push(PendingTrapTrigger {
                             arena_id: self.config.id.clone(),
-                            target_team: *target_color,
+                            target_team: target_color,
                             bed_loc,
-                            intruder_uuid: pid,
-                            intruder_name: pname.clone(),
-                            intruder_team: p_team,
+                            intruder_uuid: p.uuid,
+                            intruder_name: p.username.clone(),
+                            intruder_team: p.team,
                             trap,
                             defenders,
                             custom_handler,
                         });
-                        triggered_teams.insert(*target_color);
+                        triggered_teams.insert(target_color);
                     }
                 }
             }
@@ -2377,6 +2562,7 @@ impl ArenaRuntime {
         let mut expired_teams = Vec::new();
         for pid in expired {
             if let Some(disc) = self.disconnected.remove(&pid) {
+                self.mark_membership_dirty();
                 let team = disc.team;
                 Self::evict_disconnected_player(pid, disc, hooks, server);
                 if !expired_teams.contains(&team) {
@@ -3836,6 +4022,7 @@ impl ArenaRuntime {
             server,
         )?;
         team.trap_cooldown_ticks = 200;
+        self.mark_snapshot_dirty();
         if matches!(trap, rustmc_bedwars_api::TrapType::Alarm) {
             if let Some(intruder) = self.players.get_mut(&candidate.intruder_uuid) {
                 intruder.invis_ticks_left = 0;
@@ -3873,6 +4060,7 @@ impl ArenaRuntime {
                     } else {
                         let next = rem - 1;
                         self.countdown_secs = Some(next);
+                        self.mark_snapshot_dirty();
                         if next <= 5 || next == 10 || next == 20 {
                             let cd_msg = if server.language().is_en() {
                                 if next == 1 {
@@ -3900,6 +4088,7 @@ impl ArenaRuntime {
             }
             ArenaState::Playing => {
                 self.match_elapsed_secs += 1;
+                self.mark_snapshot_dirty();
                 self.advance_phases(global, hooks, server);
                 if self.state == ArenaState::Playing {
                     self.collect_forge_spawns(&mut pending_spawns, server);
@@ -4367,6 +4556,7 @@ impl ArenaRuntime {
         server: &dyn ServerHandle,
     ) {
         let world = self.config.world_name.clone();
+        let lang = server.language();
         for gen_rt in &mut self.generators {
             if gen_rt.countdown_secs <= 1 {
                 let (item_id, cap) = match gen_rt.gen_type {
@@ -4393,22 +4583,23 @@ impl ArenaRuntime {
                     });
                 }
                 gen_rt.countdown_secs = period;
-                let lines = generator_hologram_lines(
-                    gen_rt.gen_type,
-                    gen_rt.tier,
-                    gen_rt.countdown_secs,
-                    server.language(),
-                );
-                server.update_hologram(&gen_rt.hologram_ids, &lines);
             } else {
                 gen_rt.countdown_secs -= 1;
+            }
+
+            if gen_rt.tier != gen_rt.last_rendered_tier || gen_rt.hologram_ids.len() < 2 {
                 let lines = generator_hologram_lines(
                     gen_rt.gen_type,
                     gen_rt.tier,
                     gen_rt.countdown_secs,
-                    server.language(),
+                    lang,
                 );
                 server.update_hologram(&gen_rt.hologram_ids, &lines);
+                gen_rt.last_rendered_tier = gen_rt.tier;
+            } else {
+                // Only line 1 (countdown) changes on normal 1s ticks; Tier line 0 is static.
+                let line = generator_countdown_line(gen_rt.countdown_secs, lang);
+                server.update_hologram(&gen_rt.hologram_ids[1..2], std::slice::from_ref(&line));
             }
         }
     }
@@ -4470,162 +4661,197 @@ impl ArenaRuntime {
             phase: self.phase,
             players,
             custom_provider,
+            last_rendered_sidebar: Arc::clone(&self.last_rendered_sidebar),
         }
     }
 
-    /// Renders sidebar scoreboards outside `Mutex<ArenaRuntime>`.
+    /// Renders sidebar scoreboards outside `Mutex<ArenaRuntime>` using shared precomputed
+    /// templates and per-player diff caching so unchanged sidebars emit 0 packets.
     /// Keeps 8-team sidebars strictly `<= 15` lines to fit within Minecraft 1.8.9's sidebar limit.
     pub fn render_scoreboard_batch(batch: &ScoreboardRenderBatch, server: &dyn ServerHandle) {
+        if batch.players.is_empty() {
+            return;
+        }
         let lang = server.language();
         let date_str = Utc::now().format("%m/%d/%y").to_string();
         let snap = &batch.snapshot;
-        let compact = snap.teams.len() > 4;
         let sb_title = lang.tr("§e§l起床战争", "§e§lBED WARS");
 
-        for &(pid, p_team, kills, final_kills, beds_broken) in &batch.players {
-            if batch.state == ArenaState::Playing {
-                if let Some(ref provider) = batch.custom_provider {
-                    let (title, lines) = provider.build_sidebar(
-                        snap,
-                        pid,
-                        p_team,
-                        kills,
-                        final_kills,
-                        beds_broken,
-                    );
-                    server.set_sidebar_scoreboard(pid, &title, &lines);
-                    continue;
-                }
-
-                let event_line = if lang.is_en() {
-                    format!(
-                        "§f{}: §a{}",
-                        batch.phase.localized_next_event_name(lang),
-                        format_mm_ss(snap.phase_remaining_secs)
-                    )
-                } else {
-                    format!(
-                        "§f{}：§a{}",
-                        batch.phase.next_event_name(),
-                        format_mm_ss(snap.phase_remaining_secs)
-                    )
-                };
-                let mut lines = if compact {
-                    vec![
-                        format!("§7{date_str}  §8{}", batch.arena_id),
-                        event_line,
-                    ]
-                } else {
-                    vec![
-                        format!("§7{date_str}  §8{}", batch.arena_id),
-                        String::new(),
-                        event_line,
-                        " ".to_string(),
-                    ]
-                };
-
-                for ts in &snap.teams {
-                    let status = if ts.eliminated {
-                        "§c✘".to_string()
-                    } else if ts.bed_alive {
-                        "§a✔".to_string()
-                    } else {
-                        format!("§e{}", ts.alive_players.len())
-                    };
-                    let you = if p_team == Some(ts.color) {
-                        lang.tr(" §7(你)", " §7(YOU)")
-                    } else {
-                        ""
-                    };
-                    let team_line = if lang.is_en() {
-                        format!(
-                            "{}[{}] §f{}: {}{}",
-                            ts.color.color_code(),
-                            ts.color.localized_short_code(lang),
-                            ts.color.localized_display_name(lang),
-                            status,
-                            you
-                        )
-                    } else {
-                        format!(
-                            "{}[{}] §f{}：{}{}",
-                            ts.color.color_code(),
-                            ts.color.short_code(),
-                            ts.color.display_name(),
-                            status,
-                            you
-                        )
-                    };
-                    lines.push(team_line);
-                }
-
-                if compact {
-                    lines.push(" ".to_string());
-                    if lang.is_en() {
-                        lines.push(format!("§fKills: §a{kills} §7| §fFinals: §a{final_kills}"));
-                        lines.push(format!("§fBeds Broken: §a{beds_broken}"));
-                    } else {
-                        lines.push(format!("§f击杀数：§a{kills} §7| §f终杀：§a{final_kills}"));
-                        lines.push(format!("§f拆床数：§a{beds_broken}"));
-                    }
-                    lines.push("§etest.rustmc.dev".to_string());
-                    lines.push("§7by a05777".to_string());
-                } else {
-                    lines.push("  ".to_string());
-                    if lang.is_en() {
-                        lines.push(format!("§fKills: §a{kills}"));
-                        lines.push(format!("§fFinal Kills: §a{final_kills}"));
-                        lines.push(format!("§fBeds Broken: §a{beds_broken}"));
-                    } else {
-                        lines.push(format!("§f击杀数：§a{kills}"));
-                        lines.push(format!("§f最终击杀：§a{final_kills}"));
-                        lines.push(format!("§f拆床数：§a{beds_broken}"));
-                    }
-                    lines.push("   ".to_string());
-                    lines.push("§etest.rustmc.dev".to_string());
-                    lines.push("§7by a05777".to_string());
-                }
-                server.set_sidebar_scoreboard(pid, sb_title, &lines);
-            } else {
-                let status_line = match (batch.state, snap.countdown_secs) {
-                    (ArenaState::Starting, Some(rem)) => {
-                        if lang.is_en() {
-                            format!("§fStarting in: §a{rem}s")
-                        } else {
-                            format!("§f即将开始：§a{rem}秒")
-                        }
-                    }
-                    _ => lang.tr("§f状态：§a等待玩家中...", "§fWaiting...").to_string(),
-                };
-                let lines = if lang.is_en() {
-                    vec![
-                        format!("§7{date_str}  §8{}", batch.arena_id),
-                        String::new(),
-                        format!("§fMap: §a{}", snap.localized_display_name(lang)),
-                        format!("§fPlayers: §a{}/{}", snap.player_count, snap.max_players),
-                        " ".to_string(),
-                        status_line,
-                        format!("§fMode: §a{}", snap.mode.localized_display_name(lang)),
-                        "  ".to_string(),
-                        "§etest.rustmc.dev".to_string(),
-                        "§7by a05777".to_string(),
-                    ]
-                } else {
-                    vec![
-                        format!("§7{date_str}  §8{}", batch.arena_id),
-                        String::new(),
-                        format!("§f地图：§a{}", snap.display_name),
-                        format!("§f玩家：§a{}/{}", snap.player_count, snap.max_players),
-                        " ".to_string(),
-                        status_line,
-                        format!("§f模式：§a{}", snap.mode.display_name()),
-                        "  ".to_string(),
-                        "§etest.rustmc.dev".to_string(),
-                        "§7by a05777".to_string(),
-                    ]
-                };
-                server.set_sidebar_scoreboard(pid, sb_title, &lines);
+        let send_if_changed = |pid: Uuid, title: &str, lines: Vec<String>| {
+            let mut cache = batch.last_rendered_sidebar.lock();
+            if cache
+                .get(&pid)
+                .is_some_and(|(prev_t, prev_l)| prev_t == title && *prev_l == lines)
+            {
+                return;
             }
+            server.set_sidebar_scoreboard(pid, title, &lines);
+            cache.insert(pid, (title.to_string(), lines));
+        };
+
+        if batch.state != ArenaState::Playing {
+            let status_line = match (batch.state, snap.countdown_secs) {
+                (ArenaState::Starting, Some(rem)) => {
+                    if lang.is_en() {
+                        format!("§fStarting in: §a{rem}s")
+                    } else {
+                        format!("§f即将开始：§a{rem}秒")
+                    }
+                }
+                _ => lang.tr("§f状态：§a等待玩家中...", "§fWaiting...").to_string(),
+            };
+            let shared_lines = if lang.is_en() {
+                vec![
+                    format!("§7{date_str}  §8{}", batch.arena_id),
+                    String::new(),
+                    format!("§fMap: §a{}", snap.localized_display_name(lang)),
+                    format!("§fPlayers: §a{}/{}", snap.player_count, snap.max_players),
+                    " ".to_string(),
+                    status_line,
+                    format!("§fMode: §a{}", snap.mode.localized_display_name(lang)),
+                    "  ".to_string(),
+                    "§etest.rustmc.dev".to_string(),
+                    "§7by a05777".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("§7{date_str}  §8{}", batch.arena_id),
+                    String::new(),
+                    format!("§f地图：§a{}", snap.display_name),
+                    format!("§f玩家：§a{}/{}", snap.player_count, snap.max_players),
+                    " ".to_string(),
+                    status_line,
+                    format!("§f模式：§a{}", snap.mode.display_name()),
+                    "  ".to_string(),
+                    "§etest.rustmc.dev".to_string(),
+                    "§7by a05777".to_string(),
+                ]
+            };
+            for &(pid, _, _, _, _) in &batch.players {
+                send_if_changed(pid, sb_title, shared_lines.clone());
+            }
+            return;
+        }
+
+        if let Some(ref provider) = batch.custom_provider {
+            for &(pid, p_team, kills, final_kills, beds_broken) in &batch.players {
+                let (title, lines) = provider.build_sidebar(
+                    snap,
+                    pid,
+                    p_team,
+                    kills,
+                    final_kills,
+                    beds_broken,
+                );
+                send_if_changed(pid, &title, lines);
+            }
+            return;
+        }
+
+        // Precompute shared Playing sidebar template once per arena; patch only the personal
+        // `(YOU)` marker and kills/beds lines per player.
+        let compact = snap.teams.len() > 4;
+        let event_line = if lang.is_en() {
+            format!(
+                "§f{}: §a{}",
+                batch.phase.localized_next_event_name(lang),
+                format_mm_ss(snap.phase_remaining_secs)
+            )
+        } else {
+            format!(
+                "§f{}：§a{}",
+                batch.phase.next_event_name(),
+                format_mm_ss(snap.phase_remaining_secs)
+            )
+        };
+        let mut template = if compact {
+            vec![
+                format!("§7{date_str}  §8{}", batch.arena_id),
+                event_line,
+            ]
+        } else {
+            vec![
+                format!("§7{date_str}  §8{}", batch.arena_id),
+                String::new(),
+                event_line,
+                " ".to_string(),
+            ]
+        };
+        let team_start_idx = template.len();
+        for ts in &snap.teams {
+            let status = if ts.eliminated {
+                "§c✘".to_string()
+            } else if ts.bed_alive {
+                "§a✔".to_string()
+            } else {
+                format!("§e{}", ts.alive_players.len())
+            };
+            let team_line = if lang.is_en() {
+                format!(
+                    "{}[{}] §f{}: {}",
+                    ts.color.color_code(),
+                    ts.color.localized_short_code(lang),
+                    ts.color.localized_display_name(lang),
+                    status
+                )
+            } else {
+                format!(
+                    "{}[{}] §f{}：{}",
+                    ts.color.color_code(),
+                    ts.color.short_code(),
+                    ts.color.display_name(),
+                    status
+                )
+            };
+            template.push(team_line);
+        }
+        let stats_start_idx;
+        if compact {
+            template.push(" ".to_string());
+            stats_start_idx = template.len();
+            template.push(String::new());
+            template.push(String::new());
+            template.push("§etest.rustmc.dev".to_string());
+            template.push("§7by a05777".to_string());
+        } else {
+            template.push("  ".to_string());
+            stats_start_idx = template.len();
+            template.push(String::new());
+            template.push(String::new());
+            template.push(String::new());
+            template.push("   ".to_string());
+            template.push("§etest.rustmc.dev".to_string());
+            template.push("§7by a05777".to_string());
+        }
+        let you_suffix = lang.tr(" §7(你)", " §7(YOU)");
+
+        for &(pid, p_team, kills, final_kills, beds_broken) in &batch.players {
+            let mut lines = template.clone();
+            if let Some(team_color) = p_team {
+                if let Some(offset) = snap.teams.iter().position(|t| t.color == team_color) {
+                    lines[team_start_idx + offset].push_str(you_suffix);
+                }
+            }
+            if compact {
+                if lang.is_en() {
+                    lines[stats_start_idx] =
+                        format!("§fKills: §a{kills} §7| §fFinals: §a{final_kills}");
+                    lines[stats_start_idx + 1] = format!("§fBeds Broken: §a{beds_broken}");
+                } else {
+                    lines[stats_start_idx] =
+                        format!("§f击杀数：§a{kills} §7| §f终杀：§a{final_kills}");
+                    lines[stats_start_idx + 1] = format!("§f拆床数：§a{beds_broken}");
+                }
+            } else if lang.is_en() {
+                lines[stats_start_idx] = format!("§fKills: §a{kills}");
+                lines[stats_start_idx + 1] = format!("§fFinal Kills: §a{final_kills}");
+                lines[stats_start_idx + 2] = format!("§fBeds Broken: §a{beds_broken}");
+            } else {
+                lines[stats_start_idx] = format!("§f击杀数：§a{kills}");
+                lines[stats_start_idx + 1] = format!("§f最终击杀：§a{final_kills}");
+                lines[stats_start_idx + 2] = format!("§f拆床数：§a{beds_broken}");
+            }
+            send_if_changed(pid, sb_title, lines);
         }
     }
 
@@ -4786,6 +5012,7 @@ impl ArenaRuntime {
         let head = team_rt.bed_head;
         let foot_orig = team_rt.bed_foot_orig;
         let head_orig = team_rt.bed_head_orig;
+        self.mark_snapshot_dirty();
 
         let world = self.config.world_name.clone();
         self.block_tracker.record_change(foot, foot_orig, false);
@@ -6742,6 +6969,7 @@ impl ArenaRuntime {
         for &mate in &alive_team_players {
             self.refresh_open_upgrades(mate, hooks, server);
         }
+        self.mark_snapshot_dirty();
         Some(custom_hook.map(|(handler, level)| CommittedUpgradeHook {
             handler,
             level,
@@ -7049,6 +7277,9 @@ impl ArenaRuntime {
                 v_mut.respawn_ticks_left = Some(global.respawn_seconds * 20);
             }
         }
+        if is_final_kill {
+            self.mark_snapshot_dirty();
+        }
         clear_player_potion_effects(server, victim_uuid);
         server.set_invisible(victim_uuid, false);
 
@@ -7189,6 +7420,9 @@ impl ArenaRuntime {
                     true
                 }
             });
+            if !evicted_disc.is_empty() {
+                self.mark_membership_dirty();
+            }
             for (pid, disc) in evicted_disc {
                 Self::evict_disconnected_player(pid, disc, hooks, server);
             }
@@ -7231,6 +7465,7 @@ impl ArenaRuntime {
         if !newly_eliminated {
             return false;
         }
+        self.mark_snapshot_dirty();
 
         // Record exact-once loss/games_played/winstreak reset for every member of the eliminated team
         for p in self.players.values_mut() {
@@ -7247,6 +7482,9 @@ impl ArenaRuntime {
                 true
             }
         });
+        if !evicted_disc.is_empty() {
+            self.mark_membership_dirty();
+        }
         for (pid, disc) in evicted_disc {
             Self::evict_disconnected_player(pid, disc, hooks, server);
         }
@@ -7522,6 +7760,7 @@ impl ArenaRuntime {
         self.pending_water_spread.clear();
         self.forge_split_eids.clear();
         self.last_shout_tick.clear();
+        self.last_rendered_sidebar.lock().clear();
 
         let restored = self.block_tracker.rollback(&self.config.world_name, server);
         for team in self.teams.values_mut() {
@@ -7540,6 +7779,7 @@ impl ArenaRuntime {
         let lang = server.language();
         for gen_rt in &mut self.generators {
             gen_rt.tier = gen_rt.initial_tier;
+            gen_rt.last_rendered_tier = gen_rt.tier;
             gen_rt.countdown_secs = generator_period_secs(gen_rt.gen_type, gen_rt.tier);
             let lines = generator_hologram_lines(
                 gen_rt.gen_type,
@@ -7555,6 +7795,7 @@ impl ArenaRuntime {
         self.diamond_tier = 1;
         self.emerald_tier = 1;
         self.started_solo_debug = false;
+        self.mark_membership_dirty();
 
         self.pending_effects
             .push(DeferredEffect::ArenaReset(BedwarsArenaResetEvent {
@@ -7576,6 +7817,7 @@ impl ArenaRuntime {
             return;
         }
         self.state = new_state;
+        self.mark_snapshot_dirty();
         self.pending_effects
             .push(DeferredEffect::ArenaStateChange(BedwarsArenaStateChangeEvent {
                 arena_id: self.config.id.clone(),
@@ -7857,6 +8099,14 @@ const fn generator_period_secs(gen_type: GeneratorType, tier: u8) -> u64 {
     }
 }
 
+fn generator_countdown_line(countdown_secs: u64, lang: ServerLanguage) -> String {
+    if lang.is_en() {
+        format!("§7Spawns in §c{countdown_secs}s")
+    } else {
+        format!("§e将在 §c{countdown_secs} §e秒后生成")
+    }
+}
+
 fn generator_hologram_lines(
     gen_type: GeneratorType,
     tier: u8,
@@ -7868,13 +8118,13 @@ fn generator_hologram_lines(
             GeneratorType::Diamond => format!("§b§lDiamond §eTier {}", roman_tier(tier)),
             _ => format!("§2§lEmerald §eTier {}", roman_tier(tier)),
         };
-        [label, format!("§7Spawns in §c{countdown_secs}s")]
+        [label, generator_countdown_line(countdown_secs, lang)]
     } else {
         let label = match gen_type {
             GeneratorType::Diamond => format!("§b§l钻石 §e{} 级", roman_tier(tier)),
             _ => format!("§2§l绿宝石 §e{} 级", roman_tier(tier)),
         };
-        [label, format!("§e将在 §c{countdown_secs} §e秒后生成")]
+        [label, generator_countdown_line(countdown_secs, lang)]
     }
 }
 

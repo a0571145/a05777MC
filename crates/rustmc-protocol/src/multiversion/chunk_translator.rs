@@ -20,6 +20,7 @@ use crate::varint::{PacketReader, PacketWriter};
 use rustmc_types::{BlockState, ChatComponent, Dimension};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 use uuid::Uuid;
 
 /// Direct-palette bit width for `1.18+` biome containers, derived from [`REGISTERED_BIOME_COUNT`].
@@ -37,13 +38,117 @@ pub const BOTTOM_EMPTY_SECTIONS: usize = 4;
 pub const TOP_EMPTY_SECTIONS: usize = 4;
 
 const FULL_SKY_LIGHT: [u8; 2048] = [0xFF; 2048];
+const ZERO_2048: [u8; 2048] = [0u8; 2048];
+const ZERO_8192: [u8; 8192] = [0u8; 8192];
+const PLAINS_BIOMES_256: [u8; 256] = [1u8; 256];
+
+type VoidChunkSuffixCache = RwLock<HashMap<(i32, u8, bool), Arc<[u8]>>>;
+type VoidUpdateLightSuffixCache = RwLock<HashMap<(i32, bool), Arc<[u8]>>>;
+
+static EMPTY_VOID_CHUNK_SUFFIX_CACHE: OnceLock<VoidChunkSuffixCache> = OnceLock::new();
+static EMPTY_VOID_UPDATE_LIGHT_SUFFIX_CACHE: OnceLock<VoidUpdateLightSuffixCache> = OnceLock::new();
+
+#[inline]
+const fn dimension_cache_key(dimension: Dimension) -> u8 {
+    match dimension {
+        Dimension::Overworld => 0,
+        Dimension::Nether => 1,
+        Dimension::End => 2,
+    }
+}
+
+enum SectionStates {
+    AllAir,
+    Dense(Vec<BlockState>),
+}
+
+impl SectionStates {
+    #[inline]
+    fn get(&self, idx: usize) -> BlockState {
+        match self {
+            Self::AllAir => BlockState::AIR,
+            Self::Dense(v) => v[idx],
+        }
+    }
+}
 
 struct ParsedSection<'a> {
-    states: Vec<BlockState>, // 4096 entries indexed (y<<8)|(z<<4)|x
+    states: SectionStates, // 4096 entries indexed (y<<8)|(z<<4)|x
     non_air_count: i16,
     fluid_count: i16,
+    has_rendered_be: bool,
     block_light: &'a [u8],
     sky_light: Option<&'a [u8]>,
+}
+
+fn cached_empty_void_chunk_suffix(
+    version: ProtocolVersion,
+    dimension: Dimension,
+    has_sky_light: bool,
+) -> Arc<[u8]> {
+    let key = (
+        version.protocol.min(ProtocolVersion::LATEST_KNOWN_PROTOCOL),
+        dimension_cache_key(dimension),
+        has_sky_light,
+    );
+    let map = EMPTY_VOID_CHUNK_SUFFIX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(cached) = map.read().expect("void chunk cache lock").get(&key).cloned() {
+        return cached;
+    }
+    let full = translate_chunk_data_uncached(
+        version,
+        dimension,
+        has_sky_light,
+        0,
+        0,
+        true,
+        0,
+        &PLAINS_BIOMES_256,
+        &[],
+    )
+    .expect("empty void chunk encoding is infallible");
+    debug_assert!(full.len() >= 8);
+    let suffix: Arc<[u8]> = Arc::from(&full[8..]);
+    let mut guard = map.write().expect("void chunk cache lock");
+    guard.entry(key).or_insert_with(|| Arc::clone(&suffix)).clone()
+}
+
+fn encode_empty_void_chunk_payload(
+    version: ProtocolVersion,
+    dimension: Dimension,
+    has_sky_light: bool,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> Vec<u8> {
+    let suffix = cached_empty_void_chunk_suffix(version, dimension, has_sky_light);
+    let mut out = Vec::with_capacity(8 + suffix.len());
+    out.extend_from_slice(&chunk_x.to_be_bytes());
+    out.extend_from_slice(&chunk_z.to_be_bytes());
+    out.extend_from_slice(&suffix);
+    out
+}
+
+/// Fast-path encoder for an all-air, uniform-plains empty void chunk at `(chunk_x, chunk_z)`.
+///
+/// Returns `(chunk_data_packet_id, payload)` byte-for-byte identical to
+/// `translate_chunk_data_with_sky_light(version, Dimension::Overworld, overworld_sky_light, chunk_x, chunk_z, true, 0, &[1u8; 256])`,
+/// skipping section/heightmap/block-entity work by reusing a static `OnceLock`-cached payload
+/// suffix across all void chunks.
+pub fn encode_empty_void_chunk_packet(
+    version: ProtocolVersion,
+    chunk_x: i32,
+    chunk_z: i32,
+    overworld_sky_light: bool,
+) -> (i32, Vec<u8>) {
+    let payload = encode_empty_void_chunk_payload(
+        version,
+        Dimension::Overworld,
+        overworld_sky_light,
+        chunk_x,
+        chunk_z,
+    );
+    let packet_id = version.clientbound_ids_ref().chunk_data;
+    (packet_id, payload)
 }
 
 /// Translates a canonical 1.8.9 `ChunkData` payload into the target `version`'s `ChunkData` wire bytes.
@@ -154,33 +259,79 @@ pub fn translate_chunk_data_with_block_entities(
     raw_1_8_9_data: &[u8],
     extra_block_entities: &[WireBlockEntity],
 ) -> Result<Vec<u8>, ProtocolError> {
+    // Fast-path for canonical empty void chunks (primary_bit_mask == 0, uniform plains biomes, no BEs):
+    // skips all parsing/heightmap/BE/section work and copies the static OnceLock suffix directly.
+    if primary_bit_mask == 0
+        && ground_up_continuous
+        && extra_block_entities.is_empty()
+        && raw_1_8_9_data == PLAINS_BIOMES_256
+    {
+        return Ok(encode_empty_void_chunk_payload(
+            version,
+            dimension,
+            has_sky_light,
+            chunk_x,
+            chunk_z,
+        ));
+    }
+
+    translate_chunk_data_uncached(
+        version,
+        dimension,
+        has_sky_light,
+        chunk_x,
+        chunk_z,
+        ground_up_continuous,
+        primary_bit_mask,
+        raw_1_8_9_data,
+        extra_block_entities,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_chunk_data_uncached(
+    version: ProtocolVersion,
+    dimension: Dimension,
+    has_sky_light: bool,
+    chunk_x: i32,
+    chunk_z: i32,
+    ground_up_continuous: bool,
+    primary_bit_mask: u16,
+    raw_1_8_9_data: &[u8],
+    extra_block_entities: &[WireBlockEntity],
+) -> Result<Vec<u8>, ProtocolError> {
     if version.is_native_1_8_9() {
-        let mut w = PacketWriter::new();
-        w.write_i32(chunk_x);
-        w.write_i32(chunk_z);
-        w.write_bool(ground_up_continuous);
         if ground_up_continuous && primary_bit_mask == 0 && !raw_1_8_9_data.is_empty() {
             // 1.8.9 treats primary_bit_mask == 0 as chunk unload; synthesize an empty air section 0.
             // Only include sky light bytes when the dimension/packet carries sky light.
             let sky_bytes = if has_sky_light { 2048 } else { 0 };
-            let mut synth = Vec::with_capacity(8192 + 2048 + sky_bytes + 256);
-            synth.resize(8192 + 2048, 0u8);
+            let synth_len = 8192 + 2048 + sky_bytes + 256;
+            let mut w = PacketWriter::with_capacity(16 + synth_len);
+            w.write_i32(chunk_x);
+            w.write_i32(chunk_z);
+            w.write_bool(ground_up_continuous);
+            w.write_u16(0x0001);
+            w.write_varint(synth_len as i32);
+            w.write_bytes(&ZERO_8192);
+            w.write_bytes(&ZERO_2048);
             if has_sky_light {
-                synth.resize(8192 + 2048 + 2048, 0xFFu8);
+                w.write_bytes(&FULL_SKY_LIGHT);
             }
             if raw_1_8_9_data.len() >= 256 {
                 let offset = raw_1_8_9_data.len() - 256;
-                synth.extend_from_slice(&raw_1_8_9_data[offset..]);
+                w.write_bytes(&raw_1_8_9_data[offset..]);
             } else {
-                synth.extend_from_slice(raw_1_8_9_data);
-                synth.resize(8192 + 2048 + sky_bytes + 256, 1u8);
+                w.write_bytes(raw_1_8_9_data);
+                w.write_bytes(&PLAINS_BIOMES_256[..256 - raw_1_8_9_data.len()]);
             }
-            w.write_u16(0x0001);
-            w.write_byte_array(&synth);
-        } else {
-            w.write_u16(primary_bit_mask);
-            w.write_byte_array(raw_1_8_9_data);
+            return Ok(w.into_inner());
         }
+        let mut w = PacketWriter::with_capacity(16 + raw_1_8_9_data.len());
+        w.write_i32(chunk_x);
+        w.write_i32(chunk_z);
+        w.write_bool(ground_up_continuous);
+        w.write_u16(primary_bit_mask);
+        w.write_byte_array(raw_1_8_9_data);
         return Ok(w.into_inner());
     }
 
@@ -217,20 +368,35 @@ pub fn translate_chunk_data_with_block_entities(
             continue;
         }
         let sec_slice = &raw_1_8_9_data[b_idx * 8192..(b_idx + 1) * 8192];
-        let mut states = Vec::with_capacity(4096);
-        let mut non_air = 0i16;
-        let mut fluid_count = 0i16;
-        for &chunk in sec_slice.as_chunks::<2>().0 {
-            let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
-            let state = BlockState(raw);
-            if !state.is_air() {
-                non_air += 1;
-                if matches!(state.block_id(), 8..=11) {
-                    fluid_count += 1;
+        let (states, non_air, fluid_count, has_rendered_be) = if sec_slice.iter().all(|&b| b == 0) {
+            (SectionStates::AllAir, 0i16, 0i16, false)
+        } else {
+            let mut states = Vec::with_capacity(4096);
+            let mut non_air = 0i16;
+            let mut fluid_count = 0i16;
+            let mut has_rendered_be = false;
+            for &chunk in sec_slice.as_chunks::<2>().0 {
+                let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let state = BlockState(raw);
+                if !state.is_air() {
+                    non_air += 1;
+                    let bid = state.block_id();
+                    if matches!(bid, 8..=11) {
+                        fluid_count += 1;
+                    }
+                    if !has_rendered_be && rendered_be_block_id_to_name(bid).is_some() {
+                        has_rendered_be = true;
+                    }
                 }
+                states.push(state);
             }
-            states.push(state);
-        }
+            (
+                SectionStates::Dense(states),
+                non_air,
+                fluid_count,
+                has_rendered_be,
+            )
+        };
         let block_light = &raw_1_8_9_data[bl_offset..bl_offset + 2048];
         bl_offset += 2048;
         let sky_light = if has_sky_light {
@@ -244,6 +410,7 @@ pub fn translate_chunk_data_with_block_entities(
             states,
             non_air_count: non_air,
             fluid_count,
+            has_rendered_be,
             block_light,
             sky_light,
         });
@@ -254,7 +421,7 @@ pub fn translate_chunk_data_with_block_entities(
     let biomes_1_8 = if ground_up_continuous && raw_1_8_9_data.len() >= 256 {
         &raw_1_8_9_data[biomes_offset..]
     } else {
-        &[1u8; 256][..]
+        &PLAINS_BIOMES_256[..]
     };
 
     let block_overrides = if version.uses_flattened_blocks() {
@@ -316,32 +483,50 @@ fn encode_1_9_to_1_13(
     extra_block_entities: &[WireBlockEntity],
     block_overrides: &ChunkBlockOverrides,
 ) -> Result<Vec<u8>, ProtocolError> {
-    let mut data_w = PacketWriter::new();
+    let present_count = primary_bit_mask.count_ones() as usize;
+    let light_per_sec = if has_sky_light { 4096 } else { 2048 };
+    let biome_est = if ground_up_continuous {
+        if version.uses_flattened_blocks() {
+            1024
+        } else {
+            256
+        }
+    } else {
+        0
+    };
+    let mut data_w =
+        PacketWriter::with_capacity(present_count * (3072 + light_per_sec) + biome_est);
     let direct_bits = direct_block_palette_bits(version);
+    let mut wire_ids = Vec::new();
 
     for (sec_y, sec_opt) in sections.iter().enumerate() {
         let Some(sec) = sec_opt else {
             continue;
         };
-        let wire_ids = translate_section_blocks(
-            sections,
-            chunk_x,
-            chunk_z,
-            sec_y,
-            sec,
-            version,
-            block_overrides,
-        );
-        write_paletted_blocks(
-            &mut data_w,
-            &wire_ids,
-            4,
-            8,
-            direct_bits,
-            true,
-            true,
-            !version.uses_flattened_blocks(),
-        );
+        if sec.non_air_count == 0 {
+            write_all_air_legacy_paletted_blocks(&mut data_w);
+        } else {
+            translate_section_blocks_into(
+                sections,
+                chunk_x,
+                chunk_z,
+                sec_y,
+                sec,
+                version,
+                block_overrides,
+                &mut wire_ids,
+            );
+            write_paletted_blocks(
+                &mut data_w,
+                &wire_ids,
+                4,
+                8,
+                direct_bits,
+                true,
+                true,
+                !version.uses_flattened_blocks(),
+            );
+        }
         data_w.write_bytes(sec.block_light);
         if has_sky_light {
             if let Some(sl) = sec.sky_light {
@@ -373,7 +558,8 @@ fn encode_1_9_to_1_13(
         Vec::new()
     };
 
-    let mut out = PacketWriter::new();
+    let be_bytes: usize = block_entities.iter().map(Vec::len).sum();
+    let mut out = PacketWriter::with_capacity(24 + data_w.len() + be_bytes);
     out.write_i32(chunk_x);
     out.write_i32(chunk_z);
     out.write_bool(ground_up_continuous);
@@ -404,32 +590,41 @@ fn encode_1_14_to_1_17(
     let heightmap_longs = compute_motion_blocking_heightmap(sections, 0, spanning_longs);
     let heightmaps_nbt = encode_heightmaps_nbt(false, &heightmap_longs);
 
-    let mut data_w = PacketWriter::new();
+    let present_count = primary_bit_mask.count_ones() as usize;
+    let mut data_w = PacketWriter::with_capacity(
+        present_count * 3072 + if version.protocol < 573 && full_chunk { 1024 } else { 0 },
+    );
     let direct_bits = direct_block_palette_bits(version);
+    let mut wire_ids = Vec::new();
     for (sec_y, sec_opt) in sections.iter().enumerate() {
         let Some(sec) = sec_opt else {
             continue;
         };
         data_w.write_i16(sec.non_air_count);
-        let wire_ids = translate_section_blocks(
-            sections,
-            chunk_x,
-            chunk_z,
-            sec_y,
-            sec,
-            version,
-            block_overrides,
-        );
-        write_paletted_blocks(
-            &mut data_w,
-            &wire_ids,
-            4,
-            8,
-            direct_bits,
-            spanning_longs,
-            true,
-            false,
-        );
+        if sec.non_air_count == 0 {
+            write_all_air_legacy_paletted_blocks(&mut data_w);
+        } else {
+            translate_section_blocks_into(
+                sections,
+                chunk_x,
+                chunk_z,
+                sec_y,
+                sec,
+                version,
+                block_overrides,
+                &mut wire_ids,
+            );
+            write_paletted_blocks(
+                &mut data_w,
+                &wire_ids,
+                4,
+                8,
+                direct_bits,
+                spanning_longs,
+                true,
+                false,
+            );
+        }
     }
 
     if version.protocol < 573 && full_chunk {
@@ -440,7 +635,26 @@ fn encode_1_14_to_1_17(
         }
     }
 
-    let mut out = PacketWriter::new();
+    let block_entities = collect_legacy_chunk_block_entities(
+        chunk_x,
+        chunk_z,
+        sections,
+        extra_block_entities,
+        version,
+    );
+    let be_bytes: usize = block_entities.iter().map(Vec::len).sum();
+    let biome_header_est = if version.protocol >= 755 || (version.protocol >= 573 && full_chunk) {
+        if version.protocol >= 751 {
+            1040
+        } else {
+            4096
+        }
+    } else {
+        0
+    };
+    let mut out = PacketWriter::with_capacity(
+        40 + heightmaps_nbt.len() + biome_header_est + data_w.len() + be_bytes,
+    );
     out.write_i32(chunk_x);
     out.write_i32(chunk_z);
     if version.protocol < 755 {
@@ -485,13 +699,6 @@ fn encode_1_14_to_1_17(
     }
 
     out.write_byte_array(data_w.as_slice());
-    let block_entities = collect_legacy_chunk_block_entities(
-        chunk_x,
-        chunk_z,
-        sections,
-        extra_block_entities,
-        version,
-    );
     out.write_varint(block_entities.len() as i32);
     for be in &block_entities {
         out.write_bytes(be);
@@ -610,13 +817,30 @@ fn compute_propagated_sky_light<'a>(
                 Some(sl) => PropagatedSky::Custom(Cow::Borrowed(sl)),
                 None => PropagatedSky::Empty,
             };
-            for (idx, sky_slot) in above_sky.iter_mut().enumerate() {
-                if is_full_opaque_cube_1_8(sec.states[idx].block_id()) {
-                    *sky_slot = 0;
-                } else if let Some(sl) = sec.sky_light {
-                    *sky_slot = nibble_at(sl, idx);
-                } else {
-                    *sky_slot = 0;
+            match (&sec.states, sec.sky_light) {
+                (SectionStates::AllAir, Some(sl)) => {
+                    if sl[..128].iter().all(|&b| b == 0xFF) {
+                        above_sky.fill(15);
+                    } else {
+                        for (idx, sky_slot) in above_sky.iter_mut().enumerate() {
+                            *sky_slot = nibble_at(sl, idx);
+                        }
+                    }
+                }
+                (SectionStates::AllAir, None) => {
+                    above_sky.fill(0);
+                }
+                (SectionStates::Dense(states), Some(sl)) => {
+                    for (idx, sky_slot) in above_sky.iter_mut().enumerate() {
+                        if is_full_opaque_cube_1_8(states[idx].block_id()) {
+                            *sky_slot = 0;
+                        } else {
+                            *sky_slot = nibble_at(sl, idx);
+                        }
+                    }
+                }
+                (SectionStates::Dense(_), None) => {
+                    above_sky.fill(0);
                 }
             }
         } else {
@@ -627,11 +851,58 @@ fn compute_propagated_sky_light<'a>(
     (per_sec, below_zero)
 }
 
+fn cached_empty_void_update_light_suffix(
+    version: ProtocolVersion,
+    has_sky_light: bool,
+) -> Arc<[u8]> {
+    let key = (
+        version.protocol.min(ProtocolVersion::LATEST_KNOWN_PROTOCOL),
+        has_sky_light,
+    );
+    let map = EMPTY_VOID_UPDATE_LIGHT_SUFFIX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(cached) = map.read().expect("void light cache lock").get(&key).cloned() {
+        return cached;
+    }
+    let full = encode_update_light_uncached(version, has_sky_light, 0, 0, 0, &[])
+        .expect("empty void update_light encoding is infallible");
+    debug_assert!(full.len() >= 2);
+    // VarInt(0) = 1 byte each for chunk_x=0 and chunk_z=0.
+    let suffix: Arc<[u8]> = Arc::from(&full[2..]);
+    let mut guard = map.write().expect("void light cache lock");
+    guard.entry(key).or_insert_with(|| Arc::clone(&suffix)).clone()
+}
+
 /// Builds a separate `UpdateLight` packet for `1.14–1.17.1` (`477..=756`) with explicit [`Dimension`]
 /// and `has_sky_light` flag.
 pub fn encode_update_light_with_sky_light(
     version: ProtocolVersion,
     _dimension: Dimension,
+    has_sky_light: bool,
+    chunk_x: i32,
+    chunk_z: i32,
+    primary_bit_mask: u16,
+    raw_1_8_9_data: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    if primary_bit_mask == 0 {
+        let suffix = cached_empty_void_update_light_suffix(version, has_sky_light);
+        let mut w = PacketWriter::with_capacity(10 + suffix.len());
+        w.write_varint(chunk_x);
+        w.write_varint(chunk_z);
+        w.write_bytes(&suffix);
+        return Ok(w.into_inner());
+    }
+    encode_update_light_uncached(
+        version,
+        has_sky_light,
+        chunk_x,
+        chunk_z,
+        primary_bit_mask,
+        raw_1_8_9_data,
+    )
+}
+
+fn encode_update_light_uncached(
+    version: ProtocolVersion,
     has_sky_light: bool,
     chunk_x: i32,
     chunk_z: i32,
@@ -733,7 +1004,8 @@ pub fn encode_update_light_with_sky_light(
         empty_sky_mask |= 1 << 17;
     }
 
-    let mut w = PacketWriter::new();
+    let mut w =
+        PacketWriter::with_capacity(64 + (sky_arrays.len() + block_arrays.len()) * 2052);
     w.write_varint(chunk_x);
     w.write_varint(chunk_z);
     if version.protocol >= 735 {
@@ -806,7 +1078,12 @@ fn encode_1_18_plus(
         }
     }
 
-    let mut data_w = PacketWriter::new();
+    let present_non_air = sections
+        .iter()
+        .filter(|s| s.as_ref().is_some_and(|sec| sec.non_air_count > 0))
+        .count();
+    let mut data_w = PacketWriter::with_capacity(total_sections * 16 + present_non_air * 3072);
+    let mut wire_ids = Vec::new();
 
     // Empty bottom sections (y = -64..-1 in Overworld; 0 sections in Nether/End)
     for _ in 0..bottom_empty {
@@ -827,12 +1104,18 @@ fn encode_1_18_plus(
                 include_array_len,
                 include_fluid_count,
             ),
+            Some(sec) if sec.non_air_count == 0 => write_empty_modern_section_with_biomes(
+                &mut data_w,
+                &biome_cells_64,
+                include_array_len,
+                include_fluid_count,
+            ),
             Some(sec) => {
                 data_w.write_i16(sec.non_air_count);
                 if include_fluid_count {
                     data_w.write_i16(sec.fluid_count);
                 }
-                let wire_ids = translate_section_blocks(
+                translate_section_blocks_into(
                     sections,
                     chunk_x,
                     chunk_z,
@@ -840,6 +1123,7 @@ fn encode_1_18_plus(
                     sec,
                     version,
                     block_overrides,
+                    &mut wire_ids,
                 );
                 write_modern_paletted_container(
                     &mut data_w,
@@ -871,25 +1155,6 @@ fn encode_1_18_plus(
         );
     }
 
-    let mut out = PacketWriter::new();
-    out.write_i32(chunk_x);
-    out.write_i32(chunk_z);
-
-    if version.uses_1_21_5_chunk_format() {
-        // 1.21.5+ prefixed heightmaps array: count, [type_id (4 = MOTION_BLOCKING), long_count, i64...]
-        out.write_varint(1);
-        out.write_varint(4);
-        out.write_varint(heightmap_longs.len() as i32);
-        for &l in &heightmap_longs {
-            out.write_i64(l);
-        }
-    } else {
-        let nbt = encode_heightmaps_nbt(version.uses_network_nbt(), &heightmap_longs);
-        out.write_bytes(&nbt);
-    }
-
-    out.write_byte_array(data_w.as_slice());
-
     // 1.18+ inline block entities: count + [(packed_xz: u8, y: i16, type_id: VarInt, tag)]
     let modern_bes = collect_1_18_plus_chunk_block_entities(
         chunk_x,
@@ -898,22 +1163,6 @@ fn encode_1_18_plus(
         extra_block_entities,
         version,
     );
-    out.write_varint(modern_bes.len() as i32);
-    for (packed_xz, y, type_id, tag) in &modern_bes {
-        out.write_u8(*packed_xz);
-        out.write_i16(*y);
-        out.write_varint(*type_id);
-        if let Some(bytes) = tag {
-            out.write_bytes(bytes);
-        } else {
-            out.write_u8(0x00); // null TAG_End
-        }
-    }
-
-    // Light data: total_light_sections = total_sections + 2 (26 for Overworld, 18 for Nether/End)
-    if version.protocol <= 762 {
-        out.write_bool(true); // trust_edges (removed in 1.20)
-    }
 
     let (per_sec_sky, below_zero_sky) = compute_propagated_sky_light(sections, has_sky_light);
     let mut sky_mask: u64 = 0;
@@ -971,6 +1220,47 @@ fn encode_1_18_plus(
                 empty_sky_light_mask |= 1u64 << light_idx;
             }
         }
+    }
+
+    let be_est: usize = modern_bes
+        .iter()
+        .map(|(_, _, _, tag)| 8 + tag.as_ref().map_or(1, Vec::len))
+        .sum();
+    let light_est = 64 + (sky_arrays.len() + block_arrays.len()) * 2052;
+    let mut out = PacketWriter::with_capacity(400 + data_w.len() + be_est + light_est);
+    out.write_i32(chunk_x);
+    out.write_i32(chunk_z);
+
+    if version.uses_1_21_5_chunk_format() {
+        // 1.21.5+ prefixed heightmaps array: count, [type_id (4 = MOTION_BLOCKING), long_count, i64...]
+        out.write_varint(1);
+        out.write_varint(4);
+        out.write_varint(heightmap_longs.len() as i32);
+        for &l in &heightmap_longs {
+            out.write_i64(l);
+        }
+    } else {
+        let nbt = encode_heightmaps_nbt(version.uses_network_nbt(), &heightmap_longs);
+        out.write_bytes(&nbt);
+    }
+
+    out.write_byte_array(data_w.as_slice());
+
+    out.write_varint(modern_bes.len() as i32);
+    for (packed_xz, y, type_id, tag) in &modern_bes {
+        out.write_u8(*packed_xz);
+        out.write_i16(*y);
+        out.write_varint(*type_id);
+        if let Some(bytes) = tag {
+            out.write_bytes(bytes);
+        } else {
+            out.write_u8(0x00); // null TAG_End
+        }
+    }
+
+    // Light data: total_light_sections = total_sections + 2 (26 for Overworld, 18 for Nether/End)
+    if version.protocol <= 762 {
+        out.write_bool(true); // trust_edges (removed in 1.20)
     }
 
     // sky_light_mask, block_light_mask, empty_sky_light_mask, empty_block_light_mask
@@ -1096,6 +1386,88 @@ fn write_modern_paletted_container(
     );
 }
 
+fn write_all_air_legacy_paletted_blocks(writer: &mut PacketWriter) {
+    // Matches `write_paletted_blocks(writer, &[0; 4096], 4, 8, _, _, true, _)`:
+    // bits = 4, palette = [0] (air), 256 zero longs (2048 bytes).
+    writer.write_u8(4);
+    writer.write_varint(1);
+    writer.write_varint(0);
+    writer.write_varint(256);
+    writer.write_bytes(&ZERO_2048);
+}
+
+trait PackableIndex: Copy {
+    fn to_u64(self) -> u64;
+}
+
+impl PackableIndex for u16 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+impl PackableIndex for i32 {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+fn write_packed_bits<T: PackableIndex>(
+    writer: &mut PacketWriter,
+    values: &[T],
+    bits: u8,
+    spanning: bool,
+    include_array_len: bool,
+) {
+    let bits_usize = bits as usize;
+    let mask = (1u64 << bits_usize) - 1;
+    let len = if spanning {
+        (values.len() * bits_usize).div_ceil(64)
+    } else {
+        let per_long = 64 / bits_usize;
+        values.len().div_ceil(per_long)
+    };
+    if include_array_len {
+        writer.write_varint(len as i32);
+    }
+
+    let mut stack_buf = [0u64; 1024];
+    let mut heap_buf;
+    let longs: &mut [u64] = if len <= stack_buf.len() {
+        &mut stack_buf[..len]
+    } else {
+        heap_buf = vec![0u64; len];
+        &mut heap_buf
+    };
+
+    if spanning {
+        for (i, &val) in values.iter().enumerate() {
+            let bit_idx = i * bits_usize;
+            let long_idx = bit_idx / 64;
+            let offset = bit_idx % 64;
+            let v = val.to_u64() & mask;
+            longs[long_idx] |= v << offset;
+            if offset + bits_usize > 64 {
+                longs[long_idx + 1] |= v >> (64 - offset);
+            }
+        }
+    } else {
+        let per_long = 64 / bits_usize;
+        for (i, &val) in values.iter().enumerate() {
+            let long_idx = i / per_long;
+            let offset = (i % per_long) * bits_usize;
+            let v = val.to_u64() & mask;
+            longs[long_idx] |= v << offset;
+        }
+    }
+
+    for &l in longs.iter() {
+        writer.write_u64(l);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_paletted_blocks(
     writer: &mut PacketWriter,
@@ -1107,6 +1479,109 @@ fn write_paletted_blocks(
     include_array_len: bool,
     write_direct_empty_palette: bool,
 ) {
+    let max_palette = 1usize << max_indirect_bits;
+
+    // Fast zero-alloc stack path for standard Minecraft sections (<= 4096 values, <= 256 palette entries).
+    if max_palette <= 256 && values.len() <= 4096 {
+        let mut palette = [0i32; 256];
+        let mut palette_len = 0usize;
+        let mut indices = [0u16; 4096];
+        let mut use_direct = false;
+
+        if max_palette <= 16 {
+            // Small indirect palette (e.g. 4x4x4 biomes with max 8 entries): linear scan in 1 cache line.
+            for (i, &v) in values.iter().enumerate() {
+                if let Some(pos) = palette[..palette_len].iter().position(|&p| p == v) {
+                    indices[i] = pos as u16;
+                } else {
+                    if palette_len >= max_palette {
+                        use_direct = true;
+                        break;
+                    }
+                    let pos = palette_len as u16;
+                    palette[palette_len] = v;
+                    palette_len += 1;
+                    indices[i] = pos;
+                }
+            }
+        } else {
+            // O(1) stack-allocated open-addressed hash table (512 slots -> load factor <= 0.5).
+            const EMPTY_KEY: i32 = i32::MIN;
+            const TABLE_SIZE: usize = 512;
+            const TABLE_MASK: usize = TABLE_SIZE - 1;
+            let mut table = [(EMPTY_KEY, 0u16); TABLE_SIZE];
+
+            for (i, &v) in values.iter().enumerate() {
+                let idx = if v == EMPTY_KEY {
+                    if let Some(pos) = palette[..palette_len].iter().position(|&p| p == v) {
+                        pos as u16
+                    } else {
+                        if palette_len >= max_palette {
+                            use_direct = true;
+                            break;
+                        }
+                        let pos = palette_len as u16;
+                        palette[palette_len] = v;
+                        palette_len += 1;
+                        pos
+                    }
+                } else {
+                    let mut slot = ((v as u32).wrapping_mul(0x9E37_79B1) >> 23) as usize;
+                    loop {
+                        let entry = table[slot];
+                        if entry.0 == v {
+                            break entry.1;
+                        }
+                        if entry.0 == EMPTY_KEY {
+                            if palette_len >= max_palette {
+                                use_direct = true;
+                                break 0;
+                            }
+                            let pos = palette_len as u16;
+                            palette[palette_len] = v;
+                            palette_len += 1;
+                            table[slot] = (v, pos);
+                            break pos;
+                        }
+                        slot = (slot + 1) & TABLE_MASK;
+                    }
+                };
+                if use_direct {
+                    break;
+                }
+                indices[i] = idx;
+            }
+        }
+
+        if use_direct {
+            writer.write_u8(direct_bits);
+            if write_direct_empty_palette {
+                // 1.9-1.12.2 writes palette_len = 0 for global/direct palette; 1.13+ omits it
+                writer.write_varint(0);
+            }
+            write_packed_bits(writer, values, direct_bits, spanning, include_array_len);
+        } else {
+            let mut bits = min_bits;
+            while (1usize << bits) < palette_len.max(1) {
+                bits += 1;
+            }
+            writer.write_u8(bits);
+            writer.write_varint(palette_len as i32);
+            for &entry in &palette[..palette_len] {
+                writer.write_varint(entry);
+            }
+            write_packed_bits(
+                writer,
+                &indices[..values.len()],
+                bits,
+                spanning,
+                include_array_len,
+            );
+        }
+        return;
+    }
+
+    // Defensive fallback for non-standard callers with max_palette > 256 or values.len() > 4096.
     let mut palette: Vec<i32> = Vec::new();
     let mut indices = Vec::with_capacity(values.len());
     let mut use_direct = false;
@@ -1116,7 +1591,7 @@ fn write_paletted_blocks(
             indices.push(pos as i32);
         } else {
             palette.push(v);
-            if palette.len() > (1usize << max_indirect_bits) {
+            if palette.len() > max_palette {
                 use_direct = true;
                 break;
             }
@@ -1127,16 +1602,9 @@ fn write_paletted_blocks(
     if use_direct {
         writer.write_u8(direct_bits);
         if write_direct_empty_palette {
-            // 1.9-1.12.2 writes palette_len = 0 for global/direct palette; 1.13+ omits it
             writer.write_varint(0);
         }
-        let packed = pack_bits(values, direct_bits, spanning);
-        if include_array_len {
-            writer.write_varint(packed.len() as i32);
-        }
-        for l in packed {
-            writer.write_u64(l);
-        }
+        write_packed_bits(writer, values, direct_bits, spanning, include_array_len);
     } else {
         let mut bits = min_bits;
         while (1usize << bits) < palette.len().max(1) {
@@ -1147,13 +1615,7 @@ fn write_paletted_blocks(
         for &entry in &palette {
             writer.write_varint(entry);
         }
-        let packed = pack_bits(&indices, bits, spanning);
-        if include_array_len {
-            writer.write_varint(packed.len() as i32);
-        }
-        for l in packed {
-            writer.write_u64(l);
-        }
+        write_packed_bits(writer, &indices, bits, spanning, include_array_len);
     }
 }
 
@@ -1250,16 +1712,26 @@ fn compute_motion_blocking_heightmap(
     y_offset: i32,
     spanning: bool,
 ) -> Vec<i64> {
-    let mut heights = vec![0i32; 256];
-    for z in 0..16 {
-        for x in 0..16 {
-            let mut max_h = 0i32;
-            for (sec_y, sec_opt) in sections.iter().enumerate().rev() {
-                if let Some(sec) = sec_opt {
+    let mut heights = [0i32; 256];
+    let has_any_non_air = sections
+        .iter()
+        .flatten()
+        .any(|sec| sec.non_air_count > 0);
+    if has_any_non_air {
+        for z in 0..16 {
+            for x in 0..16 {
+                let mut max_h = 0i32;
+                for (sec_y, sec_opt) in sections.iter().enumerate().rev() {
+                    let Some(sec) = sec_opt else {
+                        continue;
+                    };
+                    let SectionStates::Dense(states) = &sec.states else {
+                        continue;
+                    };
                     let mut found = false;
                     for y in (0..16).rev() {
                         let idx = (y << 8) | (z << 4) | x;
-                        if is_motion_blocking_1_8(sec.states[idx].block_id()) {
+                        if is_motion_blocking_1_8(states[idx].block_id()) {
                             max_h = (sec_y as i32) * 16 + (y as i32) + 1 + y_offset;
                             found = true;
                             break;
@@ -1269,8 +1741,8 @@ fn compute_motion_blocking_heightmap(
                         break;
                     }
                 }
+                heights[z * 16 + x] = max_h;
             }
-            heights[z * 16 + x] = max_h;
         }
     }
     // 9 bits per column (0..=384)
@@ -1318,11 +1790,12 @@ impl ChunkBlockOverrides {
     }
 }
 
-/// Translates all 4096 block states in `sec` (at vertical section `sec_y`) to target wire IDs,
+/// Translates all 4096 block states in `sec` (at vertical section `sec_y`) into `wire_ids`,
 /// performing neighbor-connection and block-entity state resolution (potted plants, colored beds,
 /// colored banners, and skull types/rotations) for `1.13+` (`>= 393`) while keeping non-connected
 /// blocks on the O(1) direct table lookup path.
-fn translate_section_blocks(
+#[allow(clippy::too_many_arguments)]
+fn translate_section_blocks_into(
     sections: &[Option<ParsedSection<'_>>; 16],
     chunk_x: i32,
     chunk_z: i32,
@@ -1330,20 +1803,28 @@ fn translate_section_blocks(
     sec: &ParsedSection<'_>,
     version: ProtocolVersion,
     overrides: &ChunkBlockOverrides,
-) -> Vec<i32> {
-    let mut wire_ids = Vec::with_capacity(4096);
+    wire_ids: &mut Vec<i32>,
+) {
+    wire_ids.clear();
+    if wire_ids.capacity() < 4096 {
+        wire_ids.reserve(4096 - wire_ids.len());
+    }
+    let SectionStates::Dense(states) = &sec.states else {
+        wire_ids.resize(4096, 0);
+        return;
+    };
     if !version.uses_flattened_blocks() {
-        for &st in &sec.states {
+        for &st in states {
             wire_ids.push(translate_block_state(st, version));
         }
-        return wire_ids;
+        return;
     }
 
     let base_x = chunk_x.wrapping_mul(16);
     let base_y = (sec_y as i32) * 16;
     let base_z = chunk_z.wrapping_mul(16);
     let has_overrides = !overrides.is_empty();
-    for (idx, &st) in sec.states.iter().enumerate() {
+    for (idx, &st) in states.iter().enumerate() {
         if has_overrides {
             let bid = st.block_id();
             if matches!(bid, 26 | 140 | 144 | 176 | 177) {
@@ -1403,7 +1884,6 @@ fn translate_section_blocks(
             wire_ids.push(resolve_neighbor_block_state(sections, x, wy, z, st, version));
         }
     }
-    wire_ids
 }
 
 #[inline]
@@ -1422,7 +1902,7 @@ fn block_at(
     Some(
         sections[sec_y]
             .as_ref()
-            .map_or(BlockState::AIR, |s| s.states[idx]),
+            .map_or(BlockState::AIR, |s| s.states.get(idx)),
     )
 }
 
@@ -2846,6 +3326,13 @@ fn collect_legacy_chunk_block_entities(
     version: ProtocolVersion,
 ) -> Vec<Vec<u8>> {
     let proto = version.protocol;
+    let scan_sections = (335..=340).contains(&proto) || proto >= 393;
+    let any_section_be =
+        scan_sections && sections.iter().flatten().any(|sec| sec.has_rendered_be);
+    if !any_section_be && extra_block_entities.is_empty() {
+        return Vec::new();
+    }
+
     let base_x = chunk_x.wrapping_mul(16);
     let base_z = chunk_z.wrapping_mul(16);
     let mut extras_by_pos: HashMap<(i32, i32, i32), &WireBlockEntity> =
@@ -2866,13 +3353,19 @@ fn collect_legacy_chunk_block_entities(
     // 1. Scan blocks for required synthesized block entities:
     //    - 1.12–1.12.2 (335..=340): beds (26) only
     //    - 1.13–1.17.1 (393..=756): ALL client-rendered BE blocks (beds, chests, ender chests, signs, skulls, banners, beacons, spawners, enchanting tables, end portals)
-    if (335..=340).contains(&proto) || proto >= 393 {
+    if any_section_be {
         for (sec_y, sec_opt) in sections.iter().enumerate() {
             let Some(sec) = sec_opt else {
                 continue;
             };
+            if !sec.has_rendered_be {
+                continue;
+            }
+            let SectionStates::Dense(states) = &sec.states else {
+                continue;
+            };
             let base_y = (sec_y as i32) * 16;
-            for (i, &state) in sec.states.iter().enumerate() {
+            for (i, &state) in states.iter().enumerate() {
                 let bid = state.block_id();
                 let canonical = if proto < 393 {
                     if bid == 26 { Some("bed") } else { None }
@@ -2939,6 +3432,11 @@ fn collect_1_18_plus_chunk_block_entities(
     extra_block_entities: &[WireBlockEntity],
     version: ProtocolVersion,
 ) -> Vec<(u8, i16, i32, Option<Vec<u8>>)> {
+    let any_section_be = sections.iter().flatten().any(|sec| sec.has_rendered_be);
+    if !any_section_be && extra_block_entities.is_empty() {
+        return Vec::new();
+    }
+
     let proto = version.protocol;
     let base_x = chunk_x.wrapping_mul(16);
     let base_z = chunk_z.wrapping_mul(16);
@@ -2958,30 +3456,38 @@ fn collect_1_18_plus_chunk_block_entities(
     let mut emitted_pos: HashMap<(i32, i32, i32), ()> = HashMap::new();
 
     // 1. Scan all present sections for rendered BE-bearing 1.8.9 blocks.
-    for (sec_y, sec_opt) in sections.iter().enumerate() {
-        let Some(sec) = sec_opt else {
-            continue;
-        };
-        let base_y = (sec_y as i32) * 16;
-        for (i, &state) in sec.states.iter().enumerate() {
-            let Some(name) = rendered_be_block_id_to_name(state.block_id()) else {
+    if any_section_be {
+        for (sec_y, sec_opt) in sections.iter().enumerate() {
+            let Some(sec) = sec_opt else {
                 continue;
             };
-            // `block_entity_type_id` returns `None` for `"bed"` on `26.2+` (`>= 776`).
-            let Some(type_id) = generated::block_entity_type_id(proto, name) else {
+            if !sec.has_rendered_be {
+                continue;
+            }
+            let SectionStates::Dense(states) = &sec.states else {
                 continue;
             };
-            let lx = (i & 0xF) as i32;
-            let lz = ((i >> 4) & 0xF) as i32;
-            let wy = base_y + ((i >> 8) & 0xF) as i32;
-            let wx = base_x.wrapping_add(lx);
-            let wz = base_z.wrapping_add(lz);
-            let packed_xz = (((lx & 0xF) << 4) | (lz & 0xF)) as u8;
-            let tag = extras_by_pos.get(&(wx, wy, wz)).and_then(|be| {
-                convert_block_entity_nbt_for_version(name, wx, wy, wz, &be.nbt, version)
-            });
-            out.push((packed_xz, wy as i16, type_id, tag));
-            emitted_pos.insert((wx, wy, wz), ());
+            let base_y = (sec_y as i32) * 16;
+            for (i, &state) in states.iter().enumerate() {
+                let Some(name) = rendered_be_block_id_to_name(state.block_id()) else {
+                    continue;
+                };
+                // `block_entity_type_id` returns `None` for `"bed"` on `26.2+` (`>= 776`).
+                let Some(type_id) = generated::block_entity_type_id(proto, name) else {
+                    continue;
+                };
+                let lx = (i & 0xF) as i32;
+                let lz = ((i >> 4) & 0xF) as i32;
+                let wy = base_y + ((i >> 8) & 0xF) as i32;
+                let wx = base_x.wrapping_add(lx);
+                let wz = base_z.wrapping_add(lz);
+                let packed_xz = (((lx & 0xF) << 4) | (lz & 0xF)) as u8;
+                let tag = extras_by_pos.get(&(wx, wy, wz)).and_then(|be| {
+                    convert_block_entity_nbt_for_version(name, wx, wy, wz, &be.nbt, version)
+                });
+                out.push((packed_xz, wy as i16, type_id, tag));
+                emitted_pos.insert((wx, wy, wz), ());
+            }
         }
     }
 
@@ -4978,5 +5484,127 @@ mod tests {
             !entries.iter().any(|(k, _)| k == "profile" || k == "SkullOwner"),
             "invalid SkullOwner must not leak into 1.20.5+ profile: {entries:?}"
         );
+    }
+
+    #[test]
+    fn empty_void_chunk_fast_path_matches_uncached_byte_for_byte_across_all_eras() {
+        let versions = [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_9,
+            ProtocolVersion::V1_9_4,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_13_2,
+            ProtocolVersion::V1_14_4,
+            ProtocolVersion::V1_15_2,
+            ProtocolVersion::V1_16,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_17_1,
+            ProtocolVersion::V1_18_2,
+            ProtocolVersion::V1_19_4,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_20_6,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_1,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+        ];
+
+        for ver in versions {
+            for sky in [true, false] {
+                for (cx, cz) in [(0, 0), (-7, 13), (42, -99)] {
+                    let (pkt_id, fast_payload) = encode_empty_void_chunk_packet(ver, cx, cz, sky);
+                    assert_eq!(pkt_id, ver.clientbound_ids_ref().chunk_data);
+
+                    let expected = translate_chunk_data_uncached(
+                        ver,
+                        Dimension::Overworld,
+                        sky,
+                        cx,
+                        cz,
+                        true,
+                        0,
+                        &PLAINS_BIOMES_256,
+                        &[],
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        fast_payload, expected,
+                        "empty void chunk byte mismatch for {ver} sky={sky} ({cx},{cz})"
+                    );
+
+                    // translate_chunk_data_with_sky_light must also hit the fast-path with identical bytes
+                    let via_translate = translate_chunk_data_with_sky_light(
+                        ver,
+                        Dimension::Overworld,
+                        sky,
+                        cx,
+                        cz,
+                        true,
+                        0,
+                        &PLAINS_BIOMES_256,
+                    )
+                    .unwrap();
+                    assert_eq!(via_translate, expected);
+                }
+
+                // 1.14–1.17.1 UpdateLight cached empty-void path must match uncached byte-for-byte
+                if (477..=756).contains(&ver.protocol) {
+                    let cached_ul = encode_update_light_with_sky_light(
+                        ver,
+                        Dimension::Overworld,
+                        sky,
+                        -5,
+                        19,
+                        0,
+                        &PLAINS_BIOMES_256,
+                    )
+                    .unwrap();
+                    let uncached_ul =
+                        encode_update_light_uncached(ver, sky, -5, 19, 0, &PLAINS_BIOMES_256)
+                            .unwrap();
+                    assert_eq!(cached_ul, uncached_ul, "UpdateLight void mismatch for {ver} sky={sky}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_hash_palette_handles_256_indirect_257_direct_and_sentinel_value() {
+        // Exactly 256 distinct values (including i32::MIN sentinel edge case) -> indirect 8-bit palette
+        let mut vals_256 = vec![0i32; 4096];
+        for (i, v) in vals_256.iter_mut().enumerate() {
+            let distinct = (i % 256) as i32;
+            *v = if distinct == 255 { i32::MIN } else { distinct * 37 };
+        }
+        let mut w_256 = PacketWriter::new();
+        write_paletted_blocks(&mut w_256, &vals_256, 4, 8, 15, false, true, false);
+        let mut r = PacketReader::new(w_256.as_slice());
+        assert_eq!(r.read_u8().unwrap(), 8); // 8-bit indirect palette
+        let pal_len = r.read_varint().unwrap() as usize;
+        assert_eq!(pal_len, 256);
+        let mut pal = Vec::with_capacity(pal_len);
+        for _ in 0..pal_len {
+            pal.push(r.read_varint().unwrap());
+        }
+        let long_cnt = r.read_varint().unwrap() as usize;
+        assert_eq!(long_cnt, 512); // 4096 / (64/8)
+        let mut longs = Vec::with_capacity(long_cnt);
+        for _ in 0..long_cnt {
+            longs.push(r.read_i64().unwrap());
+        }
+        assert!(r.is_empty());
+        let unpacked = unpack_non_spanning(&longs, 8, 4096);
+        for i in 0..4096 {
+            assert_eq!(pal[unpacked[i] as usize], vals_256[i]);
+        }
+
+        // 257 distinct values -> switches to direct 15-bit palette
+        let vals_257: Vec<i32> = (0..4096i32).map(|i| i % 257).collect();
+        let mut w_257 = PacketWriter::new();
+        write_paletted_blocks(&mut w_257, &vals_257, 4, 8, 15, false, true, false);
+        let mut r2 = PacketReader::new(w_257.as_slice());
+        assert_eq!(r2.read_u8().unwrap(), 15);
+        let long_cnt2 = r2.read_varint().unwrap() as usize;
+        assert_eq!(long_cnt2, 1024); // 4096 / (64/15)
     }
 }

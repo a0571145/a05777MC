@@ -107,7 +107,7 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
 
     // 1. Prepare English lobby config & BedWars configs pointing to real repo maps
     let maps_lobby = repo.join("maps/bw_lobby");
-    let maps_lighthouse = repo.join("maps/arenas/lighthouse");
+    let maps_sunspire = repo.join("maps/arenas/sunspire");
 
     let lobby_en_raw = std::fs::read_to_string(repo.join("config/lobby.en.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_en_raw)?;
@@ -140,12 +140,12 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
     std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
 
     let arena_raw =
-        std::fs::read_to_string(repo.join("config/bedwars/arenas/lighthouse.toml"))?;
+        std::fs::read_to_string(repo.join("config/bedwars/arenas/sunspire.toml"))?;
     let arena_rewritten = arena_raw.replace(
-        "world_dir = \"maps/arenas/lighthouse\"",
-        &format!("world_dir = \"{}\"", maps_lighthouse.display()),
+        "world_dir = \"maps/arenas/sunspire\"",
+        &format!("world_dir = \"{}\"", maps_sunspire.display()),
     );
-    std::fs::write(arenas_dir.join("lighthouse.toml"), arena_rewritten)?;
+    std::fs::write(arenas_dir.join("sunspire.toml"), arena_rewritten)?;
 
     let skin_provider = Arc::new(MockSkinProvider::new());
     skin_provider.insert("Dream", "EN_DREAM_VAL", "EN_DREAM_SIG");
@@ -299,9 +299,9 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
         "missing English KillTitle [Recruit] chat prefix: {chat_lines:?}"
     );
 
-    // 6. Join BedWars `lighthouse` arena with both players -> wait for match start -> verify English UI
-    c1.send_command("bw join lighthouse").await?;
-    c2.send_command("bw join lighthouse").await?;
+    // 6. Join BedWars `sunspire` arena with both players -> wait for match start -> verify English UI
+    c1.send_command("bw join sunspire").await?;
+    c2.send_command("bw join sunspire").await?;
     let bw_pkts1 = c1.collect_for(Duration::from_millis(2200), true).await?;
     let bw_pkts2 = c2.collect_for(Duration::from_millis(800), true).await?;
     assert_packets_have_no_cjk("bedwars-1.8.9", &bw_pkts1);

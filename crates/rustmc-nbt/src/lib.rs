@@ -521,4 +521,27 @@ mod tests {
             Err(NbtError::StringTooLong(65_536))
         ));
     }
+
+    #[test]
+    fn large_byte_array_and_ascii_fast_path_round_trip() {
+        let big: Vec<i8> = (0..18_000).map(|i| ((i * 73) as u8) as i8).collect();
+        let mut root = NbtCompound::new();
+        root.insert("ascii_key", "pure ASCII payload without NUL");
+        root.insert("unicode_key", "§aColor \0 and 😀");
+        root.insert("blocks", big.clone());
+
+        let bytes = to_bytes("ChunkRoot", &root).unwrap();
+        let (name, decoded) = from_bytes(&bytes).unwrap();
+        assert_eq!(name, "ChunkRoot");
+        assert_eq!(decoded.get_byte_array("blocks"), Some(big.as_slice()));
+        assert_eq!(
+            decoded.get_str("ascii_key"),
+            Some("pure ASCII payload without NUL")
+        );
+        assert_eq!(decoded.get_str("unicode_key"), Some("§aColor \0 and 😀"));
+
+        let net_bytes = to_network_bytes(&root).unwrap();
+        let net_decoded = from_network_bytes(&net_bytes).unwrap();
+        assert_eq!(net_decoded, root);
+    }
 }

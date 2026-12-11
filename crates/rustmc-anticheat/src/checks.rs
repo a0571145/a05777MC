@@ -25,8 +25,11 @@ pub enum CheckType {
 }
 
 impl CheckType {
+    /// Total number of anticheat checks in [`CheckType::ALL`].
+    pub const COUNT: usize = 14;
+
     /// Complete ordered list of all 14 checks.
-    pub const ALL: [CheckType; 14] = [
+    pub const ALL: [CheckType; Self::COUNT] = [
         Self::Fly,
         Self::Speed,
         Self::NoFall,
@@ -42,6 +45,26 @@ impl CheckType {
         Self::BedFucker,
         Self::BadPackets,
     ];
+
+    /// Dense zero-based index (`0..CheckType::COUNT`) matching [`CheckType::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fly => 0,
+            Self::Speed => 1,
+            Self::NoFall => 2,
+            Self::Phase => 3,
+            Self::Timer => 4,
+            Self::Step => 5,
+            Self::Velocity => 6,
+            Self::Reach => 7,
+            Self::KillAura => 8,
+            Self::AutoClicker => 9,
+            Self::Scaffold => 10,
+            Self::FastBreak => 11,
+            Self::BedFucker => 12,
+            Self::BadPackets => 13,
+        }
+    }
 
     /// Canonical lowercase configuration key matching `AnticheatConfig.checks`.
     pub const fn config_key(self) -> &'static str {

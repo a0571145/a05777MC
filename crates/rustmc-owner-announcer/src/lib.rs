@@ -290,7 +290,6 @@ impl Plugin for OwnerAnnouncerPlugin {
                 if server.get_player(ev.uuid).is_some_and(|p| p.invisible) {
                     return;
                 }
-                let online_mode = server.config().network.online_mode;
                 let lines = {
                     let guard = config.read();
                     guard

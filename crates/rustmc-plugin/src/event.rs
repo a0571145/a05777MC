@@ -8,7 +8,7 @@ use rustmc_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::any::{type_name, Any, TypeId};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -578,7 +578,7 @@ trait EventBusBackend: Send + Sync {
 
 struct ListenerEntry {
     id: ListenerId,
-    plugin_id: String,
+    plugin_id: Arc<str>,
     key: EventTypeKey,
     priority: EventPriority,
     seq: u64,
@@ -587,13 +587,163 @@ struct ListenerEntry {
     callback: Arc<ErasedCallback>,
 }
 
+struct PreparedListenerMeta {
+    key: EventTypeKey,
+    cross_dso_ambiguous: bool,
+    in_flight: Arc<AtomicUsize>,
+    plugin_in_flight: Arc<AtomicUsize>,
+}
+
+struct PreparedBucket {
+    listeners: Box<[PreparedListenerMeta]>,
+    plugin_counters: Box<[(Arc<AtomicUsize>, usize)]>,
+    uniform_key: Option<(usize, TypeId)>,
+}
+
+#[derive(Clone)]
+struct PreparedSnapshot {
+    bucket: Arc<PreparedBucket>,
+    callbacks: Arc<[Arc<ErasedCallback>]>,
+}
+
+impl PreparedSnapshot {
+    fn from_entries(entries: &[ListenerEntry], all_entries_for_ambiguity: &[ListenerEntry]) -> Self {
+        let mut listeners = Vec::with_capacity(entries.len());
+        let mut callbacks = Vec::with_capacity(entries.len());
+        let mut plugin_counters: Vec<(Arc<AtomicUsize>, usize)> = Vec::new();
+
+        let first_key = entries.first().map(|e| (e.key.dso_id, e.key.type_id));
+        let mut all_same_key = first_key.is_some();
+
+        for entry in entries {
+            if Some((entry.key.dso_id, entry.key.type_id)) != first_key {
+                all_same_key = false;
+            }
+            let ambiguous = listener_bucket_has_same_dso_ambiguity(
+                all_entries_for_ambiguity,
+                entry.key.size,
+                entry.key.align,
+            );
+            listeners.push(PreparedListenerMeta {
+                key: entry.key,
+                cross_dso_ambiguous: ambiguous,
+                in_flight: Arc::clone(&entry.in_flight),
+                plugin_in_flight: Arc::clone(&entry.plugin_in_flight),
+            });
+            callbacks.push(Arc::clone(&entry.callback));
+
+            if let Some((_, count)) = plugin_counters
+                .iter_mut()
+                .find(|(pc, _)| Arc::ptr_eq(pc, &entry.plugin_in_flight))
+            {
+                *count += 1;
+            } else {
+                plugin_counters.push((Arc::clone(&entry.plugin_in_flight), 1));
+            }
+        }
+
+        Self {
+            bucket: Arc::new(PreparedBucket {
+                listeners: listeners.into_boxed_slice(),
+                plugin_counters: plugin_counters.into_boxed_slice(),
+                uniform_key: if all_same_key { first_key } else { None },
+            }),
+            callbacks: Arc::from(callbacks),
+        }
+    }
+}
+
 #[derive(Default)]
 struct EventBusState {
     listeners: HashMap<String, Vec<ListenerEntry>>,
-    plugin_in_flight: HashMap<String, Arc<AtomicUsize>>,
+    buckets_by_name: HashMap<String, PreparedSnapshot>,
+    /// Fast-path `TypeId` lookup for host-DSO events when no external `cdylib` listener
+    /// is registered for that event name (zero `type_name` SipHash on the hot path).
+    fast_by_type_id: HashMap<TypeId, PreparedSnapshot>,
+    event_fast_type_ids: HashMap<String, Vec<TypeId>>,
+    cross_dso_listener_count: usize,
+    plugin_in_flight: HashMap<Arc<str>, Arc<AtomicUsize>>,
+}
+
+impl EventBusState {
+    fn rebuild_bucket(&mut self, event_name: &str, host_dso_id: usize) {
+        if let Some(old_tids) = self.event_fast_type_ids.remove(event_name) {
+            for tid in old_tids {
+                self.fast_by_type_id.remove(&tid);
+            }
+        }
+
+        let Some(entries) = self.listeners.get(event_name) else {
+            self.buckets_by_name.remove(event_name);
+            return;
+        };
+        if entries.is_empty() {
+            self.buckets_by_name.remove(event_name);
+            return;
+        }
+
+        let full_snapshot = PreparedSnapshot::from_entries(entries, entries);
+        let has_cross_dso = entries.iter().any(|e| e.key.dso_id != host_dso_id);
+
+        if !has_cross_dso {
+            if let Some((_, tid)) = full_snapshot.bucket.uniform_key {
+                self.fast_by_type_id.insert(tid, full_snapshot.clone());
+                self.event_fast_type_ids
+                    .insert(event_name.to_owned(), vec![tid]);
+            } else {
+                // Multiple distinct local types in the host DSO share this `type_name`:
+                // build one isolated fast-path `PreparedSnapshot` per `TypeId`.
+                let mut distinct_tids: Vec<TypeId> = Vec::new();
+                for entry in entries {
+                    if !distinct_tids.contains(&entry.key.type_id) {
+                        distinct_tids.push(entry.key.type_id);
+                    }
+                }
+                for &tid in &distinct_tids {
+                    let mut filtered_meta = Vec::new();
+                    let mut filtered_cbs = Vec::new();
+                    let mut plugin_counters: Vec<(Arc<AtomicUsize>, usize)> = Vec::new();
+                    for entry in entries {
+                        if entry.key.type_id == tid {
+                            filtered_meta.push(PreparedListenerMeta {
+                                key: entry.key,
+                                cross_dso_ambiguous: true,
+                                in_flight: Arc::clone(&entry.in_flight),
+                                plugin_in_flight: Arc::clone(&entry.plugin_in_flight),
+                            });
+                            filtered_cbs.push(Arc::clone(&entry.callback));
+                            if let Some((_, count)) = plugin_counters
+                                .iter_mut()
+                                .find(|(pc, _)| Arc::ptr_eq(pc, &entry.plugin_in_flight))
+                            {
+                                *count += 1;
+                            } else {
+                                plugin_counters.push((Arc::clone(&entry.plugin_in_flight), 1));
+                            }
+                        }
+                    }
+                    let snap = PreparedSnapshot {
+                        bucket: Arc::new(PreparedBucket {
+                            listeners: filtered_meta.into_boxed_slice(),
+                            plugin_counters: plugin_counters.into_boxed_slice(),
+                            uniform_key: Some((host_dso_id, tid)),
+                        }),
+                        callbacks: Arc::from(filtered_cbs),
+                    };
+                    self.fast_by_type_id.insert(tid, snap);
+                }
+                self.event_fast_type_ids
+                    .insert(event_name.to_owned(), distinct_tids);
+            }
+        }
+
+        self.buckets_by_name
+            .insert(event_name.to_owned(), full_snapshot);
+    }
 }
 
 struct HostEventBusBackend {
+    host_dso_id: usize,
     next_id: AtomicU64,
     next_seq: AtomicU64,
     state: RwLock<EventBusState>,
@@ -604,6 +754,7 @@ struct HostEventBusBackend {
 impl HostEventBusBackend {
     fn new() -> Self {
         Self {
+            host_dso_id: crate::current_dso_id(),
             next_id: AtomicU64::new(0),
             next_seq: AtomicU64::new(0),
             state: RwLock::new(EventBusState::default()),
@@ -613,48 +764,76 @@ impl HostEventBusBackend {
     }
 }
 
-struct EventBatchGuard<'a> {
+struct PreparedBucketGuard<'a> {
     backend: &'a HostEventBusBackend,
-    batch: VecDeque<(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<ErasedCallback>)>,
+    bucket: Arc<PreparedBucket>,
+    callbacks: Option<Arc<[Arc<ErasedCallback>]>>,
+    filter_key: Option<EventTypeKey>,
+    matched_count: usize,
+    tls_tracked: bool,
 }
 
-impl Drop for EventBatchGuard<'_> {
+impl Drop for PreparedBucketGuard<'_> {
     fn drop(&mut self) {
-        if self.batch.is_empty() {
-            return;
-        }
-        for (entry_counter, plugin_counter, callback) in self.batch.drain(..) {
-            drop(callback);
-            entry_counter.fetch_sub(1, Ordering::SeqCst);
-            plugin_counter.fetch_sub(1, Ordering::SeqCst);
-            self.backend.total_in_flight.fetch_sub(1, Ordering::SeqCst);
-            crate::untrack_held_counter(&entry_counter);
-            crate::untrack_held_counter(&plugin_counter);
-            crate::untrack_held_counter(&self.backend.total_in_flight);
-        }
-        self.backend.drain.notify_if_waiters();
-    }
-}
-
-struct ListenerCompletionGuard<'a> {
-    backend: &'a HostEventBusBackend,
-    entry_counter: Arc<AtomicUsize>,
-    plugin_counter: Arc<AtomicUsize>,
-    callback: Option<Arc<ErasedCallback>>,
-}
-
-impl Drop for ListenerCompletionGuard<'_> {
-    fn drop(&mut self) {
-        // Drop callback handle BEFORE decrementing in-flight counters so any destructor
-        // completes before `unregister` / `unregister_plugin` / `clear` returns.
+        // Drop callback handles BEFORE decrementing in-flight counters so any plugin
+        // destructor completes before `unregister` / `unregister_plugin` / `clear` returns.
         // (`ErasedCallback::drop` catches panics inside its registering DSO.)
-        drop(self.callback.take());
-        self.entry_counter.fetch_sub(1, Ordering::SeqCst);
-        self.plugin_counter.fetch_sub(1, Ordering::SeqCst);
-        self.backend.total_in_flight.fetch_sub(1, Ordering::SeqCst);
-        crate::untrack_held_counter(&self.entry_counter);
-        crate::untrack_held_counter(&self.plugin_counter);
-        crate::untrack_held_counter(&self.backend.total_in_flight);
+        drop(self.callbacks.take());
+
+        match self.filter_key {
+            None => {
+                for l in &self.bucket.listeners {
+                    l.in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
+                for (pc, count) in &self.bucket.plugin_counters {
+                    pc.fetch_sub(*count, Ordering::AcqRel);
+                }
+                self.backend
+                    .total_in_flight
+                    .fetch_sub(self.matched_count, Ordering::AcqRel);
+                if self.tls_tracked {
+                    crate::with_held_counters(|list| {
+                        for l in &self.bucket.listeners {
+                            crate::untrack_held_counter_in(list, &l.in_flight, 1);
+                        }
+                        for (pc, count) in &self.bucket.plugin_counters {
+                            crate::untrack_held_counter_in(list, pc, *count);
+                        }
+                        crate::untrack_held_counter_in(
+                            list,
+                            &self.backend.total_in_flight,
+                            self.matched_count,
+                        );
+                    });
+                }
+            }
+            Some(key) => {
+                for l in &self.bucket.listeners {
+                    if l.key.matches(&key, l.cross_dso_ambiguous) {
+                        l.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        l.plugin_in_flight.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                self.backend
+                    .total_in_flight
+                    .fetch_sub(self.matched_count, Ordering::AcqRel);
+                if self.tls_tracked {
+                    crate::with_held_counters(|list| {
+                        for l in &self.bucket.listeners {
+                            if l.key.matches(&key, l.cross_dso_ambiguous) {
+                                crate::untrack_held_counter_in(list, &l.in_flight, 1);
+                                crate::untrack_held_counter_in(list, &l.plugin_in_flight, 1);
+                            }
+                        }
+                        crate::untrack_held_counter_in(
+                            list,
+                            &self.backend.total_in_flight,
+                            self.matched_count,
+                        );
+                    });
+                }
+            }
+        }
         self.backend.drain.notify_if_waiters();
     }
 }
@@ -670,21 +849,27 @@ impl EventBusBackend for HostEventBusBackend {
     ) -> ListenerId {
         let id = ListenerId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let plugin_id_owned = plugin_id.to_owned();
+        let plugin_id_arc: Arc<str> = Arc::from(plugin_id);
         let event_name_owned = event_name.to_owned();
         let callback = Arc::new(callback);
 
         let mut state = self.state.write();
-        let plugin_in_flight = Arc::clone(
+        let plugin_in_flight = if let Some(existing) = state.plugin_in_flight.get(plugin_id) {
+            Arc::clone(existing)
+        } else {
+            let counter = Arc::new(AtomicUsize::new(0));
             state
                 .plugin_in_flight
-                .entry(plugin_id_owned.clone())
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
-        );
+                .insert(Arc::clone(&plugin_id_arc), Arc::clone(&counter));
+            counter
+        };
+        if key.dso_id != self.host_dso_id {
+            state.cross_dso_listener_count += 1;
+        }
         let entries = state.listeners.entry(event_name_owned).or_default();
         entries.push(ListenerEntry {
             id,
-            plugin_id: plugin_id_owned,
+            plugin_id: plugin_id_arc,
             key,
             priority,
             seq,
@@ -693,6 +878,7 @@ impl EventBusBackend for HostEventBusBackend {
             callback,
         });
         entries.sort_by_key(|entry| (entry.priority, entry.seq));
+        state.rebuild_bucket(event_name, self.host_dso_id);
         id
     }
 
@@ -700,18 +886,26 @@ impl EventBusBackend for HostEventBusBackend {
         let removed: Option<ListenerEntry> = {
             let mut state = self.state.write();
             let mut found = None;
-            let mut empty_key: Option<String> = None;
+            let mut modified_event: Option<(String, bool)> = None;
             for (event_name, entries) in &mut state.listeners {
                 if let Some(pos) = entries.iter().position(|entry| entry.id == id) {
-                    found = Some(entries.remove(pos));
-                    if entries.is_empty() {
-                        empty_key = Some(event_name.clone());
-                    }
+                    let entry = entries.remove(pos);
+                    modified_event = Some((event_name.clone(), entries.is_empty()));
+                    found = Some(entry);
                     break;
                 }
             }
-            if let Some(key) = empty_key {
-                state.listeners.remove(&key);
+            if let Some(ref entry) = found {
+                if entry.key.dso_id != self.host_dso_id {
+                    state.cross_dso_listener_count =
+                        state.cross_dso_listener_count.saturating_sub(1);
+                }
+            }
+            if let Some((event_name, became_empty)) = modified_event {
+                if became_empty {
+                    state.listeners.remove(&event_name);
+                }
+                state.rebuild_bucket(&event_name, self.host_dso_id);
             }
             found
         };
@@ -729,22 +923,33 @@ impl EventBusBackend for HostEventBusBackend {
         let (removed, plugin_counter): (Vec<ListenerEntry>, Option<Arc<AtomicUsize>>) = {
             let mut state = self.state.write();
             let mut extracted = Vec::new();
-            let mut empty_keys = Vec::new();
+            let mut modified_events = Vec::new();
             for (event_name, entries) in &mut state.listeners {
                 let mut i = 0;
+                let mut changed = false;
                 while i < entries.len() {
-                    if entries[i].plugin_id == plugin_id {
+                    if entries[i].plugin_id.as_ref() == plugin_id {
                         extracted.push(entries.remove(i));
+                        changed = true;
                     } else {
                         i += 1;
                     }
                 }
-                if entries.is_empty() {
-                    empty_keys.push(event_name.clone());
+                if changed {
+                    modified_events.push((event_name.clone(), entries.is_empty()));
                 }
             }
-            for key in empty_keys {
-                state.listeners.remove(&key);
+            for entry in &extracted {
+                if entry.key.dso_id != self.host_dso_id {
+                    state.cross_dso_listener_count =
+                        state.cross_dso_listener_count.saturating_sub(1);
+                }
+            }
+            for (event_name, became_empty) in modified_events {
+                if became_empty {
+                    state.listeners.remove(&event_name);
+                }
+                state.rebuild_bucket(&event_name, self.host_dso_id);
             }
             let counter = state.plugin_in_flight.get(plugin_id).cloned();
             (extracted, counter)
@@ -762,6 +967,10 @@ impl EventBusBackend for HostEventBusBackend {
         let drained = {
             let mut state = self.state.write();
             let listeners = std::mem::take(&mut state.listeners);
+            state.buckets_by_name.clear();
+            state.fast_by_type_id.clear();
+            state.event_fast_type_ids.clear();
+            state.cross_dso_listener_count = 0;
             // Retain non-zero `plugin_in_flight` counters while draining so concurrent
             // `unregister_plugin(id)` calls still observe in-flight callbacks.
             state
@@ -778,74 +987,145 @@ impl EventBusBackend for HostEventBusBackend {
     }
 
     unsafe fn fire(&self, event_name: &str, key: EventTypeKey, event_ptr: *mut ()) {
-        let batch: Vec<(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<ErasedCallback>)> = {
+        let (snapshot, is_uniform_match, matched_count) = {
             let state = self.state.read();
-            let Some(entries) = state.listeners.get(event_name) else {
+            let snapshot_ref = if key.dso_id == self.host_dso_id {
+                if let Some(fast) = state.fast_by_type_id.get(&key.type_id) {
+                    fast
+                } else if state.cross_dso_listener_count == 0 {
+                    return;
+                } else if let Some(slow) = state.buckets_by_name.get(event_name) {
+                    slow
+                } else {
+                    return;
+                }
+            } else if let Some(slow) = state.buckets_by_name.get(event_name) {
+                slow
+            } else {
                 return;
             };
-            let ambiguous = listener_bucket_has_same_dso_ambiguity(entries, key.size, key.align);
-            let mut collected = Vec::new();
-            for entry in entries {
-                if entry.key.matches(&key, ambiguous) {
-                    entry.in_flight.fetch_add(1, Ordering::SeqCst);
-                    entry.plugin_in_flight.fetch_add(1, Ordering::SeqCst);
-                    self.total_in_flight.fetch_add(1, Ordering::SeqCst);
-                    crate::track_held_counter(&entry.in_flight);
-                    crate::track_held_counter(&entry.plugin_in_flight);
-                    crate::track_held_counter(&self.total_in_flight);
-                    collected.push((
-                        Arc::clone(&entry.in_flight),
-                        Arc::clone(&entry.plugin_in_flight),
-                        Arc::clone(&entry.callback),
-                    ));
+
+            let bucket = &snapshot_ref.bucket;
+            if bucket.listeners.is_empty() {
+                return;
+            }
+
+            let is_uniform = bucket.uniform_key == Some((key.dso_id, key.type_id));
+            let matched = if is_uniform {
+                let count = bucket.listeners.len();
+                for l in &bucket.listeners {
+                    l.in_flight.fetch_add(1, Ordering::AcqRel);
+                }
+                for (pc, c) in &bucket.plugin_counters {
+                    pc.fetch_add(*c, Ordering::AcqRel);
+                }
+                self.total_in_flight.fetch_add(count, Ordering::AcqRel);
+                count
+            } else {
+                let mut count = 0usize;
+                for l in &bucket.listeners {
+                    if l.key.matches(&key, l.cross_dso_ambiguous) {
+                        l.in_flight.fetch_add(1, Ordering::AcqRel);
+                        l.plugin_in_flight.fetch_add(1, Ordering::AcqRel);
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    return;
+                }
+                self.total_in_flight.fetch_add(count, Ordering::AcqRel);
+                count
+            };
+
+            (snapshot_ref.clone(), is_uniform, matched)
+        };
+
+        let mut guard = PreparedBucketGuard {
+            backend: self,
+            bucket: snapshot.bucket,
+            callbacks: Some(snapshot.callbacks),
+            filter_key: if is_uniform_match { None } else { Some(key) },
+            matched_count,
+            tls_tracked: false,
+        };
+
+        crate::with_held_counters(|list| {
+            if is_uniform_match {
+                for l in &guard.bucket.listeners {
+                    crate::track_held_counter_in(list, &l.in_flight, 1);
+                }
+                for (pc, c) in &guard.bucket.plugin_counters {
+                    crate::track_held_counter_in(list, pc, *c);
+                }
+            } else {
+                for l in &guard.bucket.listeners {
+                    if l.key.matches(&key, l.cross_dso_ambiguous) {
+                        crate::track_held_counter_in(list, &l.in_flight, 1);
+                        crate::track_held_counter_in(list, &l.plugin_in_flight, 1);
+                    }
                 }
             }
-            collected
-        };
+            crate::track_held_counter_in(list, &self.total_in_flight, matched_count);
+        });
+        guard.tls_tracked = true;
 
-        if batch.is_empty() {
-            return;
-        }
-
-        let mut guard = EventBatchGuard {
-            backend: self,
-            batch: VecDeque::from(batch),
-        };
-
-        while let Some((entry_counter, plugin_counter, callback)) = guard.batch.pop_front() {
-            let completion = ListenerCompletionGuard {
-                backend: self,
-                entry_counter,
-                plugin_counter,
-                callback: Some(callback),
-            };
-            let cb = completion
-                .callback
-                .as_ref()
-                .expect("callback alive during invocation");
-            // SAFETY: `entry.key.matches(&key, ambiguous)` verified type compatibility and caller
-            // guarantees `event_ptr` points to a valid `&mut E` for this dispatch. Panics are
-            // caught inside the registering DSO so unwinding never crosses a `cdylib` boundary.
-            unsafe {
-                cb.invoke(event_ptr, &mut |msg| {
-                    tracing::error!(
-                        event = event_name,
-                        panic = %msg,
-                        "event listener panicked during dispatch"
-                    );
-                });
+        let callbacks = guard
+            .callbacks
+            .as_ref()
+            .expect("callbacks alive during dispatch");
+        if is_uniform_match {
+            for cb in callbacks.iter() {
+                // SAFETY: `uniform_key == Some((key.dso_id, key.type_id))` verified exact same-DSO
+                // `TypeId` equality and caller guarantees `event_ptr` points to a valid `&mut E`.
+                unsafe {
+                    cb.invoke(event_ptr, &mut |msg| {
+                        tracing::error!(
+                            event = event_name,
+                            panic = %msg,
+                            "event listener panicked during dispatch"
+                        );
+                    });
+                }
+            }
+        } else {
+            for (meta, cb) in guard.bucket.listeners.iter().zip(callbacks.iter()) {
+                if meta.key.matches(&key, meta.cross_dso_ambiguous) {
+                    // SAFETY: `meta.key.matches(&key, meta.cross_dso_ambiguous)` verified type
+                    // compatibility and caller guarantees `event_ptr` points to a valid `&mut E`.
+                    unsafe {
+                        cb.invoke(event_ptr, &mut |msg| {
+                            tracing::error!(
+                                event = event_name,
+                                panic = %msg,
+                                "event listener panicked during dispatch"
+                            );
+                        });
+                    }
+                }
             }
         }
     }
 
     fn listener_count(&self, event_name: &str, key: EventTypeKey) -> usize {
         let state = self.state.read();
-        state.listeners.get(event_name).map_or(0, |entries| {
-            let ambiguous = listener_bucket_has_same_dso_ambiguity(entries, key.size, key.align);
-            entries
-                .iter()
-                .filter(|e| e.key.matches(&key, ambiguous))
-                .count()
+        if key.dso_id == self.host_dso_id {
+            if let Some(fast) = state.fast_by_type_id.get(&key.type_id) {
+                return fast.bucket.listeners.len();
+            }
+            if state.cross_dso_listener_count == 0 {
+                return 0;
+            }
+        }
+        state.buckets_by_name.get(event_name).map_or(0, |snap| {
+            if snap.bucket.uniform_key == Some((key.dso_id, key.type_id)) {
+                snap.bucket.listeners.len()
+            } else {
+                snap.bucket
+                    .listeners
+                    .iter()
+                    .filter(|l| l.key.matches(&key, l.cross_dso_ambiguous))
+                    .count()
+            }
         })
     }
 

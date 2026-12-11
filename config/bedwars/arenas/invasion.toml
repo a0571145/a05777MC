@@ -1,15 +1,16 @@
-# BedWars Arena: Invasion (4-Team Quads)
-# Space/alien-themed 4-team arena verified in maps/arenas/invasion
+# RustMC 100% Original BedWars Arena: 星际前哨 (Invasion)
+# Theme: Upgraded sci-fi orbital station with tapered asteroid crags, cyan-glass command domes, hovering multi-ring UFO mothership, and skywalk ring
+# Layout: 4-Team Cardinal Orbital | Mode: quads
 
 id = "invasion"
-display_name = "入侵行动 (Invasion)"
+display_name = "星际前哨 (Invasion)"
 mode = "quads"
 min_players = 4
 max_players = 16
 team_size = 4
 world_name = "arena_invasion"
 world_dir = "maps/arenas/invasion"
-void_y = 35.0
+void_y = 36.0
 
 [waiting_lobby]
 x = 0.5
@@ -20,81 +21,76 @@ pitch = 0.0
 
 [spectator_spawn]
 x = 0.5
-y = 92.0
-z = 0.5
+y = 88.0
+z = -27.5
 yaw = 0.0
-pitch = 25.0
+pitch = 34.2
 
 [bounds_min]
-x = -110
-y = 20
-z = -110
+x = -96
+y = 24
+z = -96
 
 [bounds_max]
-x = 110
+x = 96
 y = 110
-z = 110
+z = 96
 
 [[teams]]
 color = "red"
-spawn = { x = 0.5, y = 65.0, z = -74.5, yaw = 0.0, pitch = 0.0 }
-bed_foot = { x = 0, y = 65, z = -68 }
-bed_head = { x = 0, y = 65, z = -67 }
-forge = { x = 0.5, y = 65.0, z = -77.5 }
-shop_npc = { x = 5.5, y = 65.0, z = -75.5, yaw = 90.0, pitch = 0.0 }
-upgrade_npc = { x = -4.5, y = 65.0, z = -75.5, yaw = -90.0, pitch = 0.0 }
+spawn = { x = 0.5, y = 65.0, z = -70.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 65, z = -65 }
+bed_head = { x = 0, y = 65, z = -64 }
+forge = { x = 0.5, y = 65.0, z = -74.5 }
+shop_npc = { x = 5.5, y = 65.0, z = -71.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = -4.5, y = 65.0, z = -71.5, yaw = -68.2, pitch = 0.0 }
 
 [[teams]]
 color = "blue"
-spawn = { x = 75.5, y = 65.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
-bed_foot = { x = 68, y = 65, z = 0 }
-bed_head = { x = 67, y = 65, z = 0 }
-forge = { x = 78.5, y = 65.0, z = 0.5 }
-shop_npc = { x = 76.5, y = 65.0, z = 5.5, yaw = 180.0, pitch = 0.0 }
-upgrade_npc = { x = 76.5, y = 65.0, z = -4.5, yaw = 0.0, pitch = 0.0 }
+spawn = { x = 71.5, y = 65.0, z = 0.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 65, y = 65, z = 0 }
+bed_head = { x = 64, y = 65, z = 0 }
+forge = { x = 75.5, y = 65.0, z = 0.5 }
+shop_npc = { x = 72.5, y = 65.0, z = 5.5, yaw = 158.2, pitch = 0.0 }
+upgrade_npc = { x = 72.5, y = 65.0, z = -4.5, yaw = 21.8, pitch = 0.0 }
 
 [[teams]]
 color = "green"
-spawn = { x = 0.5, y = 65.0, z = 75.5, yaw = 180.0, pitch = 0.0 }
-bed_foot = { x = 0, y = 65, z = 68 }
-bed_head = { x = 0, y = 65, z = 67 }
-forge = { x = 0.5, y = 65.0, z = 78.5 }
-shop_npc = { x = -4.5, y = 65.0, z = 76.5, yaw = -90.0, pitch = 0.0 }
-upgrade_npc = { x = 5.5, y = 65.0, z = 76.5, yaw = 90.0, pitch = 0.0 }
+spawn = { x = 0.5, y = 65.0, z = 71.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 0, y = 65, z = 65 }
+bed_head = { x = 0, y = 65, z = 64 }
+forge = { x = 0.5, y = 65.0, z = 75.5 }
+shop_npc = { x = -4.5, y = 65.0, z = 72.5, yaw = -111.8, pitch = 0.0 }
+upgrade_npc = { x = 5.5, y = 65.0, z = 72.5, yaw = 111.8, pitch = 0.0 }
 
 [[teams]]
 color = "yellow"
-spawn = { x = -74.5, y = 65.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
-bed_foot = { x = -68, y = 65, z = 0 }
-bed_head = { x = -67, y = 65, z = 0 }
-forge = { x = -77.5, y = 65.0, z = 0.5 }
-shop_npc = { x = -75.5, y = 65.0, z = -4.5, yaw = 0.0, pitch = 0.0 }
-upgrade_npc = { x = -75.5, y = 65.0, z = 5.5, yaw = 180.0, pitch = 0.0 }
+spawn = { x = -70.5, y = 65.0, z = 0.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -65, y = 65, z = 0 }
+bed_head = { x = -64, y = 65, z = 0 }
+forge = { x = -74.5, y = 65.0, z = 0.5 }
+shop_npc = { x = -71.5, y = 65.0, z = -4.5, yaw = -21.8, pitch = 0.0 }
+upgrade_npc = { x = -71.5, y = 65.0, z = 5.5, yaw = -158.2, pitch = 0.0 }
 
 [[diamond_generators]]
-x = -41.5
+x = 44.5
 y = 66.0
-z = -41.5
+z = -43.5
 
 [[diamond_generators]]
-x = 42.5
+x = 44.5
 y = 66.0
-z = -41.5
+z = 44.5
 
 [[diamond_generators]]
-x = 42.5
+x = -43.5
 y = 66.0
-z = 42.5
+z = 44.5
 
 [[diamond_generators]]
-x = -41.5
+x = -43.5
 y = 66.0
-z = 42.5
-
-[[emerald_generators]]
-x = -10.5
-y = 65.0
-z = -10.5
+z = -43.5
 
 [[emerald_generators]]
 x = 11.5
@@ -110,3 +106,8 @@ z = 11.5
 x = -10.5
 y = 65.0
 z = 11.5
+
+[[emerald_generators]]
+x = -10.5
+y = 65.0
+z = -10.5

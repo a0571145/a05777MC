@@ -1,0 +1,75 @@
+# RustMC 100% Original BedWars Arena: 绿洲对决 (Oasis Duel)
+# Theme: Desert canyon oasis with striped merchant canopies, sculpted palms, terraced oasis pavilion, and twin obelisks
+# Layout: 2-Team 4v4 Side-by-Side | Mode: 4v4
+
+id = "oasis_duel_4v4"
+display_name = "绿洲对决 (Oasis Duel)"
+mode = "4v4"
+min_players = 2
+max_players = 8
+team_size = 4
+world_name = "arena_oasis_duel_4v4"
+world_dir = "maps/arenas/oasis_duel"
+void_y = 38.0
+
+[waiting_lobby]
+x = 0.5
+y = 116.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 88.0
+z = -21.5
+yaw = 0.0
+pitch = 34.2
+
+[bounds_min]
+x = -73
+y = 26
+z = -70
+
+[bounds_max]
+x = 73
+y = 110
+z = 55
+
+[[teams]]
+color = "red"
+spawn = { x = -23.5, y = 65.0, z = -44.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = -24, y = 65, z = -39 }
+bed_head = { x = -24, y = 65, z = -38 }
+forge = { x = -23.5, y = 65.0, z = -48.5 }
+shop_npc = { x = -18.5, y = 65.0, z = -45.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = -28.5, y = 65.0, z = -45.5, yaw = -68.2, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 24.5, y = 65.0, z = -44.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 24, y = 65, z = -39 }
+bed_head = { x = 24, y = 65, z = -38 }
+forge = { x = 24.5, y = 65.0, z = -48.5 }
+shop_npc = { x = 29.5, y = 65.0, z = -45.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = 19.5, y = 65.0, z = -45.5, yaw = -68.2, pitch = 0.0 }
+
+[[diamond_generators]]
+x = -41.5
+y = 66.0
+z = -3.5
+
+[[diamond_generators]]
+x = 42.5
+y = 66.0
+z = -3.5
+
+[[emerald_generators]]
+x = -8.5
+y = 65.0
+z = 6.5
+
+[[emerald_generators]]
+x = 9.5
+y = 65.0
+z = 6.5

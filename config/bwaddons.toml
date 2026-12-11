@@ -3,8 +3,10 @@
 quick_deposit_enabled = true
 
 rush = [
-  "rush_speedway",
-  "rush_lighthouse",
+  "rush_sunspire",
+  "rush_clockwork",
+  "rush_amber",
+  "rush_oasis_4v4",
 ]
 
 fast_bridge_max_blocks = 5

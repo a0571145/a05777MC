@@ -1137,6 +1137,7 @@ name = "rustmc-integration-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "rustmc-anticheat",
  "rustmc-bedwars",
  "rustmc-bedwars-api",
@@ -1181,6 +1182,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "dashmap",
  "parking_lot",
  "rustmc-bedwars-api",
  "rustmc-plugin",

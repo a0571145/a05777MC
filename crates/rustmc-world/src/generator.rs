@@ -18,6 +18,13 @@ pub trait WorldGenerator: Send + Sync {
 
     /// Returns the default world spawn [`Location`].
     fn spawn_location(&self) -> Location;
+
+    /// Returns `true` if this generator always produces empty all-air void chunks with default
+    /// biomes (`Chunk::new(pos)`), allowing read-only world queries and chunk streaming to avoid
+    /// allocating and caching empty [`Chunk`] structs in memory.
+    fn is_empty_void(&self) -> bool {
+        false
+    }
 }
 
 /// Classic superflat generator: bedrock (`y=0`), 2 dirt (`y=1..=2`), grass (`y=3`).
@@ -124,6 +131,10 @@ impl WorldGenerator for EmptyGenerator {
 
     fn spawn_location(&self) -> Location {
         Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true)
+    }
+
+    fn is_empty_void(&self) -> bool {
+        true
     }
 }
 

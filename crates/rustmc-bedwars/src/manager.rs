@@ -34,6 +34,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Lightweight per-player routing metadata cached in `player_index` so hot-path movement checks
+/// can short-circuit `to.y >= void_y` without locking `ArenaRuntime` or cloning global config.
+#[derive(Clone, Debug)]
+struct PlayerArenaEntry {
+    arena_id: ArenaId,
+    team: Option<TeamColor>,
+    void_y: f64,
+}
+
 /// Multi-arena coordinator implementing [`BedwarsApi`] and routing player/world events.
 ///
 /// Lock discipline (strict total order, zero deadlocks):
@@ -50,12 +59,12 @@ use uuid::Uuid;
 ///   `CosmeticHook`, and non-cancellable `EventBus::fire`) are deferred into [`DeferredEffect`]s
 ///   and executed only after every lock is released.
 pub struct BedwarsManager {
-    pub global: RwLock<BedwarsGlobalConfig>,
+    pub global: RwLock<Arc<BedwarsGlobalConfig>>,
     membership_lock: Mutex<()>,
     arenas: RwLock<HashMap<ArenaId, Arc<Mutex<ArenaRuntime>>>>,
     disk_loaded_arenas: RwLock<HashSet<ArenaId>>,
     snapshot_cache: RwLock<HashMap<ArenaId, ArenaSnapshot>>,
-    player_index: RwLock<HashMap<Uuid, (ArenaId, Option<TeamColor>)>>,
+    player_index: RwLock<HashMap<Uuid, PlayerArenaEntry>>,
     reconnect_index: RwLock<HashMap<Uuid, ArenaId>>,
     transfer_seq_counter: AtomicU64,
     player_transfer_seq: RwLock<HashMap<Uuid, u64>>,
@@ -66,6 +75,7 @@ pub struct BedwarsManager {
     config_root: RwLock<PathBuf>,
     lobby_quick_buy_views: RwLock<HashMap<Uuid, OpenShopView>>,
     tick_subcounter: AtomicU64,
+    arena_phase_counter: AtomicU64,
 }
 
 impl BedwarsManager {
@@ -78,7 +88,7 @@ impl BedwarsManager {
     ) -> Self {
         let hooks = Arc::new(RwLock::new(ExtensionHooks::new(Arc::clone(&file_stats))));
         Self {
-            global: RwLock::new(global),
+            global: RwLock::new(Arc::new(global)),
             membership_lock: Mutex::new(()),
             arenas: RwLock::new(HashMap::new()),
             disk_loaded_arenas: RwLock::new(HashSet::new()),
@@ -94,7 +104,18 @@ impl BedwarsManager {
             config_root: RwLock::new(PathBuf::from(".")),
             lobby_quick_buy_views: RwLock::new(HashMap::new()),
             tick_subcounter: AtomicU64::new(0),
+            arena_phase_counter: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn global_cfg(&self) -> Arc<BedwarsGlobalConfig> {
+        Arc::clone(&self.global.read())
+    }
+
+    /// Synchronously flushes any dirty BedWars player stats JSON to disk immediately.
+    pub fn flush_stats(&self) -> anyhow::Result<bool> {
+        self.file_stats.flush_now()
     }
 
     /// Sets the base directory used to resolve relative `config/bedwars/` paths.
@@ -109,7 +130,7 @@ impl BedwarsManager {
         if global_path.is_file() {
             let raw = std::fs::read_to_string(&global_path)?;
             let parsed: BedwarsGlobalConfig = toml::from_str(&raw)?;
-            *self.global.write() = parsed;
+            *self.global.write() = Arc::new(parsed);
         }
         self.reload_arenas()
     }
@@ -119,7 +140,7 @@ impl BedwarsManager {
     }
 
     fn arena_arc_for_player(&self, uuid: Uuid) -> Option<Arc<Mutex<ArenaRuntime>>> {
-        let arena_id = self.player_index.read().get(&uuid)?.0.clone();
+        let arena_id = self.player_index.read().get(&uuid)?.arena_id.clone();
         self.get_arena_arc(&arena_id)
     }
 
@@ -138,22 +159,71 @@ impl BedwarsManager {
             == seq
     }
 
-    /// Updates leaf caches (`snapshot_cache`, `player_index`, `reconnect_index`) and stamps
-    /// monotonic per-player transfer sequences **while still holding `arena_arc.lock()`**,
-    /// returning only [`DeferredEffect`]s to be executed after dropping all locks.
+    /// Updates leaf caches (`snapshot_cache`, `player_index`, `reconnect_index`) incrementally
+    /// based on `ArenaRuntime`'s dirty flags and stamps monotonic per-player transfer sequences
+    /// **while still holding `arena_arc.lock()`**, returning only [`DeferredEffect`]s to be
+    /// executed after dropping all locks.
     fn sync_caches_and_take_effects(
         &self,
         arena: &mut ArenaRuntime,
         schedule: &rustmc_bedwars_api::PhaseScheduleConfig,
     ) -> Vec<DeferredEffect> {
-        let arena_id = arena.config.id.clone();
-        let snapshot = arena.snapshot(schedule);
-        let players = arena.player_assignments();
-        let disconnected = arena.disconnected_uuids();
+        let (dirty_membership, dirty_snapshot) = arena.take_dirty_flags();
+
+        if dirty_snapshot {
+            let snapshot = arena.snapshot(schedule);
+            self.snapshot_cache
+                .write()
+                .insert(arena.config.id.clone(), snapshot);
+        }
+
+        if dirty_membership {
+            let arena_id = arena.config.id.clone();
+            let void_y = arena.config.void_y;
+            let (prev_players, prev_disc) = arena.take_last_indexed();
+            let cur_players = arena.player_assignments();
+            let cur_disc = arena.disconnected_uuids();
+
+            {
+                let mut idx = self.player_index.write();
+                for (old_uid, _) in &prev_players {
+                    if !arena.contains_player(*old_uid)
+                        && idx.get(old_uid).is_some_and(|e| e.arena_id == arena_id)
+                    {
+                        idx.remove(old_uid);
+                    }
+                }
+                for &(uid, team) in &cur_players {
+                    idx.insert(
+                        uid,
+                        PlayerArenaEntry {
+                            arena_id: arena_id.clone(),
+                            team,
+                            void_y,
+                        },
+                    );
+                }
+            }
+
+            if !prev_disc.is_empty() || !cur_disc.is_empty() {
+                let mut ridx = self.reconnect_index.write();
+                for old_uid in &prev_disc {
+                    if !arena.has_reconnect(*old_uid)
+                        && ridx.get(old_uid).is_some_and(|aid| aid == &arena_id)
+                    {
+                        ridx.remove(old_uid);
+                    }
+                }
+                for &uid in &cur_disc {
+                    ridx.insert(uid, arena_id.clone());
+                }
+            }
+
+            arena.set_last_indexed(cur_players, cur_disc);
+        }
+
         let epoch_bumps = arena.take_transfer_epoch_bumps();
         let mut effects = arena.take_effects();
-
-        self.update_caches(&arena_id, snapshot, players, disconnected);
 
         for uid in epoch_bumps {
             let _ = self.next_transfer_seq(uid);
@@ -166,38 +236,11 @@ impl BedwarsManager {
         effects
     }
 
-    fn update_caches(
-        &self,
-        arena_id: &str,
-        snapshot: ArenaSnapshot,
-        players: Vec<(Uuid, Option<TeamColor>)>,
-        disconnected: Vec<Uuid>,
-    ) {
-        self.snapshot_cache
-            .write()
-            .insert(arena_id.to_string(), snapshot);
-
-        {
-            let mut idx = self.player_index.write();
-            idx.retain(|_, (aid, _)| aid != arena_id);
-            for (uid, team) in players {
-                idx.insert(uid, (arena_id.to_string(), team));
-            }
-        }
-        {
-            let mut ridx = self.reconnect_index.write();
-            ridx.retain(|_, aid| aid != arena_id);
-            for uid in disconnected {
-                ridx.insert(uid, arena_id.to_string());
-            }
-        }
-    }
-
     fn remove_arena_from_caches(&self, arena_id: &str) {
         self.snapshot_cache.write().remove(arena_id);
         self.player_index
             .write()
-            .retain(|_, (aid, _)| aid != arena_id);
+            .retain(|_, entry| entry.arena_id != arena_id);
         self.reconnect_index
             .write()
             .retain(|_, aid| aid != arena_id);
@@ -359,7 +402,7 @@ impl BedwarsManager {
         F: FnOnce(&mut ArenaRuntime, &BedwarsGlobalConfig) -> R,
     {
         let arena_arc = self.arena_arc_for_player(uuid)?;
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let (result, effects) = {
             let mut arena = arena_arc.lock();
             if !arena.contains_player(uuid) {
@@ -396,9 +439,9 @@ impl BedwarsManager {
         Some(self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule))
     }
 
-    /// Stops and rolls back every active arena (called on plugin disable).
+    /// Stops and rolls back every active arena and flushes all pending stats to disk (called on plugin disable).
     pub fn shutdown_reset_all(&self) {
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let arena_arcs: Vec<Arc<Mutex<ArenaRuntime>>> =
             self.arenas.read().values().cloned().collect();
         for arena_arc in arena_arcs {
@@ -414,6 +457,7 @@ impl BedwarsManager {
             self.execute_effects(effects);
         }
         self.lobby_quick_buy_views.write().clear();
+        self.file_stats.stop_and_flush();
     }
 
     fn dispatch_generator_spawns(
@@ -496,7 +540,7 @@ impl BedwarsManager {
             if ev.cancelled {
                 continue;
             }
-            let global = self.global.read().clone();
+            let global = self.global_cfg();
             let (custom_to_run, effects) = {
                 let mut arena = arena_arc.lock();
                 let res = arena.commit_trap_trigger_under_lock(
@@ -520,14 +564,13 @@ impl BedwarsManager {
         }
     }
 
-    /// Advances all arenas by 1 server tick (20 Hz fast tick + 1 Hz every 20 ticks).
+    /// Advances all arenas by 1 server tick (20 Hz fast tick + staggered 1 Hz every 20 ticks).
     pub fn tick(&self) {
         let count = self
             .tick_subcounter
             .fetch_add(1, Ordering::Relaxed)
             + 1;
-        let global = self.global.read().clone();
-        let is_1s = count.is_multiple_of(20);
+        let global = self.global_cfg();
 
         let arena_arcs: Vec<Arc<Mutex<ArenaRuntime>>> =
             self.arenas.read().values().cloned().collect();
@@ -537,9 +580,10 @@ impl BedwarsManager {
             let tick_out = {
                 let mut arena = arena_arc.lock();
                 if arena.is_idle() {
-                    arena.bump_idle_tick();
+                    arena.tick_idle(self.server.as_ref());
                     None
                 } else {
+                    let is_1s = (count + arena.phase_offset()).is_multiple_of(20);
                     let (traps, mut spawns) =
                         arena.tick_fast(&global, &self.hooks, self.server.as_ref());
                     let sb_batch = if is_1s {
@@ -572,7 +616,7 @@ impl BedwarsManager {
 
     /// Routes player disconnect events (allowing reconnect grace when bed is alive).
     pub fn on_player_quit(&self, uuid: Uuid) {
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let effects = {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&uuid);
@@ -587,10 +631,34 @@ impl BedwarsManager {
     /// Routes movement updates for void-kill / waiting-lobby void rescue checks.
     /// Returns `true` if `PlayerMoveEvent` should be cancelled to avoid overwriting teleport.
     pub fn on_player_move(&self, uuid: Uuid, to: Location) -> bool {
-        self.with_player_arena(uuid, |arena, global| {
-            arena.handle_player_move(uuid, to, global, &self.hooks, self.server.as_ref())
-        })
-        .unwrap_or(false)
+        // Fast-path: check `to.y >= void_y` from `player_index` BEFORE locking `ArenaRuntime`,
+        // cloning `BedwarsGlobalConfig`, calling `server.player_world()`, or syncing caches!
+        let arena_id = {
+            let idx = self.player_index.read();
+            let Some(entry) = idx.get(&uuid) else {
+                return false;
+            };
+            if to.y >= entry.void_y {
+                return false;
+            }
+            entry.arena_id.clone()
+        };
+        let Some(arena_arc) = self.get_arena_arc(&arena_id) else {
+            return false;
+        };
+        let global = self.global_cfg();
+        let (result, effects) = {
+            let mut arena = arena_arc.lock();
+            if !arena.contains_player(uuid) {
+                return false;
+            }
+            let result =
+                arena.handle_player_move(uuid, to, &global, &self.hooks, self.server.as_ref());
+            let effects = self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+            (result, effects)
+        };
+        self.execute_effects(effects);
+        result
     }
 
     /// Routes block break events; returns `true` if the break should be cancelled.
@@ -603,7 +671,7 @@ impl BedwarsManager {
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
             return false;
         };
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let cand_opt = {
             let mut arena = arena_arc.lock();
             if !arena.contains_player(uuid) {
@@ -776,7 +844,7 @@ impl BedwarsManager {
         if ev.cancelled {
             return true;
         }
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let (cancel, effects) = {
             let mut arena = arena_arc.lock();
             let cancel = if arena.contains_player(uuid)
@@ -889,7 +957,7 @@ impl BedwarsManager {
 
         // Empty Bucket (`325`): scoop placed water source (`9:0`) -> Water Bucket (`326`)
         if stack.item_id == 325 {
-            let global = self.global.read().clone();
+            let global = self.global_cfg();
             let (ok, effects) = {
                 let mut arena = arena_arc.lock();
                 let ok = arena.execute_empty_bucket(
@@ -920,7 +988,7 @@ impl BedwarsManager {
             if ev.cancelled {
                 return true;
             }
-            let global = self.global.read().clone();
+            let global = self.global_cfg();
             let (ok, effects) = {
                 let mut arena = arena_arc.lock();
                 let ok = arena.execute_ender_pearl(
@@ -953,7 +1021,7 @@ impl BedwarsManager {
             if ev.cancelled {
                 return true;
             }
-            let global = self.global.read().clone();
+            let global = self.global_cfg();
             let (ok, effects) = {
                 let mut arena = arena_arc.lock();
                 let ok = arena.execute_water_bucket(
@@ -1004,7 +1072,7 @@ impl BedwarsManager {
             return true;
         }
 
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let (ok, effects) = {
             let mut arena = arena_arc.lock();
             let ok = arena.execute_special_item_with_damage(
@@ -1196,7 +1264,7 @@ impl BedwarsManager {
                     play_shop_feedback_sound(self.server.as_ref(), uuid, false);
                     return true;
                 }
-                let global = self.global.read().clone();
+                let global = self.global_cfg();
                 let (commit_plan, effects) = {
                     let mut arena = arena_arc.lock();
                     let plan = arena.begin_shop_purchase_under_lock(
@@ -1395,7 +1463,7 @@ impl BedwarsManager {
                     return true;
                 }
                 let charged_cost = ev.diamond_cost;
-                let global = self.global.read().clone();
+                let global = self.global_cfg();
                 let (committed, effects) = {
                     let mut arena = arena_arc.lock();
                     let res = arena.commit_upgrade_purchase_under_lock(
@@ -1677,7 +1745,7 @@ impl BedwarsManager {
                 anyhow::anyhow!("未知地图 '{arena_id}'")
             }
         })?;
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let effects = {
             let _guard = self.membership_lock.lock();
             let mut arena = arena_arc.lock();
@@ -1790,7 +1858,7 @@ impl BedwarsApi for BedwarsManager {
         }
 
         // Phase 3: serialize membership transition under `membership_lock` (never held across effects)
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let (prev_effects, join_res) = {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
@@ -1864,7 +1932,7 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn leave_arena(&self, player_uuid: Uuid) -> anyhow::Result<()> {
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let effects = {
             let _guard = self.membership_lock.lock();
             self.leave_current_arena_locked(player_uuid, false, &global)
@@ -1924,7 +1992,7 @@ impl BedwarsApi for BedwarsManager {
             );
         }
 
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let (prev_effects, rejoin_res) = {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
@@ -1986,7 +2054,7 @@ impl BedwarsApi for BedwarsManager {
             }
         })?;
         let config_root = self.config_root.read().clone();
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
 
         // Phase 1: validate spectator eligibility & lazy-load world BEFORE leaving previous arena
         {
@@ -2043,7 +2111,7 @@ impl BedwarsApi for BedwarsManager {
             }
         })?;
         let config_root = self.config_root.read().clone();
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let effects = {
             let mut arena = arena_arc.lock();
             arena.force_start(&config_root, &self.hooks, self.server.as_ref())?;
@@ -2062,7 +2130,7 @@ impl BedwarsApi for BedwarsManager {
                 anyhow::anyhow!("未知地图 '{arena_id}'")
             }
         })?;
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let effects = {
             let mut arena = arena_arc.lock();
             arena.force_stop(&global, &self.hooks, self.server.as_ref());
@@ -2103,14 +2171,14 @@ impl BedwarsApi for BedwarsManager {
         self.player_index
             .read()
             .get(&player_uuid)
-            .map(|(aid, _)| aid.clone())
+            .map(|entry| entry.arena_id.clone())
     }
 
     fn player_team(&self, player_uuid: Uuid) -> Option<TeamColor> {
         self.player_index
             .read()
             .get(&player_uuid)
-            .and_then(|(_, team)| *team)
+            .and_then(|entry| entry.team)
     }
 
     fn get_stats(&self, player_uuid: Uuid) -> Option<BedwarsPlayerStats> {
@@ -2249,7 +2317,7 @@ impl BedwarsApi for BedwarsManager {
             );
         }
         let id = config.id.clone();
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
         let old_effects = {
             let _guard = self.membership_lock.lock();
             let old_effects = if let Some(old_arc) = self.get_arena_arc(&id) {
@@ -2263,7 +2331,10 @@ impl BedwarsApi for BedwarsManager {
             } else {
                 None
             };
-            let new_arc = Arc::new(Mutex::new(ArenaRuntime::new(config)));
+            let mut runtime = ArenaRuntime::new(config);
+            let phase = self.arena_phase_counter.fetch_add(1, Ordering::Relaxed) % 20;
+            runtime.set_phase_offset(phase);
+            let new_arc = Arc::new(Mutex::new(runtime));
             self.arenas.write().insert(id, Arc::clone(&new_arc));
             let mut guard = new_arc.lock();
             let _ = self.sync_caches_and_take_effects(&mut guard, &global.phase_schedule);
@@ -2303,7 +2374,7 @@ impl BedwarsApi for BedwarsManager {
         }
 
         let new_ids: HashSet<ArenaId> = parsed_configs.iter().map(|c| c.id.clone()).collect();
-        let global = self.global.read().clone();
+        let global = self.global_cfg();
 
         // Stop and remove any previously disk-loaded arenas whose TOML files were deleted from disk
         let stale_ids: Vec<ArenaId> = self
@@ -2355,6 +2426,22 @@ impl BedwarsApi for BedwarsManager {
             .lock()
             .register_placed_block_with_server(pos, self.server.as_ref());
         ok
+    }
+
+    fn register_placed_blocks_batch(
+        &self,
+        arena_id: &str,
+        positions: &[BlockPos],
+    ) -> anyhow::Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        if let Some(arena_arc) = self.get_arena_arc(arena_id) {
+            arena_arc
+                .lock()
+                .register_placed_blocks_batch_with_server(positions, self.server.as_ref());
+        }
+        Ok(())
     }
 
     fn arena_team_beds(&self, arena_id: &str) -> Vec<(TeamColor, BlockPos, BlockPos)> {

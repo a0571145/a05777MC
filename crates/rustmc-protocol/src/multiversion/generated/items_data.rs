@@ -1,4 +1,4 @@
-//! Auto-generated Mojang item registry lookup tables (`1.13` / `393` through `26.3+` / `777+`).
+//! Auto-generated Mojang item registry lookup tables (`1.13` / `393` through `26.4+` / `778+`).
 //!
 //! Do not edit by hand; regenerate via `emit_rust_tables.py`.
 
@@ -123,6 +123,7 @@ const ITEMS_REV_RANGES: [(usize, usize); EPOCH_COUNT] = [
     (13138, 572),
     (13710, 572),
     (14282, 572),
+    (14854, 572),
 ];
 
 const fn find_item_key_index(legacy_id: i16, damage: i16) -> Option<usize> {

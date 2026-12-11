@@ -415,6 +415,15 @@ impl ArenaChangeTracker {
             self.original_block_entities.drain().collect();
         world.set_blocks_and_entities_batch(&restored, &entity_restores);
         self.player_placed.clear();
+        if self.original_blocks.capacity() > 256 {
+            self.original_blocks.shrink_to_fit();
+        }
+        if self.original_block_entities.capacity() > 256 {
+            self.original_block_entities.shrink_to_fit();
+        }
+        if self.player_placed.capacity() > 256 {
+            self.player_placed.shrink_to_fit();
+        }
         restored
     }
 }

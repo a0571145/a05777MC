@@ -11,6 +11,7 @@ use crate::entities::{
     ObjectEntityEntry, HOLOGRAM_LINE_SPACING, NPC_HIDE_NAMETAG_TEAM,
 };
 use crate::network::connection::{self, build_player_metadata_full};
+use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
 use rand::Rng;
@@ -23,9 +24,12 @@ use rustmc_plugin::{
     ServiceRegistry, TaskScheduler,
 };
 use rustmc_protocol::{
-    BlockChangeRecord, ChatPosition, EntityMetadata, PlayClientbound, PlayerListAction,
-    PlayerListAddEntry, ScoreboardObjectiveMode, TeamMode, TitleAction, UpdateScoreAction,
-    WireBlockEntity,
+    encode_empty_void_chunk_packet, encode_update_light_for_dimension,
+    is_stateless_play_clientbound, preframe_stateless_broadcast, preframe_stateless_packets_into,
+    translate_chunk_data_with_block_entities, try_preframe_packet, BlockChangeRecord,
+    ChatPosition, EntityMetadata, PlayClientbound, PlayerListAction, PlayerListAddEntry,
+    ProtocolVersion, ScoreboardObjectiveMode, TeamMode, TitleAction, UpdateScoreAction,
+    VersionTranslator, WireBlockEntity, NO_PACKET_ID,
 };
 use rustmc_types::{
     BlockPos, BlockState, ChatComponent, ChunkPos, Dimension, EntityId, GameMode, GameProfile,
@@ -48,7 +52,157 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// Outbound packet queue capacity per player connection.
-const PLAYER_OUTBOUND_CAPACITY: usize = 8192;
+const PLAYER_OUTBOUND_CAPACITY: usize = 2048;
+
+/// World population threshold above which horizontal entity tracking distance & per-viewer
+/// player tracking caps engage (keeps small arenas/tests 100% vanilla while bounding 200-player lobbies).
+pub(crate) const HIGH_DENSITY_PLAYER_THRESHOLD: usize = 32;
+
+/// Maximum simultaneously tracked remote players per viewer in high-density worlds.
+pub(crate) const HIGH_DENSITY_MAX_TRACKED_PLAYERS: usize = 64;
+
+/// Maximum cached pre-compressed chunk wire entries across all worlds & protocol versions.
+pub(crate) const DEFAULT_CHUNK_WIRE_CACHE_CAP: usize = 8_192;
+
+/// Compact outbound packet enqueued onto a player's bounded channel (`size_of <= 32` bytes).
+#[derive(Clone, Debug)]
+pub enum OutboundPacket {
+    /// Ready-to-send unencrypted wire frame (already translated & Zlib-compressed; shared via `Arc<Bytes>`).
+    PreFramed(Arc<Bytes>),
+    /// Low-priority pre-framed wire frame (remote entity movement/look updates) eligible for a
+    /// short coalescing flush delay (`4 ms`) when the socket write buffer has `< 16 KiB` queued.
+    PreFramedLowPriority(Arc<Bytes>),
+    /// Standard canonical `PlayClientbound` boxed so channel slots stay compact (`<= 32` B vs 912 B).
+    Play(Box<PlayClientbound>),
+}
+
+const _: () = assert!(std::mem::size_of::<OutboundPacket>() <= 32);
+
+/// Cached scoreboard team metadata for diffing `set_tablist_team_ex` updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedTeamMeta {
+    pub display_name: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub friendly_fire: i8,
+    pub name_tag_visibility: String,
+    pub color: i8,
+}
+
+/// Per-viewer tracked scoreboard team metadata and member roster.
+#[derive(Clone, Debug)]
+pub struct TrackedTeamState {
+    pub meta: TrackedTeamMeta,
+    pub members: HashSet<String>,
+}
+
+/// Last wire-quantized movement state broadcast for a player (used by 20 Hz movement coalescing).
+#[derive(Clone, Debug)]
+pub(crate) struct SyncedMoveState {
+    pub world: String,
+    pub fx: i32,
+    pub fy: i32,
+    pub fz: i32,
+    pub yaw_b: i8,
+    pub pitch_b: i8,
+    pub force_teleport: bool,
+}
+
+/// Cache key for pre-translated, pre-compressed chunk wire frames shared across viewers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChunkWireCacheKey {
+    pub world_name: String,
+    pub pos: ChunkPos,
+    pub protocol: i32,
+    pub compression_threshold: i32,
+}
+
+/// Cached `(chunk_revision, shared_wire_frames)` entry stored inside [`ChunkWireCache`].
+type CachedChunkEntry = (u64, Arc<[Arc<Bytes>]>);
+
+/// Per-world online player map stored inside [`ServerInner::world_players`].
+type WorldPlayerMap = Arc<RwLock<HashMap<Uuid, Arc<ConnectedPlayer>>>>;
+
+/// Per-protocol pre-framed broadcast cache entry `((protocol, compression_threshold), frames)`.
+type ProtoPreframeCacheEntry = ((i32, i32), Option<Vec<Arc<Bytes>>>);
+
+/// Bounded concurrent cache of pre-framed chunk packets keyed by `(world, pos, protocol, threshold)`
+/// and validated against `World::get_chunk_revision(pos)` (`0` = unloaded pure empty-void chunk).
+pub struct ChunkWireCache {
+    entries: DashMap<ChunkWireCacheKey, CachedChunkEntry>,
+    max_entries: usize,
+    evict_cursor: AtomicUsize,
+}
+
+impl ChunkWireCache {
+    /// Creates a new bounded [`ChunkWireCache`] holding at most `max_entries` entries.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: DashMap::new(),
+            max_entries: max_entries.max(64),
+            evict_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns cached wire frames if present and matching `expected_rev`.
+    #[inline]
+    pub fn get(
+        &self,
+        key: &ChunkWireCacheKey,
+        expected_rev: u64,
+    ) -> Option<Arc<[Arc<Bytes>]>> {
+        self.entries
+            .get(key)
+            .and_then(|e| (e.value().0 == expected_rev).then(|| Arc::clone(&e.value().1)))
+    }
+
+    /// Inserts or replaces cached wire frames, evicting a rotating slice of entries if capacity is exceeded.
+    pub fn insert(&self, key: ChunkWireCacheKey, rev: u64, frames: Arc<[Arc<Bytes>]>) {
+        let len = self.entries.len();
+        if len >= self.max_entries && !self.entries.contains_key(&key) {
+            let evict_target = (self.max_entries / 4).max(1);
+            let skip = self
+                .evict_cursor
+                .fetch_add(evict_target, Ordering::Relaxed)
+                % len.max(1);
+            let mut to_remove: Vec<ChunkWireCacheKey> = self
+                .entries
+                .iter()
+                .skip(skip)
+                .take(evict_target)
+                .map(|e| e.key().clone())
+                .collect();
+            if to_remove.len() < evict_target {
+                let remaining = evict_target - to_remove.len();
+                to_remove.extend(
+                    self.entries
+                        .iter()
+                        .take(remaining)
+                        .map(|e| e.key().clone()),
+                );
+            }
+            for stale_key in to_remove {
+                self.entries.remove(&stale_key);
+            }
+        }
+        self.entries.insert(key, (rev, frames));
+    }
+
+    /// Removes all cached chunk frames belonging to `world_name`.
+    pub fn invalidate_world(&self, world_name: &str) {
+        self.entries.retain(|k, _| k.world_name != world_name);
+    }
+
+    /// Returns the number of cached chunk entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no chunk wire entries are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 /// Number of relative-movement broadcasts between periodic absolute `EntityTeleport` resyncs.
 pub(crate) const ENTITY_TELEPORT_RESYNC_INTERVAL: u32 = 200;
@@ -113,6 +267,7 @@ pub struct ConnectedPlayer {
     pub profile: GameProfile,
     pub protocol_version: i32,
     pub version_name: String,
+    pub(crate) compression_threshold: i32,
     pub(crate) language: ServerLanguage,
     pub world: RwLock<String>,
     pub state: RwLock<PlayerState>,
@@ -147,15 +302,21 @@ pub struct ConnectedPlayer {
     pub(crate) entity_track_lock: Mutex<()>,
     pub(crate) sent_tab_players: Mutex<HashSet<Uuid>>,
     pub(crate) tracked_players: Mutex<HashMap<Uuid, EntityId>>,
+    /// Reverse tracking index: all viewers currently tracking THIS player (`<= 64` in high-density worlds).
+    /// Strict lock order: ALWAYS lock `viewer.tracked_players` BEFORE `target.tracked_by` (leaf lock).
+    pub(crate) tracked_by: Mutex<HashMap<Uuid, Arc<ConnectedPlayer>>>,
     pub(crate) tracked_world_entities: Mutex<HashSet<EntityId>>,
     pub(crate) tracked_npcs: Mutex<HashMap<EntityId, (Uuid, String)>>,
     pub(crate) move_sync_counter: AtomicU32,
+    pub(crate) movement_dirty: AtomicBool,
+    pub(crate) last_synced_move: Mutex<SyncedMoveState>,
+    pub(crate) last_broadcast_ping: AtomicI32,
     pub(crate) last_client_settings_stream: Mutex<Option<Instant>>,
     pub(crate) chunk_resync_due: Mutex<Option<Instant>>,
     pub(crate) smoothed_ac_ping_ms: Mutex<Option<u32>>,
     pub sidebar: Mutex<SidebarState>,
-    pub created_teams: Mutex<HashMap<String, HashSet<String>>>,
-    pub outbound_tx: mpsc::Sender<PlayClientbound>,
+    pub created_teams: Mutex<HashMap<String, TrackedTeamState>>,
+    pub outbound_tx: mpsc::Sender<OutboundPacket>,
     pub disconnect_flag: AtomicBool,
     pub disconnect_reason: Mutex<Option<ChatComponent>>,
     pub disconnect_notify: Notify,
@@ -164,7 +325,7 @@ pub struct ConnectedPlayer {
 }
 
 impl ConnectedPlayer {
-    /// Creates a new [`ConnectedPlayer`] and its outbound packet receiver.
+    /// Creates a new [`ConnectedPlayer`] and its compact outbound packet receiver.
     pub fn new(
         entity_id: EntityId,
         profile: GameProfile,
@@ -172,13 +333,26 @@ impl ConnectedPlayer {
         version_name: String,
         world: String,
         state: PlayerState,
-    ) -> (Self, mpsc::Receiver<PlayClientbound>) {
+    ) -> (Self, mpsc::Receiver<OutboundPacket>) {
         let (tx, rx) = mpsc::channel(PLAYER_OUTBOUND_CAPACITY);
+        let (fx, fy, fz) = state.location.fixed_point_xyz();
+        let yaw_b = state.location.yaw_byte();
+        let pitch_b = state.location.pitch_byte();
+        let initial_sync = SyncedMoveState {
+            world: world.clone(),
+            fx,
+            fy,
+            fz,
+            yaw_b,
+            pitch_b,
+            force_teleport: false,
+        };
         let player = Self {
             entity_id,
             profile,
             protocol_version,
             version_name,
+            compression_threshold: -1,
             language: ServerLanguage::Zh,
             world: RwLock::new(world),
             state: RwLock::new(state),
@@ -213,9 +387,13 @@ impl ConnectedPlayer {
             entity_track_lock: Mutex::new(()),
             sent_tab_players: Mutex::new(HashSet::new()),
             tracked_players: Mutex::new(HashMap::new()),
+            tracked_by: Mutex::new(HashMap::new()),
             tracked_world_entities: Mutex::new(HashSet::new()),
             tracked_npcs: Mutex::new(HashMap::new()),
             move_sync_counter: AtomicU32::new(0),
+            movement_dirty: AtomicBool::new(false),
+            last_synced_move: Mutex::new(initial_sync),
+            last_broadcast_ping: AtomicI32::new(i32::MIN),
             last_client_settings_stream: Mutex::new(None),
             chunk_resync_due: Mutex::new(None),
             smoothed_ac_ping_ms: Mutex::new(None),
@@ -229,6 +407,29 @@ impl ConnectedPlayer {
             pending_keep_alives: RwLock::new(VecDeque::with_capacity(8)),
         };
         (player, rx)
+    }
+
+    /// Updates the player's last-broadcast movement anchor (e.g. after teleport/setback/world switch)
+    /// and clears the pending movement dirty flag.
+    pub(crate) fn mark_movement_synced(&self, world: &str, loc: Location) {
+        let (fx, fy, fz) = loc.fixed_point_xyz();
+        let mut synced = self.last_synced_move.lock();
+        if synced.world != world {
+            synced.world.clear();
+            synced.world.push_str(world);
+        }
+        synced.fx = fx;
+        synced.fy = fy;
+        synced.fz = fz;
+        synced.yaw_b = loc.yaw_byte();
+        synced.pitch_b = loc.pitch_byte();
+        synced.force_teleport = false;
+        self.movement_dirty.store(false, Ordering::Release);
+    }
+
+    /// Forces the next coalesced movement flush for this player to emit an absolute `EntityTeleport`.
+    pub(crate) fn mark_force_teleport_sync(&self) {
+        self.last_synced_move.lock().force_teleport = true;
     }
 
     /// Returns `true` if `target_uuid` is currently spawned as an entity on this viewer's client.
@@ -307,7 +508,10 @@ impl ConnectedPlayer {
             self.pending_outbound_teleports
                 .fetch_add(1, Ordering::AcqRel);
         }
-        match self.outbound_tx.try_send(packet) {
+        match self
+            .outbound_tx
+            .try_send(OutboundPacket::Play(Box::new(packet)))
+        {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if is_teleport {
@@ -324,6 +528,53 @@ impl ConnectedPlayer {
                 Err(false)
             }
         }
+    }
+
+    /// Attempts to enqueue an already-framed, unencrypted wire frame onto this player's outbound channel.
+    pub fn try_send_preframed(&self, frame: Arc<Bytes>) -> Result<(), bool> {
+        if self.disconnect_flag.load(Ordering::Acquire) {
+            return Err(false);
+        }
+        match self.outbound_tx.try_send(OutboundPacket::PreFramed(frame)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(true),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(false),
+        }
+    }
+
+    /// Enqueues a pre-framed wire frame onto this player's outbound channel.
+    pub fn send_preframed(&self, frame: Arc<Bytes>) {
+        if let Err(is_full) = self.try_send_preframed(frame) {
+            tracing::debug!(
+                player = %self.profile.name,
+                queue_full = is_full,
+                "dropping preframed outbound packet for slow/closed player channel"
+            );
+        }
+    }
+
+    /// Enqueues a low-priority pre-framed wire frame (e.g. remote entity movement/look) eligible
+    /// for short coalescing delay in the connection writer loop.
+    pub fn send_preframed_low_priority(&self, frame: Arc<Bytes>) {
+        if self.disconnect_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(err) = self
+            .outbound_tx
+            .try_send(OutboundPacket::PreFramedLowPriority(frame))
+        {
+            tracing::debug!(
+                player = %self.profile.name,
+                queue_full = matches!(err, mpsc::error::TrySendError::Full(_)),
+                "dropping low-priority preframed packet for slow/closed player channel"
+            );
+        }
+    }
+
+    /// Alias for [`Self::send`] wrapping `packet` into [`OutboundPacket::Play`].
+    #[inline]
+    pub fn send_packet(&self, packet: PlayClientbound) {
+        self.send(packet);
     }
 
     /// Enqueues a packet onto this player's non-blocking outbound channel.
@@ -366,12 +617,81 @@ impl ConnectedPlayer {
     }
 
     /// Atomically frames and enqueues `SetCenterChunk` (optional), `ChunkBatchStart`,
+    /// pre-compressed shared chunk wire frames, and `ChunkBatchFinished { batch_size }` under
+    /// `chunk_batch_lock`.
+    pub(crate) fn send_preframed_chunk_batch(
+        &self,
+        center: Option<ChunkPos>,
+        prepared: Vec<(ChunkPos, Arc<[Arc<Bytes>]>)>,
+    ) -> Vec<ChunkPos> {
+        let _batch_guard = self.chunk_batch_lock.lock();
+        if let Some(c) = center {
+            if let Err(true) = self.try_send(PlayClientbound::SetCenterChunk {
+                chunk_x: c.x,
+                chunk_z: c.z,
+            }) {
+                self.kick(ChatComponent::from_legacy_str(self.language.tr(
+                    "§c网络连接拥塞，区块同步超时。",
+                    "§cNetwork congested: chunk sync timed out.",
+                )));
+                return Vec::new();
+            }
+        }
+        if prepared.is_empty() {
+            return Vec::new();
+        }
+        if let Err(is_full) = self.try_send(PlayClientbound::ChunkBatchStart) {
+            if is_full {
+                self.kick(ChatComponent::from_legacy_str(self.language.tr(
+                    "§c网络连接拥塞，区块同步超时。",
+                    "§cNetwork congested: chunk sync timed out.",
+                )));
+            }
+            return Vec::new();
+        }
+
+        let mut loaded = Vec::with_capacity(prepared.len());
+        let mut stalled = false;
+        'outer: for (cpos, frames) in prepared {
+            if frames.is_empty() {
+                continue;
+            }
+            for frame in frames.iter() {
+                match self.try_send_preframed(Arc::clone(frame)) {
+                    Ok(()) => {}
+                    Err(true) => {
+                        stalled = true;
+                        break 'outer;
+                    }
+                    Err(false) => {
+                        return loaded;
+                    }
+                }
+            }
+            loaded.push(cpos);
+        }
+
+        let batch_size = loaded.len() as i32;
+        if let Err(true) = self.try_send(PlayClientbound::ChunkBatchFinished { batch_size }) {
+            stalled = true;
+        }
+        if stalled {
+            self.kick(ChatComponent::from_legacy_str(self.language.tr(
+                "§c网络连接拥塞，区块同步超时。",
+                "§cNetwork congested: chunk sync timed out.",
+            )));
+        }
+        loaded
+    }
+
+    /// Atomically frames and enqueues `SetCenterChunk` (optional), `ChunkBatchStart`,
     /// non-empty chunk packets, and `ChunkBatchFinished { batch_size }` under `chunk_batch_lock`
     /// so concurrent callers can never nest `ChunkBatchStart` or miscount `batch_size`.
     ///
     /// Empty unload packets (`primary_bit_mask == 0 && data.is_empty()`) are filtered out prior
     /// to batching. If the outbound queue overflows mid-batch, the stalled client is kicked
     /// cleanly and failed chunks are not reported as loaded.
+    #[cfg(test)]
     pub(crate) fn send_chunk_batch(
         &self,
         center: Option<ChunkPos>,
@@ -515,22 +835,33 @@ pub struct ServerInner {
     pub hidden_players: DashSet<(Uuid, Uuid)>,
     pub players: DashMap<Uuid, Arc<ConnectedPlayer>>,
     pub players_by_name: DashMap<String, Uuid>,
+    pub players_by_entity_id: DashMap<EntityId, Arc<ConnectedPlayer>>,
+    pub world_players: DashMap<String, WorldPlayerMap>,
     pub pending_uuids: DashSet<Uuid>,
     pub pending_names: DashSet<String>,
     pub banned_uuids: DashMap<Uuid, String>,
     pub banned_names: DashMap<String, String>,
     pub login_lock: Mutex<()>,
+    /// Serializes `players` / `world_players` / `player.world` membership changes against `unload_world`
+    /// (strict lock order: `login_lock` / `chunk_stream_lock` -> `world_index_lock` -> `player.world` -> `player.state` -> `world_players` bucket).
+    pub world_index_lock: Mutex<()>,
     pub passenger_lock: Mutex<()>,
     pub vehicle_to_passenger: DashMap<Uuid, Uuid>,
     pub passenger_to_vehicle: DashMap<Uuid, Uuid>,
     pub world_chests: DashMap<(String, BlockPos), Arc<Mutex<[Slot; CONTAINER_CHEST_SLOTS]>>>,
+    pub open_chest_viewers: DashMap<(String, BlockPos), HashSet<Uuid>>,
     pub ender_chests: DashMap<Uuid, Arc<Mutex<[Slot; CONTAINER_CHEST_SLOTS]>>>,
     pub npcs: DashMap<EntityId, NpcEntry>,
     pub holograms: DashMap<EntityId, HologramLineEntry>,
     pub dropped_items: DashMap<EntityId, DroppedItemEntry>,
+    pub dropped_items_by_world: DashMap<String, Arc<RwLock<HashSet<EntityId>>>>,
     pub mobs: DashMap<EntityId, MobEntry>,
     pub objects: DashMap<EntityId, ObjectEntityEntry>,
     pub arrows: DashMap<EntityId, ArrowEntry>,
+    pub chunk_wire_cache: ChunkWireCache,
+    pub ping_dirty_players: DashSet<Uuid>,
+    pub pending_npc_tab_removal_count: AtomicUsize,
+    pub pending_chunk_resync_count: AtomicUsize,
     pub entity_ids: EntityIdAllocator,
     pub rsa_keypair: RsaKeyPair,
     pub crypto_semaphore: Arc<Semaphore>,
@@ -601,9 +932,160 @@ impl ServerInner {
         }
     }
 
+    /// Registers an online player across all fast indexes (`players`, `players_by_name`,
+    /// `players_by_entity_id`, and `world_players`).
+    pub(crate) fn register_online_player(
+        &self,
+        player: Arc<ConnectedPlayer>,
+        profile_lower: String,
+    ) {
+        let uuid = player.profile.uuid;
+        let eid = player.entity_id;
+        let _idx_guard = self.world_index_lock.lock();
+        let world_name = player.world.read().clone();
+        self.players.insert(uuid, Arc::clone(&player));
+        self.players_by_name.insert(profile_lower, uuid);
+        self.players_by_entity_id.insert(eid, Arc::clone(&player));
+        let bucket = self
+            .world_players
+            .entry(world_name)
+            .or_insert_with(|| Arc::new(RwLock::new(HashMap::new())))
+            .value()
+            .clone();
+        bucket.write().insert(uuid, player);
+    }
+
+    /// Unregisters an online player from all fast indexes if the live entry matches `entity_id`.
+    pub(crate) fn unregister_online_player(
+        &self,
+        uuid: Uuid,
+        entity_id: EntityId,
+        profile_lower: &str,
+    ) -> Option<Arc<ConnectedPlayer>> {
+        let removed = {
+            let _idx_guard = self.world_index_lock.lock();
+            if !self
+                .players
+                .get(&uuid)
+                .is_some_and(|p| p.entity_id == entity_id)
+            {
+                return None;
+            }
+            let removed = self.players.remove(&uuid).map(|(_, p)| p);
+            self.players_by_name.remove(profile_lower);
+            self.players_by_entity_id
+                .remove_if(&entity_id, |_, p| p.profile.uuid == uuid);
+            if let Some(ref player) = removed {
+                player.disconnect_flag.store(true, Ordering::Release);
+                let world_name = player.world.read().clone();
+                if let Some(bucket) = self
+                    .world_players
+                    .get(&world_name)
+                    .map(|e| Arc::clone(e.value()))
+                {
+                    let empty = {
+                        let mut map = bucket.write();
+                        map.remove(&uuid);
+                        map.is_empty()
+                    };
+                    if empty {
+                        self.world_players
+                            .remove_if(&world_name, |_, b| b.read().is_empty());
+                    }
+                }
+                self.ping_dirty_players.remove(&uuid);
+            }
+            removed
+        };
+        if let Some(ref player) = removed {
+            if player.chunk_resync_due.lock().take().is_some() {
+                let _ = self.pending_chunk_resync_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
+            let pending_npc_len = {
+                let mut pending = player.pending_npc_tab_removals.lock();
+                let n = pending.len();
+                pending.clear();
+                n
+            };
+            if pending_npc_len > 0 {
+                let _ = self.pending_npc_tab_removal_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(pending_npc_len)),
+                );
+            }
+        }
+        removed
+    }
+
+    /// Moves `player` from `old_world` to `new_world` in the `world_players` index.
+    /// Caller MUST already hold `self.world_index_lock`.
+    fn move_player_world_index_locked(
+        &self,
+        player: &Arc<ConnectedPlayer>,
+        old_world: &str,
+        new_world: &str,
+    ) {
+        if old_world == new_world {
+            return;
+        }
+        let uuid = player.profile.uuid;
+        if let Some(old_bucket) = self
+            .world_players
+            .get(old_world)
+            .map(|e| Arc::clone(e.value()))
+        {
+            let empty = {
+                let mut map = old_bucket.write();
+                map.remove(&uuid);
+                map.is_empty()
+            };
+            if empty {
+                self.world_players
+                    .remove_if(old_world, |_, b| b.read().is_empty());
+            }
+        }
+        if self
+            .players
+            .get(&uuid)
+            .is_some_and(|p| p.entity_id == player.entity_id)
+        {
+            let new_bucket = self
+                .world_players
+                .entry(new_world.to_string())
+                .or_insert_with(|| Arc::new(RwLock::new(HashMap::new())))
+                .value()
+                .clone();
+            new_bucket.write().insert(uuid, Arc::clone(player));
+        }
+    }
+
+    /// Moves `player` from `old_world` to `new_world` in the `world_players` index.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn move_player_world_index(
+        &self,
+        player: &Arc<ConnectedPlayer>,
+        old_world: &str,
+        new_world: &str,
+    ) {
+        let _idx_guard = self.world_index_lock.lock();
+        self.move_player_world_index_locked(player, old_world, new_world);
+    }
+
     /// Looks up a live player by UUID.
     pub fn player(&self, uuid: Uuid) -> Option<Arc<ConnectedPlayer>> {
         self.players.get(&uuid).map(|p| Arc::clone(p.value()))
+    }
+
+    /// Looks up a live player by [`EntityId`] in `O(1)`.
+    pub fn player_by_entity_id(&self, entity_id: EntityId) -> Option<Arc<ConnectedPlayer>> {
+        self.players_by_entity_id
+            .get(&entity_id)
+            .map(|p| Arc::clone(p.value()))
     }
 
     /// Looks up a live player by case-insensitive username.
@@ -621,25 +1103,242 @@ impl ServerInner {
             .collect()
     }
 
-    /// Returns cloned `Arc<ConnectedPlayer>` handles for all online players currently in `world`.
-    pub fn players_in_world(&self, world: &str) -> Vec<Arc<ConnectedPlayer>> {
-        self.players
-            .iter()
-            .filter_map(|entry| {
-                if *entry.value().world.read() == world {
-                    Some(Arc::clone(entry.value()))
-                } else {
-                    None
-                }
-            })
-            .collect()
+    /// Returns the number of online players currently in `world` in `O(1)`.
+    pub fn world_player_count(&self, world: &str) -> usize {
+        self.world_players
+            .get(world)
+            .map(|entry| entry.value().read().len())
+            .unwrap_or(0)
     }
 
-    /// Broadcasts a packet to every online player globally.
-    pub fn broadcast_packet(&self, packet: PlayClientbound) {
-        for entry in self.players.iter() {
-            entry.value().send(packet.clone());
+    /// Returns cloned `Arc<ConnectedPlayer>` handles for all online players currently in `world`
+    /// in `O(N_world)` using the per-world index.
+    pub fn players_in_world(&self, world: &str) -> Vec<Arc<ConnectedPlayer>> {
+        let Some(bucket) = self.world_players.get(world).map(|e| Arc::clone(e.value())) else {
+            return Vec::new();
+        };
+        let guard = bucket.read();
+        guard.values().cloned().collect()
+    }
+
+    /// Inserts `entity_id` into the per-world dropped-item index for `world`.
+    #[inline]
+    pub(crate) fn index_dropped_item_insert(&self, world: &str, entity_id: EntityId) {
+        let bucket = self
+            .dropped_items_by_world
+            .entry(world.to_string())
+            .or_insert_with(|| Arc::new(RwLock::new(HashSet::new())))
+            .value()
+            .clone();
+        bucket.write().insert(entity_id);
+    }
+
+    /// Removes `entity_id` from the per-world dropped-item index for `world`.
+    #[inline]
+    pub(crate) fn index_dropped_item_remove(&self, world: &str, entity_id: EntityId) {
+        if let Some(bucket) = self
+            .dropped_items_by_world
+            .get(world)
+            .map(|e| Arc::clone(e.value()))
+        {
+            let empty = {
+                let mut set = bucket.write();
+                set.remove(&entity_id);
+                set.is_empty()
+            };
+            if empty {
+                self.dropped_items_by_world
+                    .remove_if(world, |_, b| b.read().is_empty());
+            }
         }
+    }
+
+    /// Fetches or builds shared pre-compressed wire frame(s) for chunk `cpos` in `world`
+    /// for `(version, compression_threshold)`, backed by [`ChunkWireCache`] and using the
+    /// zero-round-trip empty-void fast path when `cpos` is an unloaded pure empty-void chunk.
+    pub(crate) fn get_or_encode_chunk_wire_frames(
+        &self,
+        world: &World,
+        cpos: ChunkPos,
+        version: ProtocolVersion,
+        compression_threshold: i32,
+    ) -> Option<Arc<[Arc<Bytes>]>> {
+        let norm_threshold = if compression_threshold < 0 {
+            -1
+        } else {
+            compression_threshold
+        };
+        let key = ChunkWireCacheKey {
+            world_name: world.name().to_string(),
+            pos: cpos,
+            protocol: version.protocol,
+            compression_threshold: norm_threshold,
+        };
+
+        let rev_opt = world.get_chunk_revision(cpos);
+        if let Some(rev) = rev_opt {
+            if let Some(hit) = self.chunk_wire_cache.get(&key, rev) {
+                return Some(hit);
+            }
+        } else {
+            // Only consult the pre-probe sentinel `rev == 0` empty-void cache when the world
+            // cannot have newly-saved disk chunks behind an unloaded coordinate (read-only or
+            // pure in-memory worlds). For writable disk-backed worlds, probe disk FIRST so a
+            // chunk saved to Anvil and later unloaded is never masked by a stale `rev == 0` entry.
+            let can_use_preprobe_void_cache = world.is_read_only() || !world.has_storage();
+            if can_use_preprobe_void_cache {
+                if let Some(hit) = self.chunk_wire_cache.get(&key, 0) {
+                    return Some(hit);
+                }
+            }
+            // Probe disk/generator without allocating a 12.5 KiB 1.8.9 section-0 buffer:
+            // for `EmptyGenerator` chunks absent on disk, `get_block` leaves `cpos` unloaded.
+            let _ = world.get_block(BlockPos::new(
+                cpos.x.saturating_mul(16),
+                0,
+                cpos.z.saturating_mul(16),
+            ));
+            if world.get_chunk_revision(cpos).is_none() {
+                if !can_use_preprobe_void_cache {
+                    if let Some(hit) = self.chunk_wire_cache.get(&key, 0) {
+                        return Some(hit);
+                    }
+                }
+                let dim = world.dimension();
+                let sky_light = dim == Dimension::Overworld;
+                let ids = version.clientbound_ids_ref();
+                let mut raw_frames: Vec<(i32, Vec<u8>)> = Vec::with_capacity(2);
+                if (477..=756).contains(&version.protocol) && ids.update_light != NO_PACKET_ID {
+                    let light =
+                        encode_update_light_for_dimension(version, dim, cpos.x, cpos.z, 0, &[])
+                            .ok()?;
+                    raw_frames.push((ids.update_light, light));
+                }
+                if dim == Dimension::Overworld {
+                    raw_frames.push(encode_empty_void_chunk_packet(
+                        version, cpos.x, cpos.z, sky_light,
+                    ));
+                } else {
+                    let payload = translate_chunk_data_with_block_entities(
+                        version,
+                        dim,
+                        sky_light,
+                        cpos.x,
+                        cpos.z,
+                        true,
+                        0,
+                        &[1u8; 256],
+                        &[],
+                    )
+                    .ok()?;
+                    raw_frames.push((ids.chunk_data, payload));
+                }
+                let mut framed = Vec::with_capacity(raw_frames.len());
+                for (pkt_id, payload) in raw_frames {
+                    let bytes = try_preframe_packet(norm_threshold, pkt_id, &payload).ok()?;
+                    framed.push(Arc::new(bytes));
+                }
+                let shared: Arc<[Arc<Bytes>]> = Arc::from(framed);
+                self.chunk_wire_cache.insert(key, 0, Arc::clone(&shared));
+                return Some(shared);
+            }
+        }
+
+        // Populated/loaded chunk path: re-check cache under its live revision, then encode once.
+        let live_rev = world.get_chunk_revision(cpos);
+        if let Some(rev) = live_rev {
+            if let Some(hit) = self.chunk_wire_cache.get(&key, rev) {
+                return Some(hit);
+            }
+        }
+        let dim = world.dimension();
+        let sky_light = dim == Dimension::Overworld;
+        let pkt = chunk_data_packet_for(world, cpos, sky_light);
+        if is_empty_chunk_unload_packet(&pkt) {
+            return None;
+        }
+        let mut tr = VersionTranslator::new(version);
+        if dim != Dimension::Overworld {
+            let _ = tr.encode_play_clientbound(&PlayClientbound::Respawn {
+                dimension: dim,
+                difficulty: world.difficulty(),
+                gamemode: GameMode::Survival,
+                level_type: "default".to_string(),
+            });
+        }
+        let raw_frames = tr.encode_play_clientbound(&pkt).ok()?;
+        let mut framed = Vec::with_capacity(raw_frames.len());
+        for (pkt_id, payload) in raw_frames {
+            let bytes = try_preframe_packet(norm_threshold, pkt_id, &payload).ok()?;
+            framed.push(Arc::new(bytes));
+        }
+        let shared: Arc<[Arc<Bytes>]> = Arc::from(framed);
+        // Only cache if revision was known and did not advance mid-encode.
+        if let Some(rev) = live_rev {
+            if world.get_chunk_revision(cpos) == Some(rev) {
+                self.chunk_wire_cache.insert(key, rev, Arc::clone(&shared));
+            }
+        }
+        Some(shared)
+    }
+
+    /// Delivers `packet` to every viewer in `viewers`, encoding & compressing ONCE per distinct
+    /// `(protocol_version, compression_threshold)` when `viewers.len() >= 2` and `packet` is stateless.
+    pub(crate) fn send_packet_to_viewers(
+        viewers: &[Arc<ConnectedPlayer>],
+        packet: PlayClientbound,
+        low_priority: bool,
+    ) {
+        if viewers.is_empty() {
+            return;
+        }
+        if viewers.len() == 1 {
+            viewers[0].send(packet);
+            return;
+        }
+        if !is_stateless_play_clientbound(&packet) {
+            for viewer in viewers {
+                viewer.send(packet.clone());
+            }
+            return;
+        }
+        // Group wire encoding once per distinct `(protocol_version, compression_threshold)` pair
+        // (typically 1–4 variants across the server) and share `Arc<Bytes>` across all viewers.
+        let mut per_proto: Vec<ProtoPreframeCacheEntry> = Vec::with_capacity(4);
+        for viewer in viewers {
+            let key = (viewer.protocol_version, viewer.compression_threshold);
+            let cached_idx = if let Some(idx) = per_proto.iter().position(|(k, _)| *k == key) {
+                idx
+            } else {
+                let encoded = preframe_stateless_broadcast(
+                    ProtocolVersion {
+                        protocol: viewer.protocol_version,
+                    },
+                    viewer.compression_threshold,
+                    &packet,
+                )
+                .map(|frames| frames.into_iter().map(Arc::new).collect());
+                per_proto.push((key, encoded));
+                per_proto.len() - 1
+            };
+            if let Some(ref frames) = per_proto[cached_idx].1 {
+                for frame in frames {
+                    if low_priority {
+                        viewer.send_preframed_low_priority(Arc::clone(frame));
+                    } else {
+                        viewer.send_preframed(Arc::clone(frame));
+                    }
+                }
+            } else {
+                viewer.send(packet.clone());
+            }
+        }
+    }
+
+    /// Broadcasts a packet to every online player globally using per-protocol shared pre-framing.
+    pub fn broadcast_packet(&self, packet: PlayClientbound) {
+        let viewers = self.all_players();
+        Self::send_packet_to_viewers(&viewers, packet, false);
     }
 
     /// Returns the entity ID targeted by an entity-scoped packet, if any.
@@ -677,84 +1376,129 @@ impl ServerInner {
     /// Broadcasts a packet to every online player in `world`, respecting per-viewer entity
     /// tracking and `hidden_players` for entity-targeted packets.
     pub fn broadcast_world(&self, world: &str, packet: PlayClientbound) {
-        let viewers = self.players_in_world(world);
         if let Some(eid) = Self::packet_target_entity_id(&packet) {
-            if let Some(target_uuid) = viewers
-                .iter()
-                .find(|p| p.entity_id == eid)
-                .map(|p| p.profile.uuid)
-            {
-                for viewer in viewers {
-                    if viewer.profile.uuid == target_uuid
-                        || (!self.hidden_players.contains(&(viewer.profile.uuid, target_uuid))
-                            && viewer.is_tracking_player(target_uuid))
-                    {
-                        viewer.send(packet.clone());
-                    }
+            if let Some(target_player) = self.player_by_entity_id(eid) {
+                if *target_player.world.read() != world {
+                    return;
                 }
-                return;
-            }
-            // If `eid` belongs to a live player in ANOTHER world (e.g. raced with transfer),
-            // do not fall through to broadcasting their entity packet into stale `world`.
-            if self.players.iter().any(|entry| entry.value().entity_id == eid) {
+                let target_uuid = target_player.profile.uuid;
+                let has_hidden = !self.hidden_players.is_empty();
+                let mut recipients = {
+                    let trackers = target_player.tracked_by.lock();
+                    let mut list = Vec::with_capacity(trackers.len() + 1);
+                    for viewer in trackers.values() {
+                        if viewer.disconnect_flag.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if has_hidden
+                            && self.hidden_players.contains(&(viewer.profile.uuid, target_uuid))
+                        {
+                            continue;
+                        }
+                        list.push(Arc::clone(viewer));
+                    }
+                    list
+                };
+                if !target_player.disconnect_flag.load(Ordering::Acquire) {
+                    recipients.push(target_player);
+                }
+                Self::send_packet_to_viewers(&recipients, packet, false);
                 return;
             }
             if self.is_registered_world_entity(eid) {
-                for viewer in viewers {
-                    if viewer.is_tracking_world_entity(eid) {
-                        viewer.send(packet.clone());
-                    }
+                let viewers = self.players_in_world(world);
+                if viewers.is_empty() {
+                    return;
                 }
+                let recipients: Vec<Arc<ConnectedPlayer>> = viewers
+                    .into_iter()
+                    .filter(|viewer| viewer.is_tracking_world_entity(eid))
+                    .collect();
+                Self::send_packet_to_viewers(&recipients, packet, false);
                 return;
             }
         }
-        for player in viewers {
-            player.send(packet.clone());
+        let viewers = self.players_in_world(world);
+        if viewers.is_empty() {
+            return;
         }
+        Self::send_packet_to_viewers(&viewers, packet, false);
     }
 
     /// Broadcasts a packet to every online player in `world` except `exclude_uuid`, respecting
     /// per-viewer entity tracking and `hidden_players` for entity-targeted packets.
     pub fn broadcast_world_except(&self, world: &str, exclude_uuid: Uuid, packet: PlayClientbound) {
+        self.broadcast_world_except_inner(world, exclude_uuid, packet, false);
+    }
+
+    fn broadcast_world_except_inner(
+        &self,
+        world: &str,
+        exclude_uuid: Uuid,
+        packet: PlayClientbound,
+        low_priority: bool,
+    ) {
         let target_eid = Self::packet_target_entity_id(&packet);
-        let target_player_uuid = target_eid.and_then(|eid| {
-            self.player(exclude_uuid)
-                .filter(|p| p.entity_id == eid)
-                .map(|p| p.profile.uuid)
-                .or_else(|| {
-                    self.players
-                        .iter()
-                        .find(|entry| entry.value().entity_id == eid)
-                        .map(|entry| *entry.key())
+        if let Some(eid) = target_eid {
+            if let Some(target_player) = self.player_by_entity_id(eid) {
+                if *target_player.world.read() != world {
+                    return;
+                }
+                let target_uuid = target_player.profile.uuid;
+                let has_hidden = !self.hidden_players.is_empty();
+                let mut recipients = {
+                    let trackers = target_player.tracked_by.lock();
+                    let mut list = Vec::with_capacity(trackers.len() + 1);
+                    for viewer in trackers.values() {
+                        if viewer.profile.uuid == exclude_uuid
+                            || viewer.disconnect_flag.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        if has_hidden
+                            && self.hidden_players.contains(&(viewer.profile.uuid, target_uuid))
+                        {
+                            continue;
+                        }
+                        list.push(Arc::clone(viewer));
+                    }
+                    list
+                };
+                if target_uuid != exclude_uuid
+                    && !target_player.disconnect_flag.load(Ordering::Acquire)
+                {
+                    recipients.push(target_player);
+                }
+                Self::send_packet_to_viewers(&recipients, packet, low_priority);
+                return;
+            }
+            if !self.is_registered_world_entity(eid) {
+                // Entity-targeted packet references neither a live player nor a registered world
+                // entity (e.g., a concurrently disconnected player): do NOT leak it to viewers.
+                return;
+            }
+            let viewers = self.players_in_world(world);
+            if viewers.is_empty() {
+                return;
+            }
+            let recipients: Vec<Arc<ConnectedPlayer>> = viewers
+                .into_iter()
+                .filter(|player| {
+                    player.profile.uuid != exclude_uuid && player.is_tracking_world_entity(eid)
                 })
-        });
-        let target_is_world_entity =
-            target_eid.is_some_and(|eid| self.is_registered_world_entity(eid));
-        // If this entity-targeted packet references neither a live player nor a registered world
-        // entity (e.g., a concurrently disconnected player), do NOT leak it to viewers.
-        if target_eid.is_some() && target_player_uuid.is_none() && !target_is_world_entity {
+                .collect();
+            Self::send_packet_to_viewers(&recipients, packet, low_priority);
             return;
         }
-        for player in self.players_in_world(world) {
-            if player.profile.uuid == exclude_uuid {
-                continue;
-            }
-            if let Some(target_uuid) = target_player_uuid {
-                if player.profile.uuid != target_uuid
-                    && (self
-                        .hidden_players
-                        .contains(&(player.profile.uuid, target_uuid))
-                        || !player.is_tracking_player(target_uuid))
-                {
-                    continue;
-                }
-            } else if let Some(eid) = target_eid {
-                if target_is_world_entity && !player.is_tracking_world_entity(eid) {
-                    continue;
-                }
-            }
-            player.send(packet.clone());
+        let viewers = self.players_in_world(world);
+        if viewers.is_empty() {
+            return;
         }
+        let recipients: Vec<Arc<ConnectedPlayer>> = viewers
+            .into_iter()
+            .filter(|player| player.profile.uuid != exclude_uuid)
+            .collect();
+        Self::send_packet_to_viewers(&recipients, packet, low_priority);
     }
 
     /// Ensures `target` has been added to `viewer`'s TabList (`PlayerListItem::AddPlayer`) before
@@ -830,12 +1574,113 @@ impl ServerInner {
         }
     }
 
+    /// Atomically links `viewer` -> `target` across `viewer.tracked_players` and `target.tracked_by`
+    /// (strict lock order: `viewer.tracked_players` -> `target.tracked_by`).
+    ///
+    /// Returns `true` if `target` was newly added to `viewer.tracked_players`.
+    /// Caller MUST hold `viewer.entity_track_lock`.
+    #[inline]
+    pub(crate) fn track_player_link(
+        viewer: &Arc<ConnectedPlayer>,
+        target: &ConnectedPlayer,
+    ) -> bool {
+        if viewer.disconnect_flag.load(Ordering::Acquire)
+            || target.disconnect_flag.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mut tracked = viewer.tracked_players.lock();
+        if tracked.contains_key(&target.profile.uuid) {
+            return false;
+        }
+        tracked.insert(target.profile.uuid, target.entity_id);
+        target
+            .tracked_by
+            .lock()
+            .insert(viewer.profile.uuid, Arc::clone(viewer));
+        true
+    }
+
+    /// Atomically links `viewer` -> `target` only if `viewer` currently tracks fewer than
+    /// `max_tracked` players. Returns `true` if newly added.
+    /// Caller MUST hold `viewer.entity_track_lock`.
+    #[inline]
+    fn track_player_link_bounded(
+        viewer: &Arc<ConnectedPlayer>,
+        target: &ConnectedPlayer,
+        max_tracked: usize,
+    ) -> bool {
+        if viewer.disconnect_flag.load(Ordering::Acquire)
+            || target.disconnect_flag.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let mut tracked = viewer.tracked_players.lock();
+        if tracked.contains_key(&target.profile.uuid) || tracked.len() >= max_tracked {
+            return false;
+        }
+        tracked.insert(target.profile.uuid, target.entity_id);
+        target
+            .tracked_by
+            .lock()
+            .insert(viewer.profile.uuid, Arc::clone(viewer));
+        true
+    }
+
+    /// Atomically unlinks `viewer` -> `target_uuid` across `viewer.tracked_players` and
+    /// `target.tracked_by` (strict lock order: `viewer.tracked_players` -> `target.tracked_by`).
+    ///
+    /// Returns `Some(entity_id)` if `target_uuid` was previously tracked by `viewer`.
+    /// Caller MUST hold `viewer.entity_track_lock`.
+    #[inline]
+    fn untrack_player_link(
+        &self,
+        viewer: &ConnectedPlayer,
+        target_uuid: Uuid,
+        known_target: Option<&ConnectedPlayer>,
+    ) -> Option<EntityId> {
+        let looked_up = if known_target.is_none() {
+            self.player(target_uuid)
+        } else {
+            None
+        };
+        let target_ref = known_target.or(looked_up.as_deref());
+        let mut tracked = viewer.tracked_players.lock();
+        if let Some(target) = known_target {
+            if tracked.get(&target_uuid) != Some(&target.entity_id) {
+                return None;
+            }
+        }
+        let removed_eid = tracked.remove(&target_uuid)?;
+        if let Some(target) = target_ref {
+            if target.entity_id == removed_eid {
+                target.tracked_by.lock().remove(&viewer.profile.uuid);
+            }
+        }
+        Some(removed_eid)
+    }
+
+    /// Drains `viewer`'s tracked sets on disconnect and removes `viewer` from every target's
+    /// `tracked_by` reverse index so disconnecting viewers never leak `Arc<ConnectedPlayer>` handles.
+    pub(crate) fn clear_viewer_tracking_on_disconnect(&self, viewer: &ConnectedPlayer) {
+        let _track_guard = viewer.entity_track_lock.lock();
+        let viewer_uuid = viewer.profile.uuid;
+        let old_players: Vec<(Uuid, EntityId)> = viewer.tracked_players.lock().drain().collect();
+        viewer.tracked_world_entities.lock().clear();
+        viewer.tracked_npcs.lock().clear();
+        for (other_uuid, _) in old_players {
+            if let Some(other) = self.player(other_uuid) {
+                other.tracked_by.lock().remove(&viewer_uuid);
+            }
+        }
+    }
+
     /// Synchronizes all players and world entities visible to `viewer` against `viewer`'s
     /// current `world` and `loaded_chunks` under `viewer.entity_track_lock`.
     ///
     /// Spawns players/entities whose chunk is now loaded on `viewer`, and despawns any tracked
     /// players/entities that are hidden, in another world, or in an unloaded chunk.
-    pub(crate) fn sync_viewer_tracking(&self, viewer: &ConnectedPlayer) {
+    pub(crate) fn sync_viewer_tracking(&self, viewer: &Arc<ConnectedPlayer>) {
         let _track_guard = viewer.entity_track_lock.lock();
         let world = viewer.world.read().clone();
         let loaded = viewer.state.read().loaded_chunks.clone();
@@ -843,62 +1688,147 @@ impl ServerInner {
         self.sync_viewer_world_entities_locked(viewer, &world, &loaded);
     }
 
+    /// Synchronizes ONLY `viewer`'s tracked players against `viewer`'s current `world` and
+    /// `loaded_chunks` (used by staggered high-density refresh so stationary viewers promptly
+    /// discover approaching players even when capped at 64 tracked players).
+    pub(crate) fn sync_viewer_players_for_current_state(&self, viewer: &Arc<ConnectedPlayer>) {
+        let _track_guard = viewer.entity_track_lock.lock();
+        let world = viewer.world.read().clone();
+        let loaded = viewer.state.read().loaded_chunks.clone();
+        self.sync_viewer_players_locked(viewer, &world, &loaded);
+    }
+
     /// Synchronizes only `viewer`'s tracked players against `(world, loaded_chunks)`.
     /// Caller MUST hold `viewer.entity_track_lock`.
     fn sync_viewer_players_locked(
         &self,
-        viewer: &ConnectedPlayer,
+        viewer: &Arc<ConnectedPlayer>,
         world: &str,
         loaded_chunks: &HashSet<ChunkPos>,
     ) {
         let viewer_uuid = viewer.profile.uuid;
         let world_players = self.players_in_world(world);
-        let mut desired: HashMap<Uuid, Arc<ConnectedPlayer>> =
-            HashMap::with_capacity(world_players.len());
-        for other in world_players {
-            if other.profile.uuid == viewer_uuid {
-                continue;
+        let high_density = world_players.len() > HIGH_DENSITY_PLAYER_THRESHOLD;
+        let has_hidden = !self.hidden_players.is_empty();
+
+        let mut desired: HashMap<Uuid, Arc<ConnectedPlayer>> = HashMap::with_capacity(
+            world_players.len().min(HIGH_DENSITY_MAX_TRACKED_PLAYERS),
+        );
+
+        if high_density {
+            let viewer_loc = viewer.state.read().location;
+            let track_radius = self
+                .config
+                .performance
+                .entity_activation_range
+                .clamp(32.0, 64.0);
+            let enter_sq = track_radius * track_radius;
+            let keep_sq = (track_radius + 4.0) * (track_radius + 4.0);
+            let tracked_snap: HashSet<Uuid> =
+                viewer.tracked_players.lock().keys().copied().collect();
+
+            let mut candidates: Vec<(f64, Arc<ConnectedPlayer>)> =
+                Vec::with_capacity(world_players.len());
+            for other in world_players {
+                let other_uuid = other.profile.uuid;
+                if other_uuid == viewer_uuid
+                    || other.disconnect_flag.load(Ordering::Acquire)
+                    || (has_hidden && self.hidden_players.contains(&(viewer_uuid, other_uuid)))
+                {
+                    continue;
+                }
+                if *other.world.read() != world {
+                    continue;
+                }
+                let other_loc = other.state.read().location;
+                if !loaded_chunks.contains(&other_loc.chunk_pos()) {
+                    continue;
+                }
+                let dx = other_loc.x - viewer_loc.x;
+                let dz = other_loc.z - viewer_loc.z;
+                let dist_sq = dx * dx + dz * dz;
+                let was_tracked = tracked_snap.contains(&other_uuid);
+                let max_sq = if was_tracked { keep_sq } else { enter_sq };
+                if dist_sq <= max_sq {
+                    // ~8% radial hysteresis (~2.5 blocks at 32-block range) for already-tracked
+                    // players to prevent boundary flicker.
+                    let score = if was_tracked {
+                        dist_sq * 0.85
+                    } else {
+                        dist_sq
+                    };
+                    candidates.push((score, other));
+                }
             }
-            if self
-                .hidden_players
-                .contains(&(viewer_uuid, other.profile.uuid))
-            {
-                continue;
+            if candidates.len() > HIGH_DENSITY_MAX_TRACKED_PLAYERS {
+                candidates.select_nth_unstable_by(HIGH_DENSITY_MAX_TRACKED_PLAYERS, |a, b| {
+                    a.0.total_cmp(&b.0)
+                });
+                candidates.truncate(HIGH_DENSITY_MAX_TRACKED_PLAYERS);
             }
-            let other_chunk = other.state.read().location.chunk_pos();
-            if loaded_chunks.contains(&other_chunk) {
+            for (_, other) in candidates {
                 desired.insert(other.profile.uuid, other);
+            }
+        } else {
+            for other in world_players {
+                if other.profile.uuid == viewer_uuid
+                    || other.disconnect_flag.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                if has_hidden
+                    && self
+                        .hidden_players
+                        .contains(&(viewer_uuid, other.profile.uuid))
+                {
+                    continue;
+                }
+                if *other.world.read() != world {
+                    continue;
+                }
+                let other_chunk = other.state.read().location.chunk_pos();
+                if loaded_chunks.contains(&other_chunk) {
+                    desired.insert(other.profile.uuid, other);
+                }
             }
         }
 
-        let despawn_ids: Vec<EntityId> = {
-            let mut tracked = viewer.tracked_players.lock();
-            let stale: Vec<(Uuid, EntityId)> = tracked
+        let stale_candidates: Vec<(Uuid, EntityId)> = {
+            let tracked = viewer.tracked_players.lock();
+            tracked
                 .iter()
                 .filter(|(u, _)| !desired.contains_key(*u))
                 .map(|(&u, &eid)| (u, eid))
-                .collect();
-            let mut ids = Vec::with_capacity(stale.len());
-            for (u, eid) in stale {
-                tracked.remove(&u);
-                ids.push(eid);
-            }
-            ids
+                .collect()
         };
-        if !despawn_ids.is_empty() {
-            viewer.send(PlayClientbound::DestroyEntities {
-                entity_ids: despawn_ids,
-            });
+        if !stale_candidates.is_empty() {
+            let stale_with_targets: Vec<(Uuid, EntityId, Option<Arc<ConnectedPlayer>>)> =
+                stale_candidates
+                    .into_iter()
+                    .map(|(u, eid)| (u, eid, self.player(u)))
+                    .collect();
+            let mut despawn_ids = Vec::with_capacity(stale_with_targets.len());
+            {
+                let mut tracked = viewer.tracked_players.lock();
+                for (u, eid, target_opt) in stale_with_targets {
+                    if tracked.remove(&u).is_some() {
+                        despawn_ids.push(eid);
+                        if let Some(target) = target_opt {
+                            target.tracked_by.lock().remove(&viewer_uuid);
+                        }
+                    }
+                }
+            }
+            if !despawn_ids.is_empty() {
+                viewer.send(PlayClientbound::DestroyEntities {
+                    entity_ids: despawn_ids,
+                });
+            }
         }
 
         let mut newly_spawned = Vec::new();
-        for (other_uuid, other) in desired {
-            let inserted = viewer
-                .tracked_players
-                .lock()
-                .insert(other_uuid, other.entity_id)
-                .is_none();
-            if inserted {
+        for (_other_uuid, other) in desired {
+            if Self::track_player_link(viewer, &other) {
                 self.send_player_spawn_and_equipment_locked(viewer, &other);
                 newly_spawned.push(other);
             }
@@ -1091,24 +2021,29 @@ impl ServerInner {
             .iter()
             .map(|(&u, &eid)| (u, eid))
             .collect();
-        let mut remove_players = Vec::new();
+        let mut remove_players: Vec<(Uuid, Option<Arc<ConnectedPlayer>>)> = Vec::new();
         for (other_uuid, cached_eid) in tracked_players_snap {
             if let Some(other) = self.player(other_uuid) {
                 let other_world = other.world.read().clone();
                 let other_chunk = other.state.read().location.chunk_pos();
                 if other_world != world || unloading_chunks.contains(&other_chunk) {
-                    remove_players.push(other_uuid);
+                    remove_players.push((other_uuid, Some(other)));
                     despawn_ids.push(cached_eid);
                 }
             } else {
-                remove_players.push(other_uuid);
+                remove_players.push((other_uuid, None));
                 despawn_ids.push(cached_eid);
             }
         }
         if !remove_players.is_empty() {
+            let viewer_uuid = viewer.profile.uuid;
             let mut tracked = viewer.tracked_players.lock();
-            for u in remove_players {
-                tracked.remove(&u);
+            for (u, target_opt) in remove_players {
+                if tracked.remove(&u).is_some() {
+                    if let Some(target) = target_opt {
+                        target.tracked_by.lock().remove(&viewer_uuid);
+                    }
+                }
             }
         }
 
@@ -1187,7 +2122,13 @@ impl ServerInner {
         send_destroy: bool,
     ) {
         let _track_guard = viewer.entity_track_lock.lock();
+        let viewer_uuid = viewer.profile.uuid;
         let old_players: Vec<(Uuid, EntityId)> = viewer.tracked_players.lock().drain().collect();
+        for &(other_uuid, _) in &old_players {
+            if let Some(other) = self.player(other_uuid) {
+                other.tracked_by.lock().remove(&viewer_uuid);
+            }
+        }
         let old_entities: Vec<EntityId> = viewer.tracked_world_entities.lock().drain().collect();
         let old_npcs: Vec<(EntityId, (Uuid, String))> =
             viewer.tracked_npcs.lock().drain().collect();
@@ -1237,9 +2178,27 @@ impl ServerInner {
         let target_uuid = target.profile.uuid;
         let target_eid = target.entity_id;
         let target_world = target.world.read().clone();
-        let target_chunk = target.state.read().location.chunk_pos();
+        let target_loc = target.state.read().location;
+        let target_chunk = target_loc.chunk_pos();
 
-        for viewer in self.players_in_world(&target_world) {
+        let viewers = self.players_in_world(&target_world);
+        let high_density = viewers.len() > HIGH_DENSITY_PLAYER_THRESHOLD;
+        let track_radius = self
+            .config
+            .performance
+            .entity_activation_range
+            .clamp(32.0, 64.0);
+        let enter_sq = track_radius * track_radius;
+        let keep_sq = (track_radius + 4.0) * (track_radius + 4.0);
+
+        enum VisAction {
+            Keep,
+            Spawn,
+            Despawn(EntityId),
+        }
+
+        let has_hidden = !self.hidden_players.is_empty();
+        for viewer in viewers {
             if viewer.profile.uuid == target_uuid {
                 continue;
             }
@@ -1247,25 +2206,60 @@ impl ServerInner {
             if *viewer.world.read() != target_world {
                 continue;
             }
-            let chunk_loaded = viewer.state.read().loaded_chunks.contains(&target_chunk);
-            let should_track = chunk_loaded
-                && !self
-                    .hidden_players
-                    .contains(&(viewer.profile.uuid, target_uuid));
-            if should_track {
-                let inserted = viewer
-                    .tracked_players
-                    .lock()
-                    .insert(target_uuid, target_eid)
-                    .is_none();
-                if inserted {
+            let (chunk_loaded, viewer_loc) = {
+                let vst = viewer.state.read();
+                (vst.loaded_chunks.contains(&target_chunk), vst.location)
+            };
+            let hidden =
+                has_hidden && self.hidden_players.contains(&(viewer.profile.uuid, target_uuid));
+            let base_should_track = chunk_loaded
+                && !hidden
+                && !viewer.disconnect_flag.load(Ordering::Acquire)
+                && !target.disconnect_flag.load(Ordering::Acquire);
+            let action = {
+                let mut tracked = viewer.tracked_players.lock();
+                let was_tracked = tracked.contains_key(&target_uuid);
+                let mut should_track = base_should_track;
+                if should_track && high_density {
+                    let dx = target_loc.x - viewer_loc.x;
+                    let dz = target_loc.z - viewer_loc.z;
+                    let dist_sq = dx * dx + dz * dz;
+                    let max_sq = if was_tracked { keep_sq } else { enter_sq };
+                    if dist_sq > max_sq
+                        || (!was_tracked && tracked.len() >= HIGH_DENSITY_MAX_TRACKED_PLAYERS)
+                    {
+                        should_track = false;
+                    }
+                }
+                if should_track {
+                    if !was_tracked {
+                        tracked.insert(target_uuid, target_eid);
+                        target
+                            .tracked_by
+                            .lock()
+                            .insert(viewer.profile.uuid, Arc::clone(&viewer));
+                        VisAction::Spawn
+                    } else {
+                        VisAction::Keep
+                    }
+                } else if let Some(eid) = tracked.remove(&target_uuid) {
+                    target.tracked_by.lock().remove(&viewer.profile.uuid);
+                    VisAction::Despawn(eid)
+                } else {
+                    VisAction::Keep
+                }
+            };
+            match action {
+                VisAction::Spawn => {
                     self.send_player_spawn_and_equipment_locked(&viewer, target);
                     self.send_passenger_links_for_player(&viewer, target);
                 }
-            } else if let Some(eid) = viewer.tracked_players.lock().remove(&target_uuid) {
-                viewer.send(PlayClientbound::DestroyEntities {
-                    entity_ids: vec![eid],
-                });
+                VisAction::Despawn(eid) => {
+                    viewer.send(PlayClientbound::DestroyEntities {
+                        entity_ids: vec![eid],
+                    });
+                }
+                VisAction::Keep => {}
             }
         }
     }
@@ -1275,7 +2269,6 @@ impl ServerInner {
     /// stays tilted/dead or is deleted by `onDeathUpdate` after 20 ticks).
     pub(crate) fn force_respawn_player_to_trackers(&self, target: &ConnectedPlayer) {
         let target_uuid = target.profile.uuid;
-        let target_eid = target.entity_id;
         let target_world = target.world.read().clone();
         let target_chunk = target.state.read().location.chunk_pos();
 
@@ -1284,7 +2277,7 @@ impl ServerInner {
                 continue;
             }
             let _track_guard = viewer.entity_track_lock.lock();
-            if let Some(old_eid) = viewer.tracked_players.lock().remove(&target_uuid) {
+            if let Some(old_eid) = self.untrack_player_link(&viewer, target_uuid, Some(target)) {
                 viewer.send(PlayClientbound::DestroyEntities {
                     entity_ids: vec![old_eid],
                 });
@@ -1297,46 +2290,43 @@ impl ServerInner {
                 && !self
                     .hidden_players
                     .contains(&(viewer.profile.uuid, target_uuid));
-            if should_track
-                && viewer
-                    .tracked_players
-                    .lock()
-                    .insert(target_uuid, target_eid)
-                    .is_none()
-            {
+            if should_track && Self::track_player_link(&viewer, target) {
                 self.send_player_spawn_and_equipment_locked(&viewer, target);
                 self.send_passenger_links_for_player(&viewer, target);
             }
         }
     }
 
-    /// Removes `leaving_uuid` / `leaving_eid` from every other online player's tracked set
-    /// (sending `DestroyEntities` if tracked) and optionally removes them from every viewer's
+    /// Removes `leaving` from every other online player's tracked set (and `leaving.tracked_by`),
+    /// sending `DestroyEntities` if tracked and optionally removing them from every viewer's
     /// TabList (`PlayerListItem::RemovePlayer`).
     pub(crate) fn despawn_player_from_all_trackers(
         &self,
-        leaving_uuid: Uuid,
-        leaving_eid: EntityId,
+        leaving: &ConnectedPlayer,
         remove_from_tab: bool,
     ) {
+        let leaving_uuid = leaving.profile.uuid;
         for viewer in self.all_players() {
             if viewer.profile.uuid == leaving_uuid {
                 continue;
             }
             let _track_guard = viewer.entity_track_lock.lock();
-            if let Some(eid) = viewer.tracked_players.lock().remove(&leaving_uuid) {
+            if let Some(eid) = self.untrack_player_link(&viewer, leaving_uuid, Some(leaving)) {
                 viewer.send(PlayClientbound::DestroyEntities {
                     entity_ids: vec![eid],
                 });
-            } else if !remove_from_tab {
-                let _ = leaving_eid;
             }
-            if remove_from_tab {
+            if remove_from_tab && !self.players.contains_key(&leaving_uuid) {
                 viewer.sent_tab_players.lock().remove(&leaving_uuid);
                 viewer.send(PlayClientbound::PlayerListItem(
                     PlayerListAction::RemovePlayer(vec![leaving_uuid]),
                 ));
             }
+        }
+        if remove_from_tab {
+            // Leaving player is already unregistered from `self.players`; clear any remaining
+            // reverse links (e.g. from concurrently disconnecting viewers) to prevent Arc cycles.
+            leaving.tracked_by.lock().clear();
         }
     }
 
@@ -1415,6 +2405,43 @@ impl ServerInner {
         }
     }
 
+    /// Prunes a disconnecting player's username from every remaining viewer's `created_teams`
+    /// and removes any now-empty non-NPC scoreboard teams (sending `TeamMode::Remove` to keep
+    /// client scoreboards synchronized and prevent unbounded team-map growth).
+    pub(crate) fn prune_disconnected_player_from_teams(
+        &self,
+        leaving_uuid: Uuid,
+        leaving_name: &str,
+    ) {
+        for viewer in self.all_players() {
+            if viewer.profile.uuid == leaving_uuid {
+                continue;
+            }
+            let empty_teams: Vec<String> = {
+                let mut teams = viewer.created_teams.lock();
+                let mut to_remove = Vec::new();
+                for (team_name, state) in teams.iter_mut() {
+                    if state.members.remove(leaving_name)
+                        && state.members.is_empty()
+                        && team_name != NPC_HIDE_NAMETAG_TEAM
+                    {
+                        to_remove.push(team_name.clone());
+                    }
+                }
+                for name in &to_remove {
+                    teams.remove(name);
+                }
+                to_remove
+            };
+            for team_name in empty_teams {
+                viewer.send(PlayClientbound::Teams {
+                    team_name,
+                    mode: TeamMode::Remove,
+                });
+            }
+        }
+    }
+
     /// Ensures `viewer` has the [`NPC_HIDE_NAMETAG_TEAM`] scoreboard team (`nameTagVisibility = "never"`)
     /// and adds any new `"NPC_<id>"` profile names so raw fake-player nametags stay hidden.
     pub(crate) fn send_npc_team_add(&self, viewer: &ConnectedPlayer, npc_names: Vec<String>) {
@@ -1422,10 +2449,10 @@ impl ServerInner {
             return;
         }
         let mut teams = viewer.created_teams.lock();
-        if let Some(members) = teams.get_mut(NPC_HIDE_NAMETAG_TEAM) {
+        if let Some(state) = teams.get_mut(NPC_HIDE_NAMETAG_TEAM) {
             let mut new_names = Vec::new();
             for name in npc_names {
-                if members.insert(name.clone()) {
+                if state.members.insert(name.clone()) {
                     new_names.push(name);
                 }
             }
@@ -1444,7 +2471,20 @@ impl ServerInner {
                 }
             }
             if !unique_names.is_empty() {
-                teams.insert(NPC_HIDE_NAMETAG_TEAM.to_string(), members);
+                teams.insert(
+                    NPC_HIDE_NAMETAG_TEAM.to_string(),
+                    TrackedTeamState {
+                        meta: TrackedTeamMeta {
+                            display_name: String::new(),
+                            prefix: String::new(),
+                            suffix: String::new(),
+                            friendly_fire: 0,
+                            name_tag_visibility: "never".to_string(),
+                            color: -1,
+                        },
+                        members,
+                    },
+                );
                 viewer.send(PlayClientbound::Teams {
                     team_name: NPC_HIDE_NAMETAG_TEAM.to_string(),
                     mode: TeamMode::Create {
@@ -1466,7 +2506,7 @@ impl ServerInner {
         let mut teams = viewer.created_teams.lock();
         let removed = teams
             .get_mut(NPC_HIDE_NAMETAG_TEAM)
-            .is_some_and(|members| members.remove(npc_name));
+            .is_some_and(|state| state.members.remove(npc_name));
         if removed {
             viewer.send(PlayClientbound::Teams {
                 team_name: NPC_HIDE_NAMETAG_TEAM.to_string(),
@@ -1493,6 +2533,8 @@ impl ServerInner {
         for &uuid in npc_uuids {
             pending.push((due_tick, uuid));
         }
+        self.pending_npc_tab_removal_count
+            .fetch_add(npc_uuids.len(), Ordering::Release);
     }
 
     /// Cancels any pending legacy Tablist removals for `npc_uuids` on `viewer`.
@@ -1506,7 +2548,16 @@ impl ServerInner {
         }
         let mut pending = viewer.pending_npc_tab_removals.lock();
         if !pending.is_empty() {
+            let before = pending.len();
             pending.retain(|(_, u)| !npc_uuids.contains(u));
+            let removed = before.saturating_sub(pending.len());
+            if removed > 0 {
+                let _ = self.pending_npc_tab_removal_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(removed)),
+                );
+            }
         }
     }
 
@@ -1729,6 +2780,20 @@ impl ServerInner {
             .clone()
     }
 
+    #[inline]
+    fn open_container_block_key(container: &OpenContainer) -> Option<(String, BlockPos)> {
+        match container {
+            OpenContainer::WorldChest { world, pos, .. } => Some((world.clone(), *pos)),
+            OpenContainer::EnderChest {
+                block_pos: Some((world, pos)),
+                ..
+            } => Some((world.clone(), *pos)),
+            OpenContainer::EnderChest {
+                block_pos: None, ..
+            } => None,
+        }
+    }
+
     /// Updates `player.open_container` to `next` and broadcasts `BlockAction(1, viewer_count, block_id)`
     /// plus `"random.chestopen"` / `"random.chestclosed"` on `0 <-> 1` viewer transitions for any
     /// opened or closed world chest (`54`/`146`) or ender chest (`130`).
@@ -1742,30 +2807,40 @@ impl ServerInner {
             std::mem::replace(&mut *guard, next.clone())
         };
         let changed = prev.as_ref() != next.as_ref();
+        if !changed {
+            return;
+        }
+        let player_uuid = player.profile.uuid;
         if let Some(old) = prev {
-            if changed {
-                self.broadcast_container_lid_state(&old, false);
+            if let Some(key) = Self::open_container_block_key(&old) {
+                let mut remove_key = false;
+                if let Some(mut entry) = self.open_chest_viewers.get_mut(&key) {
+                    entry.remove(&player_uuid);
+                    remove_key = entry.is_empty();
+                }
+                if remove_key {
+                    self.open_chest_viewers
+                        .remove_if(&key, |_, set| set.is_empty());
+                }
             }
+            self.broadcast_container_lid_state(&old, false);
         }
         if let Some(new_container) = next {
-            if changed {
-                self.broadcast_container_lid_state(&new_container, true);
+            if let Some(key) = Self::open_container_block_key(&new_container) {
+                self.open_chest_viewers
+                    .entry(key)
+                    .or_default()
+                    .insert(player_uuid);
             }
+            self.broadcast_container_lid_state(&new_container, true);
         }
     }
 
     fn broadcast_container_lid_state(&self, container: &OpenContainer, is_opening: bool) {
-        let (world_name, pos) = match container {
-            OpenContainer::WorldChest { world, pos, .. } => (world.as_str(), *pos),
-            OpenContainer::EnderChest {
-                block_pos: Some((world, pos)),
-                ..
-            } => (world.as_str(), *pos),
-            OpenContainer::EnderChest {
-                block_pos: None, ..
-            } => return,
+        let Some((world_name, pos)) = Self::open_container_block_key(container) else {
+            return;
         };
-        let Some(world) = self.worlds.get_world(world_name) else {
+        let Some(world) = self.worlds.get_world(&world_name) else {
             return;
         };
         let block_id = world.get_block(pos).block_id();
@@ -1777,25 +2852,13 @@ impl ServerInner {
         ) {
             return;
         }
-        let mut viewers = 0usize;
-        for viewer in self.all_players() {
-            let open = viewer.open_container.lock();
-            let matches_pos = match &*open {
-                Some(OpenContainer::WorldChest {
-                    world: w, pos: p, ..
-                }) => w == world_name && *p == pos,
-                Some(OpenContainer::EnderChest {
-                    block_pos: Some((w, p)),
-                    ..
-                }) => w == world_name && *p == pos,
-                _ => false,
-            };
-            if matches_pos {
-                viewers += 1;
-            }
-        }
+        let viewers = self
+            .open_chest_viewers
+            .get(&(world_name.clone(), pos))
+            .map(|set| set.len())
+            .unwrap_or(0);
         self.broadcast_world(
-            world_name,
+            &world_name,
             PlayClientbound::BlockAction {
                 location: pos,
                 byte1: 1,
@@ -1820,7 +2883,7 @@ impl ServerInner {
                 0.0,
                 false,
             );
-            self.play_sound_world(world_name, sound_name, sound_loc, 0.5, pitch);
+            self.play_sound_world(&world_name, sound_name, sound_loc, 0.5, pitch);
         }
     }
 
@@ -1991,6 +3054,9 @@ impl ServerInner {
         viewer: &ConnectedPlayer,
         target: &ConnectedPlayer,
     ) {
+        if target.movement_dirty.load(Ordering::Acquire) {
+            target.mark_force_teleport_sync();
+        }
         let is_invisible = target.invisible.load(Ordering::Relaxed);
         let meta = target.current_metadata();
         let (fx, fy, fz, yaw, pitch, held_slot, armor) = {
@@ -2079,72 +3145,84 @@ impl ServerInner {
 
     /// Closes any open container windows referencing the chest or ender-chest block at `(world, pos)`.
     pub(crate) fn close_viewers_of_world_chest(&self, world: &str, pos: BlockPos) {
-        let to_close: Vec<(Uuid, u8)> = self
-            .all_players()
-            .into_iter()
-            .filter_map(|viewer| {
+        let viewer_ids: Vec<Uuid> = self
+            .open_chest_viewers
+            .get(&(world.to_string(), pos))
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        for viewer_uuid in viewer_ids {
+            let Some(viewer) = self.player(viewer_uuid) else {
+                continue;
+            };
+            let wid = {
                 let open = viewer.open_container.lock();
                 match &*open {
                     Some(OpenContainer::WorldChest {
                         window_id,
                         world: w,
                         pos: p,
-                    }) if w == world && *p == pos => Some((viewer.profile.uuid, *window_id)),
+                    }) if w == world && *p == pos => Some(*window_id),
                     Some(OpenContainer::EnderChest {
                         window_id,
                         block_pos: Some((w, p)),
                         ..
-                    }) if w == world && *p == pos => Some((viewer.profile.uuid, *window_id)),
+                    }) if w == world && *p == pos => Some(*window_id),
                     _ => None,
                 }
-            })
-            .collect();
-        for (viewer_uuid, wid) in to_close {
-            self.close_window(viewer_uuid, wid);
+            };
+            if let Some(wid) = wid {
+                self.close_window(viewer_uuid, wid);
+            }
         }
     }
 
     /// Closes any open `WorldChest` container windows in `world`.
     pub(crate) fn close_viewers_of_world_containers(&self, world: &str) {
-        let to_close: Vec<(Uuid, u8)> = self
-            .all_players()
-            .into_iter()
-            .filter_map(|viewer| {
+        let viewer_ids: Vec<Uuid> = self
+            .open_chest_viewers
+            .iter()
+            .filter(|e| e.key().0 == world)
+            .flat_map(|e| e.value().iter().copied().collect::<Vec<_>>())
+            .collect();
+        for viewer_uuid in viewer_ids {
+            let Some(viewer) = self.player(viewer_uuid) else {
+                continue;
+            };
+            let wid = {
                 let open = viewer.open_container.lock();
                 match &*open {
                     Some(OpenContainer::WorldChest {
                         window_id,
                         world: w,
                         ..
-                    }) if w == world => Some((viewer.profile.uuid, *window_id)),
+                    }) if w == world => Some(*window_id),
                     _ => None,
                 }
-            })
-            .collect();
-        for (viewer_uuid, wid) in to_close {
-            self.close_window(viewer_uuid, wid);
+            };
+            if let Some(wid) = wid {
+                self.close_window(viewer_uuid, wid);
+            }
         }
     }
 
     /// Closes any open `EnderChest` container windows belonging to `owner`.
     pub(crate) fn close_viewers_of_ender_chest(&self, owner: Uuid) {
-        let to_close: Vec<(Uuid, u8)> = self
-            .all_players()
-            .into_iter()
-            .filter_map(|viewer| {
-                let open = viewer.open_container.lock();
-                match &*open {
-                    Some(OpenContainer::EnderChest {
-                        window_id,
-                        owner: o,
-                        ..
-                    }) if *o == owner => Some((viewer.profile.uuid, *window_id)),
-                    _ => None,
-                }
-            })
-            .collect();
-        for (viewer_uuid, wid) in to_close {
-            self.close_window(viewer_uuid, wid);
+        let Some(viewer) = self.player(owner) else {
+            return;
+        };
+        let wid = {
+            let open = viewer.open_container.lock();
+            match &*open {
+                Some(OpenContainer::EnderChest {
+                    window_id,
+                    owner: o,
+                    ..
+                }) if *o == owner => Some(*window_id),
+                _ => None,
+            }
+        };
+        if let Some(wid) = wid {
+            self.close_window(owner, wid);
         }
     }
 
@@ -2218,6 +3296,7 @@ impl ServerInner {
         let packets = entry.spawn_packets();
         let chunk = location.chunk_pos();
         self.dropped_items.insert(entity_id, entry);
+        self.index_dropped_item_insert(world, entity_id);
         self.broadcast_spawn_world_entity(world, entity_id, chunk, &packets);
         entity_id
     }
@@ -2230,11 +3309,22 @@ impl ServerInner {
         chest_slots: &[Slot; CONTAINER_CHEST_SLOTS],
         exclude_uuid: Option<Uuid>,
     ) {
+        let viewer_ids: Vec<Uuid> = self
+            .open_chest_viewers
+            .get(&(world.to_string(), pos))
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        if viewer_ids.is_empty() {
+            return;
+        }
         let slots_vec = chest_slots.to_vec();
-        for viewer in self.all_players() {
-            if Some(viewer.profile.uuid) == exclude_uuid {
+        for viewer_uuid in viewer_ids {
+            if Some(viewer_uuid) == exclude_uuid {
                 continue;
             }
+            let Some(viewer) = self.player(viewer_uuid) else {
+                continue;
+            };
             let matching_wid = {
                 let open = viewer.open_container.lock();
                 match *open {
@@ -2643,12 +3733,20 @@ impl ServerInner {
         let view_distance = player.state.read().view_distance;
         let dest_chunk = location.chunk_pos();
         let radius = (view_distance as i32).clamp(2, 16);
-        let sky_light = target_dim == Dimension::Overworld;
         let new_chunks = chunks_in_radius(dest_chunk, radius);
+        let player_ver = ProtocolVersion {
+            protocol: player.protocol_version,
+        };
         let mut prepared_chunks = Vec::with_capacity(new_chunks.len());
         for cpos in &new_chunks {
-            let pkt = chunk_data_packet_for(&target_world, *cpos, sky_light);
-            prepared_chunks.push((*cpos, pkt));
+            if let Some(frames) = self.get_or_encode_chunk_wire_frames(
+                &target_world,
+                *cpos,
+                player_ver,
+                player.compression_threshold,
+            ) {
+                prepared_chunks.push((*cpos, frames));
+            }
         }
 
         // 2. Serialize the entire world/chunk transition under `player.chunk_stream_lock` so
@@ -2656,7 +3754,93 @@ impl ServerInner {
         //    loaded destination chunks or interleave old-world chunks on top of `world_name`.
         {
             let _stream_guard = player.chunk_stream_lock.lock();
-            let current_old_world = player.world.read().clone();
+            // Atomically verify under `world_index_lock` that `player` is still online with the
+            // same entity_id and `world_name` is still registered (preventing ghost-player leaks
+            // and `unload_world` TOCTOU races), then switch `player.world`, `player.state`, and
+            // `world_players` together.
+            let transition = {
+                let _idx_guard = self.world_index_lock.lock();
+                let still_online = self
+                    .players
+                    .get(&uuid)
+                    .is_some_and(|p| p.entity_id == player.entity_id)
+                    && !player.disconnect_flag.load(Ordering::Acquire);
+                let target_still_loaded = self.worlds.get_world(world_name).is_some();
+                if !still_online || !target_still_loaded {
+                    None
+                } else {
+                    self.anticheat
+                        .on_player_teleport(uuid, world_name, location);
+                    self.anticheat.exempt_player_ticks(uuid, 25);
+                    let (
+                        current_old_world,
+                        old_chunks,
+                        player_gamemode,
+                        abilities,
+                        health,
+                        food,
+                        food_saturation,
+                        held_slot,
+                        inv_slots,
+                    ) = {
+                        // Canonical lock order: `world_index_lock -> player.world -> player.state`
+                        let mut world_guard = player.world.write();
+                        let mut st = player.state.write();
+                        let prev_world =
+                            std::mem::replace(&mut *world_guard, world_name.to_string());
+                        let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
+                        st.location = location;
+                        (
+                            prev_world,
+                            old,
+                            st.gamemode,
+                            st.abilities,
+                            st.health,
+                            st.food,
+                            st.food_saturation,
+                            st.inventory.held_slot(),
+                            st.inventory.slots().to_vec(),
+                        )
+                    };
+                    self.move_player_world_index_locked(&player, &current_old_world, world_name);
+                    player.teleport_seq.fetch_add(1, Ordering::Release);
+                    Some((
+                        current_old_world,
+                        old_chunks,
+                        player_gamemode,
+                        abilities,
+                        health,
+                        food,
+                        food_saturation,
+                        held_slot,
+                        inv_slots,
+                    ))
+                }
+            };
+            let Some((
+                current_old_world,
+                old_chunks,
+                player_gamemode,
+                abilities,
+                health,
+                food,
+                food_saturation,
+                held_slot,
+                inv_slots,
+            )) = transition
+            else {
+                return false;
+            };
+
+            player.mark_movement_synced(world_name, location);
+            if player.chunk_resync_due.lock().take().is_some() {
+                let _ = self.pending_chunk_resync_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
+
             let current_old_dim = self
                 .worlds
                 .get_world(&current_old_world)
@@ -2676,46 +3860,8 @@ impl ServerInner {
             // non-overlapping old chunks not in `sent_chunks`.
             let unload_all_before_load = !client_clears_world && player.protocol_version < 477;
 
-            // Switch world and drain loaded_chunks atomically before despawning from old-world
-            // viewers so no concurrent join/transfer into `old_world` can observe `player` there
-            // after `DestroyEntities` is emitted, and no concurrent join into `world_name` can
-            // emit `SpawnPlayer` before `player`'s destination chunks finish loading.
-            self.anticheat
-                .on_player_teleport(uuid, world_name, location);
-            self.anticheat.exempt_player_ticks(uuid, 25);
-            player.teleport_seq.fetch_add(1, Ordering::Release);
-            *player.chunk_resync_due.lock() = None;
-            let (
-                old_chunks,
-                player_gamemode,
-                abilities,
-                health,
-                food,
-                food_saturation,
-                held_slot,
-                inv_slots,
-            ) = {
-                // Acquire `world` before `state` (canonical lock order) so `world` and `location`
-                // switch atomically with no inconsistent intermediate snapshot.
-                let mut world_guard = player.world.write();
-                let mut st = player.state.write();
-                *world_guard = world_name.to_string();
-                let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
-                st.location = location;
-                (
-                    old,
-                    st.gamemode,
-                    st.abilities,
-                    st.health,
-                    st.food,
-                    st.food_saturation,
-                    st.inventory.held_slot(),
-                    st.inventory.slots().to_vec(),
-                )
-            };
-
             // Despawn mover from all old-world viewers and clear mover's tracked old-world entities.
-            self.despawn_player_from_all_trackers(uuid, player.entity_id, false);
+            self.despawn_player_from_all_trackers(&player, false);
             self.clear_viewer_tracking(&player, &current_old_world, !client_clears_world);
 
             if will_respawn {
@@ -2836,7 +3982,7 @@ impl ServerInner {
             }
 
             // Stream pre-built destination chunks and record ONLY chunks that were actually enqueued.
-            let sent_chunks = player.send_chunk_batch(Some(dest_chunk), prepared_chunks);
+            let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared_chunks);
             if !sent_chunks.is_empty() {
                 let mut st = player.state.write();
                 for cpos in sent_chunks {
@@ -2931,7 +4077,7 @@ impl ServerInner {
                 PlayerListAction::AddPlayer(vec![entry.clone()]),
             ));
 
-            let old_eid_opt = viewer.tracked_players.lock().remove(&uuid);
+            let old_eid_opt = self.untrack_player_link(&viewer, uuid, Some(&player));
             if let Some(old_eid) = old_eid_opt {
                 viewer.send(PlayClientbound::DestroyEntities {
                     entity_ids: vec![old_eid],
@@ -2941,12 +4087,8 @@ impl ServerInner {
                     let vst = viewer.state.read();
                     *vw == target_world && vst.loaded_chunks.contains(&target_chunk)
                 };
-                let reinserted = viewer_same_world_and_loaded
-                    && viewer
-                        .tracked_players
-                        .lock()
-                        .insert(uuid, player.entity_id)
-                        .is_none();
+                let reinserted =
+                    viewer_same_world_and_loaded && Self::track_player_link(&viewer, &player);
                 if reinserted {
                     self.send_player_spawn_and_equipment_locked(&viewer, &player);
                     viewer.send(PlayClientbound::EntityMetadata {
@@ -2981,14 +4123,22 @@ impl ServerInner {
             let st = player.state.read();
             (w.clone(), st.location.chunk_pos(), st.view_distance)
         };
+        let player_ver = ProtocolVersion {
+            protocol: player.protocol_version,
+        };
         let build_chunks = |w: &Arc<World>, center: ChunkPos, vd: u8| {
             let radius = (vd as i32).clamp(2, 16);
-            let sky_light = w.dimension() == Dimension::Overworld;
             let coords = chunks_in_radius(center, radius);
             let mut prepared = Vec::with_capacity(coords.len());
             for cpos in coords {
-                let pkt = chunk_data_packet_for(w, cpos, sky_light);
-                prepared.push((cpos, pkt));
+                if let Some(frames) = self.get_or_encode_chunk_wire_frames(
+                    w,
+                    cpos,
+                    player_ver,
+                    player.compression_threshold,
+                ) {
+                    prepared.push((cpos, frames));
+                }
             }
             prepared
         };
@@ -3080,7 +4230,13 @@ impl ServerInner {
             }
 
             player.teleport_seq.fetch_add(1, Ordering::Release);
-            *player.chunk_resync_due.lock() = None;
+            if player.chunk_resync_due.lock().take().is_some() {
+                let _ = self.pending_chunk_resync_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
 
             let target_dim = world_arc.dimension();
             let difficulty = world_arc.difficulty();
@@ -3196,7 +4352,7 @@ impl ServerInner {
             });
 
             // Re-stream chunks and record only actually enqueued chunks.
-            let sent_chunks = player.send_chunk_batch(Some(dest_chunk), prepared_chunks);
+            let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared_chunks);
             if !sent_chunks.is_empty() {
                 let mut st = player.state.write();
                 for cpos in sent_chunks {
@@ -3256,6 +4412,17 @@ impl ServerHandle for ServerInner {
         self.players
             .iter()
             .map(|entry| entry.value().snapshot())
+            .collect()
+    }
+
+    fn online_player_count(&self) -> usize {
+        self.players.len()
+    }
+
+    fn online_players_in_world(&self, world: &str) -> Vec<PlayerSnapshot> {
+        self.players_in_world(world)
+            .into_iter()
+            .map(|p| p.snapshot())
             .collect()
     }
 
@@ -3378,13 +4545,16 @@ impl ServerHandle for ServerInner {
         // `Player`/`PlayerLook` packets cannot feed `old_loc -> location` into `Fly`/`Speed`.
         self.anticheat
             .on_player_teleport(uuid, &world_name, location);
-        player.teleport_seq.fetch_add(1, Ordering::Release);
         let old_chunk = {
             let mut st = player.state.write();
             let old_chunk = st.location.chunk_pos();
             st.location = location;
+            player.teleport_seq.fetch_add(1, Ordering::Release);
             old_chunk
         };
+        // Immediately sync movement anchor before streaming chunks so a concurrent tick flush
+        // cannot emit stale pre-teleport coordinates while chunks are loading.
+        player.mark_movement_synced(&world_name, location);
         if old_chunk != location.chunk_pos() {
             crate::play::handler::sync_chunks_around_current_state(self, &player);
         }
@@ -3395,7 +4565,6 @@ impl ServerHandle for ServerInner {
         if let Some(passenger_uuid) = self.get_passenger(uuid) {
             if let Some(passenger) = self.player(passenger_uuid) {
                 passenger.reset_fall();
-                passenger.teleport_seq.fetch_add(1, Ordering::Release);
                 let (old_p_chunk, synced) = {
                     let mut pst = passenger.state.write();
                     let old_chunk = pst.location.chunk_pos();
@@ -3407,6 +4576,7 @@ impl ServerHandle for ServerInner {
                         pst.location.pitch,
                         false,
                     );
+                    passenger.teleport_seq.fetch_add(1, Ordering::Release);
                     (old_chunk, pst.location)
                 };
                 self.anticheat.sync_passenger_position(
@@ -3430,6 +4600,7 @@ impl ServerHandle for ServerInner {
             pitch: location.pitch,
             flags: 0,
         });
+        player.mark_movement_synced(&world_name, location);
 
         // Update viewer tracking BEFORE broadcasting EntityTeleport so viewers who just gained
         // visibility receive SpawnPlayer at the destination and viewers who lost visibility
@@ -3656,6 +4827,41 @@ impl ServerHandle for ServerInner {
             self.worlds.register_world(name, world);
         }
         Ok(())
+    }
+
+    fn unload_world(&self, name: &str) -> bool {
+        if name == self.default_world_name {
+            return false;
+        }
+        // Pre-flush dirty chunks before acquiring the global `world_index_lock` so
+        // writable disk-backed worlds do not stall server-wide logins/transfers on I/O.
+        if let Some(world) = self.worlds.get_world(name) {
+            if !world.is_read_only() && world.has_storage() && self.world_player_count(name) == 0 {
+                let _ = world.save_all_dirty();
+            }
+        }
+        let _idx_guard = self.world_index_lock.lock();
+        if self.world_player_count(name) > 0 || self.worlds.get_world(name).is_none() {
+            return false;
+        }
+        if !self.worlds.unload_world(name).unwrap_or(false) {
+            return false;
+        }
+        self.world_players
+            .remove_if(name, |_, b| b.read().is_empty());
+        self.chunk_wire_cache.invalidate_world(name);
+        // Clean up all world-scoped entities and containers under `_idx_guard` so a
+        // concurrently reloaded same-name world cannot have its freshly spawned entities wiped.
+        self.npcs.retain(|_, v| v.spec.world != name);
+        self.holograms.retain(|_, v| v.world != name);
+        self.dropped_items.retain(|_, v| v.world != name);
+        self.dropped_items_by_world.remove(name);
+        self.mobs.retain(|_, v| v.world != name);
+        self.objects.retain(|_, v| v.world != name);
+        self.arrows.retain(|_, v| v.world != name);
+        self.world_chests.retain(|(w, _), _| w != name);
+        self.open_chest_viewers.retain(|(w, _), _| w != name);
+        true
     }
 
     fn transfer_player_world(&self, uuid: Uuid, world_name: &str, location: Location) -> bool {
@@ -4494,7 +5700,7 @@ impl ServerHandle for ServerInner {
             self.hidden_players.insert((viewer, target));
             if let Some(viewer_player) = self.player(viewer) {
                 let _track_guard = viewer_player.entity_track_lock.lock();
-                if let Some(eid) = viewer_player.tracked_players.lock().remove(&target) {
+                if let Some(eid) = self.untrack_player_link(&viewer_player, target, None) {
                     viewer_player.send(PlayClientbound::DestroyEntities {
                         entity_ids: vec![eid],
                     });
@@ -4513,20 +5719,125 @@ impl ServerHandle for ServerInner {
                     .read()
                     .loaded_chunks
                     .contains(&target_chunk);
-                if viewer_world == target_world && chunk_loaded {
-                    let inserted = viewer_player
-                        .tracked_players
-                        .lock()
-                        .insert(target, target_player.entity_id)
-                        .is_none();
-                    if inserted {
-                        self.send_player_spawn_and_equipment_locked(&viewer_player, &target_player);
+                if viewer_world == target_world
+                    && chunk_loaded
+                    && Self::track_player_link(&viewer_player, &target_player)
+                {
+                    self.send_player_spawn_and_equipment_locked(&viewer_player, &target_player);
+                    self.send_passenger_links_for_player(&viewer_player, &target_player);
+                }
+            }
+        }
+        true
+    }
+
+    fn set_players_hidden_batch(
+        &self,
+        viewer: Uuid,
+        targets: &[Uuid],
+        hidden: bool,
+    ) -> anyhow::Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        if hidden {
+            for &target in targets {
+                if target != viewer {
+                    self.hidden_players.insert((viewer, target));
+                }
+            }
+            if let Some(viewer_player) = self.player(viewer) {
+                let target_handles: Vec<(Uuid, Option<Arc<ConnectedPlayer>>)> = targets
+                    .iter()
+                    .copied()
+                    .filter(|&t| t != viewer)
+                    .map(|t| (t, self.player(t)))
+                    .collect();
+                let _track_guard = viewer_player.entity_track_lock.lock();
+                let mut despawn_ids = Vec::new();
+                {
+                    let mut tracked = viewer_player.tracked_players.lock();
+                    for (target, target_opt) in target_handles {
+                        if let Some(eid) = tracked.remove(&target) {
+                            despawn_ids.push(eid);
+                            if let Some(target_player) = target_opt {
+                                target_player.tracked_by.lock().remove(&viewer);
+                            }
+                        }
+                    }
+                }
+                if !despawn_ids.is_empty() {
+                    viewer_player.send(PlayClientbound::DestroyEntities {
+                        entity_ids: despawn_ids,
+                    });
+                }
+            }
+        } else {
+            let mut unhidden = Vec::new();
+            for &target in targets {
+                if target != viewer && self.hidden_players.remove(&(viewer, target)).is_some() {
+                    unhidden.push(target);
+                }
+            }
+            if !unhidden.is_empty() {
+                if let Some(viewer_player) = self.player(viewer) {
+                    let _track_guard = viewer_player.entity_track_lock.lock();
+                    let viewer_world = viewer_player.world.read().clone();
+                    let (loaded_chunks, viewer_loc) = {
+                        let st = viewer_player.state.read();
+                        (st.loaded_chunks.clone(), st.location)
+                    };
+                    let high_density =
+                        self.world_player_count(&viewer_world) > HIGH_DENSITY_PLAYER_THRESHOLD;
+                    let track_radius = self
+                        .config
+                        .performance
+                        .entity_activation_range
+                        .clamp(32.0, 64.0);
+                    let enter_sq = track_radius * track_radius;
+                    let mut newly_spawned = Vec::new();
+                    for target in unhidden {
+                        let Some(target_player) = self.player(target) else {
+                            continue;
+                        };
+                        if *target_player.world.read() != viewer_world {
+                            continue;
+                        }
+                        let target_loc = target_player.state.read().location;
+                        if !loaded_chunks.contains(&target_loc.chunk_pos()) {
+                            continue;
+                        }
+                        if high_density {
+                            let dx = target_loc.x - viewer_loc.x;
+                            let dz = target_loc.z - viewer_loc.z;
+                            if dx * dx + dz * dz > enter_sq {
+                                continue;
+                            }
+                        }
+                        let inserted = if high_density {
+                            Self::track_player_link_bounded(
+                                &viewer_player,
+                                &target_player,
+                                HIGH_DENSITY_MAX_TRACKED_PLAYERS,
+                            )
+                        } else {
+                            Self::track_player_link(&viewer_player, &target_player)
+                        };
+                        if inserted {
+                            self.send_player_spawn_and_equipment_locked(
+                                &viewer_player,
+                                &target_player,
+                            );
+                            newly_spawned.push(target_player);
+                        }
+                    }
+                    for target_player in newly_spawned {
                         self.send_passenger_links_for_player(&viewer_player, &target_player);
                     }
                 }
             }
         }
-        true
+        Ok(())
     }
 
     fn add_potion_effect(&self, uuid: Uuid, effect_id: i8, amplifier: i8, duration_ticks: i32) {
@@ -4909,6 +6220,9 @@ impl ServerHandle for ServerInner {
         };
 
         let mut sb = player.sidebar.lock();
+        if sb.created && sb.title == effective_title && sb.lines == effective_lines {
+            return;
+        }
         if !sb.created {
             player.send(PlayClientbound::ScoreboardObjective {
                 name: SIDEBAR_OBJECTIVE_NAME.to_string(),
@@ -4932,9 +6246,16 @@ impl ServerHandle for ServerInner {
             sb.title = effective_title;
         }
 
-        let new_set: HashSet<&String> = effective_lines.iter().collect();
+        let old_total = sb.lines.len() as i32;
+        let old_scores: HashMap<&str, i32> = sb
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| (line.as_str(), old_total - idx as i32))
+            .collect();
+        let new_set: HashSet<&str> = effective_lines.iter().map(String::as_str).collect();
         for old_line in &sb.lines {
-            if !new_set.contains(old_line) {
+            if !new_set.contains(old_line.as_str()) {
                 player.send(PlayClientbound::UpdateScore {
                     score_name: old_line.clone(),
                     action: UpdateScoreAction::Remove,
@@ -4946,12 +6267,15 @@ impl ServerHandle for ServerInner {
 
         let total = effective_lines.len() as i32;
         for (idx, line) in effective_lines.iter().enumerate() {
-            player.send(PlayClientbound::UpdateScore {
-                score_name: line.clone(),
-                action: UpdateScoreAction::CreateOrUpdate,
-                objective_name: SIDEBAR_OBJECTIVE_NAME.to_string(),
-                value: Some(total - idx as i32),
-            });
+            let new_score = total - idx as i32;
+            if old_scores.get(line.as_str()) != Some(&new_score) {
+                player.send(PlayClientbound::UpdateScore {
+                    score_name: line.clone(),
+                    action: UpdateScoreAction::CreateOrUpdate,
+                    objective_name: SIDEBAR_OBJECTIVE_NAME.to_string(),
+                    value: Some(new_score),
+                });
+            }
         }
         sb.lines = effective_lines;
     }
@@ -5022,44 +6346,63 @@ impl ServerHandle for ServerInner {
         };
 
         let friendly_fire = if see_friendly_invisibles { 3 } else { 1 };
+        let new_meta = TrackedTeamMeta {
+            display_name: effective_display_name,
+            prefix: effective_prefix,
+            suffix: effective_suffix,
+            friendly_fire,
+            name_tag_visibility: "always".to_string(),
+            color,
+        };
         let mut teams = player.created_teams.lock();
         // Mirror vanilla Scoreboard.addPlayerToTeam: a player can belong to at most one team,
         // so assigning them to `effective_team_name` implicitly removes them from any other team.
-        for (other_name, members) in teams.iter_mut() {
+        for (other_name, state) in teams.iter_mut() {
             if other_name != &effective_team_name {
-                members.remove(target_player);
+                state.members.remove(target_player);
             }
         }
-        if let Some(members) = teams.get_mut(&effective_team_name) {
-            members.insert(target_player.to_string());
-            player.send(PlayClientbound::Teams {
-                team_name: effective_team_name.clone(),
-                mode: TeamMode::UpdateInfo {
-                    display_name: effective_display_name,
-                    prefix: effective_prefix,
-                    suffix: effective_suffix,
-                    friendly_fire,
-                    name_tag_visibility: "always".to_string(),
-                    color,
-                },
-            });
-            player.send(PlayClientbound::Teams {
-                team_name: effective_team_name,
-                mode: TeamMode::AddPlayers(vec![target_player.to_string()]),
-            });
+        if let Some(state) = teams.get_mut(&effective_team_name) {
+            if state.meta != new_meta {
+                state.meta = new_meta.clone();
+                player.send(PlayClientbound::Teams {
+                    team_name: effective_team_name.clone(),
+                    mode: TeamMode::UpdateInfo {
+                        display_name: new_meta.display_name,
+                        prefix: new_meta.prefix,
+                        suffix: new_meta.suffix,
+                        friendly_fire: new_meta.friendly_fire,
+                        name_tag_visibility: new_meta.name_tag_visibility,
+                        color: new_meta.color,
+                    },
+                });
+            }
+            if state.members.insert(target_player.to_string()) {
+                player.send(PlayClientbound::Teams {
+                    team_name: effective_team_name,
+                    mode: TeamMode::AddPlayers(vec![target_player.to_string()]),
+                });
+            }
         } else {
             let mut members = HashSet::new();
             members.insert(target_player.to_string());
-            teams.insert(effective_team_name.clone(), members);
+            let create_meta = new_meta.clone();
+            teams.insert(
+                effective_team_name.clone(),
+                TrackedTeamState {
+                    meta: new_meta,
+                    members,
+                },
+            );
             player.send(PlayClientbound::Teams {
                 team_name: effective_team_name,
                 mode: TeamMode::Create {
-                    display_name: effective_display_name,
-                    prefix: effective_prefix,
-                    suffix: effective_suffix,
-                    friendly_fire,
-                    name_tag_visibility: "always".to_string(),
-                    color,
+                    display_name: create_meta.display_name,
+                    prefix: create_meta.prefix,
+                    suffix: create_meta.suffix,
+                    friendly_fire: create_meta.friendly_fire,
+                    name_tag_visibility: create_meta.name_tag_visibility,
+                    color: create_meta.color,
                     players: vec![target_player.to_string()],
                 },
             });
@@ -5078,7 +6421,7 @@ impl ServerHandle for ServerInner {
         let mut teams = player.created_teams.lock();
         let removed = teams
             .get_mut(&effective_team_name)
-            .is_some_and(|members| members.remove(target_player));
+            .is_some_and(|state| state.members.remove(target_player));
         if !removed {
             return;
         }
@@ -5134,7 +6477,6 @@ impl ServerHandle for ServerInner {
 
         let vloc = vehicle.state.read().location;
         passenger.reset_fall();
-        passenger.teleport_seq.fetch_add(1, Ordering::Release);
         let (old_p_chunk, synced) = {
             let mut pst = passenger.state.write();
             let old_chunk = pst.location.chunk_pos();
@@ -5146,6 +6488,7 @@ impl ServerHandle for ServerInner {
                 pst.location.pitch,
                 false,
             );
+            passenger.teleport_seq.fetch_add(1, Ordering::Release);
             (old_chunk, pst.location)
         };
         self.anticheat.sync_passenger_position(
@@ -5331,17 +6674,21 @@ impl ServerHandle for ServerInner {
     }
 
     fn update_npc_look(&self, entity_id: EntityId, yaw: f32, pitch: f32) {
-        let (world, yaw_b, pitch_b) = {
+        let (world, yaw_b, pitch_b, yaw_changed) = {
             let Some(mut entry) = self.npcs.get_mut(&entity_id) else {
                 return;
             };
             entry.spec.location.yaw = yaw;
             entry.spec.location.pitch = pitch;
-            (
-                entry.spec.world.clone(),
-                entry.spec.location.yaw_byte(),
-                entry.spec.location.pitch_byte(),
-            )
+            let yaw_b = entry.spec.location.yaw_byte();
+            let pitch_b = entry.spec.location.pitch_byte();
+            if yaw_b == entry.last_yaw_byte && pitch_b == entry.last_pitch_byte {
+                return;
+            }
+            let yaw_changed = yaw_b != entry.last_yaw_byte;
+            entry.last_yaw_byte = yaw_b;
+            entry.last_pitch_byte = pitch_b;
+            (entry.spec.world.clone(), yaw_b, pitch_b, yaw_changed)
         };
         self.broadcast_world(
             &world,
@@ -5352,13 +6699,15 @@ impl ServerHandle for ServerInner {
                 on_ground: true,
             },
         );
-        self.broadcast_world(
-            &world,
-            PlayClientbound::EntityHeadLook {
-                entity_id,
-                head_yaw: yaw_b,
-            },
-        );
+        if yaw_changed {
+            self.broadcast_world(
+                &world,
+                PlayClientbound::EntityHeadLook {
+                    entity_id,
+                    head_yaw: yaw_b,
+                },
+            );
+        }
     }
 
     fn spawn_hologram(&self, spec: HologramSpec) -> Vec<EntityId> {
@@ -5432,27 +6781,41 @@ impl ServerHandle for ServerInner {
         if !radius.is_finite() || radius < 0.0 {
             return 0;
         }
+        let Some(bucket) = self
+            .dropped_items_by_world
+            .get(world)
+            .map(|e| Arc::clone(e.value()))
+        else {
+            return 0;
+        };
+        let eids: Vec<EntityId> = bucket.read().iter().copied().collect();
         let radius_sq = radius * radius;
         let mut total = 0u32;
-        for entry in self.dropped_items.iter() {
-            let v = entry.value();
-            if v.world == world
-                && v.item.item_id == item_id
-                && v.location.distance_squared(&location) <= radius_sq
-            {
-                total = total.saturating_add(v.item.count.max(0) as u32);
+        for eid in eids {
+            if let Some(entry) = self.dropped_items.get(&eid) {
+                let v = entry.value();
+                if v.world == world
+                    && v.item.item_id == item_id
+                    && v.location.distance_squared(&location) <= radius_sq
+                {
+                    total = total.saturating_add(v.item.count.max(0) as u32);
+                }
             }
         }
         total
     }
 
     fn despawn_dropped_items_in_world(&self, world: &str) {
-        let eids: Vec<EntityId> = self
-            .dropped_items
-            .iter()
-            .filter(|e| e.value().world == world)
-            .map(|e| *e.key())
-            .collect();
+        let eids: Vec<EntityId> = if let Some((_, bucket)) = self.dropped_items_by_world.remove(world)
+        {
+            bucket.read().iter().copied().collect()
+        } else {
+            self.dropped_items
+                .iter()
+                .filter(|e| e.value().world == world)
+                .map(|e| *e.key())
+                .collect()
+        };
         let mut removed = Vec::with_capacity(eids.len());
         for eid in eids {
             if self.dropped_items.remove(&eid).is_some() {
@@ -5505,7 +6868,12 @@ impl ServerHandle for ServerInner {
             .holograms
             .remove(&entity_id)
             .map(|(_, e)| e.world)
-            .or_else(|| self.dropped_items.remove(&entity_id).map(|(_, e)| e.world))
+            .or_else(|| {
+                self.dropped_items.remove(&entity_id).map(|(_, e)| {
+                    self.index_dropped_item_remove(&e.world, entity_id);
+                    e.world
+                })
+            })
             .or_else(|| self.mobs.remove(&entity_id).map(|(_, e)| e.world))
             .or_else(|| self.objects.remove(&entity_id).map(|(_, e)| e.world))
             .or_else(|| self.arrows.remove(&entity_id).map(|(_, e)| e.world));
@@ -5735,7 +7103,10 @@ impl ServerHandle for ServerInner {
             arrow.vx = vx;
             arrow.vy = vy;
             arrow.vz = vz;
-        } else if let Some(p) = self.players_in_world(world).into_iter().find(|p| p.entity_id == entity_id) {
+        } else if let Some(p) = self
+            .player_by_entity_id(entity_id)
+            .filter(|p| *p.world.read() == world)
+        {
             p.velocity_seq.fetch_add(1, Ordering::Release);
             self.anticheat.register_knockback(p.profile.uuid, vx, vy, vz);
         }
@@ -5814,9 +7185,8 @@ impl ServerHandle for ServerInner {
                 return Some(npc.spec.location);
             }
         }
-        self.players_in_world(world)
-            .into_iter()
-            .find(|p| p.entity_id == entity_id)
+        self.player_by_entity_id(entity_id)
+            .filter(|p| *p.world.read() == world)
             .map(|p| p.state.read().location)
     }
 
@@ -6237,22 +7607,31 @@ impl ServerBuilder {
             hidden_players: DashSet::new(),
             players: DashMap::new(),
             players_by_name: DashMap::new(),
+            players_by_entity_id: DashMap::new(),
+            world_players: DashMap::new(),
             pending_uuids: DashSet::new(),
             pending_names: DashSet::new(),
             banned_uuids: DashMap::new(),
             banned_names: DashMap::new(),
             login_lock: Mutex::new(()),
+            world_index_lock: Mutex::new(()),
             passenger_lock: Mutex::new(()),
             vehicle_to_passenger: DashMap::new(),
             passenger_to_vehicle: DashMap::new(),
             world_chests: DashMap::new(),
+            open_chest_viewers: DashMap::new(),
             ender_chests: DashMap::new(),
             npcs: DashMap::new(),
             holograms: DashMap::new(),
             dropped_items: DashMap::new(),
+            dropped_items_by_world: DashMap::new(),
             mobs: DashMap::new(),
             objects: DashMap::new(),
             arrows: DashMap::new(),
+            chunk_wire_cache: ChunkWireCache::new(DEFAULT_CHUNK_WIRE_CACHE_CAP),
+            ping_dirty_players: DashSet::new(),
+            pending_npc_tab_removal_count: AtomicUsize::new(0),
+            pending_chunk_resync_count: AtomicUsize::new(0),
             entity_ids: EntityIdAllocator::new(),
             rsa_keypair,
             crypto_semaphore,
@@ -6644,61 +8023,102 @@ async fn run_tick_loop(server: Arc<ServerInner>) {
                 // 1. Advance world age and time of day across all loaded worlds.
                 server.worlds.tick_all();
 
+                // Snapshot online players ONCE per tick for all per-tick subsystems.
+                let tick_players = server.all_players();
+
+                // 1a-0. Flush coalesced 20 Hz player movement & rotation updates.
+                flush_dirty_player_movements_with_snapshot(&server, &tick_players);
+
                 // 1a. Tick player vitals (i-frames, potion effects & expiry, natural regen, active item use).
-                tick_player_vitals(&server, tick_count);
+                tick_player_vitals_with_snapshot(&server, tick_count, &tick_players);
 
-                // 1b. Tick server-simulated arrows at 20 Hz.
-                tick_arrows(&server);
+                // 1b. Tick server-simulated arrows at 20 Hz (lock-free substeps + spatial player buckets).
+                tick_arrows_with_snapshot(&server, &tick_players);
 
-                // 1c. Tick dropped items at full 20 Hz (age, gravity, merging, multi-item pickup).
-                tick_dropped_items(&server);
+                // 1c. Tick dropped items at full 20 Hz (spatial chunk buckets + throttled rest/merge checks).
+                tick_dropped_items_with_snapshot(&server, tick_count, &tick_players);
 
-                // 1d. Flush delayed legacy (< 1.19.3) NPC Tablist removals so NPC_* entries
-                // don't permanently clutter Tablist after entity/skin loading finishes.
-                flush_pending_npc_tab_removals(&server, tick_count);
-
-                // 1e. Flush any coalesced ClientSettings view-distance chunk resyncs whose
-                // 500ms debounce deadline has elapsed so rapid slider changes never drop chunks.
-                flush_due_chunk_resyncs(&server, now);
-
-                // 2. Periodic TimeUpdate every 20 ticks (1 second), scoped to each player's world.
-                if tick_count.is_multiple_of(20) {
-                    for player in server.all_players() {
-                        let wname = player.world.read().clone();
-                        if let Some(world) = server.worlds.get_world(&wname) {
-                            player.send(PlayClientbound::TimeUpdate {
-                                world_age: world.world_age(),
-                                time_of_day: world.time_of_day(),
-                            });
-                        }
-                    }
+                // 1d. Flush delayed legacy (< 1.19.3) NPC Tablist removals (guarded by fast counter).
+                if server.pending_npc_tab_removal_count.load(Ordering::Acquire) > 0 {
+                    flush_pending_npc_tab_removals_with_snapshot(&server, tick_count, &tick_players);
                 }
 
-                // 3. Periodic KeepAlive every 30 ticks (1.5 seconds) + timeout check.
-                if tick_count.is_multiple_of(30) {
+                // 1e. Flush any coalesced ClientSettings view-distance chunk resyncs (guarded by fast counter).
+                if server.pending_chunk_resync_count.load(Ordering::Acquire) > 0 {
+                    flush_due_chunk_resyncs_with_snapshot(&server, now, &tick_players);
+                }
+
+                // 2. Periodic TimeUpdate & batched UpdateLatency every 20 ticks (1 second).
+                if tick_count.is_multiple_of(20) {
+                    if !tick_players.is_empty() {
+                        let world_entries: Vec<(String, Vec<Arc<ConnectedPlayer>>)> = server
+                            .world_players
+                            .iter()
+                            .map(|e| (e.key().clone(), e.value().read().values().cloned().collect()))
+                            .collect();
+                        for (wname, viewers) in world_entries {
+                            if viewers.is_empty() {
+                                continue;
+                            }
+                            if let Some(world) = server.worlds.get_world(&wname) {
+                                ServerInner::send_packet_to_viewers(
+                                    &viewers,
+                                    PlayClientbound::TimeUpdate {
+                                        world_age: world.world_age(),
+                                        time_of_day: world.time_of_day(),
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                    flush_dirty_pings(&server, &tick_players);
+                }
+
+                // 3. Staggered KeepAlive every 30 ticks (1.5s per player, spread evenly across 30 ticks)
+                //    + read timeout check.
+                for player in &tick_players {
+                    let phase = tick_count.wrapping_add(player.entity_id.0.max(0) as u64);
+                    if !phase.is_multiple_of(30) {
+                        continue;
+                    }
+                    let timed_out = player.last_keep_alive_ack.read().elapsed()
+                        > Duration::from_secs(timeout_secs);
+                    if timed_out {
+                        player.kick(ChatComponent::from_legacy_str(
+                            server.config.language.tr(
+                                "§c连接超时（心跳无响应），已断开连接。",
+                                "§cTimed out (no KeepAlive response).",
+                            ),
+                        ));
+                        continue;
+                    }
                     let ka_id = server.next_keep_alive_id();
-                    for player in server.all_players() {
-                        let timed_out = player.last_keep_alive_ack.read().elapsed()
-                            > Duration::from_secs(timeout_secs);
-                        if timed_out {
-                            player.kick(ChatComponent::from_legacy_str(
-                                server.config.language.tr(
-                                    "§c连接超时（心跳无响应），已断开连接。",
-                                    "§cTimed out (no KeepAlive response).",
-                                ),
-                            ));
+                    {
+                        let mut pending = player.pending_keep_alives.write();
+                        if pending.len() >= 8 {
+                            pending.pop_front();
+                        }
+                        pending.push_back((ka_id, now));
+                    }
+                    player.send(PlayClientbound::KeepAlive {
+                        keep_alive_id: ka_id,
+                    });
+                }
+
+                // 3a. Staggered high-density player tracker refresh (every 40 ticks / 2s per player)
+                //     so stationary viewers capped at 64 distant players promptly discover approaching
+                //     players without waiting for a chunk-boundary crossing.
+                if tick_players.len() > HIGH_DENSITY_PLAYER_THRESHOLD {
+                    for player in &tick_players {
+                        let phase = tick_count.wrapping_add(player.entity_id.0.max(0) as u64);
+                        if !phase.is_multiple_of(40) {
                             continue;
                         }
-                        {
-                            let mut pending = player.pending_keep_alives.write();
-                            if pending.len() >= 8 {
-                                pending.pop_front();
-                            }
-                            pending.push_back((ka_id, now));
+                        let world = player.world.read().clone();
+                        if server.world_player_count(&world) > HIGH_DENSITY_PLAYER_THRESHOLD {
+                            server.sync_viewer_players_for_current_state(player);
                         }
-                        player.send(PlayClientbound::KeepAlive {
-                            keep_alive_id: ka_id,
-                        });
                     }
                 }
 
@@ -6737,16 +8157,322 @@ async fn run_tick_loop(server: Arc<ServerInner>) {
     }
 }
 
+/// Flushes coalesced 20 Hz movement and look updates for all players marked dirty since the last tick.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn flush_dirty_player_movements(server: &ServerInner) {
+    let players = server.all_players();
+    flush_dirty_player_movements_with_snapshot(server, &players);
+}
+
+fn flush_dirty_player_movements_with_snapshot(
+    server: &ServerInner,
+    players: &[Arc<ConnectedPlayer>],
+) {
+    if players.is_empty() {
+        return;
+    }
+
+    let has_hidden = !server.hidden_players.is_empty();
+    let mut recipients: Vec<Arc<ConnectedPlayer>> =
+        Vec::with_capacity(HIGH_DENSITY_MAX_TRACKED_PLAYERS);
+    let mut encoded_buckets: Vec<(i32, i32, Option<Arc<Bytes>>)> = Vec::with_capacity(4);
+    let mut frame_slab = BytesMut::with_capacity(4096);
+
+    for player in players {
+        if !player.movement_dirty.load(Ordering::Acquire) {
+            continue;
+        }
+        if player.disconnect_flag.load(Ordering::Acquire) {
+            player.movement_dirty.store(false, Ordering::Release);
+            continue;
+        }
+        let uuid = player.profile.uuid;
+
+        // Strict lock order: `last_synced_move -> world -> state`.
+        // Holding `last_synced_move` across the `(world, state)` read and `teleport_seq` check
+        // guarantees a concurrent teleport / setback / world transfer cannot advance `player.state`
+        // and `last_synced_move` before we write back a stale anchor or broadcast old coordinates.
+        let (
+            loc,
+            new_fx,
+            new_fy,
+            new_fz,
+            yaw_b,
+            pitch_b,
+            dx,
+            dy,
+            dz,
+            yaw_changed,
+            rot_changed,
+            force_tp,
+            tp_seq_before,
+        ) = {
+            let mut synced = player.last_synced_move.lock();
+            if !player.movement_dirty.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            if player.is_dead.load(Ordering::Acquire) {
+                continue;
+            }
+            let tp_seq_before = player.teleport_seq.load(Ordering::Acquire);
+            let (world_matches, loc) = {
+                let w = player.world.read();
+                let st = player.state.read();
+                (*w == synced.world, st.location)
+            };
+            if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before || !world_matches {
+                // Concurrent teleport/setback/world switch in flight: do NOT clobber `synced`
+                // or broadcast stale pre-teleport / cross-world coordinates.
+                continue;
+            }
+
+            let (new_fx, new_fy, new_fz) = loc.fixed_point_xyz();
+            let yaw_b = loc.yaw_byte();
+            let pitch_b = loc.pitch_byte();
+            let dx = i64::from(new_fx) - i64::from(synced.fx);
+            let dy = i64::from(new_fy) - i64::from(synced.fy);
+            let dz = i64::from(new_fz) - i64::from(synced.fz);
+            let yaw_changed = yaw_b != synced.yaw_b;
+            let pitch_changed = pitch_b != synced.pitch_b;
+            let force_tp = synced.force_teleport;
+
+            synced.fx = new_fx;
+            synced.fy = new_fy;
+            synced.fz = new_fz;
+            synced.yaw_b = yaw_b;
+            synced.pitch_b = pitch_b;
+            synced.force_teleport = false;
+
+            (
+                loc,
+                new_fx,
+                new_fy,
+                new_fz,
+                yaw_b,
+                pitch_b,
+                dx,
+                dy,
+                dz,
+                yaw_changed,
+                yaw_changed || pitch_changed,
+                force_tp,
+                tp_seq_before,
+            )
+        };
+
+        let fixed_moved = dx != 0 || dy != 0 || dz != 0;
+        if !fixed_moved && !rot_changed {
+            continue;
+        }
+
+        // Build the 1 or 2 movement packets to combine into ONE pre-framed wire slice per protocol.
+        let mut pkt_storage: [Option<PlayClientbound>; 2] = [None, None];
+        let pkt_count: usize;
+        let low_priority: bool;
+
+        if fixed_moved {
+            let sync_step = player.move_sync_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let force_absolute_teleport =
+                force_tp || sync_step.is_multiple_of(ENTITY_TELEPORT_RESYNC_INTERVAL);
+            if !force_absolute_teleport
+                && (-128..=127).contains(&dx)
+                && (-128..=127).contains(&dy)
+                && (-128..=127).contains(&dz)
+            {
+                low_priority = true;
+                if rot_changed {
+                    pkt_storage[0] = Some(PlayClientbound::EntityLookAndRelativeMove {
+                        entity_id: player.entity_id,
+                        delta_x: dx as i8,
+                        delta_y: dy as i8,
+                        delta_z: dz as i8,
+                        yaw: yaw_b,
+                        pitch: pitch_b,
+                        on_ground: loc.on_ground,
+                    });
+                    if yaw_changed {
+                        pkt_storage[1] = Some(PlayClientbound::EntityHeadLook {
+                            entity_id: player.entity_id,
+                            head_yaw: yaw_b,
+                        });
+                        pkt_count = 2;
+                    } else {
+                        pkt_count = 1;
+                    }
+                } else {
+                    pkt_storage[0] = Some(PlayClientbound::EntityRelativeMove {
+                        entity_id: player.entity_id,
+                        delta_x: dx as i8,
+                        delta_y: dy as i8,
+                        delta_z: dz as i8,
+                        on_ground: loc.on_ground,
+                    });
+                    pkt_count = 1;
+                }
+            } else {
+                low_priority = false;
+                pkt_storage[0] = Some(PlayClientbound::EntityTeleport {
+                    entity_id: player.entity_id,
+                    x: new_fx,
+                    y: new_fy,
+                    z: new_fz,
+                    yaw: yaw_b,
+                    pitch: pitch_b,
+                    on_ground: loc.on_ground,
+                });
+                if yaw_changed || force_tp {
+                    pkt_storage[1] = Some(PlayClientbound::EntityHeadLook {
+                        entity_id: player.entity_id,
+                        head_yaw: yaw_b,
+                    });
+                    pkt_count = 2;
+                } else {
+                    pkt_count = 1;
+                }
+            }
+        } else {
+            low_priority = true;
+            pkt_storage[0] = Some(PlayClientbound::EntityLook {
+                entity_id: player.entity_id,
+                yaw: yaw_b,
+                pitch: pitch_b,
+                on_ground: loc.on_ground,
+            });
+            if yaw_changed {
+                pkt_storage[1] = Some(PlayClientbound::EntityHeadLook {
+                    entity_id: player.entity_id,
+                    head_yaw: yaw_b,
+                });
+                pkt_count = 2;
+            } else {
+                pkt_count = 1;
+            }
+        }
+
+        // Snapshot ONLY the viewers actually tracking `player` directly from `player.tracked_by`
+        // (zero `players_in_world` scan, zero per-viewer `tracked_players.lock()`, zero
+        // `hidden_players` probes when empty).
+        recipients.clear();
+        {
+            let trackers = player.tracked_by.lock();
+            if trackers.is_empty() {
+                continue;
+            }
+            for viewer in trackers.values() {
+                if viewer.disconnect_flag.load(Ordering::Acquire) {
+                    continue;
+                }
+                if has_hidden && server.hidden_players.contains(&(viewer.profile.uuid, uuid)) {
+                    continue;
+                }
+                recipients.push(Arc::clone(viewer));
+            }
+        }
+        if recipients.is_empty() {
+            continue;
+        }
+
+        // Final teleport_seq guard right before emitting so a racing teleport cannot be followed
+        // by a stale pre-teleport relative move.
+        if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before {
+            continue;
+        }
+
+        let first_pkt = pkt_storage[0].as_ref().unwrap();
+        let pkt_refs: [&PlayClientbound; 2] = [
+            first_pkt,
+            pkt_storage[1].as_ref().unwrap_or(first_pkt),
+        ];
+        let batch_slice = &pkt_refs[..pkt_count];
+
+        encoded_buckets.clear();
+        for viewer in &recipients {
+            let proto = viewer.protocol_version;
+            let threshold = viewer.compression_threshold;
+            let bucket_idx = if let Some(idx) = encoded_buckets
+                .iter()
+                .position(|&(p, t, _)| p == proto && t == threshold)
+            {
+                idx
+            } else {
+                if frame_slab.capacity() < 128 {
+                    frame_slab = BytesMut::with_capacity(4096);
+                }
+                let encoded = preframe_stateless_packets_into(
+                    ProtocolVersion { protocol: proto },
+                    threshold,
+                    batch_slice,
+                    &mut frame_slab,
+                )
+                .map(|()| Arc::new(frame_slab.split().freeze()));
+                encoded_buckets.push((proto, threshold, encoded));
+                encoded_buckets.len() - 1
+            };
+            if let Some(ref frame) = encoded_buckets[bucket_idx].2 {
+                if !frame.is_empty() {
+                    if low_priority {
+                        viewer.send_preframed_low_priority(Arc::clone(frame));
+                    } else {
+                        viewer.send_preframed(Arc::clone(frame));
+                    }
+                }
+            } else {
+                for pkt in batch_slice {
+                    viewer.send((*pkt).clone());
+                }
+            }
+        }
+    }
+}
+
+/// Flushes dirty player ping updates in one batched pre-framed `PlayerListAction::UpdateLatency`
+/// broadcast once per second (slashing 40,000 individual ping packets down to 200 shared frames).
+pub(crate) fn flush_dirty_pings(server: &ServerInner, players: &[Arc<ConnectedPlayer>]) {
+    if server.ping_dirty_players.is_empty() || players.is_empty() {
+        return;
+    }
+    let dirty_uuids: Vec<Uuid> = server
+        .ping_dirty_players
+        .iter()
+        .map(|entry| *entry.key())
+        .collect();
+    let mut batch = Vec::with_capacity(dirty_uuids.len());
+    for uuid in dirty_uuids {
+        server.ping_dirty_players.remove(&uuid);
+        if let Some(p) = server.player(uuid) {
+            let ping = p.state.read().ping;
+            p.last_broadcast_ping.store(ping, Ordering::Relaxed);
+            batch.push((uuid, ping));
+        }
+    }
+    if !batch.is_empty() {
+        ServerInner::send_packet_to_viewers(
+            players,
+            PlayClientbound::PlayerListItem(PlayerListAction::UpdateLatency(batch)),
+            false,
+        );
+    }
+}
+
 /// Runs 20 Hz player vitals simulation: hurt i-frame countdown, potion effects (Regen, Poison,
 /// Wither, Absorption expiry, swirl metadata & anticheat sync), natural health regeneration,
 /// and active item consumption completion (`PlayerItemConsumeEvent`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tick_player_vitals(server: &Arc<ServerInner>, tick_count: u64) {
-    for player in server.all_players() {
+    let players = server.all_players();
+    tick_player_vitals_with_snapshot(server, tick_count, &players);
+}
+
+fn tick_player_vitals_with_snapshot(
+    server: &Arc<ServerInner>,
+    tick_count: u64,
+    players: &[Arc<ConnectedPlayer>],
+) {
+    for player in players {
         if player.is_dead.load(Ordering::Acquire) {
             continue;
         }
         let uuid = player.profile.uuid;
-        let world_name = player.world.read().clone();
 
         // 1. Decrement hurt invulnerability frames.
         player.hurt_state.lock().tick();
@@ -6754,22 +8480,27 @@ pub(crate) fn tick_player_vitals(server: &Arc<ServerInner>, tick_count: u64) {
         // 2. Sweep expired potion effects and collect periodic tick effects (Regen/Poison/Wither).
         let (expired_effects, regen_amp, poison_amp, wither_amp) = {
             let mut states = player.effect_states.lock();
-            let mut expired = Vec::new();
-            states.retain(|&eff_id, &mut (_, expires_at)| {
-                if tick_count >= expires_at {
-                    expired.push(eff_id);
-                    false
-                } else {
-                    true
-                }
-            });
-            let regen = states.get(&10).map(|&(amp, _)| amp.max(0));
-            let poison = states.get(&19).map(|&(amp, _)| amp.max(0));
-            let wither = states.get(&20).map(|&(amp, _)| amp.max(0));
-            (expired, regen, poison, wither)
+            if states.is_empty() {
+                (Vec::new(), None, None, None)
+            } else {
+                let mut expired = Vec::new();
+                states.retain(|&eff_id, &mut (_, expires_at)| {
+                    if tick_count >= expires_at {
+                        expired.push(eff_id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let regen = states.get(&10).map(|&(amp, _)| amp.max(0));
+                let poison = states.get(&19).map(|&(amp, _)| amp.max(0));
+                let wither = states.get(&20).map(|&(amp, _)| amp.max(0));
+                (expired, regen, poison, wither)
+            }
         };
 
         if !expired_effects.is_empty() {
+            let world_name = player.world.read().clone();
             {
                 let mut active = player.active_effects.lock();
                 for &eff_id in &expired_effects {
@@ -6894,6 +8625,7 @@ pub(crate) fn tick_player_vitals(server: &Arc<ServerInner>, tick_count: u64) {
                                     st.health = (st.health - remaining_dmg).max(1.0);
                                     (st.health, st.food, st.food_saturation)
                                 };
+                                let world_name = player.world.read().clone();
                                 if absorption_changed {
                                     server.broadcast_world(
                                         &world_name,
@@ -7013,11 +8745,11 @@ pub(crate) fn tick_player_vitals(server: &Arc<ServerInner>, tick_count: u64) {
                 (held_matches, st.gamemode)
             };
             if !slot_matches {
-                server.clear_active_item_use(&player);
+                server.clear_active_item_use(player);
             } else if let ActiveItemUseKind::Consume { duration_ticks } = active.kind {
                 if tick_count >= active.started_tick.saturating_add(duration_ticks) {
                     let before_slot = player.state.read().inventory.get_slot(active.slot).clone();
-                    server.clear_active_item_use(&player);
+                    server.clear_active_item_use(player);
 
                     let mut consume_ev = PlayerItemConsumeEvent {
                         uuid,
@@ -7116,7 +8848,7 @@ pub(crate) fn tick_player_vitals(server: &Arc<ServerInner>, tick_count: u64) {
                                 status: 9,
                             });
                             server.play_sound_world(&cur_world, finish_sound, cur_loc, 0.5, 1.0);
-                            apply_consumed_item_effect(server, &player, &consume_ev.item);
+                            apply_consumed_item_effect(server, player, &consume_ev.item);
                         }
                     }
                 }
@@ -7207,7 +8939,13 @@ fn apply_consumed_item_effect(
 
 /// Runs 20 Hz simulation for tracked [`ArrowEntry`] projectiles: drag `0.99`, gravity `-0.05`,
 /// substepped block and player AABB collisions, Power/Punch/crit damage, knockback, and sounds.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn tick_arrows(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_arrows_with_snapshot(server, &players);
+}
+
+fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<ConnectedPlayer>]) {
     if server.arrows.is_empty() {
         return;
     }
@@ -7216,27 +8954,32 @@ pub(crate) fn tick_arrows(server: &Arc<ServerInner>) {
     arrow_ids.sort_by_key(|e| e.0);
 
     let pvp_enabled = server.runtime_config.read().world.pvp;
-    let targets: Vec<(Arc<ConnectedPlayer>, String, Location)> = if pvp_enabled {
-        server
-            .all_players()
-            .into_iter()
-            .filter_map(|p| {
-                if p.is_dead.load(Ordering::Acquire) {
-                    return None;
-                }
-                let st = p.state.read();
-                if st.gamemode == GameMode::Spectator || st.abilities.invulnerable {
-                    return None;
-                }
-                let loc = st.location;
-                drop(st);
-                let w = p.world.read().clone();
-                Some((p, w, loc))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut targets: Vec<(&Arc<ConnectedPlayer>, String, Location)> = Vec::new();
+    if pvp_enabled {
+        targets.reserve(players.len());
+        for p in players {
+            if p.is_dead.load(Ordering::Acquire) {
+                continue;
+            }
+            let st = p.state.read();
+            if st.gamemode == GameMode::Spectator || st.abilities.invulnerable {
+                continue;
+            }
+            let loc = st.location;
+            drop(st);
+            let w = p.world.read().clone();
+            targets.push((p, w, loc));
+        }
+    }
+    let mut target_buckets: HashMap<&str, HashMap<ChunkPos, Vec<usize>>> = HashMap::new();
+    for (idx, (_, w, loc)) in targets.iter().enumerate() {
+        target_buckets
+            .entry(w.as_str())
+            .or_default()
+            .entry(loc.chunk_pos())
+            .or_default()
+            .push(idx);
+    }
 
     enum ArrowStepOutcome {
         Despawn(String),
@@ -7269,146 +9012,182 @@ pub(crate) fn tick_arrows(server: &Arc<ServerInner>) {
     }
 
     for eid in arrow_ids {
-        let outcome = if let Some(mut arrow) = server.arrows.get_mut(&eid) {
-            arrow.age_ticks = arrow.age_ticks.saturating_add(1);
-            if arrow.age_ticks >= 1200 || arrow.location.y < -64.0 {
-                ArrowStepOutcome::Despawn(arrow.world.clone())
-            } else if arrow.in_ground {
-                arrow.in_ground_ticks = arrow.in_ground_ticks.saturating_add(1);
-                if arrow.in_ground_ticks >= 200 {
-                    ArrowStepOutcome::Despawn(arrow.world.clone())
-                } else {
-                    if let (Some(bpos), Some(world)) = (
-                        arrow.in_ground_block,
-                        server.worlds.get_world(&arrow.world),
-                    ) {
-                        if let Some(state) = world.get_block_if_loaded(bpos) {
-                            if !rustmc_world::block::is_solid(state.block_id()) {
-                                arrow.in_ground = false;
-                                arrow.in_ground_block = None;
-                                arrow.in_ground_ticks = 0;
-                                arrow.vx = 0.0;
-                                arrow.vy = -0.05;
-                                arrow.vz = 0.0;
+        // Copy arrow physics state out and DROP the DashMap shard guard BEFORE running substeps!
+        let Some(mut local_arrow) = server.arrows.get(&eid).map(|e| e.value().clone()) else {
+            continue;
+        };
+
+        local_arrow.age_ticks = local_arrow.age_ticks.saturating_add(1);
+        let outcome = if local_arrow.age_ticks >= 1200 || local_arrow.location.y < -64.0 {
+            ArrowStepOutcome::Despawn(local_arrow.world.clone())
+        } else if local_arrow.in_ground {
+            local_arrow.in_ground_ticks = local_arrow.in_ground_ticks.saturating_add(1);
+            if local_arrow.in_ground_ticks >= 200 {
+                ArrowStepOutcome::Despawn(local_arrow.world.clone())
+            } else {
+                if let (Some(bpos), Some(world)) = (
+                    local_arrow.in_ground_block,
+                    server.worlds.get_world(&local_arrow.world),
+                ) {
+                    if let Some(state) = world.get_block_if_loaded(bpos) {
+                        if !rustmc_world::block::is_solid(state.block_id()) {
+                            local_arrow.in_ground = false;
+                            local_arrow.in_ground_block = None;
+                            local_arrow.in_ground_ticks = 0;
+                            local_arrow.vx = 0.0;
+                            local_arrow.vy = -0.05;
+                            local_arrow.vz = 0.0;
+                        }
+                    }
+                }
+                ArrowStepOutcome::None
+            }
+        } else {
+            let world_name = local_arrow.world.clone();
+            let from = local_arrow.location;
+            let vx = local_arrow.vx;
+            let vy = local_arrow.vy;
+            let vz = local_arrow.vz;
+            let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+            let steps = ((speed / 0.25).ceil() as usize).clamp(1, 16);
+            let step_x = vx / steps as f64;
+            let step_y = vy / steps as f64;
+            let step_z = vz / steps as f64;
+
+            let world_opt = server.worlds.get_world(&world_name);
+            let world_target_buckets = target_buckets.get(world_name.as_str());
+            let mut cx = from.x;
+            let mut cy = from.y;
+            let mut cz = from.z;
+            let mut step_outcome: Option<ArrowStepOutcome> = None;
+
+            'substeps: for _ in 0..steps {
+                cx += step_x;
+                cy += step_y;
+                cz += step_z;
+
+                // Solid block collision BEFORE player AABB so arrows cannot pierce walls
+                // to hit players standing behind cover.
+                if let Some(ref world) = world_opt {
+                    let bpos = BlockPos::new(
+                        cx.floor() as i32,
+                        cy.floor() as i32,
+                        cz.floor() as i32,
+                    );
+                    if (0..256).contains(&bpos.y)
+                        && world
+                            .get_block_if_loaded(bpos)
+                            .is_some_and(|s| rustmc_world::block::is_solid(s.block_id()))
+                    {
+                        let impact_loc = Location::new(cx, cy, cz, from.yaw, from.pitch, true);
+                        local_arrow.location = impact_loc;
+                        local_arrow.vx = 0.0;
+                        local_arrow.vy = 0.0;
+                        local_arrow.vz = 0.0;
+                        local_arrow.in_ground = true;
+                        local_arrow.in_ground_block = Some(bpos);
+                        local_arrow.in_ground_ticks = 0;
+                        step_outcome = Some(ArrowStepOutcome::HitBlock {
+                            world_name: world_name.clone(),
+                            impact_loc,
+                        });
+                        break 'substeps;
+                    }
+                }
+
+                // Player AABB collision (0.6x1.8 expanded by 0.3 margin like vanilla 1.8.9),
+                // inspecting ONLY spatially bucketed players in the arrow's chunk(s).
+                if let Some(world_buckets) = world_target_buckets {
+                    let min_cx = (cx - 0.6).floor() as i32 >> 4;
+                    let max_cx = (cx + 0.6).floor() as i32 >> 4;
+                    let min_cz = (cz - 0.6).floor() as i32 >> 4;
+                    let max_cz = (cz + 0.6).floor() as i32 >> 4;
+                    for bcx in min_cx..=max_cx {
+                        for bcz in min_cz..=max_cz {
+                            let Some(indices) = world_buckets.get(&ChunkPos::new(bcx, bcz)) else {
+                                continue;
+                            };
+                            for &t_idx in indices {
+                                let (victim, _, vloc) = &targets[t_idx];
+                                if local_arrow.age_ticks < 5
+                                    && victim.profile.uuid == local_arrow.shooter_uuid
+                                {
+                                    continue;
+                                }
+                                if victim.is_dead.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                if cx >= vloc.x - 0.6
+                                    && cx <= vloc.x + 0.6
+                                    && cy >= vloc.y - 0.3
+                                    && cy <= vloc.y + 2.1
+                                    && cz >= vloc.z - 0.6
+                                    && cz <= vloc.z + 0.6
+                                {
+                                    step_outcome = Some(ArrowStepOutcome::HitPlayer {
+                                        world_name: world_name.clone(),
+                                        victim_uuid: victim.profile.uuid,
+                                        victim_on_ground: vloc.on_ground,
+                                        shooter_uuid: local_arrow.shooter_uuid,
+                                        impact_loc: Location::new(
+                                            cx, cy, cz, from.yaw, from.pitch, false,
+                                        ),
+                                        speed,
+                                        vx,
+                                        vz,
+                                        is_crit: local_arrow.is_crit,
+                                        power_level: local_arrow.power_level,
+                                        punch_level: local_arrow.punch_level,
+                                    });
+                                    break 'substeps;
+                                }
                             }
                         }
                     }
-                    ArrowStepOutcome::None
-                }
-            } else {
-                let world_name = arrow.world.clone();
-                let from = arrow.location;
-                let vx = arrow.vx;
-                let vy = arrow.vy;
-                let vz = arrow.vz;
-                let speed = (vx * vx + vy * vy + vz * vz).sqrt();
-                let steps = ((speed / 0.25).ceil() as usize).clamp(1, 16);
-                let step_x = vx / steps as f64;
-                let step_y = vy / steps as f64;
-                let step_z = vz / steps as f64;
-
-                let world_opt = server.worlds.get_world(&world_name);
-                let mut cx = from.x;
-                let mut cy = from.y;
-                let mut cz = from.z;
-                let mut step_outcome: Option<ArrowStepOutcome> = None;
-
-                for _ in 0..steps {
-                    cx += step_x;
-                    cy += step_y;
-                    cz += step_z;
-
-                    // Solid block collision BEFORE player AABB so arrows cannot pierce walls
-                    // to hit players standing behind cover.
-                    if let Some(ref world) = world_opt {
-                        let bpos = BlockPos::new(
-                            cx.floor() as i32,
-                            cy.floor() as i32,
-                            cz.floor() as i32,
-                        );
-                        if (0..256).contains(&bpos.y)
-                            && world
-                                .get_block_if_loaded(bpos)
-                                .is_some_and(|s| rustmc_world::block::is_solid(s.block_id()))
-                        {
-                            let impact_loc = Location::new(cx, cy, cz, from.yaw, from.pitch, true);
-                            arrow.location = impact_loc;
-                            arrow.vx = 0.0;
-                            arrow.vy = 0.0;
-                            arrow.vz = 0.0;
-                            arrow.in_ground = true;
-                            arrow.in_ground_block = Some(bpos);
-                            arrow.in_ground_ticks = 0;
-                            step_outcome = Some(ArrowStepOutcome::HitBlock {
-                                world_name: world_name.clone(),
-                                impact_loc,
-                            });
-                            break;
-                        }
-                    }
-
-                    // Player AABB collision (0.6x1.8 expanded by 0.3 margin like vanilla 1.8.9).
-                    if let Some((victim, _, vloc)) = targets.iter().find(|(p, pw, ploc)| {
-                        if pw != &world_name {
-                            return false;
-                        }
-                        if arrow.age_ticks < 5 && p.profile.uuid == arrow.shooter_uuid {
-                            return false;
-                        }
-                        if p.is_dead.load(Ordering::Acquire) || *p.world.read() != world_name {
-                            return false;
-                        }
-                        cx >= ploc.x - 0.6
-                            && cx <= ploc.x + 0.6
-                            && cy >= ploc.y - 0.3
-                            && cy <= ploc.y + 2.1
-                            && cz >= ploc.z - 0.6
-                            && cz <= ploc.z + 0.6
-                    }) {
-                        step_outcome = Some(ArrowStepOutcome::HitPlayer {
-                            world_name: world_name.clone(),
-                            victim_uuid: victim.profile.uuid,
-                            victim_on_ground: vloc.on_ground,
-                            shooter_uuid: arrow.shooter_uuid,
-                            impact_loc: Location::new(cx, cy, cz, from.yaw, from.pitch, false),
-                            speed,
-                            vx,
-                            vz,
-                            is_crit: arrow.is_crit,
-                            power_level: arrow.power_level,
-                            punch_level: arrow.punch_level,
-                        });
-                        break;
-                    }
-                }
-
-                if let Some(hit) = step_outcome {
-                    hit
-                } else {
-                    let nvx = vx * 0.99;
-                    let nvy = vy * 0.99 - 0.05;
-                    let nvz = vz * 0.99;
-                    let horiz = (nvx * nvx + nvz * nvz).sqrt();
-                    let yaw = ((-nvx).atan2(nvz).to_degrees()) as f32;
-                    let pitch = ((-nvy).atan2(horiz).to_degrees()) as f32;
-                    let to = Location::new(cx, cy, cz, yaw, pitch, false);
-                    arrow.location = to;
-                    arrow.vx = nvx;
-                    arrow.vy = nvy;
-                    arrow.vz = nvz;
-                    ArrowStepOutcome::Moved {
-                        world_name,
-                        from,
-                        to,
-                        vx: nvx,
-                        vy: nvy,
-                        vz: nvz,
-                    }
                 }
             }
-        } else {
-            ArrowStepOutcome::None
+
+            if let Some(hit) = step_outcome {
+                hit
+            } else {
+                let nvx = vx * 0.99;
+                let nvy = vy * 0.99 - 0.05;
+                let nvz = vz * 0.99;
+                let horiz = (nvx * nvx + nvz * nvz).sqrt();
+                let yaw = ((-nvx).atan2(nvz).to_degrees()) as f32;
+                let pitch = ((-nvy).atan2(horiz).to_degrees()) as f32;
+                let to = Location::new(cx, cy, cz, yaw, pitch, false);
+                local_arrow.location = to;
+                local_arrow.vx = nvx;
+                local_arrow.vy = nvy;
+                local_arrow.vz = nvz;
+                ArrowStepOutcome::Moved {
+                    world_name,
+                    from,
+                    to,
+                    vx: nvx,
+                    vy: nvy,
+                    vz: nvz,
+                }
+            }
         };
+
+        // Write back updated arrow physics state briefly only when the arrow survives this tick.
+        if !matches!(
+            outcome,
+            ArrowStepOutcome::Despawn(_) | ArrowStepOutcome::HitPlayer { .. }
+        ) {
+            if let Some(mut arrow) = server.arrows.get_mut(&eid) {
+                arrow.age_ticks = local_arrow.age_ticks;
+                arrow.in_ground = local_arrow.in_ground;
+                arrow.in_ground_block = local_arrow.in_ground_block;
+                arrow.in_ground_ticks = local_arrow.in_ground_ticks;
+                arrow.location = local_arrow.location;
+                arrow.vx = local_arrow.vx;
+                arrow.vy = local_arrow.vy;
+                arrow.vz = local_arrow.vz;
+            }
+        }
 
         match outcome {
             ArrowStepOutcome::Despawn(world_name) => {
@@ -7592,10 +9371,23 @@ pub(crate) fn tick_arrows(server: &Arc<ServerInner>) {
 
 /// Runs 20 Hz dropped-item simulation: aging/despawn, gravity settling, stack merging,
 /// and instant multi-item pickup via `PlayerPickupItemEvent` + `CollectItem`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn tick_dropped_items(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_dropped_items_with_snapshot(server, server.current_tick(), &players);
+}
+
+fn tick_dropped_items_with_snapshot(
+    server: &Arc<ServerInner>,
+    tick_count: u64,
+    players: &[Arc<ConnectedPlayer>],
+) {
     if server.dropped_items.is_empty() {
         return;
     }
+
+    let recheck_resting_ground = tick_count.is_multiple_of(10);
+    let run_merge_pass = tick_count.is_multiple_of(4);
 
     // 1. Advance age_ticks & pickup_delay_ticks, despawn expired/void items, and simulate gravity.
     let mut item_ids: Vec<EntityId> = server.dropped_items.iter().map(|e| *e.key()).collect();
@@ -7611,9 +9403,9 @@ fn tick_dropped_items(server: &Arc<ServerInner>) {
             if entry.age_ticks >= 6000 || entry.location.y < -64.0 {
                 expired_world = Some(entry.world.clone());
             } else {
-                // Re-check ground support beneath resting items using non-blocking `get_block_if_loaded`
-                // so resting items never trigger synchronous Anvil disk I/O on the 20 TPS tick loop.
-                if entry.on_ground {
+                // Re-check ground support beneath resting items every 10 ticks using non-blocking
+                // `get_block_if_loaded` so resting items never trigger Anvil disk I/O.
+                if entry.on_ground && recheck_resting_ground {
                     if let Some(world) = server.worlds.get_world(&entry.world) {
                         let below_y = (entry.location.y - 0.2).floor() as i32;
                         let below_pos = BlockPos::new(
@@ -7703,6 +9495,7 @@ fn tick_dropped_items(server: &Arc<ServerInner>) {
 
         if let Some(world_name) = expired_world {
             if server.dropped_items.remove(eid).is_some() {
+                server.index_dropped_item_remove(&world_name, *eid);
                 server.broadcast_despawn_world_entities(&world_name, &[*eid]);
             }
         } else if let Some((world_name, loc, chunk_changed)) = teleport_update {
@@ -7734,125 +9527,156 @@ fn tick_dropped_items(server: &Arc<ServerInner>) {
         }
     }
 
-    // 2. Merge nearby identical stackable items.
-    let mut active_items: Vec<(EntityId, String, Location, ItemStack)> = server
-        .dropped_items
-        .iter()
-        .map(|e| {
-            let v = e.value();
-            (*e.key(), v.world.clone(), v.location, v.item.clone())
-        })
-        .collect();
-    active_items.sort_by_key(|(eid, _, _, _)| eid.0);
+    // 2. Merge nearby identical stackable items every 4 ticks using spatial `(world, ChunkPos)`
+    //    buckets (`3×3` neighbor lookup -> O(I) instead of O(I^2)).
+    if run_merge_pass {
+        let mut active_items: Vec<(EntityId, String, Location, ItemStack)> = server
+            .dropped_items
+            .iter()
+            .map(|e| {
+                let v = e.value();
+                (*e.key(), v.world.clone(), v.location, v.item.clone())
+            })
+            .collect();
+        active_items.sort_by_key(|(eid, _, _, _)| eid.0);
 
-    let mut absorbed_mask = vec![false; active_items.len()];
-    for i in 0..active_items.len() {
-        if absorbed_mask[i] {
-            continue;
-        }
-        let (head, tail) = active_items.split_at_mut(i + 1);
-        let (surv_eid, ref surv_world, surv_loc, ref mut surv_item) = head[i];
-        let max_stack = i32::from(surv_item.max_stack_size());
-        if surv_item.is_empty() || i32::from(surv_item.count) >= max_stack {
-            continue;
-        }
-
-        let orig_surv_item = surv_item.clone();
-        let mut planned_total = i32::from(surv_item.count);
-        let mut absorbed_eids: Vec<EntityId> = Vec::new();
-
-        for (offset, &(other_eid, ref other_world, other_loc, ref other_item)) in
-            tail.iter().enumerate()
-        {
-            let j = i + 1 + offset;
-            if absorbed_mask[j] {
-                continue;
-            }
-            if other_world != surv_world || !surv_item.can_stack_with(other_item) {
-                continue;
-            }
-            let dx = surv_loc.x - other_loc.x;
-            let dy = surv_loc.y - other_loc.y;
-            let dz = surv_loc.z - other_loc.z;
-            if dx * dx + dz * dz > 1.5 * 1.5 || dy.abs() > 1.0 {
-                continue;
-            }
-            let next_total = planned_total + i32::from(other_item.count);
-            if next_total <= max_stack {
-                planned_total = next_total;
-                absorbed_mask[j] = true;
-                absorbed_eids.push(other_eid);
-            }
+        let mut item_buckets: HashMap<&str, HashMap<ChunkPos, Vec<usize>>> = HashMap::new();
+        for (idx, (_, w, loc, _)) in active_items.iter().enumerate() {
+            item_buckets
+                .entry(w.as_str())
+                .or_default()
+                .entry(loc.chunk_pos())
+                .or_default()
+                .push(idx);
         }
 
-        if !absorbed_eids.is_empty() {
-            // Remove absorbed entries FIRST and accumulate only actually-removed counts so
-            // concurrent despawn/pickup can never duplicate or delete items.
-            let mut removed_entries: Vec<(EntityId, DroppedItemEntry)> =
-                Vec::with_capacity(absorbed_eids.len());
-            let mut removed_count: i32 = 0;
-            let mut min_delay: Option<u16> = None;
+        let mut absorbed_mask = vec![false; active_items.len()];
+        for i in 0..active_items.len() {
+            if absorbed_mask[i] {
+                continue;
+            }
+            let surv_eid = active_items[i].0;
+            let surv_world = active_items[i].1.as_str();
+            let surv_loc = active_items[i].2;
+            let orig_surv_item = &active_items[i].3;
+            let max_stack = i32::from(orig_surv_item.max_stack_size());
+            if orig_surv_item.is_empty() || i32::from(orig_surv_item.count) >= max_stack {
+                continue;
+            }
 
-            for abs_eid in absorbed_eids {
-                if let Some((_, abs_entry)) = server.dropped_items.remove(&abs_eid) {
-                    let abs_cnt = i32::from(abs_entry.item.count);
-                    if abs_entry.world == *surv_world
-                        && abs_entry.item.can_stack_with(&orig_surv_item)
-                        && abs_cnt > 0
-                        && i32::from(orig_surv_item.count) + removed_count + abs_cnt <= max_stack
-                    {
-                        removed_count += abs_cnt;
-                        min_delay = Some(
-                            min_delay.map_or(abs_entry.pickup_delay_ticks, |m| {
-                                m.min(abs_entry.pickup_delay_ticks)
-                            }),
-                        );
-                        removed_entries.push((abs_eid, abs_entry));
-                    } else {
-                        server.dropped_items.insert(abs_eid, abs_entry);
+            let Some(world_buckets) = item_buckets.get(surv_world) else {
+                continue;
+            };
+            let mut planned_total = i32::from(orig_surv_item.count);
+            let mut absorbed_eids: Vec<EntityId> = Vec::new();
+            let cpos = surv_loc.chunk_pos();
+
+            for dx_c in -1..=1 {
+                for dz_c in -1..=1 {
+                    let Some(bucket) =
+                        world_buckets.get(&ChunkPos::new(cpos.x + dx_c, cpos.z + dz_c))
+                    else {
+                        continue;
+                    };
+                    for &j in bucket {
+                        if j <= i || absorbed_mask[j] {
+                            continue;
+                        }
+                        let (other_eid, _, other_loc, ref other_item) = active_items[j];
+                        if !orig_surv_item.can_stack_with(other_item) {
+                            continue;
+                        }
+                        let dx = surv_loc.x - other_loc.x;
+                        let dy = surv_loc.y - other_loc.y;
+                        let dz = surv_loc.z - other_loc.z;
+                        if dx * dx + dz * dz > 1.5 * 1.5 || dy.abs() > 1.0 {
+                            continue;
+                        }
+                        let next_total = planned_total + i32::from(other_item.count);
+                        if next_total <= max_stack {
+                            planned_total = next_total;
+                            absorbed_mask[j] = true;
+                            absorbed_eids.push(other_eid);
+                        }
                     }
                 }
             }
 
-            if !removed_entries.is_empty() {
-                let merged_item = if let Some(mut entry) = server.dropped_items.get_mut(&surv_eid) {
-                    let new_total = i32::from(entry.item.count) + removed_count;
-                    if entry.item.can_stack_with(&orig_surv_item) && new_total <= max_stack {
-                        entry.item.count = new_total as i8;
-                        if let Some(md) = min_delay {
-                            entry.pickup_delay_ticks = entry.pickup_delay_ticks.min(md);
-                        }
-                        surv_item.count = entry.item.count;
-                        Some(entry.item.clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+            if !absorbed_eids.is_empty() {
+                // Remove absorbed entries FIRST and accumulate only actually-removed counts so
+                // concurrent despawn/pickup can never duplicate or delete items.
+                let mut removed_entries: Vec<(EntityId, DroppedItemEntry)> =
+                    Vec::with_capacity(absorbed_eids.len());
+                let mut removed_count: i32 = 0;
+                let mut min_delay: Option<u16> = None;
 
-                if let Some(item_for_meta) = merged_item {
-                    let removed_ids: Vec<EntityId> =
-                        removed_entries.into_iter().map(|(eid, _)| eid).collect();
-                    server.broadcast_world(
-                        surv_world,
-                        PlayClientbound::EntityMetadata {
-                            entity_id: surv_eid,
-                            metadata: EntityMetadata::new().with_item_slot(Some(item_for_meta)),
-                        },
-                    );
-                    server.broadcast_despawn_world_entities(surv_world, &removed_ids);
-                } else {
-                    // Survivor disappeared or grew concurrently: restore all removed items intact.
-                    for (abs_eid, abs_entry) in removed_entries {
-                        server.dropped_items.insert(abs_eid, abs_entry);
+                for abs_eid in absorbed_eids {
+                    if let Some((_, abs_entry)) = server.dropped_items.remove(&abs_eid) {
+                        let abs_cnt = i32::from(abs_entry.item.count);
+                        if abs_entry.world == surv_world
+                            && abs_entry.item.can_stack_with(orig_surv_item)
+                            && abs_cnt > 0
+                            && i32::from(orig_surv_item.count) + removed_count + abs_cnt
+                                <= max_stack
+                        {
+                            server.index_dropped_item_remove(surv_world, abs_eid);
+                            removed_count += abs_cnt;
+                            min_delay = Some(
+                                min_delay.map_or(abs_entry.pickup_delay_ticks, |m| {
+                                    m.min(abs_entry.pickup_delay_ticks)
+                                }),
+                            );
+                            removed_entries.push((abs_eid, abs_entry));
+                        } else {
+                            server.dropped_items.insert(abs_eid, abs_entry);
+                        }
+                    }
+                }
+
+                if !removed_entries.is_empty() {
+                    let merged_item =
+                        if let Some(mut entry) = server.dropped_items.get_mut(&surv_eid) {
+                            let new_total = i32::from(entry.item.count) + removed_count;
+                            if entry.item.can_stack_with(orig_surv_item) && new_total <= max_stack
+                            {
+                                entry.item.count = new_total as i8;
+                                if let Some(md) = min_delay {
+                                    entry.pickup_delay_ticks = entry.pickup_delay_ticks.min(md);
+                                }
+                                Some(entry.item.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                    if let Some(item_for_meta) = merged_item {
+                        let removed_ids: Vec<EntityId> =
+                            removed_entries.into_iter().map(|(eid, _)| eid).collect();
+                        server.broadcast_world(
+                            surv_world,
+                            PlayClientbound::EntityMetadata {
+                                entity_id: surv_eid,
+                                metadata: EntityMetadata::new()
+                                    .with_item_slot(Some(item_for_meta)),
+                            },
+                        );
+                        server.broadcast_despawn_world_entities(surv_world, &removed_ids);
+                    } else {
+                        // Survivor disappeared or grew concurrently: restore all removed items intact.
+                        for (abs_eid, abs_entry) in removed_entries {
+                            let w = abs_entry.world.clone();
+                            server.dropped_items.insert(abs_eid, abs_entry);
+                            server.index_dropped_item_insert(&w, abs_eid);
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. Instant 20 Hz multi-item pickup (no 1-item-per-tick cap).
+    // 3. Instant 20 Hz multi-item pickup (spatially bucketed by `(world, ChunkPos)`).
     let mut pickup_candidates: Vec<(EntityId, String, Location, ItemStack)> = server
         .dropped_items
         .iter()
@@ -7865,61 +9689,73 @@ fn tick_dropped_items(server: &Arc<ServerInner>) {
             }
         })
         .collect();
-    if pickup_candidates.is_empty() {
+    if pickup_candidates.is_empty() || players.is_empty() {
         return;
     }
     pickup_candidates.sort_by_key(|(eid, _, _, _)| eid.0);
 
-    let alive_players: Vec<(Arc<ConnectedPlayer>, String, Location)> = server
-        .all_players()
-        .into_iter()
-        .filter_map(|p| {
-            if p.is_dead.load(Ordering::Acquire) {
-                return None;
-            }
-            let st = p.state.read();
-            if st.gamemode == GameMode::Spectator {
-                return None;
-            }
-            let loc = st.location;
-            drop(st);
-            let w = p.world.read().clone();
-            Some((p, w, loc))
-        })
-        .collect();
+    let mut alive_players: Vec<(&Arc<ConnectedPlayer>, String, Location)> =
+        Vec::with_capacity(players.len());
+    for p in players {
+        if p.is_dead.load(Ordering::Acquire) {
+            continue;
+        }
+        let st = p.state.read();
+        if st.gamemode == GameMode::Spectator {
+            continue;
+        }
+        let loc = st.location;
+        drop(st);
+        let w = p.world.read().clone();
+        alive_players.push((p, w, loc));
+    }
     if alive_players.is_empty() {
         return;
+    }
+    let mut player_buckets: HashMap<&str, HashMap<ChunkPos, Vec<usize>>> = HashMap::new();
+    for (idx, (_, w, loc)) in alive_players.iter().enumerate() {
+        player_buckets
+            .entry(w.as_str())
+            .or_default()
+            .entry(loc.chunk_pos())
+            .or_default()
+            .push(idx);
     }
 
     for (item_eid, world_name, item_loc, item_stack) in pickup_candidates {
         if !server.dropped_items.contains_key(&item_eid) {
             continue;
         }
+        let Some(world_buckets) = player_buckets.get(world_name.as_str()) else {
+            continue;
+        };
 
-        let mut in_range: Vec<(f64, usize)> = alive_players
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, (_, pw, ploc))| {
-                if pw != &world_name {
-                    return None;
+        let ic = item_loc.chunk_pos();
+        let mut in_range: Vec<(f64, usize)> = Vec::new();
+        for dx_c in -1..=1 {
+            for dz_c in -1..=1 {
+                let Some(bucket) = world_buckets.get(&ChunkPos::new(ic.x + dx_c, ic.z + dz_c))
+                else {
+                    continue;
+                };
+                for &idx in bucket {
+                    let ploc = alive_players[idx].2;
+                    let dx = item_loc.x - ploc.x;
+                    let dz = item_loc.z - ploc.z;
+                    let dy = item_loc.y - ploc.y;
+                    if dx.abs() <= 1.65 && dz.abs() <= 1.65 && (-0.75..=2.1).contains(&dy) {
+                        in_range.push((dx * dx + dy * dy + dz * dz, idx));
+                    }
                 }
-                let dx = item_loc.x - ploc.x;
-                let dz = item_loc.z - ploc.z;
-                let dy = item_loc.y - ploc.y;
-                if dx.abs() <= 1.65 && dz.abs() <= 1.65 && (-0.75..=2.1).contains(&dy) {
-                    Some((dx * dx + dy * dy + dz * dz, idx))
-                } else {
-                    None
-                }
-            })
-            .collect();
+            }
+        }
         if in_range.is_empty() {
             continue;
         }
         in_range.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         for (_, p_idx) in in_range {
-            let player = &alive_players[p_idx].0;
+            let player = alive_players[p_idx].0;
             if player.is_dead.load(Ordering::Acquire) || *player.world.read() != world_name {
                 continue;
             }
@@ -8044,6 +9880,7 @@ fn tick_dropped_items(server: &Arc<ServerInner>) {
             };
 
             if total_remaining <= 0 {
+                server.index_dropped_item_remove(&world_name, item_eid);
                 server.broadcast_despawn_world_entities(&world_name, &[item_eid]);
             } else {
                 claimed_entry.item.count = total_remaining;
@@ -8255,27 +10092,55 @@ pub(crate) fn clamp_legacy_scoreboard_str(s: &str, max_utf16_units: usize) -> St
 }
 
 /// Flushes deferred `ClientSettings` chunk resyncs whose cooldown deadline has elapsed.
-pub(crate) fn flush_due_chunk_resyncs(server: &ServerInner, now: Instant) {
-    for player in server.all_players() {
+fn flush_due_chunk_resyncs_with_snapshot(
+    server: &ServerInner,
+    now: Instant,
+    players: &[Arc<ConnectedPlayer>],
+) {
+    let mut flushed_count = 0usize;
+    for player in players {
         let is_due = {
             let mut due = player.chunk_resync_due.lock();
-            if due.is_some_and(|ts| now >= ts) {
-                *due = None;
-                true
+            if let Some(ts) = *due {
+                if now >= ts {
+                    *due = None;
+                    flushed_count += 1;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
         };
         if is_due {
             *player.last_client_settings_stream.lock() = Some(now);
-            crate::play::handler::sync_chunks_around_current_state(server, &player);
+            crate::play::handler::sync_chunks_around_current_state(server, player);
         }
+    }
+    if flushed_count > 0 {
+        let _ = server.pending_chunk_resync_count.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| Some(cur.saturating_sub(flushed_count)),
+        );
     }
 }
 
 /// Sends due delayed `PlayerListItem(RemovePlayer)` packets for `NPC_*` entries to `< 1.19.3` clients.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flush_pending_npc_tab_removals(server: &ServerInner, current_tick: u64) {
-    for player in server.all_players() {
+    let players = server.all_players();
+    flush_pending_npc_tab_removals_with_snapshot(server, current_tick, &players);
+}
+
+fn flush_pending_npc_tab_removals_with_snapshot(
+    server: &ServerInner,
+    current_tick: u64,
+    players: &[Arc<ConnectedPlayer>],
+) {
+    let mut flushed_count = 0usize;
+    for player in players {
         if player.protocol_version >= 761 {
             continue;
         }
@@ -8284,6 +10149,7 @@ pub(crate) fn flush_pending_npc_tab_removals(server: &ServerInner, current_tick:
             if pending.is_empty() {
                 continue;
             }
+            let before_len = pending.len();
             let mut due = Vec::new();
             let mut seen = HashSet::new();
             pending.retain(|&(due_tick, uuid)| {
@@ -8296,6 +10162,7 @@ pub(crate) fn flush_pending_npc_tab_removals(server: &ServerInner, current_tick:
                     true
                 }
             });
+            flushed_count += before_len.saturating_sub(pending.len());
             due
         };
         if !due_uuids.is_empty() {
@@ -8303,6 +10170,13 @@ pub(crate) fn flush_pending_npc_tab_removals(server: &ServerInner, current_tick:
                 PlayerListAction::RemovePlayer(due_uuids),
             ));
         }
+    }
+    if flushed_count > 0 {
+        let _ = server.pending_npc_tab_removal_count.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| Some(cur.saturating_sub(flushed_count)),
+        );
     }
 }
 
@@ -8420,12 +10294,66 @@ mod tests {
         running.wait_stopped().await;
     }
 
+    struct TestPacketReceiver {
+        rx: mpsc::Receiver<OutboundPacket>,
+        protocol_version: i32,
+        compression_threshold: i32,
+        pending: VecDeque<PlayClientbound>,
+    }
+
+    impl TestPacketReceiver {
+        fn new(
+            rx: mpsc::Receiver<OutboundPacket>,
+            protocol_version: i32,
+            compression_threshold: i32,
+        ) -> Self {
+            Self {
+                rx,
+                protocol_version,
+                compression_threshold,
+                pending: VecDeque::new(),
+            }
+        }
+
+        fn try_recv(&mut self) -> Result<PlayClientbound, mpsc::error::TryRecvError> {
+            use bytes::BytesMut;
+            use rustmc_protocol::{PacketCodec, PacketDecode, PacketReader};
+            loop {
+                if let Some(pkt) = self.pending.pop_front() {
+                    return Ok(pkt);
+                }
+                match self.rx.try_recv()? {
+                    OutboundPacket::Play(pkt) => return Ok(*pkt),
+                    OutboundPacket::PreFramed(frame)
+                    | OutboundPacket::PreFramedLowPriority(frame) => {
+                        if self.protocol_version == 47 {
+                            let mut codec = PacketCodec::new();
+                            if self.compression_threshold >= 0 {
+                                codec.set_compression(self.compression_threshold);
+                            }
+                            let mut buf = BytesMut::from(&frame[..]);
+                            while let Ok(Some((pkt_id, payload))) = codec.try_decode_frame(&mut buf)
+                            {
+                                let mut reader = PacketReader::new(&payload);
+                                if let Ok(decoded) = PlayClientbound::decode(pkt_id, &mut reader) {
+                                    self.pending.push_back(decoded);
+                                }
+                            }
+                        }
+                        // For non-1.8.9 preframed packets (e.g. modern cached chunk wire frames),
+                        // continue draining until the next canonical PlayClientbound packet.
+                    }
+                }
+            }
+        }
+    }
+
     fn insert_test_player(
         inner: &Arc<ServerInner>,
         name: &str,
         loc: Location,
         gamemode: GameMode,
-    ) -> (Arc<ConnectedPlayer>, mpsc::Receiver<PlayClientbound>) {
+    ) -> (Arc<ConnectedPlayer>, TestPacketReceiver) {
         let profile = GameProfile::offline(name);
         let eid = inner.entity_ids.allocate();
         let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
@@ -8451,20 +10379,15 @@ mod tests {
             if *other.world.read() == default_world {
                 let other_chunk = other.state.read().location.chunk_pos();
                 if arc.state.read().loaded_chunks.contains(&other_chunk) {
-                    arc.tracked_players
-                        .lock()
-                        .insert(other.profile.uuid, other.entity_id);
+                    ServerInner::track_player_link(&arc, &other);
                 }
                 if other.state.read().loaded_chunks.contains(&my_chunk) {
-                    other.tracked_players.lock().insert(profile.uuid, eid);
+                    ServerInner::track_player_link(&other, &arc);
                 }
             }
         }
-        inner.players.insert(profile.uuid, Arc::clone(&arc));
-        inner
-            .players_by_name
-            .insert(profile.name.to_ascii_lowercase(), profile.uuid);
-        (arc, rx)
+        inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+        (arc, TestPacketReceiver::new(rx, 47, -1))
     }
 
     #[tokio::test]
@@ -8805,9 +10728,9 @@ mod tests {
         inner.remove_tablist_team_entry(viewer.profile.uuid, "kt_04_newbie", "PlayerA");
         assert!(rx.try_recv().is_err());
 
-        // 4. Re-adding PlayerA to kt_04_newbie uses UpdateInfo + AddPlayers (team still exists),
-        //    and moving PlayerA to bw_red removes PlayerA from kt_04_newbie's tracked membership
-        //    so removing PlayerA from kt_04_newbie afterwards sends NO packet.
+        // 4. Re-adding PlayerA to kt_04_newbie with identical metadata skips redundant UpdateInfo
+        //    and emits ONLY AddPlayers; updating metadata emits UpdateInfo without duplicate AddPlayers;
+        //    moving PlayerA to bw_red removes PlayerA from kt_04_newbie's tracked membership.
         inner.set_tablist_team(
             viewer.profile.uuid,
             "kt_04_newbie",
@@ -8816,13 +10739,6 @@ mod tests {
             "",
             7,
         );
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            PlayClientbound::Teams {
-                ref team_name,
-                mode: TeamMode::UpdateInfo { .. },
-            } if team_name == "kt_04_newbie"
-        ));
         assert_eq!(
             rx.try_recv().unwrap(),
             PlayClientbound::Teams {
@@ -8830,6 +10746,25 @@ mod tests {
                 mode: TeamMode::AddPlayers(vec!["PlayerA".to_string()]),
             }
         );
+        assert!(rx.try_recv().is_err());
+
+        // Changing prefix on existing member emits ONLY UpdateInfo (not duplicate AddPlayers)
+        inner.set_tablist_team(
+            viewer.profile.uuid,
+            "kt_04_newbie",
+            "PlayerA",
+            "§a[老兵] ",
+            "",
+            10,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PlayClientbound::Teams {
+                ref team_name,
+                mode: TeamMode::UpdateInfo { .. },
+            } if team_name == "kt_04_newbie"
+        ));
+        assert!(rx.try_recv().is_err());
 
         inner.set_tablist_team(viewer.profile.uuid, "bw_red", "PlayerA", "§c[红] ", "", 12);
         assert!(matches!(
@@ -9311,6 +11246,12 @@ mod tests {
             bungee,
             Arc::clone(&inner.services),
         );
+        let reload_deadline = Instant::now() + Duration::from_secs(2);
+        while inner.config().anticheat.lag_compensation_ms != 777
+            && Instant::now() < reload_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(inner.config().anticheat.lag_compensation_ms, 777);
         assert_eq!(inner.anticheat.config().lag_compensation_ms, 777);
         // Manual /ac exempt on Attacker persists across /deop and /ac reload
@@ -9446,7 +11387,7 @@ mod tests {
         state
             .inventory
             .set_slot(HOTBAR_START, Some(ItemStack::new(276, 1, 0)));
-        let (p_raw, mut rx) = ConnectedPlayer::new(
+        let (p_raw, rx_raw) = ConnectedPlayer::new(
             eid,
             profile.clone(),
             769,
@@ -9454,11 +11395,9 @@ mod tests {
             inner.default_world_name.clone(),
             state,
         );
+        let mut rx = TestPacketReceiver::new(rx_raw, 769, -1);
         let player = Arc::new(p_raw);
-        inner.players.insert(profile.uuid, Arc::clone(&player));
-        inner
-            .players_by_name
-            .insert(profile.name.to_ascii_lowercase(), profile.uuid);
+        inner.register_online_player(Arc::clone(&player), profile.name.to_ascii_lowercase());
 
         // 2. Offhand swap (status == 6) resyncs active hotbar slot AND clears offhand slot 45
         crate::play::handler::handle_play_packet(
@@ -10430,7 +12369,7 @@ mod tests {
         let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
         let modern_state =
             PlayerState::new(modern_eid, modern_profile.clone(), loc, GameMode::Survival, addr);
-        let (modern_raw, mut modern_rx) = ConnectedPlayer::new(
+        let (modern_raw, modern_rx_raw) = ConnectedPlayer::new(
             modern_eid,
             modern_profile.clone(),
             769,
@@ -10438,11 +12377,12 @@ mod tests {
             world_name.clone(),
             modern_state,
         );
+        let mut modern_rx = TestPacketReceiver::new(modern_rx_raw, 769, -1);
         let modern = Arc::new(modern_raw);
-        inner.players.insert(modern_profile.uuid, Arc::clone(&modern));
-        inner
-            .players_by_name
-            .insert(modern_profile.name.to_ascii_lowercase(), modern_profile.uuid);
+        inner.register_online_player(
+            Arc::clone(&modern),
+            modern_profile.name.to_ascii_lowercase(),
+        );
 
         while rx1.try_recv().is_ok() {}
         while modern_rx.try_recv().is_ok() {}
@@ -11086,7 +13026,7 @@ mod tests {
         let eid_mod = inner.allocate_entity_id();
         let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
         let st_mod = PlayerState::new(eid_mod, prof_mod.clone(), near_loc, GameMode::Survival, addr);
-        let (p_mod_raw, mut rx_mod) = ConnectedPlayer::new(
+        let (p_mod_raw, rx_mod_raw) = ConnectedPlayer::new(
             eid_mod,
             prof_mod.clone(),
             765,
@@ -11094,8 +13034,9 @@ mod tests {
             world_name.clone(),
             st_mod,
         );
+        let mut rx_mod = TestPacketReceiver::new(rx_mod_raw, 765, -1);
         let p_mod = Arc::new(p_mod_raw);
-        inner.players.insert(prof_mod.uuid, Arc::clone(&p_mod));
+        inner.register_online_player(Arc::clone(&p_mod), prof_mod.name.to_ascii_lowercase());
 
         // 1. spawn_explosion_detailed: < 765 gets SoundEffect, >= 765 does NOT, > 64 blocks culled!
         let exp_loc = Location::new(10.0, 20.0, 10.0, 0.0, 0.0, false);
@@ -13605,7 +15546,7 @@ mod tests {
             st.xp_level = 7;
             st.total_xp = 123;
             st.loaded_chunks.insert(loc.chunk_pos());
-            let (raw, rx) = ConnectedPlayer::new(
+            let (raw, rx_raw) = ConnectedPlayer::new(
                 EntityId(eid),
                 profile.clone(),
                 proto,
@@ -13613,11 +15554,9 @@ mod tests {
                 world_name.clone(),
                 st,
             );
+            let rx = TestPacketReceiver::new(rx_raw, proto, -1);
             let arc = Arc::new(raw);
-            inner.players.insert(profile.uuid, Arc::clone(&arc));
-            inner
-                .players_by_name
-                .insert(name.to_ascii_lowercase(), profile.uuid);
+            inner.register_online_player(Arc::clone(&arc), name.to_ascii_lowercase());
             inner
                 .anticheat
                 .on_player_join(profile.uuid, name, &world_name, loc, GameMode::Survival);
@@ -13806,5 +15745,865 @@ mod tests {
             .properties
             .iter()
             .all(|p| p.name != "textures"));
+    }
+
+    #[tokio::test]
+    async fn outbound_packet_size_and_chunk_wire_cache_hit_and_invalidation() {
+        assert!(
+            std::mem::size_of::<OutboundPacket>() <= 32,
+            "OutboundPacket must stay compact (<= 32 bytes), got {}",
+            std::mem::size_of::<OutboundPacket>()
+        );
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        // 1. Populated flat world chunk: second call hits ChunkWireCache with identical Arc ptr,
+        //    and modifying a block bumps chunk revision to invalidate & re-encode cleanly.
+        let flat_world = inner.default_world();
+        let cpos = ChunkPos::new(0, 0);
+        let frames_a = inner
+            .get_or_encode_chunk_wire_frames(&flat_world, cpos, ProtocolVersion::V1_8_9, 256)
+            .expect("flat chunk frames");
+        let frames_b = inner
+            .get_or_encode_chunk_wire_frames(&flat_world, cpos, ProtocolVersion::V1_8_9, 256)
+            .expect("cached flat chunk frames");
+        assert!(
+            Arc::ptr_eq(&frames_a, &frames_b),
+            "identical chunk revision must hit ChunkWireCache without re-encoding"
+        );
+
+        flat_world.set_block(BlockPos::new(2, 5, 2), BlockState::new(1, 0));
+        let frames_c = inner
+            .get_or_encode_chunk_wire_frames(&flat_world, cpos, ProtocolVersion::V1_8_9, 256)
+            .expect("re-encoded flat chunk frames");
+        assert!(
+            !Arc::ptr_eq(&frames_a, &frames_c),
+            "block edit must bump chunk revision and invalidate ChunkWireCache"
+        );
+
+        // 2. Pure EmptyGenerator void world: empty-void fast path caches under sentinel rev=0
+        //    without allocating a Chunk struct, produces valid non-unload 1.8.9 primary_bit_mask=1,
+        //    and auto-invalidates when a block is later placed in that void chunk.
+        let void_world = Arc::new(World::new(
+            "pure_void_cache_test",
+            Arc::new(EmptyGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        ));
+        inner
+            .worlds
+            .register_world("pure_void_cache_test", Arc::clone(&void_world));
+        let vc = ChunkPos::new(3, -4);
+        assert!(!void_world.is_chunk_loaded(vc));
+        let void_189_a = inner
+            .get_or_encode_chunk_wire_frames(&void_world, vc, ProtocolVersion::V1_8_9, -1)
+            .expect("empty void 1.8.9 frame");
+        assert!(
+            !void_world.is_chunk_loaded(vc),
+            "empty-void fast path must NOT allocate a Chunk in memory"
+        );
+        let void_189_b = inner
+            .get_or_encode_chunk_wire_frames(&void_world, vc, ProtocolVersion::V1_8_9, -1)
+            .expect("cached empty void 1.8.9 frame");
+        assert!(Arc::ptr_eq(&void_189_a, &void_189_b));
+
+        // Verify 1.8.9 frame decodes as non-unload ChunkData with primary_bit_mask = 0x0001.
+        let mut codec = rustmc_protocol::PacketCodec::new();
+        let mut wire = bytes::BytesMut::from(&void_189_a[0][..]);
+        let (pkt_id, payload) = codec.try_decode_frame(&mut wire).unwrap().unwrap();
+        let mut reader = rustmc_protocol::PacketReader::new(&payload);
+        let decoded = <PlayClientbound as rustmc_protocol::PacketDecode>::decode(pkt_id, &mut reader).unwrap();
+        assert!(matches!(
+            decoded,
+            PlayClientbound::ChunkData {
+                chunk_x: 3,
+                chunk_z: -4,
+                ground_up_continuous: true,
+                primary_bit_mask: 0x0001,
+                ..
+            }
+        ));
+
+        // Also verify modern 1.21.4 void chunk encodes cleanly via fast path.
+        let void_mod = inner
+            .get_or_encode_chunk_wire_frames(&void_world, vc, ProtocolVersion::V1_21_4, 256)
+            .expect("empty void 1.21.4 frame");
+        assert_eq!(void_mod.len(), 1);
+        assert!(!void_mod[0].is_empty());
+
+        // Placing a block in the void chunk promotes it to revision >= 1 and invalidates rev=0 cache.
+        void_world.set_block(BlockPos::new(48, 64, -64), BlockState::new(1, 0));
+        assert!(void_world.get_chunk_revision(vc).is_some());
+        let void_after_edit = inner
+            .get_or_encode_chunk_wire_frames(&void_world, vc, ProtocolVersion::V1_8_9, -1)
+            .expect("populated void chunk frame");
+        assert!(!Arc::ptr_eq(&void_189_a, &void_after_edit));
+    }
+
+    #[tokio::test]
+    async fn world_players_and_entity_id_indexes_and_unload_world_cleanup() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let default_w = inner.default_world_name.clone();
+
+        inner.worlds.register_world(
+            "temp_arena",
+            Arc::new(World::new(
+                "temp_arena",
+                Arc::new(EmptyGenerator::new()),
+                None,
+                Difficulty::Normal,
+                Dimension::Overworld,
+            )),
+        );
+
+        let loc = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        let (p1, mut rx1) = insert_test_player(&inner, "IdxA", loc, GameMode::Survival);
+        let (p2, _rx2) = insert_test_player(&inner, "IdxB", loc, GameMode::Survival);
+        let (p3, _rx3) = insert_test_player(&inner, "IdxC", loc, GameMode::Survival);
+
+        assert_eq!(handle.online_player_count(), 3);
+        assert_eq!(handle.online_players_in_world(&default_w).len(), 3);
+        assert_eq!(inner.player_by_entity_id(p1.entity_id).unwrap().profile.uuid, p1.profile.uuid);
+        assert_eq!(inner.player_by_entity_id(p2.entity_id).unwrap().profile.uuid, p2.profile.uuid);
+
+        // set_players_hidden_batch sends ONE batched DestroyEntities containing both targets
+        while rx1.try_recv().is_ok() {}
+        handle
+            .set_players_hidden_batch(p1.profile.uuid, &[p2.profile.uuid, p3.profile.uuid], true)
+            .unwrap();
+        let mut destroy_packets = Vec::new();
+        while let Ok(pkt) = rx1.try_recv() {
+            if let PlayClientbound::DestroyEntities { entity_ids } = pkt {
+                destroy_packets.push(entity_ids);
+            }
+        }
+        assert_eq!(destroy_packets.len(), 1, "batch hide must send 1 DestroyEntities packet");
+        assert!(destroy_packets[0].contains(&p2.entity_id));
+        assert!(destroy_packets[0].contains(&p3.entity_id));
+
+        // Transfer p2 into temp_arena -> indexes update & unload_world refuses while occupied
+        assert!(handle.transfer_player_world(p2.profile.uuid, "temp_arena", loc));
+        assert_eq!(handle.online_players_in_world(&default_w).len(), 2);
+        assert_eq!(handle.online_players_in_world("temp_arena").len(), 1);
+        assert!(
+            !handle.unload_world("temp_arena"),
+            "unload_world must refuse while players are still in the world"
+        );
+        assert!(
+            !handle.unload_world(&default_w),
+            "unload_world must never unload the default world"
+        );
+
+        // Populate entities, chest, and chunk wire cache inside temp_arena
+        let npc_id = handle.spawn_npc(NpcSpec::new("arena_npc", "Shop", "temp_arena", loc));
+        let holo_ids = handle.spawn_hologram(HologramSpec {
+            id: "arena_holo".to_string(),
+            world: "temp_arena".to_string(),
+            location: loc,
+            lines: vec!["Line1".to_string()],
+        });
+        let drop_id = handle.spawn_dropped_item("temp_arena", loc, ItemStack::new(265, 4, 0));
+        let mob_id = handle.spawn_mob("temp_arena", 54, loc, None);
+        let obj_id = handle.spawn_object("temp_arena", 63, loc, (0.0, 0.0, 0.0), 0);
+        let _ = handle.deposit_to_chest("temp_arena", BlockPos::new(1, 65, 1), ItemStack::new(1, 1, 0));
+        let arena_w = inner.worlds.get_world("temp_arena").unwrap();
+        let _ = inner.get_or_encode_chunk_wire_frames(&arena_w, ChunkPos::new(0, 0), ProtocolVersion::V1_8_9, -1);
+        assert!(!inner.chunk_wire_cache.is_empty());
+        assert_eq!(handle.count_dropped_items_near("temp_arena", loc, 4.0, 265), 4);
+
+        // Move p2 back out of temp_arena, then unload_world succeeds & cleans every registry
+        assert!(handle.transfer_player_world(p2.profile.uuid, &default_w, loc));
+        assert_eq!(handle.online_players_in_world("temp_arena").len(), 0);
+        assert!(handle.unload_world("temp_arena"));
+        assert!(inner.worlds.get_world("temp_arena").is_none());
+        assert!(!inner.npcs.contains_key(&npc_id));
+        assert!(!inner.holograms.contains_key(&holo_ids[0]));
+        assert!(!inner.dropped_items.contains_key(&drop_id));
+        assert!(!inner.dropped_items_by_world.contains_key("temp_arena"));
+        assert!(!inner.mobs.contains_key(&mob_id));
+        assert!(!inner.objects.contains_key(&obj_id));
+        assert!(!inner.world_chests.contains_key(&("temp_arena".to_string(), BlockPos::new(1, 65, 1))));
+        assert!(!handle.unload_world("temp_arena"));
+
+        // Unregister cleans all player indexes
+        assert!(inner
+            .unregister_online_player(p3.profile.uuid, p3.entity_id, "idxc")
+            .is_some());
+        assert_eq!(handle.online_player_count(), 2);
+        assert!(inner.player_by_entity_id(p3.entity_id).is_none());
+        assert_eq!(handle.online_players_in_world(&default_w).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn diffed_sidebar_scoreboard_tablist_team_npc_look_and_team_prune() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (viewer, mut rx) = insert_test_player(&inner, "DiffViewer", loc, GameMode::Survival);
+        let (leaver, _rx_leave) = insert_test_player(&inner, "LeavingUser", loc, GameMode::Survival);
+
+        // 1. set_sidebar_scoreboard diffing
+        while rx.try_recv().is_ok() {}
+        let lines1 = vec!["Line A".to_string(), "Line B".to_string(), "Line C".to_string()];
+        handle.set_sidebar_scoreboard(viewer.profile.uuid, "§eTitle", &lines1);
+        let mut init_count = 0;
+        while rx.try_recv().is_ok() {
+            init_count += 1;
+        }
+        assert!(init_count >= 5);
+
+        // Identical title + lines -> 0 packets!
+        handle.set_sidebar_scoreboard(viewer.profile.uuid, "§eTitle", &lines1);
+        assert!(
+            rx.try_recv().is_err(),
+            "identical set_sidebar_scoreboard must emit 0 packets"
+        );
+
+        // Modify only Line B -> ONLY 1 Remove(Line B) + 1 CreateOrUpdate(Line B2), NOT Line A or C!
+        let lines2 = vec!["Line A".to_string(), "Line B2".to_string(), "Line C".to_string()];
+        handle.set_sidebar_scoreboard(viewer.profile.uuid, "§eTitle", &lines2);
+        let mut diff_pkts = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            diff_pkts.push(pkt);
+        }
+        assert_eq!(diff_pkts.len(), 2, "expected exactly Remove + CreateOrUpdate, got {diff_pkts:?}");
+        assert!(matches!(
+            &diff_pkts[0],
+            PlayClientbound::UpdateScore {
+                score_name,
+                action: UpdateScoreAction::Remove,
+                ..
+            } if score_name == "Line B"
+        ));
+        assert!(matches!(
+            &diff_pkts[1],
+            PlayClientbound::UpdateScore {
+                score_name,
+                action: UpdateScoreAction::CreateOrUpdate,
+                value: Some(2),
+                ..
+            } if score_name == "Line B2"
+        ));
+
+        // 2. update_npc_look quantized diffing
+        let npc_id = handle.spawn_npc(NpcSpec::new("look_npc", "Look", world_name, loc));
+        while rx.try_recv().is_ok() {}
+        handle.update_npc_look(npc_id, 90.0, 15.0);
+        let mut first_look = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            first_look.push(pkt);
+        }
+        assert_eq!(first_look.len(), 2, "yaw+pitch change must send EntityLook + EntityHeadLook");
+
+        // Sub-byte float jitter -> 0 packets!
+        handle.update_npc_look(npc_id, 90.1, 15.1);
+        assert!(
+            rx.try_recv().is_err(),
+            "unchanged quantized NPC look must emit 0 packets"
+        );
+
+        // Pitch-only change -> EntityLook WITHOUT redundant EntityHeadLook
+        handle.update_npc_look(npc_id, 90.0, -30.0);
+        let mut pitch_only = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            pitch_only.push(pkt);
+        }
+        assert_eq!(pitch_only.len(), 1);
+        assert!(matches!(pitch_only[0], PlayClientbound::EntityLook { .. }));
+
+        // 3. prune_disconnected_player_from_teams removes empty non-NPC team & emits TeamMode::Remove
+        handle.set_tablist_team(viewer.profile.uuid, "solo_team", "LeavingUser", "§b", "", 11);
+        while rx.try_recv().is_ok() {}
+        // Duplicate set_tablist_team with identical metadata & member -> 0 packets!
+        handle.set_tablist_team(viewer.profile.uuid, "solo_team", "LeavingUser", "§b", "", 11);
+        assert!(rx.try_recv().is_err());
+
+        inner.prune_disconnected_player_from_teams(leaver.profile.uuid, "LeavingUser");
+        assert!(!viewer.created_teams.lock().contains_key("solo_team"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PlayClientbound::Teams {
+                team_name: "solo_team".to_string(),
+                mode: TeamMode::Remove,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesced_movement_batched_ping_and_single_pass_enchants() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (mover, _rx_m) = insert_test_player(&inner, "MoverCoal", loc, GameMode::Survival);
+        let (_viewer, mut rx_v) = insert_test_player(&inner, "ViewerCoal", loc, GameMode::Survival);
+        while rx_v.try_recv().is_ok() {}
+
+        // Sub-quantized micro-jitter emits nothing even after tick flush
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &mover,
+            rustmc_protocol::PlayServerbound::PlayerPosition {
+                x: 0.501,
+                feet_y: 4.0,
+                z: 0.5,
+                on_ground: true,
+            },
+        );
+        flush_dirty_player_movements(&inner);
+        assert!(rx_v.try_recv().is_err());
+
+        // Two rapid movement packets before tick flush coalesce into ONE single broadcast!
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &mover,
+            rustmc_protocol::PlayServerbound::PlayerPosition {
+                x: 1.0,
+                feet_y: 4.0,
+                z: 0.5,
+                on_ground: true,
+            },
+        );
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &mover,
+            rustmc_protocol::PlayServerbound::PlayerPosition {
+                x: 1.5,
+                feet_y: 4.0,
+                z: 0.5,
+                on_ground: true,
+            },
+        );
+        assert!(
+            rx_v.try_recv().is_err(),
+            "movement must be coalesced until 20 Hz tick flush"
+        );
+        flush_dirty_player_movements(&inner);
+        let mut move_pkts = Vec::new();
+        while let Ok(pkt) = rx_v.try_recv() {
+            move_pkts.push(pkt);
+        }
+        assert_eq!(move_pkts.len(), 1, "two rapid moves must coalesce into 1 packet");
+        assert!(matches!(
+            move_pkts[0],
+            PlayClientbound::EntityRelativeMove {
+                entity_id,
+                delta_x: 32,
+                delta_y: 0,
+                delta_z: 0,
+                ..
+            } if entity_id == mover.entity_id
+        ));
+
+        // KeepAlive marks ping_dirty_players and flushes as ONE batched UpdateLatency
+        mover
+            .pending_keep_alives
+            .write()
+            .push_back((42, Instant::now()));
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &mover,
+            rustmc_protocol::PlayServerbound::KeepAlive { keep_alive_id: 42 },
+        );
+        assert!(inner.ping_dirty_players.contains(&mover.profile.uuid));
+        let all = inner.all_players();
+        flush_dirty_pings(&inner, &all);
+        assert!(inner.ping_dirty_players.is_empty());
+        assert!(matches!(
+            rx_v.try_recv().unwrap(),
+            PlayClientbound::PlayerListItem(PlayerListAction::UpdateLatency(ref entries))
+                if entries.iter().any(|(u, _)| *u == mover.profile.uuid)
+        ));
+
+        // Single-pass melee & bow enchantment extraction matches individual lookups
+        let sword = ItemStack::new(276, 1, 0).with_enchants(&[(16, 5), (19, 2)]);
+        assert_eq!(combat::melee_weapon_enchants(Some(&sword)), (5, 2));
+
+        let bow = ItemStack::new(261, 1, 0).with_enchants(&[(48, 4), (49, 2), (51, 1)]);
+        assert_eq!(combat::bow_enchants(Some(&bow)), (4, 2, true));
+    }
+
+    #[tokio::test]
+    async fn writable_disk_void_world_does_not_mask_saved_chunks_after_unload_reload() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        let dir = tempfile::tempdir().unwrap();
+        let void_world = Arc::new(World::new(
+            "writable_void_disk",
+            Arc::new(EmptyGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        ));
+        inner
+            .worlds
+            .register_world("writable_void_disk", Arc::clone(&void_world));
+
+        let cpos = ChunkPos::new(2, -1);
+        // 1. Before any blocks exist, chunk encodes as empty void and caches under rev == 0.
+        let empty_frames = inner
+            .get_or_encode_chunk_wire_frames(&void_world, cpos, ProtocolVersion::V1_8_9, -1)
+            .expect("empty void frames");
+        assert!(!void_world.is_chunk_loaded(cpos));
+
+        // 2. Build an island block in this chunk, save to disk, and unload it from RAM!
+        let bpos = BlockPos::new(cpos.x * 16 + 3, 64, cpos.z * 16 + 5);
+        void_world.set_block(bpos, BlockState::new(1, 0));
+        assert!(void_world.unload_chunk(cpos).unwrap());
+        assert!(!void_world.is_chunk_loaded(cpos));
+
+        // 3. Requesting the unloaded chunk again MUST probe disk FIRST and return the saved
+        //    island chunk (NOT the stale rev == 0 empty-void cache entry!).
+        let reloaded_frames = inner
+            .get_or_encode_chunk_wire_frames(&void_world, cpos, ProtocolVersion::V1_8_9, -1)
+            .expect("reloaded island frames");
+        assert!(
+            !Arc::ptr_eq(&empty_frames, &reloaded_frames),
+            "writable disk-backed void world must NOT return stale rev=0 empty-void cache"
+        );
+        assert!(void_world.is_chunk_loaded(cpos));
+
+        // Decode 1.8.9 frame and verify section 4 (Y=64..79) is present in primary_bit_mask!
+        let mut codec = rustmc_protocol::PacketCodec::new();
+        let mut wire = BytesMut::from(&reloaded_frames[0][..]);
+        let (pkt_id, payload) = codec.try_decode_frame(&mut wire).unwrap().unwrap();
+        let mut reader = rustmc_protocol::PacketReader::new(&payload);
+        let decoded =
+            <PlayClientbound as rustmc_protocol::PacketDecode>::decode(pkt_id, &mut reader)
+                .unwrap();
+        match decoded {
+            PlayClientbound::ChunkData {
+                primary_bit_mask, ..
+            } => {
+                assert_ne!(
+                    primary_bit_mask & (1 << 4),
+                    0,
+                    "reloaded chunk must include section 4 where stone block was saved"
+                );
+            }
+            other => panic!("expected ChunkData, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_resync_and_npc_tab_counters_preserve_concurrent_increments_and_clean_on_disconnect()
+    {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (p1, _rx1) = insert_test_player(&inner, "CntA", loc, GameMode::Survival);
+        let (p2, _rx2) = insert_test_player(&inner, "CntB", loc, GameMode::Survival);
+
+        // Simulate p1 due for chunk resync + a concurrent player (not in snapshot) incrementing counter!
+        let now = Instant::now();
+        *p1.chunk_resync_due.lock() = Some(now - Duration::from_millis(10));
+        inner
+            .pending_chunk_resync_count
+            .fetch_add(1, Ordering::Release);
+        // Simulate concurrent ClientSettings increment from p2 AFTER snapshot was taken.
+        *p2.chunk_resync_due.lock() = Some(now + Duration::from_secs(5));
+        inner
+            .pending_chunk_resync_count
+            .fetch_add(1, Ordering::Release);
+
+        // Flush using snapshot containing ONLY p1 -> must subtract 1, leaving p2's 1 intact!
+        flush_due_chunk_resyncs_with_snapshot(&inner, now, std::slice::from_ref(&p1));
+        assert_eq!(
+            inner.pending_chunk_resync_count.load(Ordering::Acquire),
+            1,
+            "flushing p1 must not clobber concurrent pending_chunk_resync_count increment from p2"
+        );
+
+        // Same for pending_npc_tab_removal_count (including duplicate UUID entries!).
+        let npc_u1 = Uuid::new_v4();
+        let npc_u2 = Uuid::new_v4();
+        inner.schedule_legacy_npc_tab_removals(&p1, &[npc_u1, npc_u1]);
+        inner.schedule_legacy_npc_tab_removals(&p2, &[npc_u2]);
+        assert_eq!(
+            inner.pending_npc_tab_removal_count.load(Ordering::Acquire),
+            3
+        );
+        // Flush using snapshot containing ONLY p1 -> removes both entries (2), leaving p2's 1 intact!
+        flush_pending_npc_tab_removals_with_snapshot(
+            &inner,
+            NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS + 1,
+            std::slice::from_ref(&p1),
+        );
+        assert_eq!(
+            inner.pending_npc_tab_removal_count.load(Ordering::Acquire),
+            1,
+            "flushing p1 must subtract exact removed count (2) without clobbering p2 (1)"
+        );
+
+        // Disconnecting p2 must decrement both remaining pending counters cleanly back to 0!
+        assert!(inner
+            .unregister_online_player(p2.profile.uuid, p2.entity_id, "cntb")
+            .is_some());
+        assert_eq!(inner.pending_chunk_resync_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            inner.pending_npc_tab_removal_count.load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn tracked_by_stays_in_sync_across_spawn_hide_transfer_and_disconnect() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let default_w = inner.default_world_name.clone();
+
+        inner.worlds.register_world(
+            "track_world_b",
+            Arc::new(World::new(
+                "track_world_b",
+                Arc::new(EmptyGenerator::new()),
+                None,
+                Difficulty::Normal,
+                Dimension::Overworld,
+            )),
+        );
+
+        let assert_tracking_invariant = |players: &[Arc<ConnectedPlayer>]| {
+            for viewer in players {
+                let tracked_snap: HashMap<Uuid, EntityId> = viewer.tracked_players.lock().clone();
+                for other in players {
+                    let forward = tracked_snap.contains_key(&other.profile.uuid);
+                    let reverse = other.tracked_by.lock().contains_key(&viewer.profile.uuid);
+                    assert_eq!(
+                        forward, reverse,
+                        "tracked_players vs tracked_by mismatch between {} and {}",
+                        viewer.profile.name, other.profile.name
+                    );
+                }
+            }
+        };
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (p1, _rx1) = insert_test_player(&inner, "TrkA", loc, GameMode::Survival);
+        let (p2, _rx2) = insert_test_player(&inner, "TrkB", loc, GameMode::Survival);
+        let (p3, _rx3) = insert_test_player(&inner, "TrkC", loc, GameMode::Survival);
+        let all = vec![Arc::clone(&p1), Arc::clone(&p2), Arc::clone(&p3)];
+        assert_tracking_invariant(&all);
+        assert!(p2.tracked_by.lock().contains_key(&p1.profile.uuid));
+
+        // Single hide & unhide
+        assert!(handle.set_player_hidden(p1.profile.uuid, p2.profile.uuid, true));
+        assert!(!p2.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert_tracking_invariant(&all);
+
+        assert!(handle.set_player_hidden(p1.profile.uuid, p2.profile.uuid, false));
+        assert!(p2.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert_tracking_invariant(&all);
+
+        // Batch hide & batch unhide
+        handle
+            .set_players_hidden_batch(p1.profile.uuid, &[p2.profile.uuid, p3.profile.uuid], true)
+            .unwrap();
+        assert!(!p2.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert!(!p3.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert_tracking_invariant(&all);
+
+        handle
+            .set_players_hidden_batch(p1.profile.uuid, &[p2.profile.uuid, p3.profile.uuid], false)
+            .unwrap();
+        assert!(p2.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert!(p3.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert_tracking_invariant(&all);
+
+        // World transfer out & back
+        assert!(handle.transfer_player_world(p2.profile.uuid, "track_world_b", loc));
+        assert!(p2.tracked_by.lock().is_empty());
+        assert!(!p1.tracked_by.lock().contains_key(&p2.profile.uuid));
+        assert_tracking_invariant(&all);
+
+        assert!(handle.transfer_player_world(p2.profile.uuid, &default_w, loc));
+        assert!(p2.tracked_by.lock().contains_key(&p1.profile.uuid));
+        assert!(p1.tracked_by.lock().contains_key(&p2.profile.uuid));
+        assert_tracking_invariant(&all);
+
+        // Disconnect p3: both p3's forward tracked_players and reverse tracked_by must clear completely!
+        assert!(inner
+            .unregister_online_player(p3.profile.uuid, p3.entity_id, "trkc")
+            .is_some());
+        inner.clear_viewer_tracking_on_disconnect(&p3);
+        inner.despawn_player_from_all_trackers(&p3, true);
+        assert!(p3.tracked_players.lock().is_empty());
+        assert!(p3.tracked_by.lock().is_empty());
+        assert!(!p1.tracked_by.lock().contains_key(&p3.profile.uuid));
+        assert!(!p2.tracked_by.lock().contains_key(&p3.profile.uuid));
+        assert_tracking_invariant(&[Arc::clone(&p1), Arc::clone(&p2)]);
+
+        // Calling move_player_world_index on already-disconnected p3 must NOT leak p3 into world_players!
+        inner.move_player_world_index(&p3, &default_w, "track_world_b");
+        assert_eq!(inner.world_player_count("track_world_b"), 0);
+        assert!(handle.unload_world("track_world_b"));
+    }
+
+    #[tokio::test]
+    async fn combined_movement_and_head_look_sent_as_single_preframed_slot_and_world_switch_not_clobbered()
+    {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (mover, _rx_m) = insert_test_player(&inner, "BatchMover", loc, GameMode::Survival);
+
+        // Create a compressed 1.8.9 viewer with direct raw mpsc::Receiver access so we can assert
+        // that EntityLookAndRelativeMove + EntityHeadLook arrive in ONE single channel message!
+        let v_profile = GameProfile::offline("BatchViewer");
+        let v_eid = inner.entity_ids.allocate();
+        let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+        let mut v_state = PlayerState::new(v_eid, v_profile.clone(), loc, GameMode::Survival, addr);
+        for cpos in chunks_in_radius(loc.chunk_pos(), v_state.view_distance as i32) {
+            v_state.loaded_chunks.insert(cpos);
+        }
+        let (mut viewer, mut raw_rx) = ConnectedPlayer::new(
+            v_eid,
+            v_profile.clone(),
+            47,
+            "1.8.9".to_string(),
+            inner.default_world_name.clone(),
+            v_state,
+        );
+        viewer.compression_threshold = 4; // low threshold so frames exercise zlib compression too!
+        let viewer_arc = Arc::new(viewer);
+        inner.register_online_player(Arc::clone(&viewer_arc), "batchviewer".to_string());
+        assert!(ServerInner::track_player_link(&viewer_arc, &mover));
+        while raw_rx.try_recv().is_ok() {}
+
+        // Move AND rotate mover -> should coalesce into 1 PreFramedLowPriority containing 2 frames!
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &mover,
+            rustmc_protocol::PlayServerbound::PlayerPositionAndLook {
+                x: 1.5,
+                feet_y: 4.0,
+                z: 0.5,
+                yaw: 90.0,
+                pitch: 15.0,
+                on_ground: true,
+            },
+        );
+        flush_dirty_player_movements(&inner);
+
+        let outbound = raw_rx
+            .try_recv()
+            .expect("viewer must receive combined preframed movement packet");
+        assert!(
+            raw_rx.try_recv().is_err(),
+            "EntityLookAndRelativeMove + EntityHeadLook must be combined into ONE channel send"
+        );
+        let frame_bytes = match outbound {
+            OutboundPacket::PreFramedLowPriority(b) => b,
+            other => panic!("expected PreFramedLowPriority, got {other:?}"),
+        };
+
+        let mut codec = rustmc_protocol::PacketCodec::new();
+        codec.set_compression(4);
+        let mut wire = BytesMut::from(&frame_bytes[..]);
+        let mut decoded = Vec::new();
+        while let Some((pkt_id, payload)) = codec.try_decode_frame(&mut wire).unwrap() {
+            let mut reader = rustmc_protocol::PacketReader::new(&payload);
+            decoded.push(
+                <PlayClientbound as rustmc_protocol::PacketDecode>::decode(pkt_id, &mut reader)
+                    .unwrap(),
+            );
+        }
+        assert!(wire.is_empty());
+        assert_eq!(decoded.len(), 2);
+        assert!(matches!(
+            decoded[0],
+            PlayClientbound::EntityLookAndRelativeMove {
+                entity_id,
+                delta_x: 32,
+                ..
+            } if entity_id == mover.entity_id
+        ));
+        assert!(matches!(
+            decoded[1],
+            PlayClientbound::EntityHeadLook { entity_id, .. } if entity_id == mover.entity_id
+        ));
+
+        // Verify stale world-switch does NOT clobber last_synced_move or broadcast cross-world deltas.
+        {
+            let mut synced = mover.last_synced_move.lock();
+            synced.world = "other_world_anchor".to_string();
+            synced.fx = 9999;
+        }
+        mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+        assert!(raw_rx.try_recv().is_err());
+        {
+            let synced = mover.last_synced_move.lock();
+            assert_eq!(synced.world, "other_world_anchor");
+            assert_eq!(synced.fx, 9999);
+        }
+    }
+
+    #[tokio::test]
+    async fn high_density_refresh_discovers_approaching_player_when_viewer_capped_at_64() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        let origin = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (viewer, _rx_v) = insert_test_player(&inner, "CapViewer", origin, GameMode::Survival);
+
+        // Spawn 64 players at distance ~25 blocks so viewer hits the 64-player tracking cap.
+        let mut distant_players = Vec::with_capacity(HIGH_DENSITY_MAX_TRACKED_PLAYERS);
+        for i in 0..HIGH_DENSITY_MAX_TRACKED_PLAYERS {
+            let loc = Location::new(25.0 + (i % 4) as f64 * 0.2, 4.0, (i / 4) as f64 * 0.2, 0.0, 0.0, true);
+            let (p, _rx) = insert_test_player(&inner, &format!("Far{i}"), loc, GameMode::Survival);
+            distant_players.push(p);
+        }
+        // Spawn one newcomer initially far away (45 blocks > 32 block activation range).
+        let (approacher, _rx_a) = insert_test_player(
+            &inner,
+            "Approacher",
+            Location::new(45.0, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+
+        // Initial high-density sync tracks the 64 closer players, NOT the 45-block player.
+        inner.sync_viewer_players_for_current_state(&viewer);
+        assert_eq!(
+            viewer.tracked_players.lock().len(),
+            HIGH_DENSITY_MAX_TRACKED_PLAYERS
+        );
+        assert!(!viewer.is_tracking_player(approacher.profile.uuid));
+
+        // Now approacher walks right next to the stationary viewer (distance 2 blocks).
+        approacher.state.write().location = Location::new(2.5, 4.0, 0.5, 0.0, 0.0, true);
+
+        // Periodic staggered refresh (`sync_viewer_players_for_current_state`) must evict the
+        // farthest tracked player and start tracking the approaching player!
+        inner.sync_viewer_players_for_current_state(&viewer);
+        assert_eq!(
+            viewer.tracked_players.lock().len(),
+            HIGH_DENSITY_MAX_TRACKED_PLAYERS
+        );
+        assert!(
+            viewer.is_tracking_player(approacher.profile.uuid),
+            "high-density refresh must discover approaching player even while viewer is stationary"
+        );
+        assert!(approacher.tracked_by.lock().contains_key(&viewer.profile.uuid));
+        let _ = distant_players;
+    }
+
+    #[tokio::test]
+    async fn fast_same_uuid_reconnect_does_not_orphan_tracked_by_or_destroy_new_session() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        let origin = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (viewer, mut rx_v) = insert_test_player(&inner, "ReconnectViewer", origin, GameMode::Survival);
+        let (b_old, _rx_old) = insert_test_player(&inner, "FastRejoin", origin, GameMode::Survival);
+        let shared_uuid = b_old.profile.uuid;
+        assert!(viewer.tracked_players.lock().get(&shared_uuid) == Some(&b_old.entity_id));
+
+        // Simulate `B_old` unregistering under login_lock while `despawn_player_from_all_trackers`
+        // hasn't executed yet, and `B_new` (same UUID, new EntityId) logging in right away.
+        inner.unregister_online_player(shared_uuid, b_old.entity_id, "fastrejoin");
+        // Viewer's stale link to B_old is cleared first (or replaced once B_new tracks):
+        assert!(inner.untrack_player_link(&viewer, shared_uuid, Some(&b_old)).is_some());
+
+        let (b_new, _rx_new) = insert_test_player(&inner, "FastRejoin", origin, GameMode::Survival);
+        assert_eq!(b_new.profile.uuid, shared_uuid);
+        assert_ne!(b_new.entity_id, b_old.entity_id);
+        assert_eq!(
+            viewer.tracked_players.lock().get(&shared_uuid),
+            Some(&b_new.entity_id)
+        );
+        assert!(b_new.tracked_by.lock().contains_key(&viewer.profile.uuid));
+        while rx_v.try_recv().is_ok() {}
+
+        // Now `B_old`'s delayed disconnect teardown runs `despawn_player_from_all_trackers(&b_old, true)`.
+        // It must NOT destroy `B_new`, remove `B_new` from tablist, or orphan `tracked_by`.
+        inner.despawn_player_from_all_trackers(&b_old, true);
+
+        assert_eq!(
+            viewer.tracked_players.lock().get(&shared_uuid),
+            Some(&b_new.entity_id),
+            "old session despawn must not remove live reconnected session"
+        );
+        assert!(
+            b_new.tracked_by.lock().contains_key(&viewer.profile.uuid),
+            "new session tracked_by must stay linked to viewer"
+        );
+        assert!(
+            viewer.sent_tab_players.lock().contains(&shared_uuid),
+            "old session despawn must not drop live reconnected player from viewer tablist"
+        );
+        assert!(
+            rx_v.try_recv().is_err(),
+            "old session despawn must not emit DestroyEntities or RemovePlayer for live reconnected player"
+        );
     }
 }

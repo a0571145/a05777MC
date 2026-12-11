@@ -7,8 +7,7 @@ use rustmc_plugin::{
 };
 use rustmc_protocol::PlayClientbound;
 use rustmc_types::{BlockPos, BlockState, ChatComponent, Location};
-use rustmc_world::WorldManager;
-use std::collections::HashSet;
+use rustmc_world::{World, WorldManager};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -20,15 +19,129 @@ impl BlockLookup for WorldManagerBlockLookup {
     fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
         self.0
             .get_world(world)
-            .and_then(|w| rustmc_world::World::get_block_if_loaded(&w, pos))
+            .and_then(|w| World::get_block_if_loaded(&w, pos))
             .unwrap_or(BlockState::AIR)
     }
 
     fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
         self.0
             .get_world(world)
-            .map(|w| rustmc_world::World::get_block_if_loaded(&w, pos).is_some())
-            .unwrap_or(false)
+            .is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+    }
+
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        if let Some(w) = self.0.get_world(world) {
+            w.sample_block_box(min_x, min_y, min_z, dx, dy, dz, out);
+        } else if let Some(total) = dx.checked_mul(dy).and_then(|v| v.checked_mul(dz)) {
+            if total <= out.len() {
+                out[..total].fill(BlockState::AIR);
+            }
+        }
+    }
+}
+
+/// Fast-path [`BlockLookup`] pinned to a single pre-resolved `Arc<World>`, avoiding repeated
+/// `WorldManager` `DashMap` probes on every movement/combat/digging check.
+pub struct SingleWorldBlockLookup<'a> {
+    world_name: &'a str,
+    world: Option<Arc<World>>,
+    worlds: &'a WorldManager,
+}
+
+impl<'a> SingleWorldBlockLookup<'a> {
+    /// Creates a [`SingleWorldBlockLookup`] pre-resolved for `world_name`.
+    #[inline]
+    pub fn new(worlds: &'a WorldManager, world_name: &'a str) -> Self {
+        let world = worlds.get_world(world_name);
+        Self {
+            world_name,
+            world,
+            worlds,
+        }
+    }
+
+    /// Creates a [`SingleWorldBlockLookup`] from an already-fetched `Arc<World>`.
+    #[inline]
+    pub fn from_world(worlds: &'a WorldManager, world_name: &'a str, world: Arc<World>) -> Self {
+        Self {
+            world_name,
+            world: Some(world),
+            worlds,
+        }
+    }
+
+    #[inline]
+    fn resolve(&self, world: &str) -> Option<Arc<World>> {
+        if world == self.world_name {
+            self.world.clone()
+        } else {
+            self.worlds.get_world(world)
+        }
+    }
+}
+
+impl BlockLookup for SingleWorldBlockLookup<'_> {
+    fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+        if world == self.world_name {
+            self.world
+                .as_deref()
+                .and_then(|w| w.get_block_if_loaded(pos))
+                .unwrap_or(BlockState::AIR)
+        } else {
+            self.worlds
+                .get_world(world)
+                .and_then(|w| w.get_block_if_loaded(pos))
+                .unwrap_or(BlockState::AIR)
+        }
+    }
+
+    fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        if world == self.world_name {
+            self.world
+                .as_deref()
+                .is_some_and(|w| World::is_chunk_loaded(w, pos.chunk_pos()))
+        } else {
+            self.worlds
+                .get_world(world)
+                .is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+        }
+    }
+
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        if world == self.world_name {
+            if let Some(w) = self.world.as_deref() {
+                w.sample_block_box(min_x, min_y, min_z, dx, dy, dz, out);
+                return;
+            }
+        } else if let Some(w) = self.resolve(world) {
+            w.sample_block_box(min_x, min_y, min_z, dx, dy, dz, out);
+            return;
+        }
+        if let Some(total) = dx.checked_mul(dy).and_then(|v| v.checked_mul(dz)) {
+            if total <= out.len() {
+                out[..total].fill(BlockState::AIR);
+            }
+        }
     }
 }
 
@@ -101,7 +214,7 @@ pub fn process_violations_with_movement(
     let origin_world = player.world.read().clone();
     let alert_perm = server.runtime_config.read().anticheat.alert_permission.clone();
     let lang = server.config.language;
-    let subscribers: HashSet<Uuid> = server.anticheat.alert_subscribers().into_iter().collect();
+    let subscribers = server.anticheat.alert_subscribers();
 
     for v in violations {
         let mut ev = AnticheatViolationEvent {
@@ -121,8 +234,6 @@ pub fn process_violations_with_movement(
             continue;
         }
 
-        let alert_msg = ChatComponent::from_legacy_str(&v.format_staff_alert_localized(lang));
-
         tracing::warn!(
             player = %v.player_name,
             check = %v.check.localized_name(lang),
@@ -133,16 +244,16 @@ pub fn process_violations_with_movement(
             lang.tr("触发反作弊检测", "Anticheat violation triggered")
         );
 
-        for staff in server.all_players() {
-            let suuid = staff.profile.uuid;
-            let has_alert_perm = server.permissions.player_has_permission(suuid, &alert_perm);
-            if !has_alert_perm {
-                if subscribers.contains(&suuid) {
-                    server.anticheat.set_alerts(suuid, false);
+        if !subscribers.is_empty() {
+            let alert_msg = ChatComponent::from_legacy_str(&v.format_staff_alert_localized(lang));
+            for &suuid in &subscribers {
+                if server.alerts_muted.contains(&suuid) {
+                    continue;
                 }
-                continue;
-            }
-            if subscribers.contains(&suuid) || !server.alerts_muted.contains(&suuid) {
+                if !server.permissions.player_has_permission(suuid, &alert_perm) {
+                    server.anticheat.set_alerts(suuid, false);
+                    continue;
+                }
                 let _ = server.send_message(suuid, alert_msg.clone());
             }
         }
@@ -244,6 +355,7 @@ pub fn process_violations_with_movement(
                 }
             };
             if let Some((world_name, old_chunk)) = applied {
+                player.mark_movement_synced(&world_name, safe_loc);
                 if old_chunk != safe_loc.chunk_pos() {
                     crate::play::handler::sync_chunks_around_current_state(server, player);
                     server.sync_player_visibility_for_target(player);
@@ -275,11 +387,6 @@ pub fn process_violations_with_movement(
                         }
                     }
                 }
-                // Refresh setback grace right before sending PlayerPositionAndLook so chunk
-                // streaming duration does not consume grace ticks.
-                server
-                    .anticheat
-                    .on_player_setback(player.profile.uuid, &world_name, safe_loc);
                 player.send(PlayClientbound::PlayerPositionAndLook {
                     x: safe_loc.x,
                     y: safe_loc.y,
@@ -288,6 +395,7 @@ pub fn process_violations_with_movement(
                     pitch: safe_loc.pitch,
                     flags: 0,
                 });
+                player.mark_movement_synced(&world_name, safe_loc);
                 let (fx, fy, fz) = safe_loc.fixed_point_xyz();
                 let yaw_b = safe_loc.yaw_byte();
                 let pitch_b = safe_loc.pitch_byte();

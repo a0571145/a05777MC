@@ -4,7 +4,7 @@
 use crate::aabb::{dda_segment_clear, eye_position, look_vector, Aabb, PLAYER_HALF_WIDTH};
 use crate::blocks::{
     block_collision_heights_for_protocol, block_collision_top_y, block_collision_top_y_for_protocol,
-    block_hardness, expected_break_time_ms, is_bouncy_surface, is_climbable, is_climbable_at,
+    block_hardness, expected_break_time_ms, is_bouncy_surface, is_climbable, is_climbable_state_at,
     is_full_cube, is_ice, is_liquid, is_occluding_for_raycast, is_open_fence_gate,
     is_placeable_against, is_vanilla_instant_break, is_web, BlockLookup,
 };
@@ -13,14 +13,16 @@ use crate::player::{
     PendingAttackFov, PendingKnockback, PendingScaffoldPlace, PendingVerticalKb, PlayerCheckData,
     MAX_CLICK_HISTORY,
 };
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
 use rustmc_types::{
     AnticheatConfig, BlockPos, BlockState, Direction, EntityId, GameMode, Location, ServerLanguage,
 };
 use rustmc_world::block;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -31,22 +33,420 @@ const MC_GRAVITY_DRAG: f64 = 0.9800000190734863;
 /// debuff-delay, or recent-place window (prevents spoofed 10s KeepAlive bypass cascades).
 const MAX_COMPENSATED_PING_MS: u64 = 600;
 const MAX_COMPENSATED_PING_U32: u32 = 600;
+/// `cos(75°)` for zero-`acos` KillAura FOV comparisons.
+const COS_75_DEG: f64 = 0.258_819_045_102_520_74;
+/// Maximum entries inserted from a single `record_recent_block_*` batch (protects against
+/// 50,000-block arena rollbacks bloating the transient recent-change maps).
+const MAX_RECENT_BATCH_INSERT: usize = 512;
+const RECENT_TTL_MS: u64 = 1500;
+const RECENT_PRUNE_INTERVAL_MS: u64 = 500;
 
-type RecentWorldPlacesMap = HashMap<String, HashMap<BlockPos, u64>>;
-type RecentWorldBreaksMap = HashMap<String, HashMap<BlockPos, (BlockState, u64, Option<Uuid>)>>;
+/// Result of [`AnticheatEngine::check_movement_detailed`], combining emitted violations with
+/// the player's post-check `pending_teleport` state to eliminate a second lock round-trip.
+#[derive(Clone, Debug, Default)]
+pub struct MovementCheckResult {
+    pub violations: Vec<CheckViolation>,
+    pub pending_teleport: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum PunishAction {
+    Alert,
+    Cancel,
+    Setback,
+    Kick,
+    Ban,
+}
+
+impl PunishAction {
+    fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("ban") {
+            Self::Ban
+        } else if s.eq_ignore_ascii_case("kick") {
+            Self::Kick
+        } else if s.eq_ignore_ascii_case("setback") {
+            Self::Setback
+        } else if s.eq_ignore_ascii_case("cancel") {
+            Self::Cancel
+        } else {
+            Self::Alert
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CompiledCheckConfig {
+    enabled: bool,
+    max_vl: f64,
+    setback_vl: f64,
+    punish_action: PunishAction,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledAnticheatConfig {
+    enabled: bool,
+    vl_decay_interval_secs: u64,
+    vl_decay_amount: f64,
+    lag_compensation_ms: u64,
+    max_ping_for_strict_checks_ms: u32,
+    auto_kick_enabled: bool,
+    checks: [CompiledCheckConfig; CheckType::COUNT],
+}
+
+impl CompiledAnticheatConfig {
+    fn compile(cfg: &AnticheatConfig) -> Self {
+        let mut checks = [CompiledCheckConfig {
+            enabled: true,
+            max_vl: 10.0,
+            setback_vl: 4.0,
+            punish_action: PunishAction::Setback,
+        }; CheckType::COUNT];
+        for check in CheckType::ALL {
+            let c = cfg.check_config(check.config_key());
+            checks[check.index()] = CompiledCheckConfig {
+                enabled: c.enabled,
+                max_vl: c.max_vl,
+                setback_vl: c.setback_vl,
+                punish_action: PunishAction::from_str(&c.punish_action),
+            };
+        }
+        Self {
+            enabled: cfg.enabled,
+            vl_decay_interval_secs: cfg.vl_decay_interval_secs,
+            vl_decay_amount: cfg.vl_decay_amount,
+            lag_compensation_ms: cfg.lag_compensation_ms,
+            max_ping_for_strict_checks_ms: cfg.max_ping_for_strict_checks_ms,
+            auto_kick_enabled: cfg.auto_kick_enabled,
+            checks,
+        }
+    }
+
+    #[inline]
+    fn check(&self, check: CheckType) -> CompiledCheckConfig {
+        self.checks[check.index()]
+    }
+}
+
+#[inline]
+fn encode_language(language: ServerLanguage) -> u8 {
+    match language {
+        ServerLanguage::Zh => 0,
+        ServerLanguage::En => 1,
+    }
+}
+
+#[inline]
+fn decode_language(raw: u8) -> ServerLanguage {
+    if raw == 1 {
+        ServerLanguage::En
+    } else {
+        ServerLanguage::Zh
+    }
+}
+
+type WorldPlacesLock = RwLock<HashMap<BlockPos, u64>>;
+type WorldBreaksLock = RwLock<HashMap<BlockPos, (BlockState, u64, Option<Uuid>)>>;
+type WorldPlacesShard = Arc<WorldPlacesLock>;
+type WorldBreaksShard = Arc<WorldBreaksLock>;
+
+struct RecentWorldPlaces {
+    worlds: DashMap<String, WorldPlacesShard>,
+    approx_count: AtomicUsize,
+    last_prune_ms: AtomicU64,
+}
+
+impl RecentWorldPlaces {
+    fn new() -> Self {
+        Self {
+            worlds: DashMap::new(),
+            approx_count: AtomicUsize::new(0),
+            last_prune_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_empty_fast(&self) -> bool {
+        self.approx_count.load(Ordering::Relaxed) == 0
+    }
+
+    #[inline]
+    fn world_shard(&self, world: &str) -> Option<WorldPlacesShard> {
+        if self.is_empty_fast() {
+            return None;
+        }
+        self.worlds.get(world).map(|e| Arc::clone(e.value()))
+    }
+
+    fn record(&self, world: &str, positions: &[BlockPos], now_ms: u64) {
+        if positions.is_empty() {
+            return;
+        }
+        let capped = &positions[..positions.len().min(MAX_RECENT_BATCH_INSERT)];
+        let shard = self.get_or_create_shard(world);
+        let added = {
+            let mut map = shard.write();
+            if map.is_empty()
+                && !self
+                    .worlds
+                    .get(world)
+                    .is_some_and(|e| Arc::ptr_eq(e.value(), &shard))
+            {
+                drop(map);
+                let fresh = self.get_or_create_shard(world);
+                let mut map2 = fresh.write();
+                let before = map2.len();
+                for &pos in capped {
+                    map2.insert(pos, now_ms);
+                }
+                map2.len().saturating_sub(before)
+            } else {
+                let before = map.len();
+                for &pos in capped {
+                    map.insert(pos, now_ms);
+                }
+                map.len().saturating_sub(before)
+            }
+        };
+        if added > 0 {
+            self.approx_count.fetch_add(added, Ordering::Relaxed);
+        }
+        self.maybe_prune(now_ms);
+    }
+
+    fn get_or_create_shard(&self, world: &str) -> WorldPlacesShard {
+        if let Some(existing) = self.worlds.get(world) {
+            Arc::clone(existing.value())
+        } else {
+            Arc::clone(
+                self.worlds
+                    .entry(world.to_string())
+                    .or_insert_with(|| Arc::new(RwLock::new(HashMap::new())))
+                    .value(),
+            )
+        }
+    }
+
+    fn maybe_prune(&self, now_ms: u64) {
+        if self.is_empty_fast() {
+            return;
+        }
+        let last_prune = self.last_prune_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_prune) < RECENT_PRUNE_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_prune_ms
+            .compare_exchange(last_prune, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let snapshot: Vec<(String, WorldPlacesShard)> = self
+            .worlds
+            .iter()
+            .map(|e| (e.key().clone(), Arc::clone(e.value())))
+            .collect();
+        let mut total_removed = 0usize;
+        let mut empty_worlds = Vec::new();
+        for (world_name, shard) in snapshot {
+            let mut map = shard.write();
+            let before = map.len();
+            map.retain(|_, ts| now_ms.saturating_sub(*ts) <= RECENT_TTL_MS);
+            let after = map.len();
+            total_removed += before.saturating_sub(after);
+            if after == 0 {
+                empty_worlds.push((world_name, Arc::clone(&shard)));
+            } else {
+                let cap = map.capacity();
+                if cap > 1024 && after < cap / 8 {
+                    map.shrink_to_fit();
+                }
+            }
+        }
+        for (world_name, expected) in empty_worlds {
+            self.worlds.remove_if(&world_name, |_, cur| {
+                Arc::ptr_eq(cur, &expected) && cur.read().is_empty()
+            });
+        }
+        if total_removed > 0 {
+            let _ = self.approx_count.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(total_removed)),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_world(&self, world: &str) -> bool {
+        self.worlds.contains_key(world)
+    }
+}
+
+struct RecentWorldBreaks {
+    worlds: DashMap<String, WorldBreaksShard>,
+    approx_count: AtomicUsize,
+    last_prune_ms: AtomicU64,
+}
+
+impl RecentWorldBreaks {
+    fn new() -> Self {
+        Self {
+            worlds: DashMap::new(),
+            approx_count: AtomicUsize::new(0),
+            last_prune_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn is_empty_fast(&self) -> bool {
+        self.approx_count.load(Ordering::Relaxed) == 0
+    }
+
+    #[inline]
+    fn world_shard(&self, world: &str) -> Option<WorldBreaksShard> {
+        if self.is_empty_fast() {
+            return None;
+        }
+        self.worlds.get(world).map(|e| Arc::clone(e.value()))
+    }
+
+    fn record(
+        &self,
+        world: &str,
+        entries: &[(BlockPos, BlockState)],
+        now_ms: u64,
+        breaker: Option<Uuid>,
+    ) {
+        if entries.is_empty()
+            || !entries
+                .iter()
+                .take(MAX_RECENT_BATCH_INSERT)
+                .any(|&(_, prev_state)| prev_state.block_id() != block::AIR)
+        {
+            return;
+        }
+        let shard = self.get_or_create_shard(world);
+        let insert_into = |map: &mut HashMap<BlockPos, (BlockState, u64, Option<Uuid>)>| {
+            let before = map.len();
+            let mut inserted = 0usize;
+            for &(pos, prev_state) in entries {
+                if prev_state.block_id() == block::AIR {
+                    continue;
+                }
+                map.insert(pos, (prev_state, now_ms, breaker));
+                inserted += 1;
+                if inserted >= MAX_RECENT_BATCH_INSERT {
+                    break;
+                }
+            }
+            map.len().saturating_sub(before)
+        };
+        let added = {
+            let mut map = shard.write();
+            if map.is_empty()
+                && !self
+                    .worlds
+                    .get(world)
+                    .is_some_and(|e| Arc::ptr_eq(e.value(), &shard))
+            {
+                drop(map);
+                let fresh = self.get_or_create_shard(world);
+                let mut map2 = fresh.write();
+                insert_into(&mut map2)
+            } else {
+                insert_into(&mut map)
+            }
+        };
+        if added > 0 {
+            self.approx_count.fetch_add(added, Ordering::Relaxed);
+        }
+        self.maybe_prune(now_ms);
+    }
+
+    fn get_or_create_shard(&self, world: &str) -> WorldBreaksShard {
+        if let Some(existing) = self.worlds.get(world) {
+            Arc::clone(existing.value())
+        } else {
+            Arc::clone(
+                self.worlds
+                    .entry(world.to_string())
+                    .or_insert_with(|| Arc::new(RwLock::new(HashMap::new())))
+                    .value(),
+            )
+        }
+    }
+
+    fn maybe_prune(&self, now_ms: u64) {
+        if self.is_empty_fast() {
+            return;
+        }
+        let last_prune = self.last_prune_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_prune) < RECENT_PRUNE_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_prune_ms
+            .compare_exchange(last_prune, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let snapshot: Vec<(String, WorldBreaksShard)> = self
+            .worlds
+            .iter()
+            .map(|e| (e.key().clone(), Arc::clone(e.value())))
+            .collect();
+        let mut total_removed = 0usize;
+        let mut empty_worlds = Vec::new();
+        for (world_name, shard) in snapshot {
+            let mut map = shard.write();
+            let before = map.len();
+            map.retain(|_, (_, ts, _)| now_ms.saturating_sub(*ts) <= RECENT_TTL_MS);
+            let after = map.len();
+            total_removed += before.saturating_sub(after);
+            if after == 0 {
+                empty_worlds.push((world_name, Arc::clone(&shard)));
+            } else {
+                let cap = map.capacity();
+                if cap > 1024 && after < cap / 8 {
+                    map.shrink_to_fit();
+                }
+            }
+        }
+        for (world_name, expected) in empty_worlds {
+            self.worlds.remove_if(&world_name, |_, cur| {
+                Arc::ptr_eq(cur, &expected) && cur.read().is_empty()
+            });
+        }
+        if total_removed > 0 {
+            let _ = self.approx_count.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(total_removed)),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_world(&self, world: &str) -> bool {
+        self.worlds.contains_key(world)
+    }
+}
 
 /// Thread-safe commercial anticheat engine embedded directly in `rustmc-server`.
 pub struct AnticheatEngine {
-    players: DashMap<Uuid, Mutex<PlayerCheckData>>,
+    players: DashMap<Uuid, Arc<Mutex<PlayerCheckData>>>,
+    alert_subscribers: DashSet<Uuid>,
     config: RwLock<AnticheatConfig>,
-    language: RwLock<ServerLanguage>,
-    recent_world_places: RwLock<RecentWorldPlacesMap>,
-    recent_world_breaks: RwLock<RecentWorldBreaksMap>,
+    compiled_config: RwLock<Arc<CompiledAnticheatConfig>>,
+    enabled: AtomicBool,
+    language: AtomicU8,
+    recent_world_places: RecentWorldPlaces,
+    recent_world_breaks: RecentWorldBreaks,
     started_at: Instant,
     last_tick_decay_at_ms: AtomicU64,
     last_seen_now_ms: AtomicU64,
-    last_recent_places_prune_ms: AtomicU64,
-    last_recent_breaks_prune_ms: AtomicU64,
 }
 
 impl AnticheatEngine {
@@ -57,33 +457,54 @@ impl AnticheatEngine {
 
     /// Creates a new [`AnticheatEngine`] with an explicit [`ServerLanguage`].
     pub fn with_language(config: AnticheatConfig, language: ServerLanguage) -> Self {
+        let enabled = config.enabled;
+        let compiled = Arc::new(CompiledAnticheatConfig::compile(&config));
         Self {
             players: DashMap::new(),
+            alert_subscribers: DashSet::new(),
             config: RwLock::new(config),
-            language: RwLock::new(language),
-            recent_world_places: RwLock::new(HashMap::new()),
-            recent_world_breaks: RwLock::new(HashMap::new()),
+            compiled_config: RwLock::new(compiled),
+            enabled: AtomicBool::new(enabled),
+            language: AtomicU8::new(encode_language(language)),
+            recent_world_places: RecentWorldPlaces::new(),
+            recent_world_breaks: RecentWorldBreaks::new(),
             started_at: Instant::now(),
             last_tick_decay_at_ms: AtomicU64::new(0),
             last_seen_now_ms: AtomicU64::new(0),
-            last_recent_places_prune_ms: AtomicU64::new(0),
-            last_recent_breaks_prune_ms: AtomicU64::new(0),
         }
     }
 
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn compiled_config(&self) -> Arc<CompiledAnticheatConfig> {
+        Arc::clone(&self.compiled_config.read())
+    }
+
+    #[inline]
+    fn player_mutex(&self, uuid: Uuid) -> Option<Arc<Mutex<PlayerCheckData>>> {
+        self.players.get(&uuid).map(|entry| Arc::clone(entry.value()))
+    }
+
     /// Returns the active [`ServerLanguage`] for violation descriptions and punishment messages.
+    #[inline]
     pub fn language(&self) -> ServerLanguage {
-        *self.language.read()
+        decode_language(self.language.load(Ordering::Relaxed))
     }
 
     /// Updates the active [`ServerLanguage`] at runtime.
+    #[inline]
     pub fn set_language(&self, language: ServerLanguage) {
-        *self.language.write() = language;
+        self.language
+            .store(encode_language(language), Ordering::Relaxed);
     }
 
     #[inline]
     fn is_en(&self) -> bool {
-        self.language().is_en()
+        self.language.load(Ordering::Relaxed) == 1
     }
 
     /// Returns elapsed milliseconds since engine initialization (convenient monotonic clock for servers).
@@ -98,7 +519,12 @@ impl AnticheatEngine {
 
     /// Replaces the active [`AnticheatConfig`] at runtime.
     pub fn update_config(&self, config: AnticheatConfig) {
-        *self.config.write() = config;
+        let mut cfg_guard = self.config.write();
+        let enabled = config.enabled;
+        let compiled = Arc::new(CompiledAnticheatConfig::compile(&config));
+        *cfg_guard = config;
+        *self.compiled_config.write() = compiled;
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     /// Registers a player joining the server.
@@ -111,7 +537,8 @@ impl AnticheatEngine {
         gamemode: GameMode,
     ) {
         let data = PlayerCheckData::new(uuid, name.into(), world.into(), location, gamemode);
-        self.players.insert(uuid, Mutex::new(data));
+        self.alert_subscribers.remove(&uuid);
+        self.players.insert(uuid, Arc::new(Mutex::new(data)));
     }
 
     /// Synchronizes initial spawn `PlayerPositionAndLook` sent during login handshake:
@@ -126,12 +553,15 @@ impl AnticheatEngine {
         location: Location,
         expect_teleport_confirm: bool,
     ) {
-        if !self.config.read().enabled {
+        if !self.is_enabled() {
             return;
         }
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
-            data.world = world.into();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
+            let world = world.into();
+            if data.world.as_ref() != world {
+                data.world = Arc::from(world);
+            }
             data.location = location;
             data.prev_location = Some(location);
             data.post_tp_zero_vy_pending = true;
@@ -145,12 +575,13 @@ impl AnticheatEngine {
     /// Removes per-player state on disconnect.
     pub fn on_player_quit(&self, uuid: Uuid) {
         self.players.remove(&uuid);
+        self.alert_subscribers.remove(&uuid);
     }
 
     /// Updates a player's tracked [`GameMode`].
     pub fn on_player_gamemode_change(&self, uuid: Uuid, gamemode: GameMode) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let prev_gm = data.gamemode;
             let was_allowed = data.allow_flying;
             let was_flying = data.is_flying;
@@ -193,8 +624,8 @@ impl AnticheatEngine {
 
     /// Updates a player's measured round-trip ping in milliseconds.
     pub fn on_player_ping(&self, uuid: Uuid, ping_ms: u32) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.ping_ms = ping_ms;
             data.has_ping_sample = true;
         }
@@ -202,8 +633,8 @@ impl AnticheatEngine {
 
     /// Registers the player's negotiated Minecraft protocol version (`47` = 1.8.9 .. `778+` = 26.4+).
     pub fn set_player_protocol(&self, uuid: Uuid, protocol: i32) {
-        if let Some(entry) = self.players.get(&uuid) {
-            entry.lock().protocol_version = protocol;
+        if let Some(player) = self.player_mutex(uuid) {
+            player.lock().protocol_version = protocol;
         }
     }
 
@@ -223,9 +654,9 @@ impl AnticheatEngine {
         _teleport_id: i32,
         confirmed_loc: Option<Location>,
     ) {
-        let lag_win = self.config.read().lag_compensation_ms;
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        let lag_win = self.compiled_config().lag_compensation_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             if data.pending_teleport.is_none() {
                 return;
             }
@@ -257,7 +688,7 @@ impl AnticheatEngine {
                 data.prev_was_high_speed_graze = false;
                 data.prev_horiz_speed = 0.0;
                 data.timer_balance_ms = data.timer_balance_ms.min(0.0);
-                let world = data.world.clone();
+                let world = Arc::clone(&data.world);
                 let ts = data.last_seen_now_ms.max(self.elapsed_ms());
                 data.push_position_sample_with_window(&world, loc, ts, lag_win);
             } else {
@@ -275,12 +706,11 @@ impl AnticheatEngine {
     /// Records a server-initiated teleport (grants movement grace ticks and resets movement prediction).
     pub fn on_player_teleport(&self, uuid: Uuid, world: impl Into<String>, location: Location) {
         let world = world.into();
-        let (enabled, lag_win) = {
-            let cfg = self.config.read();
-            (cfg.enabled, cfg.lag_compensation_ms)
-        };
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        let cfg = self.compiled_config();
+        let enabled = cfg.enabled;
+        let lag_win = cfg.lag_compensation_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.reset_on_teleport(&world, location);
             if !enabled {
                 data.pending_teleport = None;
@@ -303,9 +733,9 @@ impl AnticheatEngine {
     /// Records an anticheat setback teleport back to a safe location.
     pub fn on_player_setback(&self, uuid: Uuid, world: impl Into<String>, location: Location) {
         let world = world.into();
-        let lag_win = self.config.read().lag_compensation_ms;
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        let lag_win = self.compiled_config().lag_compensation_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.reset_on_teleport(&world, location);
             let grace_ticks = if data.protocol_version >= 107 {
                 let rtt_ticks = if data.has_ping_sample {
@@ -333,9 +763,9 @@ impl AnticheatEngine {
     /// that would otherwise have applied a setback, preserving prior kinematics, pushing `to`
     /// into lag-compensation `position_history`, and granting brief movement-only grace.
     pub fn revert_cancelled_setback(&self, uuid: Uuid, to: Location) {
-        let lag_win = self.config.read().lag_compensation_ms;
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        let lag_win = self.compiled_config().lag_compensation_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.location = to;
             data.prev_location = Some(to);
             if let Some((vel, pred_vy, prev_horiz)) = data.pre_setback_kinematics.take() {
@@ -344,7 +774,7 @@ impl AnticheatEngine {
                 data.prev_horiz_speed = prev_horiz;
             }
             data.movement_exempt_ticks = data.movement_exempt_ticks.max(2);
-            let world = data.world.clone();
+            let world = Arc::clone(&data.world);
             let ts = data.last_seen_now_ms.max(self.elapsed_ms());
             data.push_position_sample_with_window(&world, to, ts, lag_win);
         }
@@ -352,8 +782,8 @@ impl AnticheatEngine {
 
     /// Updates server-authoritative flight ability flags (`allow_flying`, `is_flying`).
     pub fn set_player_flight(&self, uuid: Uuid, allow_flying: bool, is_flying: bool) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let was_allowed = data.allow_flying;
             let was_flying = data.is_flying;
             data.allow_flying = allow_flying;
@@ -383,14 +813,17 @@ impl AnticheatEngine {
     /// Validates client `PlayerAbilities` flight toggle against server-authoritative `allow_flying`.
     /// Flags `BadPackets` if the client claims `flying: true` without flight permission.
     pub fn check_flight_ability(&self, uuid: Uuid, requested_flying: bool) -> Vec<CheckViolation> {
-        let cfg = self.config.read().clone();
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
         if !cfg.enabled {
             return Vec::new();
         }
-        let Some(entry) = self.players.get(&uuid) else {
+        let Some(player) = self.player_mutex(uuid) else {
             return Vec::new();
         };
-        let mut data = entry.lock();
+        let mut data = player.lock();
         if requested_flying {
             if data.allow_flying
                 || matches!(data.gamemode, GameMode::Creative | GameMode::Spectator)
@@ -441,15 +874,17 @@ impl AnticheatEngine {
         location: Location,
         now_ms: u64,
     ) {
-        let lag_win = self.config.read().lag_compensation_ms;
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
-            let world_changed = data.world != world;
+        let lag_win = self.compiled_config().lag_compensation_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
+            let world_changed = data.world.as_ref() != world;
             let disp_sq = data.location.distance_squared(&location);
             if world_changed || disp_sq > 64.0 {
                 data.position_history.clear();
             }
-            data.world = world.to_string();
+            if world_changed {
+                data.world = Arc::from(world);
+            }
             data.prev_location = Some(data.location);
             data.location = location;
             data.last_safe_ground = location;
@@ -477,8 +912,8 @@ impl AnticheatEngine {
         {
             return;
         }
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let now_ms = data.last_seen_now_ms.max(self.elapsed_ms());
             data.prev_tick_angles = Some((data.location.yaw, data.location.pitch, now_ms));
             data.location.yaw = yaw;
@@ -490,8 +925,8 @@ impl AnticheatEngine {
     /// without injecting a phantom `pending_teleport`.
     pub fn on_passenger_eject(&self, uuid: Uuid, world: &str, location: Location, now_ms: u64) {
         self.sync_passenger_position(uuid, world, location, now_ms);
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let rtt_ticks = if data.has_ping_sample {
                 data.ping_ms.min(MAX_COMPENSATED_PING_U32).div_ceil(50)
             } else {
@@ -510,8 +945,8 @@ impl AnticheatEngine {
     /// Deduplicates repeated clicks on the same block coordinate so fast butterfly-clicking
     /// cannot evict other still-live ghost blocks from the bounded queue.
     pub fn on_cancelled_block_place(&self, uuid: Uuid, pos: BlockPos, now_ms: u64) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             // Prevent repeated right-click spam on the same coordinate from refreshing ghost-block
             // grace indefinitely while airborne.
             if data
@@ -545,28 +980,7 @@ impl AnticheatEngine {
     }
 
     fn record_recent_block_places_at(&self, world: &str, positions: &[BlockPos], now_ms: u64) {
-        if positions.is_empty() {
-            return;
-        }
-        let mut map = self.recent_world_places.write();
-        let world_map = if let Some(existing) = map.get_mut(world) {
-            existing
-        } else {
-            map.entry(world.to_string()).or_default()
-        };
-        for &pos in positions {
-            world_map.insert(pos, now_ms);
-        }
-        let total_entries: usize = map.values().map(HashMap::len).sum();
-        let last_prune = self.last_recent_places_prune_ms.load(Ordering::Relaxed);
-        if total_entries > 64 || now_ms.saturating_sub(last_prune) >= 500 {
-            self.last_recent_places_prune_ms
-                .store(now_ms, Ordering::Relaxed);
-            map.retain(|_, inner| {
-                inner.retain(|_, ts| now_ms.saturating_sub(*ts) <= 1500);
-                !inner.is_empty()
-            });
-        }
+        self.recent_world_places.record(world, positions, now_ms);
     }
 
     /// Records recently removed solid/liquid/climbable world blocks (e.g. spleefed wool bridges,
@@ -613,35 +1027,8 @@ impl AnticheatEngine {
         now_ms: u64,
         breaker: Option<Uuid>,
     ) {
-        if entries.is_empty()
-            || !entries
-                .iter()
-                .any(|&(_, prev_state)| prev_state.block_id() != block::AIR)
-        {
-            return;
-        }
-        let mut map = self.recent_world_breaks.write();
-        let world_map = if let Some(existing) = map.get_mut(world) {
-            existing
-        } else {
-            map.entry(world.to_string()).or_default()
-        };
-        for &(pos, prev_state) in entries {
-            if prev_state.block_id() == block::AIR {
-                continue;
-            }
-            world_map.insert(pos, (prev_state, now_ms, breaker));
-        }
-        let total_entries: usize = map.values().map(HashMap::len).sum();
-        let last_prune = self.last_recent_breaks_prune_ms.load(Ordering::Relaxed);
-        if total_entries > 64 || now_ms.saturating_sub(last_prune) >= 500 {
-            self.last_recent_breaks_prune_ms
-                .store(now_ms, Ordering::Relaxed);
-            map.retain(|_, inner| {
-                inner.retain(|_, (_, ts, _)| now_ms.saturating_sub(*ts) <= 1500);
-                !inner.is_empty()
-            });
-        }
+        self.recent_world_breaks
+            .record(world, entries, now_ms, breaker);
     }
 
     /// Records a right-click interaction timestamp so `1.17+` duplicate `PosRot` packets
@@ -651,8 +1038,8 @@ impl AnticheatEngine {
             .last_seen_now_ms
             .load(Ordering::Relaxed)
             .max(self.elapsed_ms());
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.last_right_click_ms = data.last_seen_now_ms.max(now_ms);
             data.unconfirmed_dup_posrot_ms = None;
         }
@@ -661,13 +1048,12 @@ impl AnticheatEngine {
     /// Returns `true` if `uuid` currently has an active unconfirmed server-initiated teleport
     /// whose grace window has not yet expired.
     pub fn has_pending_teleport(&self, uuid: Uuid) -> bool {
-        if !self.config.read().enabled {
+        if !self.is_enabled() {
             return false;
         }
-        self.players
-            .get(&uuid)
-            .map(|entry| {
-                let d = entry.lock();
+        self.player_mutex(uuid)
+            .map(|player| {
+                let d = player.lock();
                 d.pending_teleport.is_some() && d.pending_teleport_ticks > 0
             })
             .unwrap_or(false)
@@ -675,8 +1061,8 @@ impl AnticheatEngine {
 
     /// Clears transient sneak, sprint, digging, and potion state when a player respawns.
     pub fn on_player_respawn(&self, uuid: Uuid) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.sneaking = false;
             data.sneak_ticks = 0;
             data.sprinting = false;
@@ -739,15 +1125,15 @@ impl AnticheatEngine {
 
     /// Updates sprint state for movement allowance calculation.
     pub fn set_player_sprinting(&self, uuid: Uuid, sprinting: bool) {
-        if let Some(entry) = self.players.get(&uuid) {
-            entry.lock().sprinting = sprinting;
+        if let Some(player) = self.player_mutex(uuid) {
+            player.lock().sprinting = sprinting;
         }
     }
 
     /// Updates sneak state for eye height and movement calculation.
     pub fn set_player_sneaking(&self, uuid: Uuid, sneaking: bool) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             if data.sneaking != sneaking {
                 data.prev_sneaking_changed_ms = data.last_seen_now_ms.max(self.elapsed_ms());
             }
@@ -762,8 +1148,8 @@ impl AnticheatEngine {
     /// Prefer [`Self::apply_potion_effect`] / [`Self::remove_potion_effect`] for independent
     /// duration-tracked potion effects.
     pub fn set_player_potion_effects(&self, uuid: Uuid, speed_amplifier: u8, jump_amplifier: u8) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.speed_amplifier = speed_amplifier;
             data.speed_ticks = if speed_amplifier > 0 { u32::MAX } else { 0 };
             data.jump_amplifier = jump_amplifier;
@@ -781,8 +1167,8 @@ impl AnticheatEngine {
         amplifier: i8,
         duration_ticks: i32,
     ) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let raw_ticks = if duration_ticks <= 0 {
                 0
             } else {
@@ -871,8 +1257,8 @@ impl AnticheatEngine {
     /// Positive buffs retain a brief RTT latency tail so in-flight client packets are not
     /// false-flagged before the client receives `RemoveEntityEffect`; debuffs clear immediately.
     pub fn remove_potion_effect(&self, uuid: Uuid, effect_id: i8) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let base_tail_ticks = if data.has_ping_sample {
                 (data.ping_ms.min(MAX_COMPENSATED_PING_U32).div_ceil(50) + 2).clamp(2, 20)
             } else {
@@ -955,9 +1341,9 @@ impl AnticheatEngine {
             return;
         }
         let now_ms = self.elapsed_ms();
-        let strict_ping_threshold = self.config.read().max_ping_for_strict_checks_ms;
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        let strict_ping_threshold = self.compiled_config().max_ping_for_strict_checks_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let expected_horiz = (vx * vx + vz * vz).sqrt();
             let capped_ping = if data.has_ping_sample {
                 data.ping_ms.min(MAX_COMPENSATED_PING_U32)
@@ -1045,9 +1431,9 @@ impl AnticheatEngine {
             return;
         }
         let now_ms = self.elapsed_ms();
-        let strict_ping_threshold = self.config.read().max_ping_for_strict_checks_ms;
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        let strict_ping_threshold = self.compiled_config().max_ping_for_strict_checks_ms;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             let (cur_vx, cur_vy, cur_vz) = data.velocity;
             let exp_vx = cur_vx + vx;
             let exp_vy = cur_vy + vy;
@@ -1144,8 +1530,8 @@ impl AnticheatEngine {
 
     /// Grants temporary exemption for `ticks` server ticks (e.g., fireball jumps or plugins).
     pub fn exempt_player_ticks(&self, uuid: Uuid, ticks: u32) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.exempt_ticks = data.exempt_ticks.max(ticks);
         }
     }
@@ -1154,24 +1540,23 @@ impl AnticheatEngine {
     /// Tracked independently from teleport grace so `ConfirmTeleportation` never wipes an active
     /// explosion/plugin movement exemption.
     pub fn grant_movement_exempt_ticks(&self, uuid: Uuid, ticks: u32) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.plugin_movement_exempt_ticks = data.plugin_movement_exempt_ticks.max(ticks);
         }
     }
 
     /// Sets or clears permanent bypass exemption for a player (e.g., staff bypass permission).
     pub fn set_player_exempt(&self, uuid: Uuid, exempt: bool) {
-        if let Some(entry) = self.players.get(&uuid) {
-            entry.lock().exempt = exempt;
+        if let Some(player) = self.player_mutex(uuid) {
+            player.lock().exempt = exempt;
         }
     }
 
     /// Returns whether `uuid` currently has bypass exemption enabled.
     pub fn is_player_exempt(&self, uuid: Uuid) -> bool {
-        self.players
-            .get(&uuid)
-            .is_some_and(|entry| entry.lock().exempt)
+        self.player_mutex(uuid)
+            .is_some_and(|player| player.lock().exempt)
     }
 
     /// Enables or disables a specific check globally in the active config.
@@ -1183,6 +1568,8 @@ impl AnticheatEngine {
             .entry(key.clone())
             .or_insert_with(|| AnticheatConfig::default().check_config(&key));
         entry.enabled = enabled;
+        let compiled = Arc::new(CompiledAnticheatConfig::compile(&cfg));
+        *self.compiled_config.write() = compiled;
     }
 
     /// Refunds `amount` of accumulated violation level for `check` on `uuid` (e.g., when a
@@ -1191,17 +1578,17 @@ impl AnticheatEngine {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             decay_check_vl(&mut data, check, amount);
         }
     }
 
     /// Clears all accumulated violation levels for `uuid`.
     pub fn reset_violations(&self, uuid: Uuid) {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
-            data.vl_map.clear();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
+            data.clear_vl();
             data.fly_buffer = 0.0;
             data.speed_buffer = 0.0;
             data.nofall_buffer = 0.0;
@@ -1220,18 +1607,23 @@ impl AnticheatEngine {
 
     /// Returns a snapshot of accumulated violation levels per check for `uuid`.
     pub fn get_violations(&self, uuid: Uuid) -> HashMap<CheckType, f64> {
-        self.players
-            .get(&uuid)
-            .map(|entry| entry.lock().vl_map.clone())
+        self.player_mutex(uuid)
+            .map(|player| player.lock().vl_map_snapshot())
             .unwrap_or_default()
     }
 
     /// Toggles staff alert subscription for `uuid` and returns the new state.
     pub fn toggle_alerts(&self, uuid: Uuid) -> bool {
-        if let Some(entry) = self.players.get(&uuid) {
-            let mut data = entry.lock();
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
             data.alerts_enabled = !data.alerts_enabled;
-            data.alerts_enabled
+            let enabled = data.alerts_enabled;
+            if enabled && self.players.contains_key(&uuid) {
+                self.alert_subscribers.insert(uuid);
+            } else {
+                self.alert_subscribers.remove(&uuid);
+            }
+            enabled
         } else {
             false
         }
@@ -1239,29 +1631,28 @@ impl AnticheatEngine {
 
     /// Sets staff alert subscription explicitly for `uuid`.
     pub fn set_alerts(&self, uuid: Uuid, enabled: bool) {
-        if let Some(entry) = self.players.get(&uuid) {
-            entry.lock().alerts_enabled = enabled;
+        if let Some(player) = self.player_mutex(uuid) {
+            let mut data = player.lock();
+            data.alerts_enabled = enabled;
+            if enabled && self.players.contains_key(&uuid) {
+                self.alert_subscribers.insert(uuid);
+            } else {
+                self.alert_subscribers.remove(&uuid);
+            }
         }
     }
 
-    /// Lists all online players currently subscribed to anticheat alerts.
+    /// Lists all online players currently subscribed to anticheat alerts (`O(staff)`, zero player locks).
     pub fn alert_subscribers(&self) -> Vec<Uuid> {
-        self.players
+        self.alert_subscribers
             .iter()
-            .filter_map(|entry| {
-                let data = entry.value().lock();
-                if data.alerts_enabled {
-                    Some(data.uuid)
-                } else {
-                    None
-                }
-            })
+            .map(|entry| *entry.key())
             .collect()
     }
 
     /// Advances tick-based exempt/potion/stall timers and periodically decays accumulated VL levels.
     pub fn tick_decay(&self, current_tick: u64) {
-        let cfg = self.config.read().clone();
+        let cfg = self.compiled_config();
         let decay_interval_ticks = cfg.vl_decay_interval_secs.saturating_mul(20);
         let decay_amount = cfg.vl_decay_amount.max(0.0);
 
@@ -1278,8 +1669,15 @@ impl AnticheatEngine {
             0
         };
 
-        for entry in self.players.iter() {
-            let mut data = entry.value().lock();
+        // Snapshot Arc handles first so no DashMap shard lock is held across per-player Mutex locks.
+        let player_handles: Vec<Arc<Mutex<PlayerCheckData>>> = self
+            .players
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect();
+
+        for player in player_handles {
+            let mut data = player.lock();
             if data.exempt_ticks > 0 {
                 data.exempt_ticks -= 1;
             }
@@ -1403,37 +1801,18 @@ impl AnticheatEngine {
             {
                 data.last_vl_decay_tick = current_tick;
                 if decay_amount > 0.0 {
-                    data.vl_map.retain(|_, vl| {
-                        *vl = (*vl - decay_amount).max(0.0);
-                        *vl > 0.0
-                    });
+                    for vl in &mut data.vl_map {
+                        if *vl > 0.0 {
+                            *vl = (*vl - decay_amount).max(0.0);
+                        }
+                    }
                 }
             }
         }
 
         let prune_now = self.last_seen_now_ms.load(Ordering::Relaxed).max(now_ms);
-        let last_prune = self.last_recent_places_prune_ms.load(Ordering::Relaxed);
-        if prune_now.saturating_sub(last_prune) >= 500
-            && !self.recent_world_places.read().is_empty()
-        {
-            self.last_recent_places_prune_ms
-                .store(prune_now, Ordering::Relaxed);
-            self.recent_world_places.write().retain(|_, inner| {
-                inner.retain(|_, ts| prune_now.saturating_sub(*ts) <= 1500);
-                !inner.is_empty()
-            });
-        }
-        let last_breaks_prune = self.last_recent_breaks_prune_ms.load(Ordering::Relaxed);
-        if prune_now.saturating_sub(last_breaks_prune) >= 500
-            && !self.recent_world_breaks.read().is_empty()
-        {
-            self.last_recent_breaks_prune_ms
-                .store(prune_now, Ordering::Relaxed);
-            self.recent_world_breaks.write().retain(|_, inner| {
-                inner.retain(|_, (_, ts, _)| prune_now.saturating_sub(*ts) <= 1500);
-                !inner.is_empty()
-            });
-        }
+        self.recent_world_places.maybe_prune(prune_now);
+        self.recent_world_breaks.maybe_prune(prune_now);
     }
 
     /// Evaluates movement packets against `BadPackets`, `Timer`, `Phase`, `Step`, `Fly`,
@@ -1464,8 +1843,30 @@ impl AnticheatEngine {
         current_tick: u64,
         has_position: bool,
     ) -> Vec<CheckViolation> {
-        let cfg = self.config.read().clone();
-        if !cfg.enabled {
+        self.check_movement_detailed(uuid, world, to, blocks, now_ms, current_tick, has_position)
+            .violations
+    }
+
+    /// Evaluates movement packets and returns both violations and the post-check `pending_teleport`
+    /// flag so callers do not need a second lock round-trip to [`Self::has_pending_teleport`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_movement_detailed(
+        &self,
+        uuid: Uuid,
+        world: &str,
+        to: Location,
+        blocks: &dyn BlockLookup,
+        now_ms: u64,
+        current_tick: u64,
+        has_position: bool,
+    ) -> MovementCheckResult {
+        let enabled_fast = self.is_enabled();
+        let cfg = if enabled_fast {
+            Some(self.compiled_config())
+        } else {
+            None
+        };
+        if !enabled_fast || cfg.as_ref().is_none_or(|c| !c.enabled) {
             // M12: keep core location/world/safe-ground tracking fresh even while disabled
             // so `enabled: false -> true` hot-reload never causes mass setbacks.
             if to.x.is_finite()
@@ -1474,11 +1875,13 @@ impl AnticheatEngine {
                 && to.yaw.is_finite()
                 && to.pitch.is_finite()
             {
-                if let Some(entry) = self.players.get(&uuid) {
-                    let mut data = entry.lock();
-                    let same_world = data.world == world;
+                if let Some(player) = self.player_mutex(uuid) {
+                    let mut data = player.lock();
+                    let same_world = data.world.as_ref() == world;
                     let prev = data.location;
-                    data.world = world.to_string();
+                    if !same_world {
+                        data.world = Arc::from(world);
+                    }
                     data.prev_location = Some(if same_world { prev } else { to });
                     data.location = to;
                     if !same_world || to.on_ground {
@@ -1498,13 +1901,18 @@ impl AnticheatEngine {
                     data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
                 }
             }
-            return Vec::new();
+            return MovementCheckResult::default();
         }
-        let Some(entry) = self.players.get(&uuid) else {
-            return Vec::new();
+        let cfg = cfg.expect("checked enabled above");
+        let Some(player) = self.player_mutex(uuid) else {
+            return MovementCheckResult::default();
         };
-        let mut data = entry.lock();
+        let mut data = player.lock();
         let mut violations = Vec::new();
+        let finish = |violations: Vec<CheckViolation>, data: &PlayerCheckData| MovementCheckResult {
+            violations,
+            pending_teleport: data.pending_teleport.is_some() && data.pending_teleport_ticks > 0,
+        };
 
         // 1. BadPackets (must execute BEFORE world-mismatch/physics so NaN/Inf/OOB never corrupt state)
         if !to.x.is_finite()
@@ -1538,8 +1946,8 @@ impl AnticheatEngine {
             ) {
                 v.cancelled = true;
                 if v.setback_to.is_some() {
-                    let safe_world = data.world.clone();
-                    let prev_cand = if safe_world == world {
+                    let safe_world = Arc::clone(&data.world);
+                    let prev_cand = if safe_world.as_ref() == world {
                         Some(data.location)
                     } else {
                         None
@@ -1558,20 +1966,20 @@ impl AnticheatEngine {
                 }
                 violations.push(v);
             }
-            return violations;
+            return finish(violations, &data);
         }
 
         self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
-        if data.world != world {
+        if data.world.as_ref() != world {
             if data.pending_teleport.is_some() && data.pending_teleport_ticks > 0 {
                 data.last_move_packet_ms = Some(now_ms);
-                return Vec::new();
+                return finish(violations, &data);
             }
             data.reset_on_teleport(world, to);
             data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
-            return Vec::new();
+            return finish(violations, &data);
         }
 
         // Ignore stale in-flight pre-teleport packets until teleport confirmation or grace expiry
@@ -1603,11 +2011,11 @@ impl AnticheatEngine {
                 data.prev_tick_angles = Some((to.yaw, to.pitch, now_ms));
                 data.last_move_packet_ms = Some(now_ms);
                 data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
-                return violations;
+                return finish(violations, &data);
             }
             if data.pending_teleport_ticks > 0 {
                 data.last_move_packet_ms = Some(now_ms);
-                return violations;
+                return finish(violations, &data);
             }
             // Pending teleport timed out without confirmation (e.g. slow terrain load):
             // clear pending_teleport; only resync silently on this tick if the client is NOT
@@ -1617,25 +2025,23 @@ impl AnticheatEngine {
             data.pending_teleport_ticks = 0;
             let stale_dy = to.y - tp_loc.y;
             let stale_horiz = ((to.x - tp_loc.x).powi(2) + (to.z - tp_loc.z).powi(2)).sqrt();
-            let timeout_resync_phase_clean = {
-                let empty_places = HashMap::new();
-                matches!(
-                    check_phase_detailed(
-                        world,
-                        &tp_loc,
-                        &to,
-                        data.sneaking,
-                        data.protocol_version,
-                        false,
-                        0.0,
-                        &empty_places,
-                        now_ms,
-                        0,
-                        blocks,
-                    ),
-                    PhaseResult::Clean
+            let timeout_resync_phase_clean = matches!(
+                check_phase_detailed_ex(
+                    world,
+                    &tp_loc,
+                    &to,
+                    data.sneaking,
+                    data.protocol_version,
+                    false,
+                    0.0,
+                    None,
+                    now_ms,
+                    0,
+                    blocks,
                 )
-            };
+                .0,
+                PhaseResult::Clean
+            );
             if stale_dy <= 0.15 && stale_horiz <= 2.5 && timeout_resync_phase_clean {
                 data.post_tp_zero_vy_pending = true;
                 data.location = to;
@@ -1649,7 +2055,7 @@ impl AnticheatEngine {
                 data.prev_tick_angles = Some((to.yaw, to.pitch, now_ms));
                 data.last_move_packet_ms = Some(now_ms);
                 data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
-                return violations;
+                return finish(violations, &data);
             }
         }
 
@@ -1688,61 +2094,59 @@ impl AnticheatEngine {
             }
         }
 
-        // 1.17+ duplicate PosRot filter: vanilla 1.17–1.20.6 clients emit extra same-position PosRot
-        // packets on right-click interactions (up to 4 within 50ms of right-click, or at most 1
-        // pre-UseItem unconfirmed PosRot per 1000ms before `record_right_click` arrives).
-        // While airborne (`predicted_vy.abs() >= 0.05` and unsupported), `handleKeybinds()` fires
-        // ~50ms after the prior tick's move packet before `sendPosition()`, so allow up to 65ms
-        // for the first zero-delta airborne PosRot without affecting grounded 50ms stationary ticks!
-        let recent_right_click =
-            data.last_right_click_ms > 0 && now_ms.saturating_sub(data.last_right_click_ms) <= 50;
-        let airborne_117_window = (755..=766).contains(&data.protocol_version)
-            && !prev.on_ground
-            && !has_ground_support_below_for_protocol(world, &prev, data.protocol_version, blocks);
-        let recent_right_click_air = airborne_117_window
-            && data.last_right_click_ms > 0
-            && now_ms.saturating_sub(data.last_right_click_ms) <= 65;
-        let confirmed_right_click = recent_right_click || recent_right_click_air;
-        let can_skip_unconfirmed_dup = !confirmed_right_click
-            && data.dup_posrot_count_this_tick == 0
-            && data
-                .unconfirmed_dup_posrot_ms
-                .is_none_or(|ts| now_ms.saturating_sub(ts) >= 1000);
-        let max_dup_posrots: u8 = if confirmed_right_click {
-            4
-        } else if can_skip_unconfirmed_dup {
-            1
-        } else {
-            0
-        };
-        let dup_elapsed_cap_ms: u64 = if airborne_117_window
-            && (confirmed_right_click || data.dup_posrot_count_this_tick == 0)
-        {
-            65
-        } else {
-            45
-        };
+        // 1.17+ duplicate PosRot filter: guarded behind zero-delta PosRot condition so moving
+        // players never trigger an extra `has_ground_support_below_for_protocol` world scan!
         if data.protocol_version >= 755
             && has_position
             && dx.abs() < 1e-9
             && dy.abs() < 1e-9
             && dz.abs() < 1e-9
             && to.on_ground == prev.on_ground
-            && data.dup_posrot_count_this_tick < max_dup_posrots
-            && data
-                .last_move_packet_ms
-                .is_some_and(|last| now_ms.saturating_sub(last) < dup_elapsed_cap_ms)
         {
-            if !confirmed_right_click {
-                data.unconfirmed_dup_posrot_ms = Some(now_ms);
+            let recent_right_click = data.last_right_click_ms > 0
+                && now_ms.saturating_sub(data.last_right_click_ms) <= 50;
+            let airborne_117_window = (755..=766).contains(&data.protocol_version)
+                && !prev.on_ground
+                && !has_ground_support_below_for_protocol(world, &prev, data.protocol_version, blocks);
+            let recent_right_click_air = airborne_117_window
+                && data.last_right_click_ms > 0
+                && now_ms.saturating_sub(data.last_right_click_ms) <= 65;
+            let confirmed_right_click = recent_right_click || recent_right_click_air;
+            let can_skip_unconfirmed_dup = !confirmed_right_click
+                && data.dup_posrot_count_this_tick == 0
+                && data
+                    .unconfirmed_dup_posrot_ms
+                    .is_none_or(|ts| now_ms.saturating_sub(ts) >= 1000);
+            let max_dup_posrots: u8 = if confirmed_right_click {
+                4
+            } else if can_skip_unconfirmed_dup {
+                1
+            } else {
+                0
+            };
+            let dup_elapsed_cap_ms: u64 = if airborne_117_window
+                && (confirmed_right_click || data.dup_posrot_count_this_tick == 0)
+            {
+                65
+            } else {
+                45
+            };
+            if data.dup_posrot_count_this_tick < max_dup_posrots
+                && data
+                    .last_move_packet_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) < dup_elapsed_cap_ms)
+            {
+                if !confirmed_right_click {
+                    data.unconfirmed_dup_posrot_ms = Some(now_ms);
+                }
+                data.last_was_dup_posrot = true;
+                data.dup_posrot_count_this_tick = data.dup_posrot_count_this_tick.saturating_add(1);
+                data.last_dup_posrot_ms = Some(now_ms);
+                data.prev_tick_angles = Some((prev.yaw, prev.pitch, prev_angle_ms));
+                data.location.yaw = to.yaw;
+                data.location.pitch = to.pitch;
+                return finish(violations, &data);
             }
-            data.last_was_dup_posrot = true;
-            data.dup_posrot_count_this_tick = data.dup_posrot_count_this_tick.saturating_add(1);
-            data.last_dup_posrot_ms = Some(now_ms);
-            data.prev_tick_angles = Some((prev.yaw, prev.pitch, prev_angle_ms));
-            data.location.yaw = to.yaw;
-            data.location.pitch = to.pitch;
-            return violations;
         }
         data.last_was_dup_posrot = false;
         data.dup_posrot_count_this_tick = 0;
@@ -1761,11 +2165,20 @@ impl AnticheatEngine {
             .map(|last| now_ms.saturating_sub(last) as f64)
             .unwrap_or(50.0);
 
-        // Compute server-verified ground & environment flags before Timer/Velocity/Physics
+        // Compute server-verified ground & environment flags before Timer/Velocity/Physics.
+        // Snapshot the small local block box around `prev..to` into a stack buffer ONCE so all
+        // physics/collision queries hit L1 stack memory instead of locking chunks 90–396 times.
         let proto = data.protocol_version;
         let prev_loaded = is_loc_chunks_loaded(world, &prev, blocks);
         let to_loaded = is_loc_chunks_loaded(world, &to, blocks);
         let chunks_loaded = prev_loaded && to_loaded;
+        let local_volume_storage;
+        let move_blocks: &dyn BlockLookup = if chunks_loaded {
+            local_volume_storage = CachedBlockVolume::new_for_move(world, &prev, &to, blocks);
+            &local_volume_storage
+        } else {
+            blocks
+        };
         let eff_ping_ms = if data.has_ping_sample {
             u64::from(data.ping_ms).min(MAX_COMPENSATED_PING_MS)
         } else {
@@ -1773,34 +2186,34 @@ impl AnticheatEngine {
         };
         let place_win_ms = eff_ping_ms + 300;
         let break_win_ms = eff_ping_ms + 250;
+        let recent_places_shard = self.recent_world_places.world_shard(world);
+        let recent_breaks_shard = self.recent_world_breaks.world_shard(world);
 
         let (prev_real_supported, prev_broken_supported, to_real_supported, to_broken_supported) =
             if chunks_loaded {
-                let recent_places = self.recent_world_places.read();
-                let recent_breaks = self.recent_world_breaks.read();
                 let (pr, pb) = has_ground_support_below_for_protocol_with_recent(
                     world,
                     &prev,
                     proto,
                     uuid,
-                    &recent_places,
-                    &recent_breaks,
+                    recent_places_shard.as_deref(),
+                    recent_breaks_shard.as_deref(),
                     now_ms,
                     place_win_ms,
                     break_win_ms,
-                    blocks,
+                    move_blocks,
                 );
                 let (tr, tb) = has_ground_support_below_for_protocol_with_recent(
                     world,
                     &to,
                     proto,
                     uuid,
-                    &recent_places,
-                    &recent_breaks,
+                    recent_places_shard.as_deref(),
+                    recent_breaks_shard.as_deref(),
                     now_ms,
                     place_win_ms,
                     break_win_ms,
-                    blocks,
+                    move_blocks,
                 );
                 (pr, pb, tr, tb)
             } else {
@@ -1809,42 +2222,70 @@ impl AnticheatEngine {
         let prev_supported = prev_real_supported || prev_broken_supported;
         let to_supported = to_real_supported || to_broken_supported;
 
-        let (prev_in_liq_real, to_in_liq_real, prev_in_liq_broken, to_in_liq_broken, in_climb, prev_in_cobweb, in_cobweb) =
-            if chunks_loaded {
-                let prev_h = effective_body_height_for_medium(world, &prev, data.sneaking, proto, false, blocks);
-                let to_h = effective_body_height_for_medium(world, &to, data.sneaking, proto, false, blocks);
-                let pl = is_in_medium_pos_height(world, &prev, prev_h, blocks, |_, s| is_liquid(s));
-                let tl = is_in_medium_pos_height(world, &to, to_h, blocks, |_, s| is_liquid(s));
-                let recent_breaks = self.recent_world_breaks.read();
-                let pl_b = has_recent_broken_medium(world, &prev, prev_h, uuid, &recent_breaks, now_ms, break_win_ms, is_liquid);
-                let tl_b = has_recent_broken_medium(world, &to, to_h, uuid, &recent_breaks, now_ms, break_win_ms, is_liquid);
-                let climb = is_in_medium_pos_height(world, &to, to_h, blocks, |pos, _| {
-                    is_climbable_at(blocks, world, pos, proto)
-                }) || is_in_medium_pos_height(world, &prev, prev_h, blocks, |pos, _| {
-                    is_climbable_at(blocks, world, pos, proto)
-                }) || has_recent_broken_medium(world, &prev, prev_h, uuid, &recent_breaks, now_ms, break_win_ms, is_climbable)
-                    || has_recent_broken_medium(world, &to, to_h, uuid, &recent_breaks, now_ms, break_win_ms, is_climbable);
-                let pweb = is_in_medium_pos_height(world, &prev, prev_h, blocks, |_, s| is_web(s))
-                    || has_recent_broken_medium(world, &prev, prev_h, uuid, &recent_breaks, now_ms, break_win_ms, is_web);
-                let web = pweb
-                    || is_in_medium_pos_height(world, &to, to_h, blocks, |_, s| is_web(s))
-                    || has_recent_broken_medium(world, &to, to_h, uuid, &recent_breaks, now_ms, break_win_ms, is_web);
-                (pl, tl, pl_b, tl_b, climb, pweb, web)
+        let (
+            prev_h,
+            to_h,
+            prev_in_liq_real,
+            to_in_liq_real,
+            prev_in_liq_broken,
+            to_in_liq_broken,
+            in_climb,
+            prev_in_cobweb,
+            in_cobweb,
+        ) = if chunks_loaded {
+            let prev_h = effective_body_height_for_medium(
+                world,
+                &prev,
+                data.sneaking,
+                proto,
+                false,
+                move_blocks,
+            );
+            let to_h = effective_body_height_for_medium(
+                world,
+                &to,
+                data.sneaking,
+                proto,
+                false,
+                move_blocks,
+            );
+            let (pl, pc, pweb_real) = scan_medium_flags(world, &prev, prev_h, proto, move_blocks);
+            let (tl, tc, tweb_real) = scan_medium_flags(world, &to, to_h, proto, move_blocks);
+            let (pl_b, pc_b, pweb_b) = if let Some(ref breaks) = recent_breaks_shard {
+                scan_recent_broken_medium_flags(&prev, prev_h, uuid, breaks, now_ms, break_win_ms)
             } else {
-                (false, false, false, false, false, false, false)
+                (false, false, false)
             };
+            let (tl_b, tc_b, tweb_b) = if let Some(ref breaks) = recent_breaks_shard {
+                scan_recent_broken_medium_flags(&to, to_h, uuid, breaks, now_ms, break_win_ms)
+            } else {
+                (false, false, false)
+            };
+            let climb = tc || pc || pc_b || tc_b;
+            let pweb = pweb_real || pweb_b;
+            let web = pweb || tweb_real || tweb_b;
+            (prev_h, to_h, pl, tl, pl_b, tl_b, climb, pweb, web)
+        } else {
+            (1.8, 1.8, false, false, false, false, false, false, false)
+        };
         let prev_in_liq = prev_in_liq_real || prev_in_liq_broken;
         let in_liq = to_in_liq_real || to_in_liq_broken || prev_in_liq;
         let on_ice_surface = chunks_loaded
-            && (is_on_ice_1_8_9(world, &prev, blocks) || is_on_ice_1_8_9(world, &to, blocks));
+            && (is_on_ice_1_8_9(world, &prev, move_blocks)
+                || is_on_ice_1_8_9(world, &to, move_blocks));
         // Vanilla Entity.moveEntity probes block.onLanded at `floor(posY - 0.20000000298023224)`,
         // so closed bottom trapdoors (0.1875) atop Slime blocks still trigger bounce.
         let on_bouncy_surface = chunks_loaded
-            && (is_standing_on(world, &prev, blocks, 0.21, |s| is_bouncy_surface(s, proto))
-                || is_standing_on(world, &to, blocks, 0.21, |s| is_bouncy_surface(s, proto)));
+            && (is_standing_on(world, &prev, move_blocks, 0.21, |s| {
+                is_bouncy_surface(s, proto)
+            }) || is_standing_on(world, &to, move_blocks, 0.21, |s| {
+                is_bouncy_surface(s, proto)
+            }));
+        let prev_ceil_h = if proto >= 393 && in_liq { 0.6 } else { prev_h };
+        let to_ceil_h = if proto >= 393 && in_liq { 0.6 } else { to_h };
         let has_ceiling = chunks_loaded
-            && (has_ceiling_above_with_liq(world, &prev, data.sneaking, proto, in_liq, blocks)
-                || has_ceiling_above_with_liq(world, &to, data.sneaking, proto, in_liq, blocks));
+            && (has_ceiling_above_with_height(world, &prev, prev_ceil_h, move_blocks)
+                || has_ceiling_above_with_height(world, &to, to_ceil_h, move_blocks));
         let on_cancelled_ghost_raw = is_on_recent_cancelled_place(&prev, &data, now_ms)
             || is_on_recent_cancelled_place(&to, &data, now_ms);
 
@@ -1972,7 +2413,7 @@ impl AnticheatEngine {
                             world,
                             &data.last_safe_ground,
                             proto,
-                            blocks,
+                            move_blocks,
                         );
                         if let Some(v) = self.record_violation(
                             &cfg,
@@ -2015,94 +2456,98 @@ impl AnticheatEngine {
                 || in_cobweb
                 || in_climb;
 
-            let mut remaining = std::collections::VecDeque::new();
             let mut velocity_flagged = false;
             let mut kb_detail = String::new();
 
-            let speed_amp = f64::from(data.speed_amplifier);
-            let tick_hit_slowdown = data.last_attack_ms > 0
-                && now_ms >= data.last_attack_ms
-                && now_ms - data.last_attack_ms <= 120;
-            let vy_ratio = if velocity_high_ping { 0.25 } else { 0.40 };
-            let horiz_ratio = if velocity_high_ping { 0.30 } else { 0.45 };
+            if skip_kb {
+                // Do NOT wipe or shrink existing kb_grace_ticks when skipping Velocity
+                // (e.g., water, cobweb, ladder, creative/exempt).
+                data.pending_knockbacks.clear();
+            } else {
+                let speed_amp = f64::from(data.speed_amplifier);
+                let tick_hit_slowdown = data.last_attack_ms > 0
+                    && now_ms >= data.last_attack_ms
+                    && now_ms - data.last_attack_ms <= 120;
+                let vy_ratio = if velocity_high_ping { 0.25 } else { 0.40 };
+                let horiz_ratio = if velocity_high_ping { 0.30 } else { 0.45 };
 
-            while let Some(mut kb) = data.pending_knockbacks.pop_front() {
-                if skip_kb {
-                    // Do NOT wipe or shrink existing kb_grace_ticks when skipping Velocity
-                    // (e.g., water, cobweb, ladder, creative/exempt).
-                    continue;
-                }
-                if kb.last_observed_tick != Some(current_tick) {
-                    kb.ticks_elapsed = kb.ticks_elapsed.saturating_add(1);
-                    kb.last_observed_tick = Some(current_tick);
-                }
-                kb.max_observed_dy = kb.max_observed_dy.max(dy);
-                if kb.expected_horiz > 1e-4 {
-                    let proj = (dx * kb.vx + dz * kb.vz) / kb.expected_horiz;
-                    kb.max_observed_horiz_proj = kb.max_observed_horiz_proj.max(proj);
-                }
-                kb.vy_blocked_by_ceiling |= has_ceiling;
-                kb.horiz_blocked_by_wall |=
-                    is_blocked_in_direction(world, &prev, kb.vx, kb.vz, blocks)
-                        || is_blocked_in_direction(world, &to, kb.vx, kb.vz, blocks);
-                // Only grant jump-reset credit on an authentic ground jump takeoff (`~0.42`)
-                // strictly distinct from passive vertical knockback (`kb.vy`).
-                let tick_jump_reset = prev_supported
-                    && dy >= 0.415
-                    && (dy - 0.42).abs() < 0.025
-                    && (kb.vy < 0.41 || dy > kb.vy + 0.015);
-                kb.observed_jump_reset |= tick_jump_reset;
-                kb.observed_hit_slowdown |= tick_hit_slowdown;
-
-                let kb_max_counter = 0.135 * (1.0 + 0.2 * speed_amp)
-                    + if kb.observed_jump_reset { 0.20 } else { 0.0 };
-                let kb_hit_slowdown = if kb.observed_hit_slowdown { 0.6 } else { 1.0 };
-                let eff_horiz = kb.expected_horiz * kb_hit_slowdown;
-                let vy_ok = kb.vy <= 0.05
-                    || kb.max_observed_dy >= kb.vy * vy_ratio
-                    || kb.vy_blocked_by_ceiling;
-                let horiz_ok = eff_horiz <= kb_max_counter + 0.08
-                    || kb.max_observed_horiz_proj >= (eff_horiz - kb_max_counter) * horiz_ratio
-                    || kb.horiz_blocked_by_wall;
-
-                if vy_ok && horiz_ok {
-                    consumed_kb_grace = consumed_kb_grace.max(kb_decay_ticks(kb.expected_horiz));
-                    let min_rtt_ticks = if data.has_ping_sample {
-                        data.ping_ms.min(MAX_COMPENSATED_PING_U32) / 50
-                    } else {
-                        2
+                // Compact `pending_knockbacks` in-place without allocating a fresh VecDeque.
+                let pending_count = data.pending_knockbacks.len();
+                for _ in 0..pending_count {
+                    let Some(mut kb) = data.pending_knockbacks.pop_front() else {
+                        break;
                     };
-                    if kb.vy > 0.05
-                        && kb.ticks_elapsed > min_rtt_ticks
-                        && kb.max_observed_dy >= kb.vy * 0.85
-                    {
-                        if let Some(idx) = data.pending_vertical_kbs.iter().position(|vkb| {
-                            !vkb.is_additive && (vkb.vy - kb.vy).abs() < 0.05
-                        }) {
-                            data.pending_vertical_kbs.remove(idx);
-                        }
+                    if kb.last_observed_tick != Some(current_tick) {
+                        kb.ticks_elapsed = kb.ticks_elapsed.saturating_add(1);
+                        kb.last_observed_tick = Some(current_tick);
                     }
-                    continue; // Verified knockback taken!
-                }
+                    kb.max_observed_dy = kb.max_observed_dy.max(dy);
+                    if kb.expected_horiz > 1e-4 {
+                        let proj = (dx * kb.vx + dz * kb.vz) / kb.expected_horiz;
+                        kb.max_observed_horiz_proj = kb.max_observed_horiz_proj.max(proj);
+                    }
+                    kb.vy_blocked_by_ceiling |= has_ceiling;
+                    kb.horiz_blocked_by_wall |=
+                        is_blocked_in_direction(world, &prev, kb.vx, kb.vz, move_blocks)
+                            || is_blocked_in_direction(world, &to, kb.vx, kb.vz, move_blocks);
+                    // Only grant jump-reset credit on an authentic ground jump takeoff (`~0.42`)
+                    // strictly distinct from passive vertical knockback (`kb.vy`).
+                    let tick_jump_reset = prev_supported
+                        && dy >= 0.415
+                        && (dy - 0.42).abs() < 0.025
+                        && (kb.vy < 0.41 || dy > kb.vy + 0.015);
+                    kb.observed_jump_reset |= tick_jump_reset;
+                    kb.observed_hit_slowdown |= tick_hit_slowdown;
 
-                if kb.ticks_elapsed >= kb.max_wait_ticks {
-                    velocity_flagged = true;
-                    kb_detail = if self.is_en() {
-                        format!(
-                            "Ignored knockback expected=(horiz={:.2}, vy={:.2}) actual=(horiz={:.2}, vy={:.2})",
-                            kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
-                        )
+                    let kb_max_counter = 0.135 * (1.0 + 0.2 * speed_amp)
+                        + if kb.observed_jump_reset { 0.20 } else { 0.0 };
+                    let kb_hit_slowdown = if kb.observed_hit_slowdown { 0.6 } else { 1.0 };
+                    let eff_horiz = kb.expected_horiz * kb_hit_slowdown;
+                    let vy_ok = kb.vy <= 0.05
+                        || kb.max_observed_dy >= kb.vy * vy_ratio
+                        || kb.vy_blocked_by_ceiling;
+                    let horiz_ok = eff_horiz <= kb_max_counter + 0.08
+                        || kb.max_observed_horiz_proj >= (eff_horiz - kb_max_counter) * horiz_ratio
+                        || kb.horiz_blocked_by_wall;
+
+                    if vy_ok && horiz_ok {
+                        consumed_kb_grace = consumed_kb_grace.max(kb_decay_ticks(kb.expected_horiz));
+                        let min_rtt_ticks = if data.has_ping_sample {
+                            data.ping_ms.min(MAX_COMPENSATED_PING_U32) / 50
+                        } else {
+                            2
+                        };
+                        if kb.vy > 0.05
+                            && kb.ticks_elapsed > min_rtt_ticks
+                            && kb.max_observed_dy >= kb.vy * 0.85
+                        {
+                            if let Some(idx) = data.pending_vertical_kbs.iter().position(|vkb| {
+                                !vkb.is_additive && (vkb.vy - kb.vy).abs() < 0.05
+                            }) {
+                                data.pending_vertical_kbs.remove(idx);
+                            }
+                        }
+                        continue; // Verified knockback taken!
+                    }
+
+                    if kb.ticks_elapsed >= kb.max_wait_ticks {
+                        velocity_flagged = true;
+                        kb_detail = if self.is_en() {
+                            format!(
+                                "Ignored knockback expected=(horiz={:.2}, vy={:.2}) actual=(horiz={:.2}, vy={:.2})",
+                                kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
+                            )
+                        } else {
+                            format!(
+                                "未响应击退位移 预期=(水平={:.2}, vy={:.2}) 实际=(水平={:.2}, vy={:.2})",
+                                kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
+                            )
+                        };
                     } else {
-                        format!(
-                            "未响应击退位移 预期=(水平={:.2}, vy={:.2}) 实际=(水平={:.2}, vy={:.2})",
-                            kb.expected_horiz, kb.vy, kb.max_observed_horiz_proj, kb.max_observed_dy
-                        )
-                    };
-                } else {
-                    remaining.push_back(kb);
+                        data.pending_knockbacks.push_back(kb);
+                    }
                 }
             }
-            data.pending_knockbacks = remaining;
             if consumed_kb_grace > 0 {
                 data.kb_grace_ticks = data.kb_grace_ticks.max(consumed_kb_grace);
             }
@@ -2153,7 +2598,7 @@ impl AnticheatEngine {
         {
             // Add at least `setback_vl` on egregious unloaded-chunk teleport/fly so the very first
             // packet is cancelled & set back BEFORE `stream_chunks_around` can generate chunks!
-            let unloaded_vl = cfg.check_config(CheckType::Fly.config_key()).setback_vl.max(2.0);
+            let unloaded_vl = cfg.check(CheckType::Fly).setback_vl.max(2.0);
             if let Some(v) = self.record_violation(
                 &cfg,
                 &mut data,
@@ -2171,7 +2616,7 @@ impl AnticheatEngine {
                 violations.push(v);
             }
             data.prev_tick_angles = Some((prev.yaw, prev.pitch, prev_angle_ms));
-            return violations;
+            return finish(violations, &data);
         }
 
         if is_explicitly_exempt || (!chunks_loaded && (legit_unloaded_exemption || creative_or_spec))
@@ -2184,7 +2629,7 @@ impl AnticheatEngine {
                     data.sneaking,
                     data.protocol_version,
                     in_liq,
-                    blocks,
+                    move_blocks,
                 )
             {
                 data.last_safe_ground = to;
@@ -2209,7 +2654,7 @@ impl AnticheatEngine {
             data.skipped_apex_ticks = 0;
             data.prev_tick_angles = Some((prev.yaw, prev.pitch, prev_angle_ms));
             data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
-            return violations;
+            return finish(violations, &data);
         }
 
         let kb_active = had_pending_kb
@@ -2230,6 +2675,7 @@ impl AnticheatEngine {
         //    exempts recently placed world blocks within capped eff_ping + 300ms, tracks per-block
         //    penetration depth, and relaxes diagonal corner-clip polylines ONLY within the
         //    decaying KB velocity envelope)
+        let mut phase_to_inside: Option<(bool, f64)> = None;
         if data.gamemode != GameMode::Spectator {
             let eff_ping_ms = if data.has_ping_sample {
                 u64::from(data.ping_ms).min(MAX_COMPENSATED_PING_MS)
@@ -2241,22 +2687,20 @@ impl AnticheatEngine {
             } else {
                 0.0
             };
-            let phase_result = {
-                let recent_places = self.recent_world_places.read();
-                check_phase_detailed(
-                    world,
-                    &prev,
-                    &to,
-                    data.sneaking,
-                    data.protocol_version,
-                    in_liq,
-                    kb_phase_relax_dist,
-                    &recent_places,
-                    now_ms,
-                    eff_ping_ms + 300,
-                    blocks,
-                )
-            };
+            let (phase_result, to_has_hits, phase_height_used) = check_phase_detailed_ex(
+                world,
+                &prev,
+                &to,
+                data.sneaking,
+                data.protocol_version,
+                in_liq,
+                kb_phase_relax_dist,
+                recent_places_shard.as_deref(),
+                now_ms,
+                eff_ping_ms + 300,
+                move_blocks,
+            );
+            phase_to_inside = Some((to_has_hits, phase_height_used));
             let trigger_phase = match phase_result {
                 PhaseResult::DeepPhase => {
                     data.phase_buffer = 0.0;
@@ -2356,8 +2800,10 @@ impl AnticheatEngine {
             {
                 let mut step_violation = dy > max_step;
                 if to.on_ground {
-                    let prev_exact = has_exact_surface_at_y_for_protocol(world, &prev, proto, blocks);
-                    let to_exact = has_exact_surface_at_y_for_protocol(world, &to, proto, blocks);
+                    let prev_exact =
+                        has_exact_surface_at_y_for_protocol(world, &prev, proto, move_blocks);
+                    let to_exact =
+                        has_exact_surface_at_y_for_protocol(world, &to, proto, move_blocks);
                     if prev_exact && to_exact && horiz_dist > 0.01 {
                         // Legitimate step-up between two real physical surfaces (stairs/slabs/beds)
                         data.step_up_accum = dy;
@@ -2440,8 +2886,8 @@ impl AnticheatEngine {
                     data.skipped_apex_ticks = 0;
                     expected_vy_for_log = eff_max_jump_dy;
                     let has_adj_step = horiz_dist > 0.01
-                        && (has_adjacent_step_surface(world, &prev, prev.y, proto, blocks)
-                            || has_adjacent_step_surface(world, &to, prev.y, proto, blocks));
+                        && (has_adjacent_step_surface(world, &prev, prev.y, proto, move_blocks)
+                            || has_adjacent_step_surface(world, &to, prev.y, proto, move_blocks));
                     let step_jump_ok = dy <= max_step_jump_dy && has_adj_step;
                     let step_slide_off = to.on_ground && dy <= max_step && has_adj_step;
                     let edge_slide_off_takeoff = to.on_ground
@@ -2449,7 +2895,7 @@ impl AnticheatEngine {
                         && horiz_dist > 0.001
                         && {
                             let pre_xz_loc = Location::new(prev.x, to.y, prev.z, to.yaw, to.pitch, true);
-                            has_exact_surface_at_y_for_protocol(world, &pre_xz_loc, proto, blocks)
+                            has_exact_surface_at_y_for_protocol(world, &pre_xz_loc, proto, move_blocks)
                         };
                     if edge_slide_off_takeoff {
                         // Landed on a surface edge during Y-collision (zeroing motionY & setting
@@ -2524,7 +2970,7 @@ impl AnticheatEngine {
                         && horiz_dist > 0.001
                         && {
                             let pre_xz_loc = Location::new(prev.x, to.y, prev.z, to.yaw, to.pitch, true);
-                            has_exact_surface_at_y_for_protocol(world, &pre_xz_loc, proto, blocks)
+                            has_exact_surface_at_y_for_protocol(world, &pre_xz_loc, proto, move_blocks)
                         };
 
                     // Vanilla 1.8.9–1.13.2 (MC-14069) descending air-landing step-up snap: falling onto
@@ -2534,11 +2980,11 @@ impl AnticheatEngine {
                         && dy.abs() < 1e-4
                         && expected_vy < 0.0
                         && horiz_dist > 0.01
-                        && has_reachable_landing_floor_below(world, &prev, expected_vy, prev.y, proto, blocks)
+                        && has_reachable_landing_floor_below(world, &prev, expected_vy, prev.y, proto, move_blocks)
                             .is_some_and(|floor_y| {
                                 let step_min_y = (floor_y + 0.05).max(prev.y - 0.03);
-                                has_adjacent_step_surface_in_range(world, &prev, step_min_y, prev.y + 0.605, proto, blocks)
-                                    || has_adjacent_step_surface_in_range(world, &to, step_min_y, prev.y + 0.605, proto, blocks)
+                                has_adjacent_step_surface_in_range(world, &prev, step_min_y, prev.y + 0.605, proto, move_blocks)
+                                    || has_adjacent_step_surface_in_range(world, &to, step_min_y, prev.y + 0.605, proto, move_blocks)
                             });
 
                     // 1-tick water/lava exit transition: client ran liquid drag (`* 0.8 - 0.02` or
@@ -2549,7 +2995,7 @@ impl AnticheatEngine {
                         let drag_hi = (pvy * 0.8 + 0.06).max(0.05);
                         let wall_climb_ok = dy > 0.0
                             && dy <= 0.32
-                            && has_adjacent_horizontal_solid(world, &prev, &to, proto, blocks);
+                            && has_adjacent_horizontal_solid(world, &prev, &to, proto, move_blocks);
                         (drag_lo..=drag_hi).contains(&dy) || wall_climb_ok
                     };
 
@@ -2733,14 +3179,14 @@ impl AnticheatEngine {
                     let air_landing_step_up_ok = expected_vy < 0.0
                         && to.on_ground
                         && horiz_dist > 0.01
-                        && has_exact_surface_at_y_for_protocol(world, &to, proto, blocks)
+                        && has_exact_surface_at_y_for_protocol(world, &to, proto, move_blocks)
                         && has_reachable_landing_floor_below(
                             world,
                             &prev,
                             expected_vy,
                             to.y,
                             proto,
-                            blocks,
+                            move_blocks,
                         )
                         .is_some();
                     let edge_landed_step_or_jump_ok = prev_edge_landed_this_tick
@@ -2748,7 +3194,7 @@ impl AnticheatEngine {
                         && ((to.on_ground
                             && dy <= max_step
                             && horiz_dist > 0.01
-                            && has_exact_surface_at_y_for_protocol(world, &to, proto, blocks))
+                            && has_exact_surface_at_y_for_protocol(world, &to, proto, move_blocks))
                             || dy <= eff_max_jump_dy);
                     let prev_pred_vy = data.predicted_vy;
                     let kb_land_ok = if dy > expected_vy + 0.08
@@ -2920,8 +3366,8 @@ impl AnticheatEngine {
                         || (s.block_id() == block::WATER && (s.metadata() & 0x07) != 0)
                 };
                 let in_flowing_water = prev_in_liq
-                    && (is_in_medium(world, &prev, blocks, is_flowing_water_state)
-                        || is_in_medium(world, &to, blocks, is_flowing_water_state));
+                    && (is_in_medium(world, &prev, move_blocks, is_flowing_water_state)
+                        || is_in_medium(world, &to, move_blocks, is_flowing_water_state));
 
                 let mut max_horiz: f64 = if prev_in_cobweb {
                     0.16
@@ -3059,22 +3505,24 @@ impl AnticheatEngine {
                     // `eff_ping_ms + 300ms`, and require the pre-XZ footprint (`prev.x, to.y, prev.z`)
                     // to also overlap a non-recent surface so vanilla Y-before-XZ ledge-edge landings
                     // (where Y does not collide before XZ slides over the ledge) never false-flag.
-                    let recent_places = self.recent_world_places.read();
+                    let recent_opt = recent_places_shard
+                        .as_deref()
+                        .map(|shard| (shard, now_ms, place_win_ms));
                     let pre_xz_loc = Location::new(prev.x, to.y, prev.z, to.yaw, to.pitch, false);
                     has_exact_surface_at_y_for_protocol_tol_exempt_recent(
                         world,
                         &to,
                         proto,
                         1e-3,
-                        Some((&recent_places, now_ms, place_win_ms)),
-                        blocks,
+                        recent_opt,
+                        move_blocks,
                     ) && has_exact_surface_at_y_for_protocol_tol_exempt_recent(
                         world,
                         &pre_xz_loc,
                         proto,
                         1e-3,
-                        Some((&recent_places, now_ms, place_win_ms)),
-                        blocks,
+                        recent_opt,
+                        move_blocks,
                     )
                 }
             {
@@ -3142,7 +3590,8 @@ impl AnticheatEngine {
         }
 
         if any_setback {
-            let safe = resolve_safe_setback_location(world, &mut data, Some(prev), in_liq, blocks);
+            let safe =
+                resolve_safe_setback_location(world, &mut data, Some(prev), in_liq, move_blocks);
             for v in &mut violations {
                 if v.setback_to.is_some() {
                     v.setback_to = Some(safe);
@@ -3199,18 +3648,27 @@ impl AnticheatEngine {
             let clean_movement = violations
                 .iter()
                 .all(|v| matches!(v.check, CheckType::Velocity));
-            if clean_movement
-                && to_real_supported
-                && !is_inside_full_cube(
-                    world,
-                    &to,
-                    data.sneaking,
-                    data.protocol_version,
-                    in_liq,
-                    blocks,
-                )
-            {
-                data.last_safe_ground = to;
+            if clean_movement && to_real_supported {
+                let to_inside_full_cube = match phase_to_inside {
+                    Some((inside, phase_h))
+                        if proto < 477
+                            || in_liq
+                            || phase_h >= if data.sneaking { 1.4 } else { 1.8 } =>
+                    {
+                        inside
+                    }
+                    _ => is_inside_full_cube(
+                        world,
+                        &to,
+                        data.sneaking,
+                        data.protocol_version,
+                        in_liq,
+                        move_blocks,
+                    ),
+                };
+                if !to_inside_full_cube {
+                    data.last_safe_ground = to;
+                }
             }
             data.prev_location = Some(prev);
             data.location = to;
@@ -3238,7 +3696,7 @@ impl AnticheatEngine {
             data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
         }
 
-        violations
+        finish(violations, &data)
     }
 
     /// Evaluates melee attack packets against `BadPackets`, `AutoClicker`, `Reach`
@@ -3280,19 +3738,21 @@ impl AnticheatEngine {
         now_ms: u64,
         current_tick: u64,
     ) -> Vec<CheckViolation> {
-        let cfg = self.config.read().clone();
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
         if !cfg.enabled {
             return Vec::new();
         }
 
-        // Snapshot attacker world & ping cleanly without holding two DashMap shard locks at once.
-        let Some((attacker_world, attacker_ping, attacker_has_ping)) =
-            self.players.get(&attacker_uuid).map(|entry| {
-                let d = entry.lock();
-                (d.world.clone(), d.ping_ms, d.has_ping_sample)
-            })
-        else {
+        // Snapshot attacker world & ping cleanly without holding DashMap shard locks or two player locks.
+        let Some(attacker_player) = self.player_mutex(attacker_uuid) else {
             return Vec::new();
+        };
+        let (attacker_world, attacker_ping, attacker_has_ping) = {
+            let d = attacker_player.lock();
+            (Arc::clone(&d.world), d.ping_ms, d.has_ping_sample)
         };
 
         let attacker_ping_w = if attacker_has_ping {
@@ -3305,8 +3765,8 @@ impl AnticheatEngine {
 
         // Snapshot lag-compensated victim AABBs (including victim ping contribution) BEFORE locking attacker.
         let victim_aabbs: Vec<Aabb> = if let Some(v_uuid) = victim_uuid {
-            if let Some(v_entry) = self.players.get(&v_uuid) {
-                let v_data = v_entry.lock();
+            if let Some(v_player) = self.player_mutex(v_uuid) {
+                let v_data = v_player.lock();
                 let victim_ping_w = if v_data.has_ping_sample {
                     u64::from(v_data.ping_ms).min(MAX_COMPENSATED_PING_MS)
                 } else {
@@ -3322,10 +3782,7 @@ impl AnticheatEngine {
             vec![latest_aabb]
         };
 
-        let Some(entry) = self.players.get(&attacker_uuid) else {
-            return Vec::new();
-        };
-        let mut data = entry.lock();
+        let mut data = attacker_player.lock();
         let mut violations = Vec::new();
         self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
@@ -3429,7 +3886,8 @@ impl AnticheatEngine {
             let ping_ok =
                 !data.has_ping_sample || data.ping_ms <= cfg.max_ping_for_strict_checks_ms;
             if ping_ok && data.timer_stall_grace_ticks == 0 {
-                let mut intervals = Vec::new();
+                let mut intervals_buf = [0.0_f64; MAX_CLICK_HISTORY];
+                let mut interval_len = 0usize;
                 let mut prev_ts: Option<u64> = None;
                 for &ts in data.click_timestamps_ms.iter().rev() {
                     if let Some(p) = prev_ts {
@@ -3437,12 +3895,14 @@ impl AnticheatEngine {
                         if dt > 500 {
                             break;
                         }
-                        if dt <= 250 {
-                            intervals.push(dt as f64);
+                        if dt <= 250 && interval_len < MAX_CLICK_HISTORY {
+                            intervals_buf[interval_len] = dt as f64;
+                            interval_len += 1;
                         }
                     }
                     prev_ts = Some(ts);
                 }
+                let intervals = &intervals_buf[..interval_len];
                 if intervals.len() >= 18 {
                     let n = intervals.len() as f64;
                     let mean = intervals.iter().sum::<f64>() / n;
@@ -3528,15 +3988,7 @@ impl AnticheatEngine {
             data.attacks_this_client_tick
                 .push((victim_entity_id, latest_aabb));
         }
-        if data.last_attack_tick == current_tick {
-            if !data.attacks_this_tick.contains(&victim_entity_id) {
-                data.attacks_this_tick.push(victim_entity_id);
-            }
-        } else {
-            data.last_attack_tick = current_tick;
-            data.attacks_this_tick.clear();
-            data.attacks_this_tick.push(victim_entity_id);
-        }
+        data.last_attack_tick = current_tick;
 
         // Skip only attacker-position-dependent checks (Reach, FOV, Snap, Wall Occlusion) while pending_teleport
         if pending_tp {
@@ -3631,41 +4083,56 @@ impl AnticheatEngine {
         //    snap detection, and protocol/recent-place-aware proportional wall occlusion
         let eye = eye_position_for_protocol(&data.location, data.sneaking, data.protocol_version);
         let look = look_vector(data.location.yaw, data.location.pitch);
-        let mut best_angle_deg = f64::INFINITY;
-        let mut min_center_dist = f64::INFINITY;
-        'fov_loop: for aabb in candidate_aabbs.iter().chain(std::iter::once(&latest_aabb)) {
+        let mut min_center_dist_sq = f64::INFINITY;
+        for aabb in std::iter::once(&latest_aabb).chain(candidate_aabbs.iter()) {
             let center = aabb.center();
-            let to_center = (center.0 - eye.0, center.1 - eye.1, center.2 - eye.2);
-            let c_dist = (to_center.0 * to_center.0
-                + to_center.1 * to_center.1
-                + to_center.2 * to_center.2)
-                .sqrt();
-            min_center_dist = min_center_dist.min(c_dist);
+            let dx_c = center.0 - eye.0;
+            let dy_c = center.1 - eye.1;
+            let dz_c = center.2 - eye.2;
+            let d2 = dx_c * dx_c + dy_c * dy_c + dz_c * dz_c;
+            if d2 < min_center_dist_sq {
+                min_center_dist_sq = d2;
+            }
+        }
+        let min_center_dist = min_center_dist_sq.sqrt();
 
-            let expanded = aabb.expanded(0.35, 0.2, 0.35);
-            for &cand_eye in &reach_eyes {
-                if expanded.contains_point(cand_eye.0, cand_eye.1, cand_eye.2)
-                    || expanded.ray_intersects(cand_eye, look, 8.0)
-                {
-                    best_angle_deg = 0.0;
-                    break 'fov_loop;
+        let mut fov_exceeded = false;
+        let mut best_angle_deg = 0.0_f64;
+        if min_center_dist > 1.0 {
+            let mut best_dot = -1.0_f64;
+            'fov_loop: for aabb in std::iter::once(&latest_aabb).chain(candidate_aabbs.iter().rev())
+            {
+                let expanded = aabb.expanded(0.35, 0.2, 0.35);
+                for &cand_eye in &reach_eyes {
+                    if expanded.contains_point(cand_eye.0, cand_eye.1, cand_eye.2)
+                        || expanded.ray_intersects(cand_eye, look, 8.0)
+                    {
+                        best_dot = 1.0;
+                        break 'fov_loop;
+                    }
+                    let closest = expanded.closest_point(cand_eye.0, cand_eye.1, cand_eye.2);
+                    best_dot = best_dot.max(look_dot_to_point(cand_eye, look, closest));
+                    if best_dot >= COS_75_DEG {
+                        break 'fov_loop;
+                    }
+                    for pt in expanded.corners_and_face_centers() {
+                        best_dot = best_dot.max(look_dot_to_point(cand_eye, look, pt));
+                        if best_dot >= COS_75_DEG {
+                            break 'fov_loop;
+                        }
+                    }
                 }
-                let closest = expanded.closest_point(cand_eye.0, cand_eye.1, cand_eye.2);
-                best_angle_deg = best_angle_deg.min(angle_to_point_deg(cand_eye, look, closest));
-                for pt in expanded.corners_and_face_centers() {
-                    best_angle_deg = best_angle_deg.min(angle_to_point_deg(cand_eye, look, pt));
-                }
+            }
+            if best_dot < COS_75_DEG {
+                best_angle_deg = best_dot.clamp(-1.0, 1.0).acos().to_degrees();
+                fov_exceeded = best_angle_deg > 75.0;
             }
         }
 
-        if min_center_dist > 1.0 && best_angle_deg > 75.0 {
+        if fov_exceeded {
             killaura_flagged_or_buffered = true;
-            let existing_ka_vl = data
-                .vl_map
-                .get(&CheckType::KillAura)
-                .copied()
-                .unwrap_or(0.0);
-            let ka_setback_vl = cfg.check_config(CheckType::KillAura.config_key()).setback_vl;
+            let existing_ka_vl = data.vl(CheckType::KillAura);
+            let ka_setback_vl = cfg.check(CheckType::KillAura).setback_vl;
             let (trigger_fov, fov_vl) = if !data.has_received_movement
                 || existing_ka_vl >= ka_setback_vl
             {
@@ -3783,77 +4250,165 @@ impl AnticheatEngine {
         data.last_attack_ms = now_ms;
 
         // Wall occlusion check across lag-compensated victim AABBs:
-        // - H8: exempts recently placed world blocks within capped eff_ping_ms + 250ms
-        // - H4/M7: uses protocol-aware eye height, adds 1.14+ dry crawl 0.40 eye height, and
-        //   rejects any synthetic candidate eye whose own voxel is occluding
-        // - M10: samples probe points proportionally across the provided AABB bounds
+        // - H8: exempts recently placed world blocks within capped eff_ping_ms + 250ms (WITHOUT holding
+        //   the recent_world_places lock across `blocks.get_block()` or DDA raycasts!)
+        // - H4/M7: reuses `reach_eyes` (protocol-aware eye height + 1.14+ crawl) and rejects occluded eyes
+        // - P0-4: tests `latest_aabb` FIRST then deduplicated clustered AABBs (`<= 8`, spaced `>= 0.25`)
+        //   with a coarse 5-point pass before falling back to fine edge/corner probes.
         if min_center_dist > 1.5 {
-            let world = data.world.clone();
+            let world = Arc::clone(&data.world);
             let recent_grace_ms = u64::from(eff_ping) + 250;
-            let recent_places = self.recent_world_places.read();
+            let recent_places_shard = self.recent_world_places.world_shard(&world);
             let cell_occludes = |pos: BlockPos| -> bool {
                 let state = blocks.get_block(&world, pos);
-                is_occluding_for_raycast(blocks, state)
-                    && !is_recent_place(&recent_places, &world, pos, now_ms, recent_grace_ms)
+                if !is_occluding_for_raycast(blocks, state) {
+                    return false;
+                }
+                !recent_places_shard.as_deref().is_some_and(|shard| {
+                    is_recent_place_in_world(&shard.read(), pos, now_ms, recent_grace_ms)
+                })
             };
 
-            let pred_eye_for_occ =
-                eye_position_for_protocol(&pred_loc, data.sneaking, data.protocol_version);
-            let pred_eye_cell = BlockPos::new(
-                pred_eye_for_occ.0.floor() as i32,
-                pred_eye_for_occ.1.floor() as i32,
-                pred_eye_for_occ.2.floor() as i32,
-            );
-            let pred_loc_unobstructed = !cell_occludes(pred_eye_cell)
-                && dda_segment_clear(eye, pred_eye_for_occ, None, cell_occludes);
+            let pred_differs = data.location.distance_squared(&pred_loc) > 1e-6;
+            let pred_loc_unobstructed = if pred_differs {
+                let pred_eye_for_occ =
+                    eye_position_for_protocol(&pred_loc, data.sneaking, data.protocol_version);
+                let pred_eye_cell = BlockPos::new(
+                    pred_eye_for_occ.0.floor() as i32,
+                    pred_eye_for_occ.1.floor() as i32,
+                    pred_eye_for_occ.2.floor() as i32,
+                );
+                !cell_occludes(pred_eye_cell)
+                    && dda_segment_clear(eye, pred_eye_for_occ, None, cell_occludes)
+            } else {
+                false
+            };
 
-            let mut occ_locs = Vec::with_capacity(3);
-            occ_locs.push(data.location);
-            if let Some(prev_loc) = data.prev_location {
-                occ_locs.push(prev_loc);
-            }
-            if pred_loc_unobstructed {
-                occ_locs.push(pred_loc);
-            }
-
-            let mut occlusion_eyes = Vec::with_capacity(12);
+            let mut occlusion_eyes: Vec<(f64, f64, f64)> = Vec::with_capacity(10);
             let mut push_clear_eye = |e: (f64, f64, f64)| {
+                if occlusion_eyes.iter().any(|o| {
+                    (o.0 - e.0).abs() < 1e-4
+                        && (o.1 - e.1).abs() < 1e-4
+                        && (o.2 - e.2).abs() < 1e-4
+                }) {
+                    return;
+                }
                 let c = BlockPos::new(e.0.floor() as i32, e.1.floor() as i32, e.2.floor() as i32);
                 if !cell_occludes(c) {
                     occlusion_eyes.push(e);
                 }
             };
-            for loc in occ_locs {
-                push_clear_eye(eye_position_for_protocol(
-                    &loc,
-                    data.sneaking,
-                    data.protocol_version,
-                ));
+
+            // Reuse already-computed `reach_eyes` (filtering out predicted eyes if `pred_loc` is obstructed).
+            for &e in &reach_eyes {
+                let is_cur_loc = (e.0 - data.location.x).abs() < 1e-6
+                    && (e.2 - data.location.z).abs() < 1e-6;
+                if is_cur_loc || pred_loc_unobstructed {
+                    push_clear_eye(e);
+                }
+            }
+            // Add protocol-aware sneak/crouch alternate eye heights for `data.location` (and unobstructed `pred_loc`).
+            for loc in [Some(data.location), pred_loc_unobstructed.then_some(pred_loc)]
+                .into_iter()
+                .flatten()
+            {
                 if data.sneaking && recent_sneak_toggle {
                     push_clear_eye((loc.x, loc.y + 1.62, loc.z));
                 }
                 if data.sneaking || data.protocol_version >= 477 {
                     push_clear_eye((loc.x, loc.y + 1.27, loc.z));
                 }
-                let in_water = is_in_medium(&world, &loc, blocks, is_liquid);
-                let is_crawling_114 = data.protocol_version >= 477
-                    && effective_phase_height(
-                        &world,
-                        &loc,
-                        &loc,
+            }
+            // Only probe `prev_location` if it actually differs from `data.location`.
+            if let Some(prev_loc) = data.prev_location {
+                if prev_loc.distance_squared(&data.location) > 1e-6 {
+                    push_clear_eye(eye_position_for_protocol(
+                        &prev_loc,
                         data.sneaking,
                         data.protocol_version,
-                        in_water,
-                        blocks,
-                    ) <= 0.6;
-                if (data.protocol_version >= 393 && in_water) || is_crawling_114 {
-                    push_clear_eye((loc.x, loc.y + 0.40, loc.z));
+                    ));
+                    if data.sneaking && recent_sneak_toggle {
+                        push_clear_eye((prev_loc.x, prev_loc.y + 1.62, prev_loc.z));
+                    }
+                    if data.sneaking || data.protocol_version >= 477 {
+                        push_clear_eye((prev_loc.x, prev_loc.y + 1.27, prev_loc.z));
+                    }
+                    if data.protocol_version >= 393 {
+                        let in_water = is_in_medium(&world, &prev_loc, blocks, is_liquid);
+                        let is_crawling_114 = data.protocol_version >= 477
+                            && effective_phase_height(
+                                &world,
+                                &prev_loc,
+                                &prev_loc,
+                                data.sneaking,
+                                data.protocol_version,
+                                in_water,
+                                blocks,
+                            ) <= 0.6;
+                        if in_water || is_crawling_114 {
+                            push_clear_eye((prev_loc.x, prev_loc.y + 0.40, prev_loc.z));
+                        }
+                    }
                 }
             }
-            let any_clear = candidate_aabbs
-                .iter()
-                .chain(std::iter::once(&latest_aabb))
-                .any(|aabb| {
+
+            // Cluster/deduplicate candidate AABBs: `latest_aabb` FIRST, then reverse-chronological
+            // samples separated by >= 0.25 blocks (cap at 8, preserving oldest distinct sample).
+            const MAX_OCCLUSION_AABBS: usize = 8;
+            let mut clustered_aabbs: [Aabb; MAX_OCCLUSION_AABBS] = [latest_aabb; MAX_OCCLUSION_AABBS];
+            let mut clustered_len = 1usize;
+            let is_distinct_aabb = |cand: &Aabb, list: &[Aabb]| -> bool {
+                let c = cand.center();
+                list.iter().all(|ex| {
+                    let ec = ex.center();
+                    let dx = c.0 - ec.0;
+                    let dy = c.1 - ec.1;
+                    let dz = c.2 - ec.2;
+                    dx * dx + dy * dy + dz * dz >= 0.0625 // 0.25^2
+                })
+            };
+            for aabb in candidate_aabbs.iter().rev() {
+                if clustered_len >= MAX_OCCLUSION_AABBS - 1 {
+                    break;
+                }
+                if is_distinct_aabb(aabb, &clustered_aabbs[..clustered_len]) {
+                    clustered_aabbs[clustered_len] = *aabb;
+                    clustered_len += 1;
+                }
+            }
+            if let Some(oldest) = candidate_aabbs.first() {
+                if clustered_len < MAX_OCCLUSION_AABBS
+                    && is_distinct_aabb(oldest, &clustered_aabbs[..clustered_len])
+                {
+                    clustered_aabbs[clustered_len] = *oldest;
+                    clustered_len += 1;
+                }
+            }
+            let clustered = &clustered_aabbs[..clustered_len];
+
+            // Pass 1 (Coarse): 5 representative points per AABB (visible targets short-circuit on ray #1!)
+            let mut any_clear = clustered.iter().any(|aabb| {
+                let (cx, _, cz) = aabb.center();
+                let h = (aabb.max_y - aabb.min_y).max(0.0);
+                let hx = ((aabb.max_x - aabb.min_x) * 0.5).max(0.0) + 0.06;
+                let mid_y = aabb.min_y + h * 0.50;
+                let coarse_pts = [
+                    (cx, mid_y, cz),
+                    (cx, aabb.min_y + h * 0.90, cz),
+                    (cx, aabb.min_y + h * 0.15, cz),
+                    (cx - hx, mid_y, cz),
+                    (cx + hx, mid_y, cz),
+                ];
+                occlusion_eyes.iter().any(|&attacker_eye| {
+                    coarse_pts
+                        .iter()
+                        .any(|&pt| dda_segment_clear(attacker_eye, pt, None, cell_occludes))
+                })
+            });
+
+            // Pass 2 (Fine): full 45-point edge/corner grid only if coarse pass was fully blocked.
+            if !any_clear {
+                any_clear = clustered.iter().any(|aabb| {
                     let (cx, _, cz) = aabb.center();
                     let h = (aabb.max_y - aabb.min_y).max(0.0);
                     let hx = ((aabb.max_x - aabb.min_x) * 0.5).max(0.0) + 0.06;
@@ -3884,7 +4439,7 @@ impl AnticheatEngine {
                         })
                     })
                 });
-            drop(recent_places);
+            }
             if !any_clear {
                 killaura_flagged_or_buffered = true;
                 if let Some(v) = self.record_violation(
@@ -3952,14 +4507,17 @@ impl AnticheatEngine {
         now_ms: u64,
         current_tick: u64,
     ) -> Vec<CheckViolation> {
-        let cfg = self.config.read().clone();
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
         if !cfg.enabled {
             return Vec::new();
         }
-        let Some(entry) = self.players.get(&uuid) else {
+        let Some(player) = self.player_mutex(uuid) else {
             return Vec::new();
         };
-        let mut data = entry.lock();
+        let mut data = player.lock();
         let mut violations = Vec::new();
         self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
@@ -3991,7 +4549,22 @@ impl AnticheatEngine {
             return violations;
         }
 
-        if data.world != world || data.gamemode == GameMode::Spectator {
+        if data.world.as_ref() != world || data.gamemode == GameMode::Spectator {
+            return violations;
+        }
+
+        // Fast path for CANCEL: skip `blocks.get_block` and `attack_candidate_eyes` completely!
+        if status == dig_status::CANCEL {
+            if data.gamemode != GameMode::Creative && data.digging_target == Some(pos) {
+                // L3: only record last_cancelled_dig when the player genuinely STARTed digging `pos`
+                data.last_cancelled_dig = Some((pos, now_ms));
+                data.digging_start_ms = None;
+                data.digging_target = None;
+                data.dig_start_client_tick = None;
+                data.mining_fatigue_at_dig_start = 0;
+                data.dig_start_bed_pos = None;
+                data.dig_start_bed_los_clear = false;
+            }
             return violations;
         }
 
@@ -4060,7 +4633,7 @@ impl AnticheatEngine {
                 && block_id == BED_BLOCK_ID
                 && (status == dig_status::START || status == dig_status::FINISH)
             {
-                let recent_places = self.recent_world_places.read();
+                let recent_places_shard = self.recent_world_places.world_shard(world);
                 let exempt_recent_on_bed = status == dig_status::START
                     || (status == dig_status::FINISH
                         && data.dig_start_bed_los_clear
@@ -4071,7 +4644,7 @@ impl AnticheatEngine {
                     pos,
                     now_ms,
                     blocks,
-                    &recent_places,
+                    recent_places_shard.as_deref(),
                     exempt_recent_on_bed,
                     eff_ping_ms + 250,
                 )
@@ -4079,7 +4652,7 @@ impl AnticheatEngine {
                 false
             };
 
-        // Always track dig start/cancel timestamps & START-time fatigue/bed-LOS even during grace
+        // Always track dig start timestamps & START-time fatigue/bed-LOS even during grace
         // ticks so finishing after grace expiry does not trigger false FastBreak/BedFucker violations.
         if status == dig_status::START {
             data.digging_start_ms = Some(now_ms);
@@ -4097,17 +4670,6 @@ impl AnticheatEngine {
                 data.dig_start_bed_los_clear =
                     !pending_tp && dig_dist <= 6.5 && dig_aabb_dist <= 6.2 && !bed_occluded;
             } else {
-                data.dig_start_bed_pos = None;
-                data.dig_start_bed_los_clear = false;
-            }
-        } else if status == dig_status::CANCEL {
-            // L3: only record last_cancelled_dig when the player genuinely STARTed digging `pos`
-            if data.digging_target == Some(pos) {
-                data.last_cancelled_dig = Some((pos, now_ms));
-                data.digging_start_ms = None;
-                data.digging_target = None;
-                data.dig_start_client_tick = None;
-                data.mining_fatigue_at_dig_start = 0;
                 data.dig_start_bed_pos = None;
                 data.dig_start_bed_los_clear = false;
             }
@@ -4494,14 +5056,17 @@ impl AnticheatEngine {
         blocks: &dyn BlockLookup,
         now_ms: u64,
     ) -> Vec<CheckViolation> {
-        let cfg = self.config.read().clone();
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
         if !cfg.enabled {
             return Vec::new();
         }
-        let Some(entry) = self.players.get(&uuid) else {
+        let Some(player) = self.player_mutex(uuid) else {
             return Vec::new();
         };
-        let mut data = entry.lock();
+        let mut data = player.lock();
         let mut violations = Vec::new();
         self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
@@ -4532,10 +5097,10 @@ impl AnticheatEngine {
 
         if data.exempt
             || data.exempt_ticks > 0
-            || data.world != world
+            || data.world.as_ref() != world
             || matches!(data.gamemode, GameMode::Creative | GameMode::Spectator)
         {
-            if data.world == world && data.gamemode != GameMode::Spectator {
+            if data.world.as_ref() == world && data.gamemode != GameMode::Spectator {
                 self.record_recent_block_places_at(world, &[placed_pos], now_ms);
             }
             return violations;
@@ -4561,18 +5126,19 @@ impl AnticheatEngine {
             } else {
                 150
             };
-            let ref_recently_broken_by_other = {
-                let recent_breaks = self.recent_world_breaks.read();
-                recent_break_entry_by_other(
-                    &recent_breaks,
-                    world,
-                    ref_pos,
-                    uuid,
-                    now_ms,
-                    eff_ping_ms + 300,
-                )
-                .is_some_and(|prev_state| is_placeable_against(blocks, prev_state))
-            };
+            let ref_recently_broken_by_other = self
+                .recent_world_breaks
+                .world_shard(world)
+                .and_then(|shard| {
+                    recent_break_in_world(
+                        &shard.read(),
+                        ref_pos,
+                        uuid,
+                        now_ms,
+                        eff_ping_ms + 300,
+                    )
+                })
+                .is_some_and(|prev_state| is_placeable_against(blocks, prev_state));
             if ref_recently_broken_by_other {
                 return violations;
             }
@@ -4607,25 +5173,31 @@ impl AnticheatEngine {
 
         // 3. Scaffold: Face-AABB Reach & look-angle / face visibility check (including physics-scaled prediction)
         let pred_loc = physics_predicted_location(&data);
+        let pred_differs = data.location.distance_squared(&pred_loc) > 1e-9;
         let mut eyes = Vec::with_capacity(8);
-        for loc in [data.location, pred_loc] {
+        for loc in [Some(data.location), pred_differs.then_some(pred_loc)]
+            .into_iter()
+            .flatten()
+        {
             eyes.extend(candidate_eye_positions(&loc, data.sneaking).into_iter().flatten());
             if data.protocol_version >= 477 && !data.sneaking {
                 eyes.push((loc.x, loc.y + 1.27, loc.z));
             }
-            let in_water = is_in_medium(world, &loc, blocks, is_liquid);
-            let is_crawling_114 = data.protocol_version >= 477
-                && effective_phase_height(
-                    world,
-                    &loc,
-                    &loc,
-                    data.sneaking,
-                    data.protocol_version,
-                    in_water,
-                    blocks,
-                ) <= 0.6;
-            if (data.protocol_version >= 393 && in_water) || is_crawling_114 {
-                eyes.push((loc.x, loc.y + 0.40, loc.z));
+            if data.protocol_version >= 393 {
+                let in_water = is_in_medium(world, &loc, blocks, is_liquid);
+                let is_crawling_114 = data.protocol_version >= 477
+                    && effective_phase_height(
+                        world,
+                        &loc,
+                        &loc,
+                        data.sneaking,
+                        data.protocol_version,
+                        in_water,
+                        blocks,
+                    ) <= 0.6;
+                if in_water || is_crawling_114 {
+                    eyes.push((loc.x, loc.y + 0.40, loc.z));
+                }
             }
         }
 
@@ -4754,12 +5326,8 @@ impl AnticheatEngine {
             let dot_bad = dot_best < 0.30;
 
             if face_side_bad || dot_bad {
-                let existing_scaffold_vl =
-                    data.vl_map.get(&CheckType::Scaffold).copied().unwrap_or(0.0);
-                // L3: use cfg.check_config(...) for case-insensitive / default-safe lookup
-                let scaffold_setback_vl = cfg
-                    .check_config(CheckType::Scaffold.config_key())
-                    .setback_vl;
+                let existing_scaffold_vl = data.vl(CheckType::Scaffold);
+                let scaffold_setback_vl = cfg.check(CheckType::Scaffold).setback_vl;
                 let trigger_scaffold = if blatant_face_side
                     || !data.has_received_movement
                     || existing_scaffold_vl >= scaffold_setback_vl
@@ -4830,14 +5398,17 @@ impl AnticheatEngine {
 
     /// Evaluates hotbar slot selection (`HeldItemChange 0x09`) against `BadPackets`.
     pub fn check_held_slot(&self, uuid: Uuid, slot: i16) -> Vec<CheckViolation> {
-        let cfg = self.config.read().clone();
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
         if !cfg.enabled {
             return Vec::new();
         }
-        let Some(entry) = self.players.get(&uuid) else {
+        let Some(player) = self.player_mutex(uuid) else {
             return Vec::new();
         };
-        let mut data = entry.lock();
+        let mut data = player.lock();
         if !(0..=8).contains(&slot) {
             if let Some(v) = self.record_violation(
                 &cfg,
@@ -4859,24 +5430,24 @@ impl AnticheatEngine {
 
     fn record_violation(
         &self,
-        cfg: &AnticheatConfig,
+        cfg: &CompiledAnticheatConfig,
         data: &mut PlayerCheckData,
         check: CheckType,
         added_vl: f64,
         is_movement_check: bool,
         detail: String,
     ) -> Option<CheckViolation> {
-        let check_cfg = cfg.check_config(check.config_key());
+        let check_cfg = cfg.check(check);
         if !check_cfg.enabled {
             return None;
         }
 
-        let vl_entry = data.vl_map.entry(check).or_insert(0.0);
-        *vl_entry += added_vl;
-        let new_vl = *vl_entry;
+        let vl_slot = &mut data.vl_map[check.index()];
+        *vl_slot += added_vl;
+        let new_vl = *vl_slot;
 
         let safe_ground = data.last_safe_ground;
-        let punish = check_cfg.punish_action.to_ascii_lowercase();
+        let punish = check_cfg.punish_action;
 
         let (action, cancelled, setback_to) = if new_vl >= check_cfg.max_vl {
             let punish_msg = || match self.language() {
@@ -4893,8 +5464,8 @@ impl AnticheatEngine {
                     check_cfg.max_vl
                 ),
             };
-            match punish.as_str() {
-                "ban" if cfg.auto_kick_enabled => (
+            match punish {
+                PunishAction::Ban if cfg.auto_kick_enabled => (
                     ViolationAction::Ban(punish_msg()),
                     true,
                     if is_movement_check {
@@ -4903,14 +5474,14 @@ impl AnticheatEngine {
                         None
                     },
                 ),
-                "ban" if !cfg.auto_kick_enabled => {
+                PunishAction::Ban => {
                     if is_movement_check {
                         (ViolationAction::Setback(safe_ground), true, Some(safe_ground))
                     } else {
                         (ViolationAction::Cancel, true, None)
                     }
                 }
-                "kick" if cfg.auto_kick_enabled => (
+                PunishAction::Kick if cfg.auto_kick_enabled => (
                     ViolationAction::Kick(punish_msg()),
                     true,
                     if is_movement_check {
@@ -4919,27 +5490,37 @@ impl AnticheatEngine {
                         None
                     },
                 ),
-                "kick" if !cfg.auto_kick_enabled => {
+                PunishAction::Kick => {
                     if is_movement_check {
                         (ViolationAction::Setback(safe_ground), true, Some(safe_ground))
                     } else {
                         (ViolationAction::Cancel, true, None)
                     }
                 }
-                "setback" => {
+                PunishAction::Setback => {
                     if is_movement_check {
                         (ViolationAction::Setback(safe_ground), true, Some(safe_ground))
                     } else {
                         (ViolationAction::Cancel, true, None)
                     }
                 }
-                "cancel" => (ViolationAction::Cancel, true, None),
-                _ => (ViolationAction::Alert, false, None),
+                PunishAction::Cancel => (ViolationAction::Cancel, true, None),
+                PunishAction::Alert => (ViolationAction::Alert, false, None),
             }
         } else if new_vl >= check_cfg.setback_vl {
-            if (punish == "setback" || punish == "kick" || punish == "ban") && is_movement_check {
+            if matches!(
+                punish,
+                PunishAction::Setback | PunishAction::Kick | PunishAction::Ban
+            ) && is_movement_check
+            {
                 (ViolationAction::Setback(safe_ground), true, Some(safe_ground))
-            } else if punish == "cancel" || punish == "setback" || punish == "kick" || punish == "ban" {
+            } else if matches!(
+                punish,
+                PunishAction::Cancel
+                    | PunishAction::Setback
+                    | PunishAction::Kick
+                    | PunishAction::Ban
+            ) {
                 (ViolationAction::Cancel, true, None)
             } else {
                 (ViolationAction::Alert, false, None)
@@ -4970,6 +5551,130 @@ impl AnticheatEngine {
             cancelled,
             setback_to,
         })
+    }
+}
+
+const LOCAL_VOLUME_CAP: usize = 256;
+
+/// Stack-allocated per-packet block snapshot covering `[prev..to]` around a moving player.
+///
+/// Populated once via [`BlockLookup::sample_box`] so all movement physics checks read from L1
+/// stack memory instead of acquiring 90–396 chunk locks per packet, transparently falling back to
+/// `inner.get_block` for any out-of-bounds query (e.g. a distant `last_safe_ground`).
+struct CachedBlockVolume<'a> {
+    world: &'a str,
+    inner: &'a dyn BlockLookup,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    dx: usize,
+    dy: usize,
+    dz: usize,
+    blocks: [BlockState; LOCAL_VOLUME_CAP],
+}
+
+impl<'a> CachedBlockVolume<'a> {
+    fn new_for_move(
+        world: &'a str,
+        prev: &Location,
+        to: &Location,
+        inner: &'a dyn BlockLookup,
+    ) -> Self {
+        let try_bounds = |x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64| -> Option<(i32, i32, i32, usize, usize, usize)> {
+            let min_x = x0.floor() as i32;
+            let max_x = x1.floor() as i32;
+            let min_y = y0.floor() as i32;
+            let max_y = y1.floor() as i32;
+            let min_z = z0.floor() as i32;
+            let max_z = z1.floor() as i32;
+            let dx = max_x.checked_sub(min_x)?.checked_add(1)? as usize;
+            let dy = max_y.checked_sub(min_y)?.checked_add(1)? as usize;
+            let dz = max_z.checked_sub(min_z)?.checked_add(1)? as usize;
+            if dx.checked_mul(dy)?.checked_mul(dz)? <= LOCAL_VOLUME_CAP {
+                Some((min_x, min_y, min_z, dx, dy, dz))
+            } else {
+                None
+            }
+        };
+
+        let (min_x, min_y, min_z, dx, dy, dz) = try_bounds(
+            prev.x.min(to.x) - 0.55,
+            prev.x.max(to.x) + 0.55,
+            prev.y.min(to.y) - 1.65,
+            prev.y.max(to.y) + 2.25,
+            prev.z.min(to.z) - 0.55,
+            prev.z.max(to.z) + 0.55,
+        )
+        .or_else(|| {
+            try_bounds(
+                prev.x.min(to.x) - 0.31,
+                prev.x.max(to.x) + 0.31,
+                prev.y.min(to.y) - 1.65,
+                prev.y.max(to.y) + 2.25,
+                prev.z.min(to.z) - 0.31,
+                prev.z.max(to.z) + 0.31,
+            )
+        })
+        .or_else(|| {
+            try_bounds(
+                to.x - 0.55,
+                to.x + 0.55,
+                to.y - 1.65,
+                to.y + 2.25,
+                to.z - 0.55,
+                to.z + 0.55,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0));
+
+        let mut blocks = [BlockState::AIR; LOCAL_VOLUME_CAP];
+        let total = dx * dy * dz;
+        if total > 0 {
+            inner.sample_box(world, min_x, min_y, min_z, dx, dy, dz, &mut blocks[..total]);
+        }
+        Self {
+            world,
+            inner,
+            min_x,
+            min_y,
+            min_z,
+            dx,
+            dy,
+            dz,
+            blocks,
+        }
+    }
+}
+
+impl BlockLookup for CachedBlockVolume<'_> {
+    #[inline]
+    fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+        if world == self.world && self.dx > 0 {
+            let ix = i64::from(pos.x) - i64::from(self.min_x);
+            let iy = i64::from(pos.y) - i64::from(self.min_y);
+            let iz = i64::from(pos.z) - i64::from(self.min_z);
+            if ix >= 0
+                && iy >= 0
+                && iz >= 0
+                && (ix as usize) < self.dx
+                && (iy as usize) < self.dy
+                && (iz as usize) < self.dz
+            {
+                return self.blocks
+                    [((iy as usize) * self.dz + (iz as usize)) * self.dx + (ix as usize)];
+            }
+        }
+        self.inner.get_block(world, pos)
+    }
+
+    #[inline]
+    fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.inner.is_chunk_loaded(world, pos)
+    }
+
+    #[inline]
+    fn is_solid(&self, state: BlockState) -> bool {
+        self.inner.is_solid(state)
     }
 }
 
@@ -5059,12 +5764,11 @@ fn look_dot_to_point(
     }
 }
 
+#[inline]
 fn decay_check_vl(data: &mut PlayerCheckData, check: CheckType, amount: f64) {
-    if let Some(vl) = data.vl_map.get_mut(&check) {
-        *vl = (*vl - amount).max(0.0);
-        if *vl == 0.0 {
-            data.vl_map.remove(&check);
-        }
+    let slot = &mut data.vl_map[check.index()];
+    if *slot > 0.0 {
+        *slot = (*slot - amount).max(0.0);
     }
 }
 
@@ -5081,19 +5785,6 @@ fn is_recent_place_in_world(
             ts - now_ms <= 100
         }
     })
-}
-
-fn is_recent_place(
-    recent: &RecentWorldPlacesMap,
-    world: &str,
-    pos: BlockPos,
-    now_ms: u64,
-    grace_ms: u64,
-) -> bool {
-    let Some(world_map) = recent.get(world) else {
-        return false;
-    };
-    is_recent_place_in_world(world_map, pos, now_ms, grace_ms)
 }
 
 fn recent_break_in_world(
@@ -5115,18 +5806,6 @@ fn recent_break_in_world(
     } else {
         None
     }
-}
-
-fn recent_break_entry_by_other(
-    recent_breaks: &RecentWorldBreaksMap,
-    world: &str,
-    pos: BlockPos,
-    player_uuid: Uuid,
-    now_ms: u64,
-    break_win_ms: u64,
-) -> Option<BlockState> {
-    let world_map = recent_breaks.get(world)?;
-    recent_break_in_world(world_map, pos, player_uuid, now_ms, break_win_ms)
 }
 
 fn kb_decay_ticks(expected_horiz: f64) -> u32 {
@@ -5194,7 +5873,11 @@ fn attack_candidate_eyes(
     blocks: &dyn BlockLookup,
 ) -> Vec<(f64, f64, f64)> {
     let mut eyes = Vec::with_capacity(8);
-    for cand in [loc, pred_loc] {
+    let pred_differs = loc.distance_squared(pred_loc) > 1e-9;
+    for cand in [Some(loc), pred_differs.then_some(pred_loc)]
+        .into_iter()
+        .flatten()
+    {
         eyes.push(eye_position_for_protocol(cand, sneaking, protocol_version));
         if protocol_version >= 477 {
             if recent_sneak_toggle {
@@ -5206,12 +5889,21 @@ fn attack_candidate_eyes(
                 eyes.push((cand.x, cand.y + 1.27, cand.z));
             }
         }
-        let in_water = is_in_medium(world, cand, blocks, is_liquid);
-        let is_crawling_114 = protocol_version >= 477
-            && effective_phase_height(world, cand, cand, sneaking, protocol_version, in_water, blocks)
-                <= 0.6;
-        if (protocol_version >= 393 && in_water) || is_crawling_114 {
-            eyes.push((cand.x, cand.y + 0.40, cand.z));
+        if protocol_version >= 393 {
+            let in_water = is_in_medium(world, cand, blocks, is_liquid);
+            let is_crawling_114 = protocol_version >= 477
+                && effective_phase_height(
+                    world,
+                    cand,
+                    cand,
+                    sneaking,
+                    protocol_version,
+                    in_water,
+                    blocks,
+                ) <= 0.6;
+            if in_water || is_crawling_114 {
+                eyes.push((cand.x, cand.y + 0.40, cand.z));
+            }
         }
     }
     eyes
@@ -5231,12 +5923,14 @@ fn post_look_faces_scaffold(
     if protocol_version >= 477 && !sneaking {
         post_eyes.push((to.x, to.y + 1.27, to.z));
     }
-    let in_water = is_in_medium(world, to, blocks, is_liquid);
-    let is_crawling_114 = protocol_version >= 477
-        && effective_phase_height(world, to, to, sneaking, protocol_version, in_water, blocks)
-            <= 0.6;
-    if (protocol_version >= 393 && in_water) || is_crawling_114 {
-        post_eyes.push((to.x, to.y + 0.40, to.z));
+    if protocol_version >= 393 {
+        let in_water = is_in_medium(world, to, blocks, is_liquid);
+        let is_crawling_114 = protocol_version >= 477
+            && effective_phase_height(world, to, to, sneaking, protocol_version, in_water, blocks)
+                <= 0.6;
+        if in_water || is_crawling_114 {
+            post_eyes.push((to.x, to.y + 0.40, to.z));
+        }
     }
     let (nx, ny, nz) = pending.normal;
     let mut post_dot = f64::NEG_INFINITY;
@@ -5293,26 +5987,17 @@ fn post_look_faces_attack(
                 return true;
             }
             let closest = expanded.closest_point(cand_eye.0, cand_eye.1, cand_eye.2);
-            if angle_to_point_deg(cand_eye, look, closest) <= 75.0 {
+            if look_dot_to_point(cand_eye, look, closest) >= COS_75_DEG {
                 return true;
             }
             for pt in expanded.corners_and_face_centers() {
-                if angle_to_point_deg(cand_eye, look, pt) <= 75.0 {
+                if look_dot_to_point(cand_eye, look, pt) >= COS_75_DEG {
                     return true;
                 }
             }
         }
     }
     false
-}
-
-fn angle_to_point_deg(
-    eye: (f64, f64, f64),
-    look: (f64, f64, f64),
-    target: (f64, f64, f64),
-) -> f64 {
-    let cos_angle = look_dot_to_point(eye, look, target).clamp(-1.0, 1.0);
-    cos_angle.acos().to_degrees()
 }
 
 fn is_on_recent_cancelled_place(loc: &Location, data: &PlayerCheckData, now_ms: u64) -> bool {
@@ -5612,17 +6297,25 @@ fn has_adjacent_step_surface_in_range(
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
                 let state = blocks.get_block(world, BlockPos::new(bx, by, bz));
-                let above_state = blocks.get_block(world, BlockPos::new(bx, by + 1, bz));
-                if block_collision_heights_for_protocol(state, protocol_version)
+                if state == BlockState::AIR {
+                    continue;
+                }
+                let mut cached_above: Option<BlockState> = None;
+                for h in block_collision_heights_for_protocol(state, protocol_version)
                     .into_iter()
                     .flatten()
-                    .any(|h| {
-                        let surface_y = by as f64 + h;
-                        let above_clear = h < 1.0 || !is_above_obstructing_top(blocks, state, above_state);
-                        above_clear && surface_y >= min_surface_y && surface_y <= max_surface_y
-                    })
                 {
-                    return true;
+                    let surface_y = by as f64 + h;
+                    if surface_y >= min_surface_y && surface_y <= max_surface_y {
+                        if h < 1.0 {
+                            return true;
+                        }
+                        let above_state = *cached_above
+                            .get_or_insert_with(|| blocks.get_block(world, BlockPos::new(bx, by + 1, bz)));
+                        if !is_above_obstructing_top(blocks, state, above_state) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -5687,16 +6380,27 @@ fn has_reachable_landing_floor_below(
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
                 let state = blocks.get_block(world, BlockPos::new(bx, by, bz));
-                let above_state = blocks.get_block(world, BlockPos::new(bx, by + 1, bz));
+                if state == BlockState::AIR {
+                    continue;
+                }
+                let mut cached_above: Option<BlockState> = None;
                 for top_h in block_collision_heights_for_protocol(state, protocol_version)
                     .into_iter()
                     .flatten()
                 {
-                    let above_clear =
-                        top_h < 1.0 || !is_above_obstructing_top(blocks, state, above_state);
                     let floor_y = by as f64 + top_h;
-                    if above_clear && floor_y >= fall_lo && floor_y <= fall_hi && target_y > floor_y {
-                        best_floor = Some(best_floor.map_or(floor_y, |cur| cur.max(floor_y)));
+                    if floor_y >= fall_lo && floor_y <= fall_hi && target_y > floor_y {
+                        let above_clear = if top_h < 1.0 {
+                            true
+                        } else {
+                            let above_state = *cached_above.get_or_insert_with(|| {
+                                blocks.get_block(world, BlockPos::new(bx, by + 1, bz))
+                            });
+                            !is_above_obstructing_top(blocks, state, above_state)
+                        };
+                        if above_clear {
+                            best_floor = Some(best_floor.map_or(floor_y, |cur| cur.max(floor_y)));
+                        }
                     }
                 }
             }
@@ -5716,15 +6420,13 @@ fn has_ground_support_below_for_protocol(
     protocol_version: i32,
     blocks: &dyn BlockLookup,
 ) -> bool {
-    let empty_places = HashMap::new();
-    let empty_breaks = HashMap::new();
     let (real, _) = has_ground_support_below_for_protocol_with_recent(
         world,
         loc,
         protocol_version,
         Uuid::nil(),
-        &empty_places,
-        &empty_breaks,
+        None,
+        None,
         0,
         0,
         0,
@@ -5739,8 +6441,8 @@ fn has_ground_support_below_for_protocol_with_recent(
     loc: &Location,
     protocol_version: i32,
     player_uuid: Uuid,
-    recent_places: &RecentWorldPlacesMap,
-    recent_breaks: &RecentWorldBreaksMap,
+    recent_places: Option<&WorldPlacesLock>,
+    recent_breaks: Option<&WorldBreaksLock>,
     now_ms: u64,
     place_win_ms: u64,
     break_win_ms: u64,
@@ -5758,57 +6460,88 @@ fn has_ground_support_below_for_protocol_with_recent(
     let lo = loc.y - 0.15;
     let hi = loc.y + 0.06;
 
-    let world_places = recent_places.get(world);
-    let world_breaks = recent_breaks.get(world);
-    let mut broken_supported = false;
-
+    // Phase 1: check real world blocks without touching `recent_breaks`, lazily fetching `above_state`
+    // only when `top_h >= 1.0 && surface_y in [lo..=hi]`, and querying `recent_places` only for an
+    // obstructing block above (never holding any lock across `blocks.get_block`).
     for bx in min_x..=max_x {
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
                 let pos = BlockPos::new(bx, by, bz);
                 let state = blocks.get_block(world, pos);
-                if is_climbable_at(blocks, world, pos, protocol_version) {
+                if state == BlockState::AIR {
+                    continue;
+                }
+                if is_climbable_state_at(blocks, world, pos, state, protocol_version) {
                     let y0 = by as f64;
                     if loc.y >= y0 - 0.15 && loc.y <= y0 + 1.06 {
-                        return (true, broken_supported);
+                        return (true, false);
                     }
                     continue;
                 }
-                let above_pos = BlockPos::new(bx, by + 1, bz);
-                let above_state = blocks.get_block(world, above_pos);
+                let mut cached_above: Option<BlockState> = None;
                 for top_h in block_collision_heights_for_protocol(state, protocol_version)
                     .into_iter()
                     .flatten()
                 {
                     let surface_y = by as f64 + top_h;
-                    let above_clear = top_h < 1.0
-                        || !is_above_obstructing_top(blocks, state, above_state)
-                        || world_places.is_some_and(|m| {
-                            is_recent_place_in_world(m, above_pos, now_ms, place_win_ms)
-                        });
-                    if surface_y >= lo && surface_y <= hi && above_clear {
-                        return (true, broken_supported);
+                    if surface_y >= lo && surface_y <= hi {
+                        if top_h < 1.0 {
+                            return (true, false);
+                        }
+                        let above_pos = BlockPos::new(bx, by + 1, bz);
+                        let above_state = *cached_above
+                            .get_or_insert_with(|| blocks.get_block(world, above_pos));
+                        if !is_above_obstructing_top(blocks, state, above_state)
+                            || recent_places.is_some_and(|shard| {
+                                is_recent_place_in_world(
+                                    &shard.read(),
+                                    above_pos,
+                                    now_ms,
+                                    place_win_ms,
+                                )
+                            })
+                        {
+                            return (true, false);
+                        }
                     }
                 }
-                if !broken_supported {
-                    if let Some(prev_state) = world_breaks.and_then(|m| {
-                        recent_break_in_world(m, pos, player_uuid, now_ms, break_win_ms)
-                    }) {
-                        if is_climbable(prev_state) {
-                            let y0 = by as f64;
-                            if loc.y >= y0 - 0.15 && loc.y <= y0 + 1.06 {
-                                broken_supported = true;
-                            }
-                        } else {
-                            for top_h in
-                                block_collision_heights_for_protocol(prev_state, protocol_version)
-                                    .into_iter()
-                                    .flatten()
-                            {
-                                let surface_y = by as f64 + top_h;
-                                if surface_y >= lo && surface_y <= hi {
-                                    broken_supported = true;
-                                    break;
+            }
+        }
+    }
+
+    // Phase 2: only if real ground support was NOT found and `recent_breaks` has active entries
+    // for this world, lock `recent_breaks` briefly without calling `blocks.get_block()`.
+    if let Some(breaks_shard) = recent_breaks {
+        let world_breaks = breaks_shard.read();
+        if !world_breaks.is_empty() {
+            for bx in min_x..=max_x {
+                for bz in min_z..=max_z {
+                    for by in min_y..=max_y {
+                        let pos = BlockPos::new(bx, by, bz);
+                        if let Some(prev_state) = recent_break_in_world(
+                            &world_breaks,
+                            pos,
+                            player_uuid,
+                            now_ms,
+                            break_win_ms,
+                        ) {
+                            if is_climbable(prev_state) {
+                                let y0 = by as f64;
+                                if loc.y >= y0 - 0.15 && loc.y <= y0 + 1.06 {
+                                    return (false, true);
+                                }
+                            } else {
+                                for top_h in block_collision_heights_for_protocol(
+                                    prev_state,
+                                    protocol_version,
+                                )
+                                .into_iter()
+                                .flatten()
+                                {
+                                    let surface_y = by as f64 + top_h;
+                                    if surface_y >= lo && surface_y <= hi {
+                                        return (false, true);
+                                    }
                                 }
                             }
                         }
@@ -5817,7 +6550,7 @@ fn has_ground_support_below_for_protocol_with_recent(
             }
         }
     }
-    (false, broken_supported)
+    (false, false)
 }
 
 fn has_exact_surface_at_y_for_protocol(
@@ -5852,7 +6585,7 @@ fn has_exact_surface_at_y_for_protocol_tol_exempt_recent(
     loc: &Location,
     protocol_version: i32,
     y_tol: f64,
-    recent_places: Option<(&RecentWorldPlacesMap, u64, u64)>,
+    recent_places: Option<(&WorldPlacesLock, u64, u64)>,
     blocks: &dyn BlockLookup,
 ) -> bool {
     let margin = if loc.on_ground { 0.30001 } else { 0.29999 };
@@ -5863,37 +6596,48 @@ fn has_exact_surface_at_y_for_protocol_tol_exempt_recent(
     let min_y = (loc.y - 1.65).floor() as i32;
     let max_y = (loc.y + y_tol.max(0.05)).floor() as i32;
 
-    let recent_world = recent_places.and_then(|(map, now_ms, grace_ms)| {
-        map.get(world).map(|world_map| (world_map, now_ms, grace_ms))
-    });
+    let is_recent_exempt = |pos: BlockPos| -> bool {
+        recent_places.is_some_and(|(shard, now_ms, grace_ms)| {
+            is_recent_place_in_world(&shard.read(), pos, now_ms, grace_ms)
+        })
+    };
 
     for bx in min_x..=max_x {
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
                 let pos = BlockPos::new(bx, by, bz);
-                if let Some((world_map, now_ms, grace_ms)) = recent_world {
-                    if is_recent_place_in_world(world_map, pos, now_ms, grace_ms) {
-                        continue;
-                    }
-                }
                 let state = blocks.get_block(world, pos);
-                if is_climbable_at(blocks, world, pos, protocol_version) {
+                if state == BlockState::AIR {
+                    continue;
+                }
+                if is_climbable_state_at(blocks, world, pos, state, protocol_version) {
                     let y0 = by as f64;
-                    if loc.y >= y0 - y_tol && loc.y <= y0 + 1.0 + y_tol {
+                    if loc.y >= y0 - y_tol
+                        && loc.y <= y0 + 1.0 + y_tol
+                        && !is_recent_exempt(pos)
+                    {
                         return true;
                     }
                     continue;
                 }
-                let above_state = blocks.get_block(world, BlockPos::new(bx, by + 1, bz));
+                let mut cached_above: Option<BlockState> = None;
                 for top_h in block_collision_heights_for_protocol(state, protocol_version)
                     .into_iter()
                     .flatten()
                 {
                     let surface_y = by as f64 + top_h;
-                    if (surface_y - loc.y).abs() <= y_tol
-                        && (top_h < 1.0 || !is_above_obstructing_top(blocks, state, above_state))
-                    {
-                        return true;
+                    if (surface_y - loc.y).abs() <= y_tol {
+                        let above_clear = if top_h < 1.0 {
+                            true
+                        } else {
+                            let above_state = *cached_above.get_or_insert_with(|| {
+                                blocks.get_block(world, BlockPos::new(bx, by + 1, bz))
+                            });
+                            !is_above_obstructing_top(blocks, state, above_state)
+                        };
+                        if above_clear && !is_recent_exempt(pos) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -5928,16 +6672,12 @@ fn effective_body_height_for_medium(
         return 0.6;
     }
     if protocol_version >= 477 {
-        if intersecting_full_cubes_height(world, loc, 0.55, blocks).is_empty()
-            && (!intersecting_full_cubes_height(world, loc, 1.4, blocks).is_empty()
-                || has_crawl_forcing_ceiling(world, loc, blocks))
-        {
+        let hit_055 = has_intersecting_full_cube(world, loc, 0.55, blocks);
+        let hit_14 = has_intersecting_full_cube(world, loc, 1.4, blocks);
+        if !hit_055 && (hit_14 || has_crawl_forcing_ceiling(world, loc, blocks)) {
             return 0.6;
         }
-        if sneaking
-            || (intersecting_full_cubes_height(world, loc, 1.4, blocks).is_empty()
-                && !intersecting_full_cubes_height(world, loc, 1.8, blocks).is_empty())
-        {
+        if sneaking || (!hit_14 && has_intersecting_full_cube(world, loc, 1.8, blocks)) {
             return 1.5;
         }
     } else if protocol_version >= 107 && sneaking {
@@ -5953,22 +6693,20 @@ fn has_ceiling_above(
     protocol_version: i32,
     blocks: &dyn BlockLookup,
 ) -> bool {
-    has_ceiling_above_with_liq(world, loc, sneaking, protocol_version, false, blocks)
+    let eff_h = effective_body_height_for_medium(world, loc, sneaking, protocol_version, false, blocks);
+    has_ceiling_above_with_height(world, loc, eff_h, blocks)
 }
 
-fn has_ceiling_above_with_liq(
+fn has_ceiling_above_with_height(
     world: &str,
     loc: &Location,
-    sneaking: bool,
-    protocol_version: i32,
-    in_liq: bool,
+    eff_h: f64,
     blocks: &dyn BlockLookup,
 ) -> bool {
     let min_x = (loc.x - 0.2999).floor() as i32;
     let max_x = (loc.x + 0.2999).floor() as i32;
     let min_z = (loc.z - 0.2999).floor() as i32;
     let max_z = (loc.z + 0.2999).floor() as i32;
-    let eff_h = effective_body_height_for_medium(world, loc, sneaking, protocol_version, in_liq, blocks);
     let min_y = (loc.y + eff_h).floor() as i32;
     let max_y = (loc.y + eff_h + 0.45).floor() as i32;
 
@@ -5977,6 +6715,9 @@ fn has_ceiling_above_with_liq(
             for by in min_y..=max_y {
                 let pos = BlockPos::new(bx, by, bz);
                 let state = blocks.get_block(world, pos);
+                if state == BlockState::AIR {
+                    continue;
+                }
                 let is_solid_snow =
                     state.block_id() == block::SNOW_LAYER && (state.metadata() & 0x07) >= 1;
                 if (blocks.is_solid(state) || is_solid_snow)
@@ -6054,39 +6795,19 @@ fn is_in_medium<F>(world: &str, loc: &Location, blocks: &dyn BlockLookup, pred: 
 where
     F: Fn(BlockState) -> bool,
 {
-    is_in_medium_pos(world, loc, blocks, |_pos, state| pred(state))
-}
-
-fn is_in_medium_pos<F>(world: &str, loc: &Location, blocks: &dyn BlockLookup, pred: F) -> bool
-where
-    F: Fn(BlockPos, BlockState) -> bool,
-{
-    is_in_medium_pos_height(world, loc, 1.8, blocks, pred)
-}
-
-fn is_in_medium_pos_height<F>(
-    world: &str,
-    loc: &Location,
-    height: f64,
-    blocks: &dyn BlockLookup,
-    pred: F,
-) -> bool
-where
-    F: Fn(BlockPos, BlockState) -> bool,
-{
     // M3: inset player AABB by 0.001 so standing flush against water/web/ladder doesn't bleed in
     let min_x = (loc.x - 0.299).floor() as i32;
     let max_x = (loc.x + 0.299).floor() as i32;
     let min_z = (loc.z - 0.299).floor() as i32;
     let max_z = (loc.z + 0.299).floor() as i32;
     let min_y = (loc.y + 0.001).floor() as i32;
-    let max_y = (loc.y + (height - 0.001).max(0.05)).floor() as i32;
+    let max_y = (loc.y + 1.799).floor() as i32;
 
     for bx in min_x..=max_x {
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
-                let pos = BlockPos::new(bx, by, bz);
-                if pred(pos, blocks.get_block(world, pos)) {
+                let state = blocks.get_block(world, BlockPos::new(bx, by, bz));
+                if state != BlockState::AIR && pred(state) {
                     return true;
                 }
             }
@@ -6095,23 +6816,14 @@ where
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn has_recent_broken_medium<F>(
+/// Single-pass scan for `(in_liquid, in_climbable, in_cobweb)` over a player AABB.
+fn scan_medium_flags(
     world: &str,
     loc: &Location,
     height: f64,
-    player_uuid: Uuid,
-    recent_breaks: &RecentWorldBreaksMap,
-    now_ms: u64,
-    break_win_ms: u64,
-    pred: F,
-) -> bool
-where
-    F: Fn(BlockState) -> bool,
-{
-    let Some(world_breaks) = recent_breaks.get(world) else {
-        return false;
-    };
+    protocol_version: i32,
+    blocks: &dyn BlockLookup,
+) -> (bool, bool, bool) {
     let min_x = (loc.x - 0.299).floor() as i32;
     let max_x = (loc.x + 0.299).floor() as i32;
     let min_z = (loc.z - 0.299).floor() as i32;
@@ -6119,41 +6831,121 @@ where
     let min_y = (loc.y + 0.001).floor() as i32;
     let max_y = (loc.y + (height - 0.001).max(0.05)).floor() as i32;
 
+    let mut liq = false;
+    let mut climb = false;
+    let mut web = false;
+    for bx in min_x..=max_x {
+        for bz in min_z..=max_z {
+            for by in min_y..=max_y {
+                let pos = BlockPos::new(bx, by, bz);
+                let state = blocks.get_block(world, pos);
+                if state == BlockState::AIR {
+                    continue;
+                }
+                if !liq && is_liquid(state) {
+                    liq = true;
+                }
+                if !climb && is_climbable_state_at(blocks, world, pos, state, protocol_version) {
+                    climb = true;
+                }
+                if !web && is_web(state) {
+                    web = true;
+                }
+                if liq && climb && web {
+                    return (true, true, true);
+                }
+            }
+        }
+    }
+    (liq, climb, web)
+}
+
+/// Single-pass scan for recently broken `(liquid, climbable, cobweb)` blocks under a brief read lock
+/// (never calling `blocks.get_block()` while holding the lock).
+fn scan_recent_broken_medium_flags(
+    loc: &Location,
+    height: f64,
+    player_uuid: Uuid,
+    recent_breaks: &WorldBreaksLock,
+    now_ms: u64,
+    break_win_ms: u64,
+) -> (bool, bool, bool) {
+    let world_breaks = recent_breaks.read();
+    if world_breaks.is_empty() {
+        return (false, false, false);
+    }
+    let min_x = (loc.x - 0.299).floor() as i32;
+    let max_x = (loc.x + 0.299).floor() as i32;
+    let min_z = (loc.z - 0.299).floor() as i32;
+    let max_z = (loc.z + 0.299).floor() as i32;
+    let min_y = (loc.y + 0.001).floor() as i32;
+    let max_y = (loc.y + (height - 0.001).max(0.05)).floor() as i32;
+
+    let mut liq = false;
+    let mut climb = false;
+    let mut web = false;
     for bx in min_x..=max_x {
         for bz in min_z..=max_z {
             for by in min_y..=max_y {
                 let pos = BlockPos::new(bx, by, bz);
                 if let Some(prev_state) =
-                    recent_break_in_world(world_breaks, pos, player_uuid, now_ms, break_win_ms)
+                    recent_break_in_world(&world_breaks, pos, player_uuid, now_ms, break_win_ms)
                 {
-                    if pred(prev_state) {
-                        return true;
+                    if !liq && is_liquid(prev_state) {
+                        liq = true;
+                    }
+                    if !climb && is_climbable(prev_state) {
+                        climb = true;
+                    }
+                    if !web && is_web(prev_state) {
+                        web = true;
+                    }
+                    if liq && climb && web {
+                        return (true, true, true);
                     }
                 }
             }
         }
     }
-    false
+    (liq, climb, web)
 }
 
-fn intersecting_full_cubes_height(
-    world: &str,
-    loc: &Location,
-    height: f64,
-    blocks: &dyn BlockLookup,
-) -> Vec<BlockPos> {
-    intersecting_full_cubes_with_overlaps(world, loc, height, blocks)
-        .into_iter()
-        .map(|(pos, _)| pos)
-        .collect()
+/// Stack-allocated hit list for `intersecting_full_cubes_with_overlaps` (a 0.6×1.8×0.6 player
+/// hitbox spans at most `2 × 3 × 2 = 12` blocks, so 16 slots never overflows or heap-allocates).
+struct CubeHitList {
+    items: [(BlockPos, (f64, f64, f64)); 16],
+    len: usize,
 }
 
-fn intersecting_full_cubes_with_overlaps(
-    world: &str,
-    loc: &Location,
-    height: f64,
-    blocks: &dyn BlockLookup,
-) -> Vec<(BlockPos, (f64, f64, f64))> {
+impl CubeHitList {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            items: [(BlockPos::new(0, 0, 0), (0.0, 0.0, 0.0)); 16],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (BlockPos, (f64, f64, f64))) {
+        if self.len < self.items.len() {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+}
+
+impl Deref for CubeHitList {
+    type Target = [(BlockPos, (f64, f64, f64))];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.items[..self.len]
+    }
+}
+
+#[inline]
+fn shrunk_player_phase_aabb(loc: &Location, height: f64) -> Aabb {
     let base = Aabb::new(
         loc.x - PLAYER_HALF_WIDTH,
         loc.y,
@@ -6163,7 +6955,20 @@ fn intersecting_full_cubes_with_overlaps(
         loc.z + PLAYER_HALF_WIDTH,
     );
     let y_shrink = if height <= 0.65 { -0.05 } else { -0.1 };
-    let aabb = base.expanded(-0.06, y_shrink, -0.06);
+    base.expanded(-0.06, y_shrink, -0.06)
+}
+
+fn any_intersecting_full_cube<F>(
+    world: &str,
+    loc: &Location,
+    height: f64,
+    blocks: &dyn BlockLookup,
+    mut pred: F,
+) -> bool
+where
+    F: FnMut(BlockPos) -> bool,
+{
+    let aabb = shrunk_player_phase_aabb(loc, height);
     let min_x = aabb.min_x.floor() as i32;
     let max_x = aabb.max_x.floor() as i32;
     let min_y = aabb.min_y.floor() as i32;
@@ -6171,12 +6976,58 @@ fn intersecting_full_cubes_with_overlaps(
     let min_z = aabb.min_z.floor() as i32;
     let max_z = aabb.max_z.floor() as i32;
 
-    let mut hits = Vec::new();
     for bx in min_x..=max_x {
         for by in min_y..=max_y {
             for bz in min_z..=max_z {
                 let pos = BlockPos::new(bx, by, bz);
                 let state = blocks.get_block(world, pos);
+                if state == BlockState::AIR {
+                    continue;
+                }
+                if is_full_cube(blocks, state)
+                    && aabb.intersects(&Aabb::from_block_pos(pos))
+                    && pred(pos)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_intersecting_full_cube(
+    world: &str,
+    loc: &Location,
+    height: f64,
+    blocks: &dyn BlockLookup,
+) -> bool {
+    any_intersecting_full_cube(world, loc, height, blocks, |_| true)
+}
+
+fn intersecting_full_cubes_with_overlaps(
+    world: &str,
+    loc: &Location,
+    height: f64,
+    blocks: &dyn BlockLookup,
+) -> CubeHitList {
+    let aabb = shrunk_player_phase_aabb(loc, height);
+    let min_x = aabb.min_x.floor() as i32;
+    let max_x = aabb.max_x.floor() as i32;
+    let min_y = aabb.min_y.floor() as i32;
+    let max_y = aabb.max_y.floor() as i32;
+    let min_z = aabb.min_z.floor() as i32;
+    let max_z = aabb.max_z.floor() as i32;
+
+    let mut hits = CubeHitList::new();
+    for bx in min_x..=max_x {
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                let pos = BlockPos::new(bx, by, bz);
+                let state = blocks.get_block(world, pos);
+                if state == BlockState::AIR {
+                    continue;
+                }
                 let block_aabb = Aabb::from_block_pos(pos);
                 if is_full_cube(blocks, state) && aabb.intersects(&block_aabb) {
                     let ox = aabb.max_x.min(block_aabb.max_x) - aabb.min_x.max(block_aabb.min_x);
@@ -6247,22 +7098,31 @@ fn effective_phase_height(
         return 0.55;
     }
     if protocol_version >= 477 {
-        let prev_crawl_clear = intersecting_full_cubes_height(world, prev, 0.55, blocks).is_empty();
-        let to_crawl_clear = intersecting_full_cubes_height(world, to, 0.55, blocks).is_empty();
+        let same_loc = prev.distance_squared(to) < 1e-12;
+        let prev_crawl_clear = !has_intersecting_full_cube(world, prev, 0.55, blocks);
+        let to_crawl_clear = if same_loc {
+            prev_crawl_clear
+        } else {
+            !has_intersecting_full_cube(world, to, 0.55, blocks)
+        };
+        let prev_hit_14 = has_intersecting_full_cube(world, prev, 1.4, blocks);
         if prev_crawl_clear
             && to_crawl_clear
-            && (!intersecting_full_cubes_height(world, prev, 1.4, blocks).is_empty()
-                || has_crawl_forcing_ceiling(world, prev, blocks))
+            && (prev_hit_14 || has_crawl_forcing_ceiling(world, prev, blocks))
         {
             return 0.55;
         }
         // 1.14+ auto-crouch (1.5 height -> 1.4 shrunk) under 1.5-block tunnels even without Shift
-        let prev_crouch_clear = intersecting_full_cubes_height(world, prev, 1.4, blocks).is_empty();
-        let to_crouch_clear = intersecting_full_cubes_height(world, to, 1.4, blocks).is_empty();
+        let prev_crouch_clear = !prev_hit_14;
+        let to_crouch_clear = if same_loc {
+            prev_crouch_clear
+        } else {
+            !has_intersecting_full_cube(world, to, 1.4, blocks)
+        };
         if prev_crouch_clear
             && to_crouch_clear
-            && (!intersecting_full_cubes_height(world, prev, 1.8, blocks).is_empty()
-                || !intersecting_full_cubes_height(world, to, 1.8, blocks).is_empty())
+            && (has_intersecting_full_cube(world, prev, 1.8, blocks)
+                || (!same_loc && has_intersecting_full_cube(world, to, 1.8, blocks)))
         {
             return 1.4;
         }
@@ -6283,7 +7143,7 @@ fn is_inside_full_cube(
     blocks: &dyn BlockLookup,
 ) -> bool {
     let h = effective_phase_height(world, loc, loc, sneaking, protocol_version, in_liq, blocks);
-    !intersecting_full_cubes_height(world, loc, h, blocks).is_empty()
+    has_intersecting_full_cube(world, loc, h, blocks)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -6304,9 +7164,8 @@ fn check_phase(
     in_liq: bool,
     blocks: &dyn BlockLookup,
 ) -> bool {
-    let empty = HashMap::new();
     matches!(
-        check_phase_detailed(
+        check_phase_detailed_ex(
             world,
             prev,
             to,
@@ -6314,15 +7173,17 @@ fn check_phase(
             protocol_version,
             in_liq,
             0.0,
-            &empty,
+            None,
             0,
             0,
             blocks,
-        ),
+        )
+        .0,
         PhaseResult::ShallowClip | PhaseResult::DeepPhase
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn check_phase_detailed(
     world: &str,
@@ -6332,11 +7193,44 @@ fn check_phase_detailed(
     protocol_version: i32,
     in_liq: bool,
     kb_phase_relax_dist: f64,
-    recent_places: &RecentWorldPlacesMap,
+    recent_places: &HashMap<String, HashMap<BlockPos, u64>>,
     now_ms: u64,
     recent_grace_ms: u64,
     blocks: &dyn BlockLookup,
 ) -> PhaseResult {
+    let shard = recent_places.get(world).map(|m| RwLock::new(m.clone()));
+    check_phase_detailed_ex(
+        world,
+        prev,
+        to,
+        sneaking,
+        protocol_version,
+        in_liq,
+        kb_phase_relax_dist,
+        shard.as_ref(),
+        now_ms,
+        recent_grace_ms,
+        blocks,
+    )
+    .0
+}
+
+/// Evaluates `Phase` and additionally returns `(to_has_full_cube_hits, phase_height_used)` so
+/// callers can reuse `to_has_full_cube_hits` for `last_safe_ground` validation without rescanning.
+#[allow(clippy::too_many_arguments)]
+fn check_phase_detailed_ex(
+    world: &str,
+    prev: &Location,
+    to: &Location,
+    sneaking: bool,
+    protocol_version: i32,
+    in_liq: bool,
+    kb_phase_relax_dist: f64,
+    recent_places: Option<&WorldPlacesLock>,
+    now_ms: u64,
+    recent_grace_ms: u64,
+    blocks: &dyn BlockLookup,
+) -> (PhaseResult, bool, f64) {
     let height =
         effective_phase_height(world, prev, to, sneaking, protocol_version, in_liq, blocks);
     // H2: track per-block 3-axis penetration overlaps `(ox, oy, oz)` on both `prev` and `to` so
@@ -6345,11 +7239,18 @@ fn check_phase_detailed(
     // any other axis) is recognized as a legitimate escape (`StillInside`) rather than DeepPhase.
     let prev_hits = intersecting_full_cubes_with_overlaps(world, prev, height, blocks);
     let to_hits = intersecting_full_cubes_with_overlaps(world, to, height, blocks);
+    let to_has_hits = !to_hits.is_empty();
+
+    let is_recent_placed = |pos: BlockPos| -> bool {
+        recent_places.is_some_and(|shard| {
+            is_recent_place_in_world(&shard.read(), pos, now_ms, recent_grace_ms)
+        })
+    };
 
     let mut new_hit_max_depth = 0.0_f64;
     let mut any_new_hit = false;
-    for &(pos, (ox, oy, oz)) in &to_hits {
-        if is_recent_place(recent_places, world, pos, now_ms, recent_grace_ms) {
+    for &(pos, (ox, oy, oz)) in to_hits.iter() {
+        if is_recent_placed(pos) {
             continue;
         }
         let depth = ox.min(oy).min(oz);
@@ -6359,7 +7260,7 @@ fn check_phase_detailed(
             let any_axis_shrunk = ox < pox - 1e-4 || oy < poy - 1e-4 || oz < poz - 1e-4;
             let escaping = any_axis_shrunk && !any_axis_increased;
             if depth > prev_depth + 1e-4 || (depth >= 0.15 && !escaping) {
-                return PhaseResult::DeepPhase;
+                return (PhaseResult::DeepPhase, to_has_hits, height);
             }
         } else {
             any_new_hit = true;
@@ -6367,11 +7268,12 @@ fn check_phase_detailed(
         }
     }
     if any_new_hit {
-        return if new_hit_max_depth >= 0.15 {
+        let res = if new_hit_max_depth >= 0.15 {
             PhaseResult::DeepPhase
         } else {
             PhaseResult::ShallowClip
         };
+        return (res, to_has_hits, height);
     }
 
     let dx = to.x - prev.x;
@@ -6379,7 +7281,7 @@ fn check_phase_detailed(
     let dz = to.z - prev.z;
     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
 
-    let clean_or_inside = if to_hits.is_empty() {
+    let clean_or_inside = if !to_has_hits {
         PhaseResult::Clean
     } else {
         PhaseResult::StillInside
@@ -6406,13 +7308,9 @@ fn check_phase_detailed(
                     to.pitch,
                     to.on_ground,
                 );
-                if intersecting_full_cubes_height(world, &mid, height, blocks)
-                    .iter()
-                    .any(|&pos| {
-                        !prev_hits.iter().any(|&(p, _)| p == pos)
-                            && !is_recent_place(recent_places, world, pos, now_ms, recent_grace_ms)
-                    })
-                {
+                if any_intersecting_full_cube(world, &mid, height, blocks, |pos| {
+                    !prev_hits.iter().any(|&(p, _)| p == pos) && !is_recent_placed(pos)
+                }) {
                     return false;
                 }
             }
@@ -6425,21 +7323,21 @@ fn check_phase_detailed(
 
         // (a) Straight line
         if segment_clear(*prev, *to) {
-            return clean_or_inside;
+            return (clean_or_inside, to_has_hits, height);
         }
         // (b) Y -> X -> Z
         if polyline_clear(&[*prev, mk(prev.x, to.y, prev.z), mk(to.x, to.y, prev.z), *to]) {
-            return clean_or_inside;
+            return (clean_or_inside, to_has_hits, height);
         }
         // (c) Y -> Z -> X
         if polyline_clear(&[*prev, mk(prev.x, to.y, prev.z), mk(prev.x, to.y, to.z), *to]) {
-            return clean_or_inside;
+            return (clean_or_inside, to_has_hits, height);
         }
         // (d) X -> Z -> Y and Z -> X -> Y
         if polyline_clear(&[*prev, mk(to.x, prev.y, prev.z), mk(to.x, prev.y, to.z), *to])
             || polyline_clear(&[*prev, mk(prev.x, prev.y, to.z), mk(to.x, prev.y, to.z), *to])
         {
-            return clean_or_inside;
+            return (clean_or_inside, to_has_hits, height);
         }
         // (e) Step-up path Y + 0.6 -> X/Z -> Y when stepping onto a slab/stair/ledge
         if (0.0..=0.625).contains(&dy) {
@@ -6457,12 +7355,12 @@ fn check_phase_detailed(
                 mk(to.x, step_y, to.z),
                 *to,
             ]) {
-                return clean_or_inside;
+                return (clean_or_inside, to_has_hits, height);
             }
         }
-        return PhaseResult::DeepPhase;
+        return (PhaseResult::DeepPhase, to_has_hits, height);
     }
-    clean_or_inside
+    (clean_or_inside, to_has_hits, height)
 }
 
 fn is_blocked_in_direction(
@@ -6523,41 +7421,60 @@ fn is_bed_occluded(
     bed_pos: BlockPos,
     now_ms: u64,
     blocks: &dyn BlockLookup,
-    recent_places: &RecentWorldPlacesMap,
+    recent_places: Option<&WorldPlacesLock>,
     exempt_recent_places: bool,
     recent_grace_ms: u64,
 ) -> bool {
     let cell_occludes = |cell: BlockPos| -> bool {
         let state = blocks.get_block(world, cell);
-        state.block_id() != BED_BLOCK_ID
-            && is_occluding_for_raycast(blocks, state)
-            && !(exempt_recent_places
-                && is_recent_place(recent_places, world, cell, now_ms, recent_grace_ms))
+        if state.block_id() == BED_BLOCK_ID || !is_occluding_for_raycast(blocks, state) {
+            return false;
+        }
+        !(exempt_recent_places
+            && recent_places.is_some_and(|shard| {
+                is_recent_place_in_world(&shard.read(), cell, now_ms, recent_grace_ms)
+            }))
     };
 
     let pred_loc = physics_predicted_location(data);
-    let cur_eye = eye_position_for_protocol(&data.location, data.sneaking, data.protocol_version);
-    let pred_eye = eye_position_for_protocol(&pred_loc, data.sneaking, data.protocol_version);
-    let pred_eye_cell = BlockPos::new(
-        pred_eye.0.floor() as i32,
-        pred_eye.1.floor() as i32,
-        pred_eye.2.floor() as i32,
-    );
-    let pred_loc_ok = !cell_occludes(pred_eye_cell)
-        && dda_segment_clear(cur_eye, pred_eye, Some(bed_pos), cell_occludes);
+    let pred_differs = data.location.distance_squared(&pred_loc) > 1e-6;
+    let pred_loc_ok = if pred_differs {
+        let cur_eye = eye_position_for_protocol(&data.location, data.sneaking, data.protocol_version);
+        let pred_eye = eye_position_for_protocol(&pred_loc, data.sneaking, data.protocol_version);
+        let pred_eye_cell = BlockPos::new(
+            pred_eye.0.floor() as i32,
+            pred_eye.1.floor() as i32,
+            pred_eye.2.floor() as i32,
+        );
+        !cell_occludes(pred_eye_cell)
+            && dda_segment_clear(cur_eye, pred_eye, Some(bed_pos), cell_occludes)
+    } else {
+        false
+    };
 
     let mut candidate_locs = Vec::with_capacity(3);
     candidate_locs.push(data.location);
     if let Some(prev) = data.prev_location {
-        candidate_locs.push(prev);
+        if prev.distance_squared(&data.location) > 1e-6 {
+            candidate_locs.push(prev);
+        }
     }
-    if pred_loc_ok {
+    if pred_loc_ok
+        && candidate_locs
+            .iter()
+            .all(|l| l.distance_squared(&pred_loc) > 1e-6)
+    {
         candidate_locs.push(pred_loc);
     }
 
     let recent_sneak_toggle = now_ms.saturating_sub(data.prev_sneaking_changed_ms) <= 250;
-    let mut eyes = Vec::with_capacity(12);
+    let mut eyes: Vec<(f64, f64, f64)> = Vec::with_capacity(10);
     let mut push_clear_eye = |e: (f64, f64, f64)| {
+        if eyes.iter().any(|o| {
+            (o.0 - e.0).abs() < 1e-4 && (o.1 - e.1).abs() < 1e-4 && (o.2 - e.2).abs() < 1e-4
+        }) {
+            return;
+        }
         let cell = BlockPos::new(e.0.floor() as i32, e.1.floor() as i32, e.2.floor() as i32);
         if cell == bed_pos || !cell_occludes(cell) {
             eyes.push(e);
@@ -6582,19 +7499,21 @@ fn is_bed_occluded(
         } else if data.sneaking {
             push_clear_eye((loc.x, loc.y + 1.27, loc.z));
         }
-        let in_water = is_in_medium(world, loc, blocks, is_liquid);
-        let is_crawling_114 = data.protocol_version >= 477
-            && effective_phase_height(
-                world,
-                loc,
-                loc,
-                data.sneaking,
-                data.protocol_version,
-                in_water,
-                blocks,
-            ) <= 0.6;
-        if (data.protocol_version >= 393 && in_water) || is_crawling_114 {
-            push_clear_eye((loc.x, loc.y + 0.40, loc.z));
+        if data.protocol_version >= 393 {
+            let in_water = is_in_medium(world, loc, blocks, is_liquid);
+            let is_crawling_114 = data.protocol_version >= 477
+                && effective_phase_height(
+                    world,
+                    loc,
+                    loc,
+                    data.sneaking,
+                    data.protocol_version,
+                    in_water,
+                    blocks,
+                ) <= 0.6;
+            if in_water || is_crawling_114 {
+                push_clear_eye((loc.x, loc.y + 0.40, loc.z));
+            }
         }
     }
 
@@ -8395,7 +9314,7 @@ mod tests {
         {
             let entry = engine.players.get(&p).unwrap();
             let d = entry.lock();
-            assert_eq!(d.world, "arena_1");
+            assert_eq!(d.world.as_ref(), "arena_1");
             assert_eq!(d.location, tp_dest);
         }
 
@@ -11844,8 +12763,8 @@ mod tests {
             100,
             None,
         );
-        assert!(engine.recent_world_places.read().contains_key("arena1"));
-        assert!(engine.recent_world_breaks.read().contains_key("arena1"));
+        assert!(engine.recent_world_places.contains_world("arena1"));
+        assert!(engine.recent_world_breaks.contains_world("arena1"));
         // Insert a newer entry > 1500ms later to trigger pruning of expired entries
         engine.record_recent_block_places_at("arena2", &[BlockPos::new(3, 64, 3)], 2500);
         engine.record_recent_block_breaks_at_by(
@@ -11854,10 +12773,10 @@ mod tests {
             2500,
             None,
         );
-        assert!(!engine.recent_world_places.read().contains_key("arena1"));
-        assert!(engine.recent_world_places.read().contains_key("arena2"));
-        assert!(!engine.recent_world_breaks.read().contains_key("arena1"));
-        assert!(engine.recent_world_breaks.read().contains_key("arena2"));
+        assert!(!engine.recent_world_places.contains_world("arena1"));
+        assert!(engine.recent_world_places.contains_world("arena2"));
+        assert!(!engine.recent_world_breaks.contains_world("arena1"));
+        assert!(engine.recent_world_breaks.contains_world("arena2"));
     }
 
     #[test]
@@ -12011,5 +12930,175 @@ mod tests {
         let summit = BW_LOBBY_PARKOUR_PADS.last().unwrap();
         assert_eq!(cur_y, summit.standing_y());
         assert!(summit.contains_xz(cur_x.floor() as i32, cur_z.floor() as i32));
+    }
+
+    #[test]
+    fn perf_invariants_cached_volume_history_cap_batch_cap_dig_cancel_and_alerts() {
+        struct CountingLookup {
+            get_calls: AtomicUsize,
+            sample_box_calls: AtomicUsize,
+        }
+        impl BlockLookup for CountingLookup {
+            fn get_block(&self, _world: &str, pos: BlockPos) -> BlockState {
+                self.get_calls.fetch_add(1, Ordering::Relaxed);
+                if pos.y <= 63 {
+                    BlockState::new(block::STONE, 0)
+                } else {
+                    BlockState::AIR
+                }
+            }
+
+            fn sample_box(
+                &self,
+                _world: &str,
+                _min_x: i32,
+                min_y: i32,
+                _min_z: i32,
+                dx: usize,
+                dy: usize,
+                dz: usize,
+                out: &mut [BlockState],
+            ) {
+                self.sample_box_calls.fetch_add(1, Ordering::Relaxed);
+                for iy in 0..dy {
+                    let y = min_y + iy as i32;
+                    let state = if y <= 63 {
+                        BlockState::new(block::STONE, 0)
+                    } else {
+                        BlockState::AIR
+                    };
+                    let start = iy * dz * dx;
+                    out[start..start + dz * dx].fill(state);
+                }
+            }
+        }
+
+        let engine = AnticheatEngine::new(AnticheatConfig::default());
+        let p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        let counting = CountingLookup {
+            get_calls: AtomicUsize::new(0),
+            sample_box_calls: AtomicUsize::new(0),
+        };
+
+        // 1. Movement uses 1 `sample_box` call and 0 fallback `get_block` calls!
+        let res = engine.check_movement_detailed(
+            p,
+            "world",
+            Location::new(0.75, 64.0, 0.5, 0.0, 0.0, true),
+            &counting,
+            500,
+            10,
+            true,
+        );
+        assert!(res.violations.is_empty());
+        assert!(!res.pending_teleport);
+        assert_eq!(counting.sample_box_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(counting.get_calls.load(Ordering::Relaxed), 0);
+
+        // 2. `check_movement_detailed` reports pending_teleport without second lock round-trip.
+        let tp_dest = Location::new(50.5, 64.0, 50.5, 0.0, 0.0, true);
+        engine.on_player_teleport(p, "world", tp_dest);
+        let stale_res = engine.check_movement_detailed(
+            p,
+            "world",
+            Location::new(0.9, 64.0, 0.5, 0.0, 0.0, true),
+            &counting,
+            550,
+            11,
+            true,
+        );
+        assert!(stale_res.violations.is_empty());
+        assert!(stale_res.pending_teleport);
+        let confirm_res = engine.check_movement_detailed(
+            p,
+            "world",
+            tp_dest,
+            &counting,
+            600,
+            12,
+            true,
+        );
+        assert!(confirm_res.violations.is_empty());
+        assert!(!confirm_res.pending_teleport);
+
+        // 3. `dig_status::CANCEL` performs ZERO `blocks.get_block()` queries!
+        counting.get_calls.store(0, Ordering::Relaxed);
+        let cancel_v = engine.check_dig_with_tool(
+            p,
+            "world",
+            BlockPos::new(51, 64, 50),
+            dig_status::CANCEL,
+            1,
+            None,
+            0,
+            &counting,
+            650,
+            13,
+        );
+        assert!(cancel_v.is_empty());
+        assert_eq!(counting.get_calls.load(Ordering::Relaxed), 0);
+
+        // 4. `position_history` coalesces stationary duplicates and caps at MAX_POSITION_HISTORY.
+        {
+            let player = engine.player_mutex(p).unwrap();
+            let mut d = player.lock();
+            d.position_history.clear();
+            let still = Location::new(10.0, 64.0, 10.0, 0.0, 0.0, true);
+            for i in 0..20u64 {
+                d.push_position_sample_with_window("world", still, 1000 + i * 10, 1000);
+            }
+            assert_eq!(d.position_history.len(), 1);
+            assert_eq!(d.position_history.back().unwrap().timestamp_ms, 1190);
+
+            for i in 0..100u64 {
+                let loc = Location::new(10.0 + (i as f64) * 0.1, 64.0, 10.0, 0.0, 0.0, true);
+                d.push_position_sample_with_window("world", loc, 2000 + i * 5, 5000);
+            }
+            assert_eq!(d.position_history.len(), crate::player::MAX_POSITION_HISTORY);
+        }
+
+        // 5. Mass batch insertion into RecentWorldPlaces & RecentWorldBreaks is capped at 512.
+        let massive_places: Vec<BlockPos> =
+            (0..2000).map(|i| BlockPos::new(i, 64, 0)).collect();
+        engine.record_recent_block_places_at("mass_world", &massive_places, 100);
+        assert!(
+            engine
+                .recent_world_places
+                .world_shard("mass_world")
+                .unwrap()
+                .read()
+                .len()
+                <= MAX_RECENT_BATCH_INSERT
+        );
+        let massive_breaks: Vec<(BlockPos, BlockState)> = (0..2000)
+            .map(|i| (BlockPos::new(i, 64, 1), BlockState::new(block::STONE, 0)))
+            .collect();
+        engine.record_recent_block_breaks_at_by("mass_world", &massive_breaks, 100, None);
+        assert!(
+            engine
+                .recent_world_breaks
+                .world_shard("mass_world")
+                .unwrap()
+                .read()
+                .len()
+                <= MAX_RECENT_BATCH_INSERT
+        );
+
+        // 6. `alert_subscribers()` tracks toggles/sets and cleans up on quit.
+        assert!(engine.alert_subscribers().is_empty());
+        assert!(engine.toggle_alerts(p));
+        assert_eq!(engine.alert_subscribers(), vec![p]);
+        engine.set_alerts(p, false);
+        assert!(engine.alert_subscribers().is_empty());
+        engine.set_alerts(p, true);
+        assert_eq!(engine.alert_subscribers(), vec![p]);
+        engine.on_player_quit(p);
+        assert!(engine.alert_subscribers().is_empty());
+
+        // 7. `set_check_enabled` and `set_language` take effect immediately on compiled config/atomic lang.
+        engine.set_language(ServerLanguage::En);
+        assert_eq!(engine.language(), ServerLanguage::En);
+        engine.set_check_enabled(CheckType::Fly, false);
+        assert!(!engine.compiled_config().check(CheckType::Fly).enabled);
     }
 }

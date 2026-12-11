@@ -2,7 +2,8 @@
 
 use crate::server_api::ServerHandle;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -185,25 +186,46 @@ enum TaskKind {
 
 struct ScheduledTask {
     id: TaskId,
-    plugin_id: String,
+    plugin_id: Arc<str>,
     next_run_tick: u64,
+    executing: Arc<AtomicUsize>,
     kind: TaskKind,
 }
 
 struct InFlightEntry {
-    plugin_id: String,
+    plugin_id: Arc<str>,
     executing: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
 struct SchedulerState {
     current_tick: u64,
-    tasks: Vec<ScheduledTask>,
+    /// Min-heap ordered by `(next_run_tick, TaskId)` for O(1) quiet-tick checks.
+    /// Cancelled task IDs are lazily discarded on pop or compacted when stale entries grow.
+    heap: BinaryHeap<Reverse<(u64, TaskId)>>,
+    tasks: HashMap<TaskId, ScheduledTask>,
     /// Tracks all tasks currently in the active `tick()` due batch (both queued-for-this-tick
     /// and currently executing) so `cancel` / `cancel_plugin` skips unstarted same-tick tasks
     /// and prevents self-cancelled timers from rescheduling.
     in_flight: HashMap<TaskId, InFlightEntry>,
-    plugin_in_flight: HashMap<String, Arc<AtomicUsize>>,
+    plugin_in_flight: HashMap<Arc<str>, Arc<AtomicUsize>>,
+}
+
+impl SchedulerState {
+    fn intern_plugin_id(&self, plugin_id: &str) -> Arc<str> {
+        if let Some((existing, _)) = self.plugin_in_flight.get_key_value(plugin_id) {
+            Arc::clone(existing)
+        } else {
+            Arc::<str>::from(plugin_id)
+        }
+    }
+
+    fn maybe_compact_heap(&mut self) {
+        if self.heap.len() > self.tasks.len().saturating_mul(4).max(64) {
+            let tasks = &self.tasks;
+            self.heap.retain(|Reverse((_, id))| tasks.contains_key(id));
+        }
+    }
 }
 
 /// Host-owned vtable backend for [`TaskScheduler`] so every `parking_lot` lock, queue mutation,
@@ -251,7 +273,6 @@ impl HostTaskSchedulerBackend {
 struct DueTask {
     task: ScheduledTask,
     plugin_counter: Arc<AtomicUsize>,
-    executing: Arc<AtomicUsize>,
 }
 
 struct TickBatchGuard<'a> {
@@ -271,21 +292,28 @@ impl Drop for TickBatchGuard<'_> {
                 state.in_flight.remove(&item.task.id);
             }
         }
+        let mut to_untrack: Vec<(Arc<AtomicUsize>, Arc<AtomicUsize>)> =
+            Vec::with_capacity(remaining.len());
         for item in remaining {
             let DueTask {
                 task,
                 plugin_counter,
-                executing,
             } = item;
+            let executing = Arc::clone(&task.executing);
             // `ErasedOneShot::drop` / `ErasedTimer::drop` catch panics inside their DSO.
             drop(task);
-            executing.store(0, Ordering::SeqCst);
-            plugin_counter.fetch_sub(1, Ordering::SeqCst);
-            self.backend.total_in_flight.fetch_sub(1, Ordering::SeqCst);
-            crate::untrack_held_counter(&executing);
-            crate::untrack_held_counter(&plugin_counter);
-            crate::untrack_held_counter(&self.backend.total_in_flight);
+            executing.fetch_sub(1, Ordering::AcqRel);
+            plugin_counter.fetch_sub(1, Ordering::AcqRel);
+            self.backend.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+            to_untrack.push((executing, plugin_counter));
         }
+        crate::with_held_counters(|held| {
+            for (executing, plugin_counter) in &to_untrack {
+                crate::untrack_held_counter_in(held, executing, 1);
+                crate::untrack_held_counter_in(held, plugin_counter, 1);
+            }
+            crate::untrack_held_counter_in(held, &self.backend.total_in_flight, to_untrack.len());
+        });
         self.backend.drain.notify_if_waiters();
     }
 }
@@ -298,12 +326,14 @@ struct TaskCompletionGuard<'a> {
 
 impl Drop for TaskCompletionGuard<'_> {
     fn drop(&mut self) {
-        self.executing.store(0, Ordering::SeqCst);
-        self.plugin_counter.fetch_sub(1, Ordering::SeqCst);
-        self.backend.total_in_flight.fetch_sub(1, Ordering::SeqCst);
-        crate::untrack_held_counter(&self.executing);
-        crate::untrack_held_counter(&self.plugin_counter);
-        crate::untrack_held_counter(&self.backend.total_in_flight);
+        self.executing.fetch_sub(1, Ordering::AcqRel);
+        self.plugin_counter.fetch_sub(1, Ordering::AcqRel);
+        self.backend.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+        crate::with_held_counters(|held| {
+            crate::untrack_held_counter_in(held, &self.executing, 1);
+            crate::untrack_held_counter_in(held, &self.plugin_counter, 1);
+            crate::untrack_held_counter_in(held, &self.backend.total_in_flight, 1);
+        });
         self.backend.drain.notify_if_waiters();
     }
 }
@@ -311,15 +341,20 @@ impl Drop for TaskCompletionGuard<'_> {
 impl TaskSchedulerBackend for HostTaskSchedulerBackend {
     fn run_later(&self, plugin_id: &str, delay_ticks: u64, task: ErasedOneShot) -> TaskId {
         let id = TaskId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
-        let plugin_id_owned = plugin_id.to_owned();
         let mut state = self.state.lock();
+        let plugin_id_arc = state.intern_plugin_id(plugin_id);
         let next_run_tick = state.current_tick.saturating_add(delay_ticks);
-        state.tasks.push(ScheduledTask {
+        state.tasks.insert(
             id,
-            plugin_id: plugin_id_owned,
-            next_run_tick,
-            kind: TaskKind::OneShot(task),
-        });
+            ScheduledTask {
+                id,
+                plugin_id: plugin_id_arc,
+                next_run_tick,
+                executing: Arc::new(AtomicUsize::new(0)),
+                kind: TaskKind::OneShot(task),
+            },
+        );
+        state.heap.push(Reverse((next_run_tick, id)));
         id
     }
 
@@ -332,26 +367,32 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
     ) -> TaskId {
         let id = TaskId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
         let period_ticks = period_ticks.max(1);
-        let plugin_id_owned = plugin_id.to_owned();
         let mut state = self.state.lock();
+        let plugin_id_arc = state.intern_plugin_id(plugin_id);
         let next_run_tick = state.current_tick.saturating_add(delay_ticks);
-        state.tasks.push(ScheduledTask {
+        state.tasks.insert(
             id,
-            plugin_id: plugin_id_owned,
-            next_run_tick,
-            kind: TaskKind::Timer {
-                period_ticks,
-                func: task,
+            ScheduledTask {
+                id,
+                plugin_id: plugin_id_arc,
+                next_run_tick,
+                executing: Arc::new(AtomicUsize::new(0)),
+                kind: TaskKind::Timer {
+                    period_ticks,
+                    func: task,
+                },
             },
-        });
+        );
+        state.heap.push(Reverse((next_run_tick, id)));
         id
     }
 
     fn cancel(&self, id: TaskId) -> bool {
         let (removed_task, in_flight_entry): (Option<ScheduledTask>, Option<InFlightEntry>) = {
             let mut state = self.state.lock();
-            if let Some(pos) = state.tasks.iter().position(|t| t.id == id) {
-                (Some(state.tasks.swap_remove(pos)), None)
+            if let Some(task) = state.tasks.remove(&id) {
+                state.maybe_compact_heap();
+                (Some(task), None)
             } else {
                 (None, state.in_flight.remove(&id))
             }
@@ -362,6 +403,9 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
             return true;
         }
         if let Some(task) = removed_task {
+            // If this repeating timer was just rescheduled before the prior tick's
+            // `TaskCompletionGuard` finished dropping, wait for it to drain before dropping.
+            self.drain.wait_until_zero(&task.executing);
             // Drop task closure OUTSIDE the scheduler lock.
             drop(task);
             return true;
@@ -376,20 +420,26 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
             Option<Arc<AtomicUsize>>,
         ) = {
             let mut state = self.state.lock();
-            let mut extracted = Vec::new();
-            let mut i = 0;
-            while i < state.tasks.len() {
-                if state.tasks[i].plugin_id == plugin_id {
-                    extracted.push(state.tasks.swap_remove(i));
-                } else {
-                    i += 1;
+            let matching_ids: Vec<TaskId> = state
+                .tasks
+                .iter()
+                .filter(|(_, task)| &*task.plugin_id == plugin_id)
+                .map(|(id, _)| *id)
+                .collect();
+            let mut extracted = Vec::with_capacity(matching_ids.len());
+            for id in matching_ids {
+                if let Some(task) = state.tasks.remove(&id) {
+                    extracted.push(task);
                 }
+            }
+            if !extracted.is_empty() {
+                state.maybe_compact_heap();
             }
 
             let in_flight_before = state.in_flight.len();
             state
                 .in_flight
-                .retain(|_, entry| entry.plugin_id != plugin_id);
+                .retain(|_, entry| &*entry.plugin_id != plugin_id);
             let in_flight_removed = in_flight_before - state.in_flight.len();
             let counter = state.plugin_in_flight.get(plugin_id).cloned();
             (extracted, in_flight_removed, counter)
@@ -407,6 +457,7 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
     fn clear(&self) {
         let removed_tasks = {
             let mut state = self.state.lock();
+            state.heap.clear();
             let tasks = std::mem::take(&mut state.tasks);
             state.in_flight.clear();
             // Retain non-zero `plugin_in_flight` counters while draining so concurrent
@@ -425,54 +476,68 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
     }
 
     fn tick(&self, current_tick: u64, server: &dyn ServerHandle) {
-        let mut due_vec = Vec::new();
+        let mut due_vec: Vec<DueTask> = Vec::new();
         {
             let mut state = self.state.lock();
             state.current_tick = current_tick;
 
-            let existing = std::mem::take(&mut state.tasks);
-            let mut remaining = Vec::with_capacity(existing.len());
-            for task in existing {
-                if task.next_run_tick <= current_tick {
-                    let plugin_counter = Arc::clone(
-                        state
-                            .plugin_in_flight
-                            .entry(task.plugin_id.clone())
-                            .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
-                    );
-                    // Mark `executing = 1` immediately upon moving into `due_vec` so cross-thread
-                    // `cancel(id)` waits until this queued task's closure has actually dropped
-                    // (while same-thread `cancel(id)` avoids self-deadlock via held counter tracking).
-                    let executing = Arc::new(AtomicUsize::new(1));
-                    plugin_counter.fetch_add(1, Ordering::SeqCst);
-                    self.total_in_flight.fetch_add(1, Ordering::SeqCst);
-                    crate::track_held_counter(&executing);
-                    crate::track_held_counter(&plugin_counter);
-                    crate::track_held_counter(&self.total_in_flight);
-                    state.in_flight.insert(
-                        task.id,
-                        InFlightEntry {
-                            plugin_id: task.plugin_id.clone(),
-                            executing: Arc::clone(&executing),
-                        },
-                    );
-                    due_vec.push(DueTask {
-                        task,
-                        plugin_counter,
-                        executing,
-                    });
-                } else {
-                    remaining.push(task);
+            while let Some(&Reverse((scheduled_tick, id))) = state.heap.peek() {
+                if scheduled_tick > current_tick {
+                    break;
                 }
+                state.heap.pop();
+                let matches = state
+                    .tasks
+                    .get(&id)
+                    .is_some_and(|t| t.next_run_tick == scheduled_tick);
+                if !matches {
+                    continue;
+                }
+                let Some(task) = state.tasks.remove(&id) else {
+                    continue;
+                };
+                let plugin_counter = if let Some(counter) = state.plugin_in_flight.get(&task.plugin_id) {
+                    Arc::clone(counter)
+                } else {
+                    let counter = Arc::new(AtomicUsize::new(0));
+                    state
+                        .plugin_in_flight
+                        .insert(Arc::clone(&task.plugin_id), Arc::clone(&counter));
+                    counter
+                };
+                // Increment `executing` immediately upon moving into `due_vec` so cross-thread
+                // `cancel(id)` waits until this queued task's closure has actually dropped
+                // (while same-thread `cancel(id)` avoids self-deadlock via held counter tracking).
+                task.executing.fetch_add(1, Ordering::AcqRel);
+                plugin_counter.fetch_add(1, Ordering::AcqRel);
+                self.total_in_flight.fetch_add(1, Ordering::AcqRel);
+                state.in_flight.insert(
+                    task.id,
+                    InFlightEntry {
+                        plugin_id: Arc::clone(&task.plugin_id),
+                        executing: Arc::clone(&task.executing),
+                    },
+                );
+                due_vec.push(DueTask {
+                    task,
+                    plugin_counter,
+                });
             }
-            state.tasks = remaining;
         }
 
         if due_vec.is_empty() {
             return;
         }
 
-        due_vec.sort_by_key(|d| (d.task.next_run_tick, d.task.id));
+        crate::with_held_counters(|held| {
+            for item in &due_vec {
+                crate::track_held_counter_in(held, &item.task.executing, 1);
+                crate::track_held_counter_in(held, &item.plugin_counter, 1);
+            }
+            crate::track_held_counter_in(held, &self.total_in_flight, due_vec.len());
+        });
+
+        // `BinaryHeap<Reverse<(u64, TaskId)>>` already pops in `(next_run_tick, TaskId)` order.
         let mut batch_guard = TickBatchGuard {
             backend: self,
             due: VecDeque::from(due_vec),
@@ -482,8 +547,8 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
             let DueTask {
                 task,
                 plugin_counter,
-                executing,
             } = due_task;
+            let executing = task.executing;
             let _completion = TaskCompletionGuard {
                 backend: self,
                 plugin_counter,
@@ -533,12 +598,17 @@ impl TaskSchedulerBackend for HostTaskSchedulerBackend {
                         let still_active = state.in_flight.remove(&task_id).is_some();
                         if ok && still_active {
                             let next_run_tick = current_tick.saturating_add(period_ticks);
-                            state.tasks.push(ScheduledTask {
-                                id: task_id,
-                                plugin_id: plugin_id.clone(),
-                                next_run_tick,
-                                kind: TaskKind::Timer { period_ticks, func },
-                            });
+                            state.tasks.insert(
+                                task_id,
+                                ScheduledTask {
+                                    id: task_id,
+                                    plugin_id,
+                                    next_run_tick,
+                                    executing,
+                                    kind: TaskKind::Timer { period_ticks, func },
+                                },
+                            );
+                            state.heap.push(Reverse((next_run_tick, task_id)));
                             None
                         } else {
                             Some(func)

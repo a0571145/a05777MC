@@ -24,6 +24,8 @@ pub struct NpcEntry {
     pub entity_id: EntityId,
     pub spec: NpcSpec,
     pub profile: GameProfile,
+    pub last_yaw_byte: i8,
+    pub last_pitch_byte: i8,
 }
 
 impl NpcEntry {
@@ -51,11 +53,15 @@ impl NpcEntry {
             name: profile_name,
             properties,
         };
+        let last_yaw_byte = spec.location.yaw_byte();
+        let last_pitch_byte = spec.location.pitch_byte();
 
         Self {
             entity_id,
             spec,
             profile,
+            last_yaw_byte,
+            last_pitch_byte,
         }
     }
 

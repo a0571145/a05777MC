@@ -50,7 +50,7 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let repo = repo_root();
 
     let maps_lobby = repo.join("maps/bw_lobby");
-    let maps_lighthouse = repo.join("maps/arenas/lighthouse");
+    let maps_sunspire = repo.join("maps/arenas/sunspire");
     let maps_invasion = repo.join("maps/arenas/invasion");
 
     // 1. Rewritten lobby.toml pointing to real repo maps/bw_lobby
@@ -89,14 +89,14 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
 
     for (name, target_map) in [
-        ("lighthouse.toml", &maps_lighthouse),
-        ("lighthouse_doubles.toml", &maps_lighthouse),
+        ("sunspire.toml", &maps_sunspire),
+        ("sunspire_doubles.toml", &maps_sunspire),
         ("invasion.toml", &maps_invasion),
     ] {
         let arena_raw = std::fs::read_to_string(repo.join("config/bedwars/arenas").join(name))?;
         let arena_rewritten = arena_raw
             .replace(
-                "world_dir = \"maps/arenas/lighthouse\"",
+                "world_dir = \"maps/arenas/sunspire\"",
                 &format!("world_dir = \"{}\"", target_map.display()),
             )
             .replace(
@@ -336,6 +336,9 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
     );
 
     // 4. Void rescue (< void_y = 40.0) teleports back to (0.5, 65.0, 0.5)
+    // First echo the vanilla 1.8.9 post-teleport spawn position so a fast (<1s) login does not
+    // trigger the server's 1.8.9 anti-stale-pre-teleport movement filter when jumping 30 blocks.
+    hub_legacy.send_position(0.5, 65.0, 0.5, true).await?;
     hub_legacy.send_position(0.5, 35.0, 0.5, false).await?;
     let (_, _) = hub_legacy
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
@@ -368,7 +371,7 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
     );
 
     let lh_cfg: rustmc_bedwars_api::ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     let lh_wl_y = lh_cfg.waiting_lobby.y;
 
@@ -392,10 +395,10 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         .await?;
     assert_eq!(
         handle.player_world(modern_uuid).as_deref(),
-        Some("arena_lighthouse")
+        Some("arena_sunspire")
     );
 
-    // 6. HubPlayer walks within NPC reach (<= 6.5 blocks) and right-clicks `bw_solo` NPC -> joins `arena_lighthouse`
+    // 6. HubPlayer walks within NPC reach (<= 6.5 blocks) and right-clicks `bw_solo` NPC -> joins `arena_sunspire`
     let near_solo_npc = Location::new(
         solo_npc.location.x + 1.5,
         solo_npc.location.y,
@@ -428,7 +431,7 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         .await?;
     assert_eq!(
         handle.player_world(legacy_uuid).as_deref(),
-        Some("arena_lighthouse")
+        Some("arena_sunspire")
     );
 
     hub_legacy.disconnect().await?;
@@ -530,27 +533,27 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
     let blue_uuid = p_blue.uuid().expect("blue uuid");
 
     let lh_cfg: rustmc_bedwars_api::ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     let lh_wl_y = lh_cfg.waiting_lobby.y;
 
-    // 1. Both players join `lighthouse` arena via `/bw join lighthouse`
-    p_red.send_command("bw join lighthouse").await?;
+    // 1. Both players join `sunspire` arena via `/bw join sunspire`
+    p_red.send_command("bw join sunspire").await?;
     let (_, red_join_pkts) = p_red
         .recv_until(Duration::from_secs(3), true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - lh_wl_y).abs() < 1.5).then_some(())
         })
         .await?;
 
-    p_blue.send_command("bw join lighthouse").await?;
+    p_blue.send_command("bw join sunspire").await?;
     let (_, _) = p_blue
         .recv_until(Duration::from_secs(3), true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - lh_wl_y).abs() < 1.5).then_some(())
         })
         .await?;
 
-    // Force-start match cleanly via `/bw forcestart lighthouse`
-    p_red.send_command("bw forcestart lighthouse").await?;
+    // Force-start match cleanly via `/bw forcestart sunspire`
+    p_red.send_command("bw forcestart sunspire").await?;
     let (_, red_start_pkts) = p_red
         .recv_until(Duration::from_secs(4), true, |pkt| {
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 66.0).abs() < 2.0).then_some(())
@@ -734,13 +737,13 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
         .await?;
     assert_eq!(
         handle.player_world(blue_uuid).as_deref(),
-        Some("arena_lighthouse")
+        Some("arena_sunspire")
     );
     let _ = snap_before_disc;
 
     // 4. Red places a wool block in arena (to verify fast O(changes) rollback) & breaks Blue's real bed
     let repo_arena: rustmc_bedwars_api::ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     let blue_cfg = repo_arena
         .teams
@@ -749,9 +752,9 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
         .expect("blue team config");
     let target_bed_foot = blue_cfg.bed_foot.to_block_pos();
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", target_bed_foot).block_id(),
+        handle.get_block_in("arena_sunspire", target_bed_foot).block_id(),
         26,
-        "expected real ID 26 bed block in maps/arenas/lighthouse"
+        "expected real ID 26 bed block in maps/arenas/sunspire"
     );
 
     // Pick a nearby buildable air spot (avoiding bed_head at bed_foot.z - 1 and player hitbox)
@@ -767,8 +770,8 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
     .into_iter()
     .map(|(x, y, z)| (BlockPos::new(x, y - 1, z), BlockPos::new(x, y, z)))
     .find(|(base, top)| {
-        handle.get_block_in("arena_lighthouse", *base) != BlockState::AIR
-            && handle.get_block_in("arena_lighthouse", *top) == BlockState::AIR
+        handle.get_block_in("arena_sunspire", *base) != BlockState::AIR
+            && handle.get_block_in("arena_sunspire", *top) == BlockState::AIR
     })
     .expect("expected open buildable air spot near Blue bed");
 
@@ -801,7 +804,7 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
     p_red.send_held_item_change(0).await?;
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", placed_wool_pos).block_id(),
+        handle.get_block_in("arena_sunspire", placed_wool_pos).block_id(),
         35,
         "expected Red wool block at {placed_wool_pos:?} before rollback"
     );
@@ -856,7 +859,14 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
     p_red
         .send_use_entity(blue_eid, UseEntityAction::Attack)
         .await?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait for Red's melee combat tag to land before Blue falls into the void so heavy parallel
+    // debug runs never race void death ahead of hit processing.
+    let (_, _) = p_blue2
+        .recv_until(Duration::from_secs(3), true, |pkt| {
+            matches!(pkt, PlayClientbound::UpdateHealth { health, .. } if *health < 20.0)
+                .then_some(())
+        })
+        .await?;
     for dy in [-0.15, -0.45, -0.95, -1.65, -2.6] {
         p_blue2
             .send_position(over_void.x, start_void_y + dy, over_void.z, false)
@@ -893,11 +903,11 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
 
     // Verify pristine rollback restored Blue's 2-block bed (ID 26) AND removed player-placed wool
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", target_bed_foot).block_id(),
+        handle.get_block_in("arena_sunspire", target_bed_foot).block_id(),
         26
     );
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", placed_wool_pos),
+        handle.get_block_in("arena_sunspire", placed_wool_pos),
         BlockState::AIR
     );
 
@@ -1065,7 +1075,7 @@ async fn bedwars_addon_extensions_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
         .services()
         .get::<Arc<dyn BedwarsApi>>()
         .expect("BedwarsApi registered");
-    assert!(bw_api.arenas().iter().any(|a| a.id == "lighthouse"));
+    assert!(bw_api.arenas().iter().any(|a| a.id == "sunspire"));
     server.shutdown();
 
     // Part B: Dynamic `.so` loading of `librustmc_bedwars.so` AND `librustmc_lobby.so`
@@ -1120,10 +1130,10 @@ async fn bedwars_addon_extensions_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
         .services()
         .get::<Arc<dyn BedwarsApi>>()
         .expect("BedwarsApi registered across cdylib boundary");
-    let arena_raw = std::fs::read_to_string(repo_root().join("config/bedwars/arenas/lighthouse.toml"))?
+    let arena_raw = std::fs::read_to_string(repo_root().join("config/bedwars/arenas/sunspire.toml"))?
         .replace(
-            "world_dir = \"maps/arenas/lighthouse\"",
-            &format!("world_dir = \"{}\"", repo_root().join("maps/arenas/lighthouse").display()),
+            "world_dir = \"maps/arenas/sunspire\"",
+            &format!("world_dir = \"{}\"", repo_root().join("maps/arenas/sunspire").display()),
         );
     let arena_cfg: rustmc_bedwars_api::ArenaConfig = toml::from_str(&arena_raw)?;
     dyn_bw_api.register_arena(arena_cfg)?;
@@ -1139,15 +1149,15 @@ async fn bedwars_addon_extensions_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
     let (list_reply, _) = dyn_player
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
             PlayClientbound::ChatMessage { message, .. }
-                if message.to_plain_text().contains("lighthouse") =>
+                if message.to_plain_text().contains("sunspire") =>
             {
                 Some(message.to_plain_text())
             }
             _ => None,
         })
         .await?;
-    assert!(list_reply.contains("lighthouse"));
-    assert!(list_reply.contains("灯塔"));
+    assert!(list_reply.contains("sunspire"));
+    assert!(list_reply.contains("耀日尖塔"));
 
     dyn_server
         .permission_manager()

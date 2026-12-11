@@ -1,0 +1,149 @@
+# RustMC 100% Original BedWars Arena: 落樱神社 (Sakura Shrine)
+# Theme: Spring hillside shrine with vermilion torii gates, quartz & dark-oak pavilions, cherry-blossom trees, and tiered zen courtyard
+# Layout: 8-Team Paired Side-Rush | Mode: solo
+
+id = "sakura_shrine"
+display_name = "落樱神社 (Sakura Shrine)"
+mode = "solo"
+min_players = 2
+max_players = 8
+team_size = 1
+world_name = "arena_sakura_shrine"
+world_dir = "maps/arenas/sakura_shrine"
+void_y = 37.0
+
+[waiting_lobby]
+x = 0.5
+y = 116.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+
+[spectator_spawn]
+x = 0.5
+y = 88.0
+z = -27.5
+yaw = 0.0
+pitch = 34.2
+
+[bounds_min]
+x = -91
+y = 25
+z = -91
+
+[bounds_max]
+x = 91
+y = 110
+z = 91
+
+[[teams]]
+color = "red"
+spawn = { x = -29.5, y = 65.0, z = -66.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = -30, y = 65, z = -61 }
+bed_head = { x = -30, y = 65, z = -60 }
+forge = { x = -29.5, y = 65.0, z = -70.5 }
+shop_npc = { x = -24.5, y = 65.0, z = -67.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = -34.5, y = 65.0, z = -67.5, yaw = -68.2, pitch = 0.0 }
+
+[[teams]]
+color = "blue"
+spawn = { x = 30.5, y = 65.0, z = -66.5, yaw = 0.0, pitch = 0.0 }
+bed_foot = { x = 30, y = 65, z = -61 }
+bed_head = { x = 30, y = 65, z = -60 }
+forge = { x = 30.5, y = 65.0, z = -70.5 }
+shop_npc = { x = 35.5, y = 65.0, z = -67.5, yaw = 68.2, pitch = 0.0 }
+upgrade_npc = { x = 25.5, y = 65.0, z = -67.5, yaw = -68.2, pitch = 0.0 }
+
+[[teams]]
+color = "green"
+spawn = { x = 67.5, y = 65.0, z = -29.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 61, y = 65, z = -30 }
+bed_head = { x = 60, y = 65, z = -30 }
+forge = { x = 71.5, y = 65.0, z = -29.5 }
+shop_npc = { x = 68.5, y = 65.0, z = -24.5, yaw = 158.2, pitch = 0.0 }
+upgrade_npc = { x = 68.5, y = 65.0, z = -34.5, yaw = 21.8, pitch = 0.0 }
+
+[[teams]]
+color = "yellow"
+spawn = { x = 67.5, y = 65.0, z = 30.5, yaw = 90.0, pitch = 0.0 }
+bed_foot = { x = 61, y = 65, z = 30 }
+bed_head = { x = 60, y = 65, z = 30 }
+forge = { x = 71.5, y = 65.0, z = 30.5 }
+shop_npc = { x = 68.5, y = 65.0, z = 35.5, yaw = 158.2, pitch = 0.0 }
+upgrade_npc = { x = 68.5, y = 65.0, z = 25.5, yaw = 21.8, pitch = 0.0 }
+
+[[teams]]
+color = "aqua"
+spawn = { x = 30.5, y = 65.0, z = 67.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = 30, y = 65, z = 61 }
+bed_head = { x = 30, y = 65, z = 60 }
+forge = { x = 30.5, y = 65.0, z = 71.5 }
+shop_npc = { x = 25.5, y = 65.0, z = 68.5, yaw = -111.8, pitch = 0.0 }
+upgrade_npc = { x = 35.5, y = 65.0, z = 68.5, yaw = 111.8, pitch = 0.0 }
+
+[[teams]]
+color = "white"
+spawn = { x = -29.5, y = 65.0, z = 67.5, yaw = 180.0, pitch = 0.0 }
+bed_foot = { x = -30, y = 65, z = 61 }
+bed_head = { x = -30, y = 65, z = 60 }
+forge = { x = -29.5, y = 65.0, z = 71.5 }
+shop_npc = { x = -34.5, y = 65.0, z = 68.5, yaw = -111.8, pitch = 0.0 }
+upgrade_npc = { x = -24.5, y = 65.0, z = 68.5, yaw = 111.8, pitch = 0.0 }
+
+[[teams]]
+color = "pink"
+spawn = { x = -66.5, y = 65.0, z = 30.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -61, y = 65, z = 30 }
+bed_head = { x = -60, y = 65, z = 30 }
+forge = { x = -70.5, y = 65.0, z = 30.5 }
+shop_npc = { x = -67.5, y = 65.0, z = 25.5, yaw = -21.8, pitch = 0.0 }
+upgrade_npc = { x = -67.5, y = 65.0, z = 35.5, yaw = -158.2, pitch = 0.0 }
+
+[[teams]]
+color = "gray"
+spawn = { x = -66.5, y = 65.0, z = -29.5, yaw = -90.0, pitch = 0.0 }
+bed_foot = { x = -61, y = 65, z = -30 }
+bed_head = { x = -60, y = 65, z = -30 }
+forge = { x = -70.5, y = 65.0, z = -29.5 }
+shop_npc = { x = -67.5, y = 65.0, z = -34.5, yaw = -21.8, pitch = 0.0 }
+upgrade_npc = { x = -67.5, y = 65.0, z = -24.5, yaw = -158.2, pitch = 0.0 }
+
+[[diamond_generators]]
+x = 0.5
+y = 66.0
+z = -48.5
+
+[[diamond_generators]]
+x = 49.5
+y = 66.0
+z = 0.5
+
+[[diamond_generators]]
+x = 0.5
+y = 66.0
+z = 49.5
+
+[[diamond_generators]]
+x = -48.5
+y = 66.0
+z = 0.5
+
+[[emerald_generators]]
+x = 10.5
+y = 65.0
+z = -9.5
+
+[[emerald_generators]]
+x = 10.5
+y = 65.0
+z = 10.5
+
+[[emerald_generators]]
+x = -9.5
+y = 65.0
+z = 10.5
+
+[[emerald_generators]]
+x = -9.5
+y = 65.0
+z = -9.5

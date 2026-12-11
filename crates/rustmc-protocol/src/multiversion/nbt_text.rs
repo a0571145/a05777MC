@@ -161,11 +161,9 @@ impl NbtValue {
     }
 }
 
+#[inline]
 fn write_nbt_str(out: &mut Vec<u8>, s: &str) {
-    let encoded = crate::varint::encode_modified_utf8_truncated(s, u16::MAX as usize);
-    let len = encoded.len() as u16;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&encoded);
+    crate::varint::write_nbt_str_into(out, s);
 }
 
 fn is_empty_key_wrapper_compound(val: &NbtValue) -> bool {
@@ -838,10 +836,136 @@ fn chat_component_to_nbt_entries_impl(
     entries
 }
 
+#[inline]
+fn stream_nbt_string_field(out: &mut Vec<u8>, key: &str, value: &str) {
+    out.push(0x08);
+    write_nbt_str(out, key);
+    write_nbt_str(out, value);
+}
+
+#[inline]
+fn stream_nbt_bool_byte_field(out: &mut Vec<u8>, key: &str, value: bool) {
+    out.push(0x01);
+    write_nbt_str(out, key);
+    out.push(u8::from(value));
+}
+
+fn stream_click_event_nbt(out: &mut Vec<u8>, click: &ClickEvent, modern_1_21_5: bool) {
+    let action_name = match click.action {
+        ClickAction::OpenUrl => "open_url",
+        ClickAction::RunCommand => "run_command",
+        ClickAction::SuggestCommand => "suggest_command",
+        ClickAction::ChangePage => "change_page",
+        ClickAction::CopyToClipboard => "copy_to_clipboard",
+    };
+    if modern_1_21_5 {
+        if click.action == ClickAction::OpenUrl && !is_valid_http_url(&click.value) {
+            return;
+        }
+        out.push(0x0A);
+        write_nbt_str(out, "click_event");
+        stream_nbt_string_field(out, "action", action_name);
+        match click.action {
+            ClickAction::OpenUrl => {
+                stream_nbt_string_field(out, "url", &click.value);
+            }
+            ClickAction::RunCommand | ClickAction::SuggestCommand => {
+                let sanitized = sanitize_command_str(&click.value);
+                stream_nbt_string_field(out, "command", &sanitized);
+            }
+            ClickAction::ChangePage => {
+                let page = click.value.trim().parse::<i32>().unwrap_or(1).max(1);
+                out.push(0x03);
+                write_nbt_str(out, "page");
+                out.extend_from_slice(&page.to_be_bytes());
+            }
+            ClickAction::CopyToClipboard => {
+                stream_nbt_string_field(out, "value", &click.value);
+            }
+        }
+        out.push(0x00);
+    } else {
+        out.push(0x0A);
+        write_nbt_str(out, "clickEvent");
+        stream_nbt_string_field(out, "action", action_name);
+        stream_nbt_string_field(out, "value", &click.value);
+        out.push(0x00);
+    }
+}
+
+fn stream_chat_component_nbt_body(out: &mut Vec<u8>, component: &ChatComponent, protocol: i32) {
+    let modern_1_21_5 = protocol >= 770;
+    if let Some(ref text) = component.text {
+        stream_nbt_string_field(out, "text", text);
+    } else if let Some(ref translate) = component.translate {
+        stream_nbt_string_field(out, "translate", translate);
+        if !component.with.is_empty() {
+            out.push(0x09); // TAG_List
+            write_nbt_str(out, "with");
+            out.push(0x0A); // elem_type = TAG_Compound
+            out.extend_from_slice(&(component.with.len() as i32).to_be_bytes());
+            for child in &component.with {
+                stream_chat_component_nbt_body(out, child, protocol);
+            }
+        }
+    } else {
+        stream_nbt_string_field(out, "text", "");
+    }
+
+    if let Some(color) = component.effective_color_str() {
+        stream_nbt_string_field(out, "color", color);
+    }
+    if let Some(bold) = component.bold {
+        stream_nbt_bool_byte_field(out, "bold", bold);
+    }
+    if let Some(italic) = component.italic {
+        stream_nbt_bool_byte_field(out, "italic", italic);
+    }
+    if let Some(underlined) = component.underlined {
+        stream_nbt_bool_byte_field(out, "underlined", underlined);
+    }
+    if let Some(strikethrough) = component.strikethrough {
+        stream_nbt_bool_byte_field(out, "strikethrough", strikethrough);
+    }
+    if let Some(obfuscated) = component.obfuscated {
+        stream_nbt_bool_byte_field(out, "obfuscated", obfuscated);
+    }
+    if let Some(ref insertion) = component.insertion {
+        stream_nbt_string_field(out, "insertion", insertion);
+    }
+    if let Some(ref click) = component.click_event {
+        stream_click_event_nbt(out, click, modern_1_21_5);
+    }
+    if let Some(ref hover) = component.hover_event {
+        if let Some((name, val)) = encode_hover_event_nbt(hover, protocol) {
+            out.push(val.tag_id());
+            write_nbt_str(out, &name);
+            write_payload(out, &val, modern_1_21_5);
+        }
+    }
+    if !component.extra.is_empty() {
+        out.push(0x09); // TAG_List
+        write_nbt_str(out, "extra");
+        out.push(0x0A); // elem_type = TAG_Compound
+        out.extend_from_slice(&(component.extra.len() as i32).to_be_bytes());
+        for child in &component.extra {
+            stream_chat_component_nbt_body(out, child, protocol);
+        }
+    }
+    out.push(0x00); // TAG_End
+}
+
+#[inline]
+fn stream_chat_component_nbt(out: &mut Vec<u8>, component: &ChatComponent, protocol: i32) {
+    out.push(0x0A); // Anonymous Network NBT root TAG_Compound
+    stream_chat_component_nbt_body(out, component, protocol);
+}
+
 /// Encodes a [`ChatComponent`] as a `1.20.3+` anonymous Network NBT compound (`0x0A ... 0x00`).
 pub fn encode_chat_component_nbt(component: &ChatComponent) -> Vec<u8> {
-    let entries = chat_component_to_nbt_entries(component);
-    NbtValue::encode_network_compound_for_protocol(&entries, 765)
+    let mut out = Vec::with_capacity(64);
+    stream_chat_component_nbt(&mut out, component, 765);
+    out
 }
 
 /// Encodes a [`ChatComponent`] as anonymous Network NBT tailored to `version` (`>= 770` uses `click_event`/`hover_event`).
@@ -849,19 +973,20 @@ pub fn encode_chat_component_nbt_for_version(
     component: &ChatComponent,
     version: ProtocolVersion,
 ) -> Vec<u8> {
-    let entries = chat_component_to_nbt_entries_for_version(component, version);
-    NbtValue::encode_network_compound_for_protocol(&entries, version.protocol)
+    let mut out = Vec::with_capacity(64);
+    stream_chat_component_nbt(&mut out, component, version.protocol);
+    out
 }
 
 /// Writes a [`ChatComponent`] using JSON string (`< 765`, downgrading RGB hex colors for `< 735`)
-/// or Network NBT (`>= 765`).
+/// or Network NBT (`>= 765`), streaming NBT directly into `writer` with zero intermediate AST allocations.
 pub fn write_text_component(
     writer: &mut PacketWriter,
     component: &ChatComponent,
     version: ProtocolVersion,
 ) {
     if version.uses_nbt_text_component() {
-        writer.write_bytes(&encode_chat_component_nbt_for_version(component, version));
+        stream_chat_component_nbt(writer.as_mut_vec(), component, version.protocol);
     } else if version.protocol < 735 {
         writer.write_string(&component.to_json_string_legacy());
     } else {
@@ -1406,15 +1531,19 @@ fn parse_hover_event_nbt(
 
 /// Encodes chunk `MOTION_BLOCKING` heightmaps as Named NBT (`< 764`) or Network NBT (`764..=769`).
 pub fn encode_heightmaps_nbt(network_nbt: bool, motion_blocking: &[i64]) -> Vec<u8> {
-    let entries = vec![(
-        "MOTION_BLOCKING".to_string(),
-        NbtValue::LongArray(motion_blocking.to_vec()),
-    )];
-    if network_nbt {
-        NbtValue::encode_network_compound(&entries)
-    } else {
-        NbtValue::encode_named_compound("", &entries)
+    let mut out = Vec::with_capacity(28 + motion_blocking.len() * 8);
+    out.push(0x0A); // TAG_Compound
+    if !network_nbt {
+        out.extend_from_slice(&0u16.to_be_bytes()); // root name ""
     }
+    out.push(0x0C); // TAG_Long_Array
+    write_nbt_str(&mut out, "MOTION_BLOCKING");
+    out.extend_from_slice(&(motion_blocking.len() as i32).to_be_bytes());
+    for &v in motion_blocking {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.push(0x00); // TAG_End
+    out
 }
 
 #[cfg(test)]
@@ -1951,6 +2080,85 @@ mod tests {
             "https://user@example.com:443/v1",
         ] {
             assert!(is_valid_http_url(good), "should accept {good:?}");
+        }
+    }
+
+    #[test]
+    fn write_nbt_str_ascii_fast_path_and_streaming_text_component_byte_equivalence() {
+        // 1. Verify write_nbt_str matches encode_modified_utf8_truncated across ASCII, NUL, §, emoji, and > u16::MAX
+        let oversized_ascii = "A".repeat(u16::MAX as usize + 500);
+        let cases = [
+            "",
+            "BedWars Lobby #1",
+            "plain_ascii_0123456789!@#$%^&*()",
+            "contains\0nul\0bytes",
+            "§c§lBED WARS §7(§e16/16§7)",
+            "emoji 😀🚀🔥 mixed",
+            oversized_ascii.as_str(),
+        ];
+        for s in cases {
+            let mut fast = Vec::new();
+            write_nbt_str(&mut fast, s);
+
+            let ref_encoded = crate::varint::encode_modified_utf8_truncated(s, u16::MAX as usize);
+            let mut expected = Vec::with_capacity(2 + ref_encoded.len());
+            expected.extend_from_slice(&(ref_encoded.len() as u16).to_be_bytes());
+            expected.extend_from_slice(&ref_encoded);
+
+            assert_eq!(fast, expected, "write_nbt_str mismatch for len={}", s.len());
+        }
+
+        // 2. Verify streaming write_text_component / encode_chat_component_nbt_for_version is
+        //    byte-for-byte identical to AST-based NbtValue::encode_network_compound_for_protocol
+        let rich = ChatComponent::text("§6[MVP+] ")
+            .with_hex_color("#FFAA00")
+            .bold(true)
+            .italic(false)
+            .underlined(true)
+            .strikethrough(false)
+            .obfuscated(false)
+            .insertion("Alex")
+            .click_event(ClickEvent::run_command("/say §ahello\nworld"))
+            .hover_event(HoverEvent::show_text(
+                ChatComponent::text("Click to party!").color(ChatColor::Aqua),
+            ))
+            .extra(
+                ChatComponent::text("Alex")
+                    .color(ChatColor::Gold)
+                    .click_event(ClickEvent::open_url("https://example.com/profile")),
+            )
+            .extra(
+                ChatComponent::translate(
+                    "chat.type.text",
+                    vec![
+                        ChatComponent::text("Bob").color(ChatColor::Green),
+                        ChatComponent::text("gg!").click_event(ClickEvent::change_page("3")),
+                    ],
+                )
+                .click_event(ClickEvent::copy_to_clipboard("play.rustmc.net")),
+            )
+            .extra(
+                ChatComponent::text("BadURL")
+                    .click_event(ClickEvent::open_url("javascript:alert(1)")),
+            )
+            .extra(ChatComponent::default());
+
+        for ver in [
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_20_6,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_3,
+        ] {
+            let expected = NbtValue::encode_network_compound_for_protocol(
+                &chat_component_to_nbt_entries_for_version(&rich, ver),
+                ver.protocol,
+            );
+            let streamed = encode_chat_component_nbt_for_version(&rich, ver);
+            assert_eq!(streamed, expected, "streamed NBT mismatch for {ver}");
+
+            let mut w = PacketWriter::new();
+            write_text_component(&mut w, &rich, ver);
+            assert_eq!(w.as_slice(), expected.as_slice(), "write_text_component mismatch for {ver}");
         }
     }
 }

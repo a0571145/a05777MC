@@ -125,6 +125,19 @@ pub trait BedwarsApi: Send + Sync {
         false
     }
 
+    /// Registers a batch of plugin-placed blocks in `arena_id` under a single lock acquisition
+    /// so players can break them and arena reset rolls them back.
+    fn register_placed_blocks_batch(
+        &self,
+        arena_id: &str,
+        positions: &[BlockPos],
+    ) -> anyhow::Result<()> {
+        for &pos in positions {
+            let _ = self.register_placed_block(arena_id, pos);
+        }
+        Ok(())
+    }
+
     /// Returns `(team_color, bed_foot, bed_head)` for every active team in `arena_id`.
     fn arena_team_beds(&self, _arena_id: &str) -> Vec<(TeamColor, BlockPos, BlockPos)> {
         Vec::new()

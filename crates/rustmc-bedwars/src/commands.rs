@@ -493,7 +493,8 @@ impl CommandHandler for BedwarsCommand {
                                 );
                                 return Ok(());
                             }
-                            self.manager.global.write().lobby_world = world.clone();
+                            Arc::make_mut(&mut *self.manager.global.write()).lobby_world =
+                                world.clone();
                         } else if let Some(uuid) = ctx.sender.uuid() {
                             if let Some(w) = ctx.server.player_world(uuid) {
                                 if !ctx.server.world_names().iter().any(|wn| wn == &w) {
@@ -507,7 +508,7 @@ impl CommandHandler for BedwarsCommand {
                                     );
                                     return Ok(());
                                 }
-                                self.manager.global.write().lobby_world = w;
+                                Arc::make_mut(&mut *self.manager.global.write()).lobby_world = w;
                             }
                         }
                         let current = self.manager.global.read().lobby_world.clone();

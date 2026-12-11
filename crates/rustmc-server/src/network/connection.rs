@@ -7,18 +7,16 @@ use crate::auth::{
 };
 use crate::network::bungee;
 use crate::play;
-use crate::server::{
-    chunk_data_packet_for, chunks_in_radius, is_empty_chunk_unload_packet, ConnectedPlayer,
-    ServerInner,
-};
+use crate::server::{chunks_in_radius, ConnectedPlayer, OutboundPacket, ServerInner};
 use rand::RngCore;
 use rustmc_plugin::{
     PlayerJoinEvent, PlayerPreLoginEvent, PlayerQuitEvent, ServerHandle, ServerPingEvent,
 };
 use rustmc_protocol::multiversion::{
-    build_post_known_packs_config_packets, build_pre_known_packs_config_packets,
-    client_accepted_minecraft_core_pack, ConfigClientbound, ConfigServerbound,
-    EncryptionVerifyChallenge, LoginAcknowledged, ProtocolVersion, VersionTranslator,
+    build_post_known_packs_config_preframed, build_pre_known_packs_config_packets,
+    client_accepted_minecraft_core_pack, encode_play_update_tags_cached, ConfigClientbound,
+    ConfigServerbound, EncryptionVerifyChallenge, LoginAcknowledged, ProtocolVersion,
+    VersionTranslator, NO_PACKET_ID,
 };
 use rustmc_protocol::{
     decode_mc_brand, encode_mc_brand, entity_flags, EntityMetadata, HandshakingServerbound,
@@ -27,7 +25,7 @@ use rustmc_protocol::{
     StatusServerbound, VersionInfo, MC_BRAND_CHANNEL,
 };
 use rustmc_types::{
-    format_uuid_hyphenated, ChatComponent, Dimension, GameProfile, MultiVersionConfig,
+    format_uuid_hyphenated, ChatComponent, GameProfile, MultiVersionConfig,
     PlayerAbilities, ServerLanguage, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
 };
 use rustmc_world::PlayerState;
@@ -176,8 +174,7 @@ impl LoginReservation {
             return Err(reason);
         }
 
-        self.server.players.insert(uuid, Arc::clone(&player));
-        self.server.players_by_name.insert(profile_lower, uuid);
+        self.server.register_online_player(player, profile_lower);
         Ok(())
     }
 }
@@ -208,23 +205,33 @@ impl PlayerSessionGuard {
         let entity_id = self.player.entity_id;
         let profile_name = self.player.profile.name.clone();
 
-        let mut removed_current = false;
-        {
+        let removed_current = {
             let _login_guard = self.server.login_lock.lock();
-            if self
-                .server
-                .players
-                .get(&uuid)
-                .is_some_and(|p| p.entity_id == entity_id)
-            {
-                self.server.players.remove(&uuid);
-                self.server
-                    .players_by_name
-                    .remove(&profile_name.to_ascii_lowercase());
-                removed_current = true;
-            }
-        }
+            self.server
+                .unregister_online_player(uuid, entity_id, &profile_name.to_ascii_lowercase())
+                .is_some()
+        };
         if removed_current {
+            if self.player.chunk_resync_due.lock().take().is_some() {
+                let _ = self.server.pending_chunk_resync_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(1)),
+                );
+            }
+            let pending_npc_len = {
+                let mut pending = self.player.pending_npc_tab_removals.lock();
+                let n = pending.len();
+                pending.clear();
+                n
+            };
+            if pending_npc_len > 0 {
+                let _ = self.server.pending_npc_tab_removal_count.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(pending_npc_len)),
+                );
+            }
             self.server.return_cursor_item(&self.player);
             self.server.set_player_open_container(&self.player, None);
             *self.player.gui_window_slots.lock() = None;
@@ -236,16 +243,37 @@ impl PlayerSessionGuard {
                 .hidden_players
                 .retain(|&(viewer, target)| viewer != uuid && target != uuid);
 
-            // Evict empty personal ender chest entries on disconnect to prevent unbounded growth.
+            // Evict empty personal ender chest entries on disconnect and cap offline entries to
+            // prevent unbounded memory growth across long-lived server sessions.
             self.server.ender_chests.remove_if(&uuid, |_, container| {
                 container
                     .lock()
                     .iter()
                     .all(|slot| slot.as_ref().is_none_or(|item| item.is_empty()))
             });
+            const MAX_CACHED_OFFLINE_ENDER_CHESTS: usize = 1024;
+            if self.server.ender_chests.len() > MAX_CACHED_OFFLINE_ENDER_CHESTS {
+                let offline_keys: Vec<Uuid> = self
+                    .server
+                    .ender_chests
+                    .iter()
+                    .filter(|e| !self.server.players.contains_key(e.key()))
+                    .take(256)
+                    .map(|e| *e.key())
+                    .collect();
+                for stale_uuid in offline_keys {
+                    if !self.server.players.contains_key(&stale_uuid) {
+                        self.server.ender_chests.remove(&stale_uuid);
+                    }
+                }
+            }
 
             self.server
-                .despawn_player_from_all_trackers(uuid, entity_id, true);
+                .prune_disconnected_player_from_teams(uuid, &profile_name);
+            self.server
+                .clear_viewer_tracking_on_disconnect(&self.player);
+            self.server
+                .despawn_player_from_all_trackers(&self.player, true);
 
             let mut quit_ev = PlayerQuitEvent {
                 uuid,
@@ -478,6 +506,7 @@ async fn run_configuration_phase(
     translator: &VersionTranslator,
     version: ProtocolVersion,
     timeout: Duration,
+    deferred_compression: Option<i32>,
 ) -> anyhow::Result<Option<ConfigPhaseResult>> {
     let lang = server.config.language;
     let mut shutdown_rx = server.shutdown_rx.clone();
@@ -524,6 +553,12 @@ async fn run_configuration_phase(
         return Ok(None);
     }
 
+    // 26.4+ (`>= 778`): activate previously negotiated compression right after receiving
+    // uncompressed `LoginAcknowledged`, matching vanilla `ServerLoginPacketListenerImpl`.
+    if let Some(threshold) = deferred_compression {
+        stream.set_compression(threshold);
+    }
+
     let server_cap = server.config.world.view_distance.clamp(2, 16);
     let mut result = ConfigPhaseResult {
         view_distance: None,
@@ -538,13 +573,14 @@ async fn run_configuration_phase(
     let mut next_ka_id: i64 = 1;
     let mut last_sent_ka_id: Option<i64> = None;
 
-    // Stage 1: send minecraft:brand + (on >= 766) ClientboundKnownPacks.
+    // Stage 1: buffer minecraft:brand + (on >= 766) ClientboundKnownPacks and flush ONCE.
     for (cfg_id, cfg_payload) in build_pre_known_packs_config_packets(version, "RustMC 1.8.9-26.4")
     {
         if cfg_id >= 0 {
-            write_raw_with_timeout(stream, cfg_id, &cfg_payload, WRITE_TIMEOUT).await?;
+            stream.buffer_raw_packet(cfg_id, &cfg_payload)?;
         }
     }
+    flush_with_timeout(stream, WRITE_TIMEOUT).await?;
 
     let accepted_core_pack = if version.protocol >= 766 {
         let mut deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
@@ -650,14 +686,18 @@ async fn run_configuration_phase(
         false
     };
 
-    // Stage 2: send RegistryData (inline NBT unless client accepted core pack) + UpdateTags + FinishConfiguration.
-    for (cfg_id, cfg_payload) in
-        build_post_known_packs_config_packets(version, accepted_core_pack)
-    {
-        if cfg_id >= 0 {
-            write_raw_with_timeout(stream, cfg_id, &cfg_payload, WRITE_TIMEOUT).await?;
+    // Stage 2: buffer pre-compressed RegistryData + UpdateTags + FinishConfiguration and flush in
+    // cohesive batches (zero per-client Zlib compression and 1 syscall instead of ~20).
+    let compression_threshold = stream.codec().compression_threshold().unwrap_or(-1);
+    let post_frames =
+        build_post_known_packs_config_preframed(version, accepted_core_pack, compression_threshold);
+    for frame in post_frames.iter() {
+        stream.buffer_preframed(frame.as_ref());
+        if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+            flush_with_timeout(stream, WRITE_TIMEOUT).await?;
         }
     }
+    flush_with_timeout(stream, WRITE_TIMEOUT).await?;
 
     let mut deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
     loop {
@@ -787,23 +827,27 @@ async fn handle_status(
         (PROTOCOL_VERSION_1_8_9, MC_VERSION_1_8_9.to_string())
     };
 
-    let online_players = server.all_players();
+    let online_count = server.online_player_count();
     let mut ping_ev = ServerPingEvent {
         motd: ChatComponent::from_legacy_str(&server.config.network.motd),
         max_players: server.config.network.max_players as usize,
-        online_players: online_players.len(),
+        online_players: online_count,
         protocol_version: reported_protocol,
         version_name: reported_version,
         remote_addr: peer_addr,
     };
     server.events.fire(&mut ping_ev);
 
-    let sample = online_players
+    let sample = server
+        .players
         .iter()
         .take(12)
-        .map(|p| PlayerSample {
-            name: p.profile.name.clone(),
-            id: format_uuid_hyphenated(&p.profile.uuid),
+        .map(|entry| {
+            let p = entry.value();
+            PlayerSample {
+                name: p.profile.name.clone(),
+                id: format_uuid_hyphenated(&p.profile.uuid),
+            }
         })
         .collect();
 
@@ -857,16 +901,10 @@ async fn write_translated_with_timeout(
     Ok(())
 }
 
-async fn write_translated(
-    stream: &mut MinecraftStream<TcpStream>,
-    translator: &mut VersionTranslator,
-    pkt: &PlayClientbound,
-) -> anyhow::Result<()> {
-    write_translated_with_timeout(stream, translator, pkt, WRITE_TIMEOUT).await
-}
-
 const WRITE_FLUSH_THRESHOLD_BYTES: usize = 32 * 1024;
-const MAX_OUTBOUND_DRAIN_BURST: usize = 64;
+const LOW_PRIORITY_FLUSH_THRESHOLD_BYTES: usize = 16 * 1024;
+const LOW_PRIORITY_FLUSH_DELAY: Duration = Duration::from_millis(4);
+const MAX_OUTBOUND_DRAIN_BURST: usize = 128;
 
 async fn flush_with_timeout(
     stream: &mut MinecraftStream<TcpStream>,
@@ -946,45 +984,61 @@ async fn flush_play_cancellable(
     }
 }
 
+#[inline]
+fn is_disconnect_outbound(pkt: &OutboundPacket) -> bool {
+    matches!(pkt, OutboundPacket::Play(inner) if matches!(**inner, PlayClientbound::Disconnect { .. }))
+}
+
 async fn buffer_play_cancellable(
     stream: &mut MinecraftStream<TcpStream>,
     translator: &mut VersionTranslator,
-    pkt: &PlayClientbound,
+    outbound: &OutboundPacket,
     player: &ConnectedPlayer,
     pending_teleport_dest: &mut Option<(f64, f64, f64, Instant)>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> PlayWriteStatus {
-    let is_disconnect = matches!(pkt, PlayClientbound::Disconnect { .. });
-    let teleport_dest = match pkt {
-        PlayClientbound::PlayerPositionAndLook { x, y, z, .. } => Some((*x, *y, *z)),
-        _ => None,
-    };
-    let encoded = translator.encode_play_clientbound(pkt);
-    if let Some((tx, ty, tz)) = teleport_dest {
-        // `translator.encode_play_clientbound` has now pushed the teleport ID into
-        // `translator.pending_teleports`, so hand off tracking from `pending_outbound_teleports`.
-        let _ = player.pending_outbound_teleports.try_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |v| Some(v.saturating_sub(1)),
-        );
-        *pending_teleport_dest = Some((tx, ty, tz, Instant::now()));
-    }
-    let Ok(frames) = encoded else {
-        return PlayWriteStatus::IoError;
-    };
-    for (id, payload) in frames {
-        if stream.buffer_raw_packet(id, &payload).is_err() {
-            return PlayWriteStatus::IoError;
-        }
-        if !is_disconnect && stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
-            let status = flush_play_cancellable(stream, player, shutdown_rx).await;
-            if status != PlayWriteStatus::Ok {
-                return status;
+    match outbound {
+        OutboundPacket::PreFramed(frame) | OutboundPacket::PreFramedLowPriority(frame) => {
+            stream.buffer_preframed(frame.as_ref());
+            if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+                return flush_play_cancellable(stream, player, shutdown_rx).await;
             }
+            PlayWriteStatus::Ok
+        }
+        OutboundPacket::Play(pkt) => {
+            let is_disconnect = matches!(**pkt, PlayClientbound::Disconnect { .. });
+            let teleport_dest = match &**pkt {
+                PlayClientbound::PlayerPositionAndLook { x, y, z, .. } => Some((*x, *y, *z)),
+                _ => None,
+            };
+            let encoded = translator.encode_play_clientbound(pkt);
+            if let Some((tx, ty, tz)) = teleport_dest {
+                // `translator.encode_play_clientbound` has now pushed the teleport ID into
+                // `translator.pending_teleports`, so hand off tracking from `pending_outbound_teleports`.
+                let _ = player.pending_outbound_teleports.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |v| Some(v.saturating_sub(1)),
+                );
+                *pending_teleport_dest = Some((tx, ty, tz, Instant::now()));
+            }
+            let Ok(frames) = encoded else {
+                return PlayWriteStatus::IoError;
+            };
+            for (id, payload) in frames {
+                if stream.buffer_raw_packet(id, &payload).is_err() {
+                    return PlayWriteStatus::IoError;
+                }
+                if !is_disconnect && stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+                    let status = flush_play_cancellable(stream, player, shutdown_rx).await;
+                    if status != PlayWriteStatus::Ok {
+                        return status;
+                    }
+                }
+            }
+            PlayWriteStatus::Ok
         }
     }
-    PlayWriteStatus::Ok
 }
 
 async fn handle_login_and_play(
@@ -1104,6 +1158,244 @@ async fn handle_login_and_play(
             true,
         )
     } else if server.config.network.online_mode {
+        if version.uses_26_4_deferred_connection_options() {
+            // Minecraft `26.4+` (`>= 778`) Login Encryption:
+            // X25519 (`XDH`) + HKDF-SHA256 + HmacSHA256 + separate-key/IV AES-128-CFB8
+            // activated via `ClientboundApplyOptionsPacket (0x06)` <-> `ServerboundOptionsAppliedPacket (0x05)`.
+            let mut priv_bytes = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut priv_bytes);
+            let mut salt_bytes = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut salt_bytes);
+            let salt = i64::from_be_bytes(salt_bytes);
+            let server_kp = rustmc_protocol::X25519KeyPair::from_private_bytes(priv_bytes);
+            let should_authenticate = server.session_verifier.should_authenticate();
+
+            let (req_id, req_payload) = translator.encode_v26_4_key_request(
+                salt,
+                rustmc_protocol::DEFAULT_SERVER_NAME,
+                server_kp.public_key_spki(),
+                should_authenticate,
+            );
+            write_raw_with_timeout(&mut stream, req_id, &req_payload, WRITE_TIMEOUT).await?;
+
+            let (resp_id, resp_payload) = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
+                    return Ok(());
+                }
+                res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
+                    match res {
+                        Ok(Ok(pkt)) => pkt,
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_) => {
+                            send_login_disconnect(
+                                &mut stream,
+                                &translator,
+                                lang.tr("§c加密握手超时。", "§cEncryption handshake timed out."),
+                            ).await;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            let (client_spki, client_signature) =
+                match translator.decode_v26_4_key_response(resp_id, &resp_payload) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            &if lang.is_en() {
+                                format!("§cInvalid encryption response: {err}")
+                            } else {
+                                format!("§c加密响应无效：{err}")
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
+
+            let _crypto_permit = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
+                    return Ok(());
+                }
+                res = tokio::time::timeout(timeout, Arc::clone(&server.crypto_semaphore).acquire_owned()) => {
+                    match res {
+                        Ok(Ok(p)) => p,
+                        _ => {
+                            send_login_disconnect(
+                                &mut stream,
+                                &translator,
+                                lang.tr(
+                                    "§c认证队列繁忙，请稍后重试。",
+                                    "§cAuthentication queue is busy. Please try again shortly.",
+                                ),
+                            ).await;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            let common_info = rustmc_protocol::SessionCommonInfo {
+                protocol_version: version.protocol,
+                salt,
+                authentication_requested: should_authenticate,
+            };
+            let name_for_kdf = name.clone();
+            let derive_res = tokio::task::spawn_blocking(move || {
+                rustmc_protocol::SessionKeys::derive(
+                    rustmc_protocol::SessionSide::Server,
+                    &server_kp,
+                    rustmc_protocol::DEFAULT_SERVER_NAME,
+                    &client_spki,
+                    &name_for_kdf,
+                    common_info,
+                )
+            })
+            .await;
+            drop(_crypto_permit);
+
+            let session_keys = match derive_res {
+                Ok(Ok(keys)) => keys,
+                Ok(Err(err)) => {
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        &if lang.is_en() {
+                            format!("§cKey exchange failed: {err}")
+                        } else {
+                            format!("§c密钥交换失败：{err}")
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Err(_) => {
+                    send_login_disconnect(
+                        &mut stream,
+                        &translator,
+                        lang.tr("§c密钥交换内部错误。", "§cInternal key exchange error."),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
+
+            if !session_keys.verify_integrity_digest(&client_signature) {
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr(
+                        "§c加密完整性签名校验失败。",
+                        "§cEncryption integrity signature mismatch.",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+
+            let iv_pair = session_keys.derive_iv_pair();
+            let auth_digest = session_keys.compute_keys_authentication_digest();
+
+            let verified_profile = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
+                    return Ok(());
+                }
+                res = tokio::time::timeout(
+                    SESSION_VERIFY_TIMEOUT,
+                    server.session_verifier.verify_session(&name, &auth_digest, Some(peer_addr.ip())),
+                ) => {
+                    match res {
+                        Ok(Ok(prof)) => prof,
+                        Ok(Err(err)) => {
+                            send_login_disconnect(
+                                &mut stream,
+                                &translator,
+                                &if lang.is_en() {
+                                    format!("§cSession verification failed: {err}")
+                                } else {
+                                    format!("§c正版会话验证失败：{err}")
+                                },
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            send_login_disconnect(
+                                &mut stream,
+                                &translator,
+                                lang.tr(
+                                    "§c正版会话验证超时，请稍后重试。",
+                                    "§cSession verification timed out. Please try again shortly.",
+                                ),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            // Send `ClientboundApplyOptionsPacket (0x06)` with `FLAG_ENCRYPTION (0x01)` unencrypted,
+            // then immediately enable outbound encryption (the client enables its inbound decryptor
+            // on receiving `0x06` before replying), wait for `ServerboundOptionsAppliedPacket (0x05)`
+            // unencrypted, and then enable inbound decryption.
+            let (apply_id, apply_payload) =
+                translator.encode_v26_4_apply_options(rustmc_protocol::LOGIN_OPTION_ENCRYPTION);
+            write_raw_with_timeout(&mut stream, apply_id, &apply_payload, WRITE_TIMEOUT).await?;
+            stream.enable_outbound_encryption(
+                &session_keys.outbound_stream_key(rustmc_protocol::SessionSide::Server),
+                &iv_pair.outbound_iv(rustmc_protocol::SessionSide::Server),
+            );
+
+            let (ack_id, ack_payload) = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
+                    return Ok(());
+                }
+                res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
+                    match res {
+                        Ok(Ok(pkt)) => pkt,
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_) => {
+                            send_login_disconnect(
+                                &mut stream,
+                                &translator,
+                                lang.tr(
+                                    "§c等待客户端加密确认超时。",
+                                    "§cTimed out waiting for encryption options acknowledgement.",
+                                ),
+                            ).await;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            if let Err(err) = translator.decode_v26_4_options_applied(ack_id, &ack_payload) {
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    &if lang.is_en() {
+                        format!("§cInvalid encryption options acknowledgement: {err}")
+                    } else {
+                        format!("§c无效的加密确认数据包：{err}")
+                    },
+                )
+                .await;
+                return Ok(());
+            }
+
+            stream.enable_inbound_encryption(
+                &session_keys.inbound_stream_key(rustmc_protocol::SessionSide::Server),
+                &iv_pair.inbound_iv(rustmc_protocol::SessionSide::Server),
+            );
+
+            (verified_profile, peer_addr, false)
+        } else {
         // Validate optional 1.19-1.19.2 ProfilePublicKey bounds & expiry up front before
         // issuing EncryptionRequest or allocating crypto permits.
         if let Some(pk) = profile_public_key.as_ref() {
@@ -1381,6 +1673,7 @@ async fn handle_login_and_play(
             }
         };
         (verified_profile, peer_addr, false)
+        }
     } else {
         (GameProfile::offline(name), peer_addr, false)
     };
@@ -1422,17 +1715,27 @@ async fn handle_login_and_play(
 
     // Compression negotiation
     let threshold = server.config.network.compression_threshold;
-    if threshold >= 0 {
+    let deferred_compression = if threshold >= 0 {
         tokio::time::timeout(
             WRITE_TIMEOUT,
             stream.write_packet(&rustmc_protocol::LoginClientbound::SetCompression { threshold }),
         )
         .await
         .map_err(|_| anyhow::anyhow!("SetCompression 写入超时"))??;
-        stream.set_compression(threshold);
-    }
+        if version.uses_26_4_deferred_connection_options() {
+            // 26.4+ (`>= 778`): `SetupCompression` only stages the threshold; compression activates
+            // via `LoginFinished.options (0x02)` right after `LoginAcknowledged`.
+            translator.set_compression_enabled(true);
+            Some(threshold)
+        } else {
+            stream.set_compression(threshold);
+            None
+        }
+    } else {
+        None
+    };
 
-    // LoginSuccess (version-specific UUID/properties format)
+    // LoginSuccess (version-specific UUID/properties/options format)
     let (succ_id, succ_payload) =
         translator.encode_login_success(profile.uuid, &profile.name, &profile.properties);
     write_raw_with_timeout(&mut stream, succ_id, &succ_payload, WRITE_TIMEOUT).await?;
@@ -1447,8 +1750,15 @@ async fn handle_login_and_play(
     let mut config_brand: Option<String> = None;
 
     if version.uses_configuration_state() {
-        let Some(cfg_res) =
-            run_configuration_phase(&server, &mut stream, &translator, version, timeout).await?
+        let Some(cfg_res) = run_configuration_phase(
+            &server,
+            &mut stream,
+            &translator,
+            version,
+            timeout,
+            deferred_compression,
+        )
+        .await?
         else {
             return Ok(());
         };
@@ -1487,8 +1797,9 @@ async fn handle_login_and_play(
         player_state.client_brand = Some(brand);
     }
 
+    // 1..9 + pre-chunk metadata: buffer initial Play Join state packets and flush in ONE batch.
     // 1. JoinGame (VersionTranslator also emits generic.attack_speed=1024.0 for 1.9+ when legacy_pvp_1_8=true)
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::JoinGame {
@@ -1506,7 +1817,7 @@ async fn handle_login_and_play(
 
     // 2. MC|Brand (omitted on 1.20.2+ since minecraft:brand is already sent in Configuration)
     if !version.uses_configuration_state() {
-        write_translated(
+        write_translated_buffered(
             &mut stream,
             &mut translator,
             &PlayClientbound::PluginMessage {
@@ -1517,12 +1828,21 @@ async fn handle_login_and_play(
         .await?;
     }
 
-    // 2b. Play-state UpdateTags (emitted by VersionTranslator ONLY for 1.13–1.20.1 / 393..=763;
+    // 2b. Play-state UpdateTags (emitted ONLY for 1.13–1.20.1 / 393..=763 using static cache;
     // fixes water swimming/buoyancy & ladder climbing on real 1.13–1.20.1 clients, no-op otherwise)
-    write_translated(&mut stream, &mut translator, &PlayClientbound::UpdateTags).await?;
+    if (393..=763).contains(&version.protocol) {
+        let tags_id = version.clientbound_ids_ref().update_tags;
+        if tags_id != NO_PACKET_ID {
+            let payload = encode_play_update_tags_cached(version);
+            stream.buffer_raw_packet(tags_id, &payload)?;
+            if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+                flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
+            }
+        }
+    }
 
     // 3. ServerDifficulty
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::ServerDifficulty {
@@ -1532,7 +1852,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 4. SpawnPosition
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::SpawnPosition {
@@ -1542,7 +1862,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 5. PlayerAbilities
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::PlayerAbilities(PlayerAbilities::from_gamemode(gamemode)),
@@ -1550,7 +1870,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 6. HeldItemChange(0)
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::HeldItemChange { slot: 0 },
@@ -1558,7 +1878,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 7. TimeUpdate
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::TimeUpdate {
@@ -1569,7 +1889,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 8. UpdateHealth
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::UpdateHealth {
@@ -1581,7 +1901,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 9. WindowItems (45 slots)
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::WindowItems {
@@ -1594,7 +1914,7 @@ async fn handle_login_and_play(
     // 10. Initial ChunkData batch within view distance
     // 1.20.3+ (>= 765) requires ChangeGameState(13 = Start waiting for level chunks) before chunks.
     if version.protocol >= 765 {
-        write_translated(
+        write_translated_buffered(
             &mut stream,
             &mut translator,
             &PlayClientbound::ChangeGameState {
@@ -1607,7 +1927,7 @@ async fn handle_login_and_play(
     let spawn_chunk = spawn_loc.chunk_pos();
     // 1.14+ (>= 477) requires SetCenterChunk before initial chunks.
     if version.protocol >= 477 {
-        write_translated(
+        write_translated_buffered(
             &mut stream,
             &mut translator,
             &PlayClientbound::SetCenterChunk {
@@ -1617,13 +1937,18 @@ async fn handle_login_and_play(
         )
         .await?;
     }
-    let sky_light = initial_world.dimension() == Dimension::Overworld;
+    flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
+
+    let norm_threshold = if threshold < 0 { -1 } else { threshold };
     let initial_chunks = chunks_in_radius(spawn_chunk, view_distance as i32);
     let mut prepared_initial = Vec::with_capacity(initial_chunks.len());
     for cpos in initial_chunks {
-        let chunk_pkt = chunk_data_packet_for(&initial_world, cpos, sky_light);
-        if !is_empty_chunk_unload_packet(&chunk_pkt) {
-            prepared_initial.push((cpos, chunk_pkt));
+        if let Some(frames) =
+            server.get_or_encode_chunk_wire_frames(&initial_world, cpos, version, norm_threshold)
+        {
+            if !frames.is_empty() {
+                prepared_initial.push((cpos, frames));
+            }
         }
     }
     let initial_chunk_count = prepared_initial.len() as i32;
@@ -1635,9 +1960,17 @@ async fn handle_login_and_play(
         )
         .await?;
     }
-    for (cpos, chunk_pkt) in prepared_initial {
-        write_translated_buffered(&mut stream, &mut translator, &chunk_pkt).await?;
+    let mut chunks_since_flush = 0usize;
+    for (cpos, frames) in prepared_initial {
+        for frame in frames.iter() {
+            stream.buffer_preframed(frame.as_ref());
+        }
         player_state.loaded_chunks.insert(cpos);
+        chunks_since_flush += 1;
+        if chunks_since_flush >= 16 || stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+            flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
+            chunks_since_flush = 0;
+        }
     }
     if version.protocol >= 764 && initial_chunk_count > 0 {
         write_translated_buffered(
@@ -1651,6 +1984,7 @@ async fn handle_login_and_play(
     }
     flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
 
+    // 11..13: buffer TabList + PlayerPositionAndLook + Initial KeepAlive + Header/Footer and flush ONCE.
     // 11. PlayerListItem(AddPlayer) for self + all currently online players (preserving textures!)
     let existing_players = server.all_players();
     let seen_in_initial_tab: HashSet<Uuid> =
@@ -1666,7 +2000,7 @@ async fn handle_login_and_play(
     for other in &existing_players {
         tab_entries.push(other.to_player_list_entry());
     }
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(tab_entries)),
@@ -1674,7 +2008,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 12. PlayerPositionAndLook
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::PlayerPositionAndLook {
@@ -1692,7 +2026,7 @@ async fn handle_login_and_play(
     // echo it immediately upon completing login and sample true RTT within 1 round-trip.
     let initial_ka_id = server.next_keep_alive_id();
     let initial_ka_sent_at = Instant::now();
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::KeepAlive {
@@ -1702,7 +2036,7 @@ async fn handle_login_and_play(
     .await?;
 
     // 13. PlayerListHeaderAndFooter
-    write_translated(
+    write_translated_buffered(
         &mut stream,
         &mut translator,
         &PlayClientbound::PlayerListHeaderAndFooter {
@@ -1717,6 +2051,7 @@ async fn handle_login_and_play(
         },
     )
     .await?;
+    flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
 
     // Atomically promote login reservation into live player maps & register anticheat state
     let (mut player_raw, mut outbound_rx) = ConnectedPlayer::new(
@@ -1727,6 +2062,7 @@ async fn handle_login_and_play(
         initial_world_name.clone(),
         player_state,
     );
+    player_raw.compression_threshold = norm_threshold;
     player_raw.language = lang;
     let player_arc = Arc::new(player_raw);
     {
@@ -1853,7 +2189,7 @@ async fn handle_login_and_play(
                 initial_disconnect = true;
                 break;
             }
-            let is_disconnect = matches!(pkt, PlayClientbound::Disconnect { .. });
+            let is_disconnect = is_disconnect_outbound(&pkt);
             match buffer_play_cancellable(
                 &mut stream,
                 &mut translator,
@@ -1918,6 +2254,7 @@ async fn handle_login_and_play(
     }
 
     // === Play Packet Loop ===
+    let mut deferred_flush_deadline: Option<tokio::time::Instant> = None;
     loop {
         if initial_disconnect {
             break;
@@ -1956,11 +2293,39 @@ async fn handle_login_and_play(
                     break;
                 }
             }
+            _ = async {
+                if let Some(deadline) = deferred_flush_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if deferred_flush_deadline.is_some() => {
+                deferred_flush_deadline = None;
+                match flush_play_cancellable(&mut stream, &player_arc, &mut shutdown_rx).await {
+                    PlayWriteStatus::Ok => {}
+                    PlayWriteStatus::CancelledForDisconnect => {
+                        let fallback = if *shutdown_rx.borrow() {
+                            shutdown_disconnect_msg(lang)
+                        } else {
+                            generic_disconnect_msg(lang)
+                        };
+                        send_play_disconnect_immediate(
+                            &mut stream,
+                            &mut translator,
+                            &player_arc,
+                            fallback,
+                        )
+                        .await;
+                        break;
+                    }
+                    PlayWriteStatus::IoError => break,
+                }
+            }
             maybe_pkt = outbound_rx.recv() => {
                 match maybe_pkt {
                     Some(pkt) => {
-                        let mut saw_disconnect_pkt = matches!(pkt, PlayClientbound::Disconnect { .. });
+                        let mut saw_disconnect_pkt = is_disconnect_outbound(&pkt);
                         let mut should_break = saw_disconnect_pkt;
+                        let mut batch_only_low_priority =
+                            matches!(pkt, OutboundPacket::PreFramedLowPriority(_));
                         match buffer_play_cancellable(
                             &mut stream,
                             &mut translator,
@@ -2015,7 +2380,10 @@ async fn handle_login_and_play(
                                 should_break = true;
                                 break;
                             }
-                            if matches!(next_pkt, PlayClientbound::Disconnect { .. }) {
+                            if !matches!(next_pkt, OutboundPacket::PreFramedLowPriority(_)) {
+                                batch_only_low_priority = false;
+                            }
+                            if is_disconnect_outbound(&next_pkt) {
                                 saw_disconnect_pkt = true;
                                 should_break = true;
                             }
@@ -2059,26 +2427,37 @@ async fn handle_login_and_play(
                             let _ = flush_with_timeout(&mut stream, KICK_WRITE_TIMEOUT).await;
                             break;
                         }
-                        if !disconnect_already_sent {
-                            match flush_play_cancellable(&mut stream, &player_arc, &mut shutdown_rx).await {
-                                PlayWriteStatus::Ok => {}
-                                PlayWriteStatus::CancelledForDisconnect => {
-                                    let fallback = if *shutdown_rx.borrow() {
-                                        shutdown_disconnect_msg(lang)
-                                    } else {
-                                        generic_disconnect_msg(lang)
-                                    };
-                                    send_play_disconnect_immediate(
-                                        &mut stream,
-                                        &mut translator,
-                                        &player_arc,
-                                        fallback,
-                                    )
-                                    .await;
-                                    break;
+                        if !disconnect_already_sent && stream.has_pending_writes() {
+                            if batch_only_low_priority
+                                && stream.pending_write_bytes() < LOW_PRIORITY_FLUSH_THRESHOLD_BYTES
+                            {
+                                deferred_flush_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + LOW_PRIORITY_FLUSH_DELAY
+                                });
+                            } else {
+                                deferred_flush_deadline = None;
+                                match flush_play_cancellable(&mut stream, &player_arc, &mut shutdown_rx).await {
+                                    PlayWriteStatus::Ok => {}
+                                    PlayWriteStatus::CancelledForDisconnect => {
+                                        let fallback = if *shutdown_rx.borrow() {
+                                            shutdown_disconnect_msg(lang)
+                                        } else {
+                                            generic_disconnect_msg(lang)
+                                        };
+                                        send_play_disconnect_immediate(
+                                            &mut stream,
+                                            &mut translator,
+                                            &player_arc,
+                                            fallback,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    PlayWriteStatus::IoError => break,
                                 }
-                                PlayWriteStatus::IoError => break,
                             }
+                        } else if !stream.has_pending_writes() {
+                            deferred_flush_deadline = None;
                         }
                         if should_break {
                             break;
@@ -3441,6 +3820,415 @@ mod tests {
                 reason.contains("正版会话验证失败"),
                 "disconnect reason should explain online auth failure, got: {reason}"
             );
+        }
+
+        http_thread.join().unwrap();
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn mojang_session_verifier_26_4_x25519_encrypted_compressed_login_and_security_guards() {
+        use crate::auth::MojangSessionVerifier;
+        use crate::server::ServerBuilder;
+        use rustmc_protocol::{
+            ConfigClientbound, ConfigServerbound, LoginAcknowledged, SessionCommonInfo,
+            SessionKeys, SessionSide, X25519KeyPair, CLIENTBOUND_APPLY_OPTIONS_PACKET_ID,
+            LOGIN_OPTION_COMPRESSION, LOGIN_OPTION_ENCRYPTION,
+            SERVERBOUND_OPTIONS_APPLIED_PACKET_ID,
+        };
+        use rustmc_types::ServerConfig;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        // 1. Verify fail-closed when `online_mode = true` has NO SessionVerifier configured!
+        {
+            let mut cfg = ServerConfig::default();
+            cfg.network.bind_address = "127.0.0.1:0".to_string();
+            cfg.network.online_mode = true;
+            cfg.network.compression_threshold = 256;
+            cfg.plugins.enabled = false;
+            let running = ServerBuilder::new(cfg)
+                .without_disk_persistence()
+                .without_dynamic_plugins()
+                .build()
+                .unwrap()
+                .start()
+                .unwrap();
+            let addr = running.local_addr();
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 778,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("FailClosed264");
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let salt = r.read_i64().unwrap();
+            let server_id = r.read_string().unwrap();
+            let server_spki = r.read_byte_array().unwrap();
+            let should_auth = r.read_bool().unwrap();
+            assert!(should_auth, "UnconfiguredSessionVerifier must request authentication");
+
+            let cli_kp = X25519KeyPair::from_private_bytes([0x11u8; 32]);
+            let keys = SessionKeys::derive(
+                SessionSide::Client,
+                &cli_kp,
+                "FailClosed264",
+                &server_spki,
+                &server_id,
+                SessionCommonInfo {
+                    protocol_version: 778,
+                    salt,
+                    authentication_requested: should_auth,
+                },
+            )
+            .unwrap();
+            let sig = keys.compute_integrity_digest();
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(cli_kp.public_key_spki());
+            resp.write_bytes(&sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+
+            let (disc_id, _disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                disc_id, 0x00,
+                "online_mode without SessionVerifier must fail closed with LoginDisconnect on 26.4"
+            );
+
+            running.shutdown();
+            running.wait_stopped().await;
+        }
+
+        // 2. Full online-mode 26.4 server with mock HTTP `hasJoined`, `prevent_proxy_connections = true`,
+        //    and `compression_threshold = 256`.
+        let mock_http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_http.local_addr().unwrap();
+        let expected_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let expected_auth_bg = Arc::clone(&expected_auth);
+
+        let http_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = mock_http.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let expected = expected_auth_bg.lock().unwrap().clone().unwrap_or_default();
+                let (status, body) = if path.contains("username=Premium264")
+                    && !expected.is_empty()
+                    && path.contains(&format!("serverId={expected}"))
+                    && path.contains("ip=127.0.0.1")
+                {
+                    (
+                        "200 OK",
+                        r#"{"id":"ec561538f3fd461daff5086b22154bce","name":"Premium264","properties":[{"name":"textures","value":"c2tpbjI2NA==","signature":"c2lnMjY0"}]}"#,
+                    )
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = true;
+        cfg.network.compression_threshold = 256;
+        cfg.plugins.enabled = false;
+        let verifier = MojangSessionVerifier::with_endpoint(
+            format!("http://{mock_addr}/session/minecraft/hasJoined"),
+            true, // prevent_proxy_connections = true!
+        );
+        let running = ServerBuilder::new(cfg)
+            .with_auth_provider(Arc::new(verifier))
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+
+        // 2a. Valid authenticated 26.4 client completes Encryption + Compression + Config + JoinGame!
+        {
+            let ver = ProtocolVersion::V26_4;
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 778,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("Premium264");
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            // ClientboundKeyPacket (0x01)
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let salt = r.read_i64().unwrap();
+            let server_id = r.read_string().unwrap();
+            let server_spki = r.read_byte_array().unwrap();
+            let should_auth = r.read_bool().unwrap();
+            assert_eq!(server_id, "server");
+            assert!(should_auth);
+            assert!(r.is_empty());
+
+            let cli_kp = X25519KeyPair::from_private_bytes([0x5Au8; 32]);
+            let keys = SessionKeys::derive(
+                SessionSide::Client,
+                &cli_kp,
+                "Premium264",
+                &server_spki,
+                &server_id,
+                SessionCommonInfo {
+                    protocol_version: 778,
+                    salt,
+                    authentication_requested: should_auth,
+                },
+            )
+            .unwrap();
+            let sig = keys.compute_integrity_digest();
+            let ivs = keys.derive_iv_pair();
+            let auth_digest = keys.compute_keys_authentication_digest();
+            assert_eq!(auth_digest.len(), 40);
+            *expected_auth.lock().unwrap() = Some(auth_digest);
+
+            // ServerboundKeyPacket (0x01)
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(cli_kp.public_key_spki());
+            resp.write_bytes(&sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+
+            // ClientboundApplyOptionsPacket (0x06) with FLAG_ENCRYPTION (0x01), unencrypted
+            let (apply_id, apply_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(apply_id, CLIENTBOUND_APPLY_OPTIONS_PACKET_ID);
+            assert_eq!(apply_payload, vec![LOGIN_OPTION_ENCRYPTION]);
+
+            // Mirror real client `applyConnectionOptions`: inbound decrypt -> send OptionsApplied -> outbound encrypt
+            stream.enable_inbound_encryption(
+                &keys.inbound_stream_key(SessionSide::Client),
+                &ivs.inbound_iv(SessionSide::Client),
+            );
+            stream
+                .write_raw_packet(SERVERBOUND_OPTIONS_APPLIED_PACKET_ID, &[])
+                .await
+                .unwrap();
+            stream.enable_outbound_encryption(
+                &keys.outbound_stream_key(SessionSide::Client),
+                &ivs.outbound_iv(SessionSide::Client),
+            );
+
+            // Encrypted, uncompressed SetupCompression (0x03) + LoginFinished (0x02, options = 0x02)
+            let (comp_id, comp_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(comp_id, 0x03);
+            let threshold = PacketReader::new(&comp_payload).read_varint().unwrap();
+            assert_eq!(threshold, 256);
+
+            let (succ_id, succ_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(succ_id, 0x02);
+            let mut sr = PacketReader::new(&succ_payload);
+            assert_eq!(
+                sr.read_uuid().unwrap(),
+                Uuid::parse_str("ec561538-f3fd-461d-aff5-086b22154bce").unwrap()
+            );
+            assert_eq!(sr.read_string().unwrap(), "Premium264");
+            assert_eq!(sr.read_varint().unwrap(), 1);
+            assert_eq!(sr.read_string().unwrap(), "textures");
+            assert_eq!(sr.read_string().unwrap(), "c2tpbjI2NA==");
+            assert!(sr.read_bool().unwrap());
+            assert_eq!(sr.read_string().unwrap(), "c2lnMjY0");
+            let _session_id = sr.read_uuid().unwrap();
+            assert_eq!(sr.read_u8().unwrap(), LOGIN_OPTION_COMPRESSION);
+            assert!(sr.is_empty());
+
+            // Send LoginAcknowledged (encrypted, uncompressed!), THEN enable compression
+            stream
+                .write_raw_packet(LoginAcknowledged::packet_id(), &[])
+                .await
+                .unwrap();
+            stream.set_compression(threshold);
+
+            // Complete Configuration phase over encrypted + compressed stream!
+            loop {
+                let (cid, cpayload) =
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                match ConfigClientbound::decode(cid, &cpayload, ver).unwrap() {
+                    ConfigClientbound::ClientboundKnownPacks { packs } => {
+                        let (rid, rp) = ConfigServerbound::ServerboundKnownPacks { packs }.encode(ver);
+                        stream.write_raw_packet(rid, &rp).await.unwrap();
+                    }
+                    ConfigClientbound::FinishConfiguration => {
+                        let (rid, rp) = ConfigServerbound::AcknowledgeFinishConfiguration.encode(ver);
+                        stream.write_raw_packet(rid, &rp).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Receive encrypted + compressed Play JoinGame (0x33)!
+            let (play_id, _play_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(play_id, ver.clientbound_ids().join_game);
+        }
+
+        // 2b. Tampered 32-byte signature is rejected BEFORE Mojang HTTP call
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 778,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("Tamper264");
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let salt = r.read_i64().unwrap();
+            let server_id = r.read_string().unwrap();
+            let server_spki = r.read_byte_array().unwrap();
+            let should_auth = r.read_bool().unwrap();
+
+            let cli_kp = X25519KeyPair::from_private_bytes([0x6Bu8; 32]);
+            let keys = SessionKeys::derive(
+                SessionSide::Client,
+                &cli_kp,
+                "Tamper264",
+                &server_spki,
+                &server_id,
+                SessionCommonInfo {
+                    protocol_version: 778,
+                    salt,
+                    authentication_requested: should_auth,
+                },
+            )
+            .unwrap();
+            let mut bad_sig = keys.compute_integrity_digest();
+            bad_sig[31] ^= 0xFF;
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(cli_kp.public_key_spki());
+            resp.write_bytes(&bad_sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+
+            let (disc_id, _disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(disc_id, 0x00, "tampered integrity signature must send LoginDisconnect");
+        }
+
+        // 2c. Unauthenticated client (HTTP 204 from mock Mojang) receives unencrypted LoginDisconnect
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 778,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("Cracked264");
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let salt = r.read_i64().unwrap();
+            let server_id = r.read_string().unwrap();
+            let server_spki = r.read_byte_array().unwrap();
+            let should_auth = r.read_bool().unwrap();
+
+            let cli_kp = X25519KeyPair::from_private_bytes([0x7Cu8; 32]);
+            let keys = SessionKeys::derive(
+                SessionSide::Client,
+                &cli_kp,
+                "Cracked264",
+                &server_spki,
+                &server_id,
+                SessionCommonInfo {
+                    protocol_version: 778,
+                    salt,
+                    authentication_requested: should_auth,
+                },
+            )
+            .unwrap();
+            let sig = keys.compute_integrity_digest();
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(cli_kp.public_key_spki());
+            resp.write_bytes(&sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+
+            let (disc_id, disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(disc_id, 0x00, "HTTP 204 rejection must send unencrypted LoginDisconnect");
+            let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+            assert!(reason.contains("正版会话验证失败"), "unexpected reason: {reason}");
         }
 
         http_thread.join().unwrap();

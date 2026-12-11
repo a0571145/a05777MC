@@ -2,7 +2,8 @@
 //! spanning `1.8.9` (Protocol 47) through `26.4` (Protocol 778+) with forward compatibility.
 
 use crate::multiversion::packet_ids::{
-    clientbound_ids_for, serverbound_ids_for, ClientboundPacketIds, ServerboundPacketIds,
+    clientbound_ids_for, clientbound_ids_ref, serverbound_ids_for, serverbound_ids_ref,
+    ClientboundPacketIds, ServerboundPacketIds,
 };
 use std::fmt;
 
@@ -39,6 +40,7 @@ pub enum ProtocolEra {
     V26_1,
     V26_2,
     V26_3,
+    V26_4,
 }
 
 /// Supported Minecraft Java Edition protocol version (`47` = 1.8.9 through `778+` = 26.4+).
@@ -316,7 +318,8 @@ impl ProtocolVersion {
             774 => ProtocolEra::V1_21_11,
             775 => ProtocolEra::V26_1,
             776 => ProtocolEra::V26_2,
-            777.. => ProtocolEra::V26_3,
+            777 => ProtocolEra::V26_3,
+            778.. => ProtocolEra::V26_4,
         }
     }
 
@@ -440,14 +443,52 @@ impl ProtocolVersion {
         self.protocol >= 777
     }
 
+    /// `26.4+` (`>= 778`) defers compression/encryption activation until `LoginFinished` / `ApplyOptions`
+    /// and appends an `options: u8` bitmask (`0x01` encryption, `0x02` compression) to `LoginFinished`.
+    pub const fn uses_26_4_deferred_connection_options(self) -> bool {
+        self.protocol >= 778
+    }
+
+    /// `26.4+` (`>= 778`) removes `hashed_seed` and `is_debug` from `CommonPlayerSpawnInfo` (`JoinGame` & `Respawn`).
+    pub const fn uses_26_4_spawn_info_format(self) -> bool {
+        self.protocol >= 778
+    }
+
+    /// `26.4+` (`>= 778`) adds `start_immediately` to stepped `VecDelta` / `PositionPath` and `y_head_rot` to `EntityPositionSync`.
+    pub const fn uses_26_4_entity_movement(self) -> bool {
+        self.protocol >= 778
+    }
+
+    /// `26.4+` (`>= 778`) replaces `Explosion` knockback + trailing `play_sound` with `Optional<ParticleOptions>` + `Optional<Holder<SoundEvent>>`.
+    pub const fn uses_26_4_explosion_format(self) -> bool {
+        self.protocol >= 778
+    }
+
+    /// `26.4+` (`>= 778`) prepends `split_lines: bool` to `minecraft:tooltip_display`.
+    pub const fn uses_26_4_tooltip_display_split_lines(self) -> bool {
+        self.protocol >= 778
+    }
+
     /// Returns the Play clientbound packet ID table for this version.
     pub const fn clientbound_ids(self) -> ClientboundPacketIds {
         clientbound_ids_for(self)
     }
 
+    /// Returns a zero-copy `'static` reference to the Play clientbound packet ID table for this version.
+    #[inline]
+    pub const fn clientbound_ids_ref(self) -> &'static ClientboundPacketIds {
+        clientbound_ids_ref(self)
+    }
+
     /// Returns the Play serverbound packet ID table for this version.
     pub const fn serverbound_ids(self) -> ServerboundPacketIds {
         serverbound_ids_for(self)
+    }
+
+    /// Returns a zero-copy `'static` reference to the Play serverbound packet ID table for this version.
+    #[inline]
+    pub const fn serverbound_ids_ref(self) -> &'static ServerboundPacketIds {
+        serverbound_ids_ref(self)
     }
 }
 
@@ -546,7 +587,7 @@ mod tests {
         assert_eq!(ProtocolVersion::V26_1.era(), ProtocolEra::V26_1);
         assert_eq!(ProtocolVersion::V26_2.era(), ProtocolEra::V26_2);
         assert_eq!(ProtocolVersion::V26_3.era(), ProtocolEra::V26_3);
-        assert_eq!(ProtocolVersion::V26_4.era(), ProtocolEra::V26_3);
+        assert_eq!(ProtocolVersion::V26_4.era(), ProtocolEra::V26_4);
 
         assert_eq!(ProtocolVersion::V1_20_6.known_pack_versions(), &["1.20.6", "1.20.5"]);
         assert_eq!(
@@ -568,6 +609,16 @@ mod tests {
         assert!(ProtocolVersion::V26_2.uses_26_2_session_id());
         assert!(!ProtocolVersion::V26_2.uses_26_3_varint_gamemode());
         assert!(ProtocolVersion::V26_3.uses_26_3_varint_gamemode());
+        assert!(!ProtocolVersion::V26_3.uses_26_4_deferred_connection_options());
+        assert!(ProtocolVersion::V26_4.uses_26_4_deferred_connection_options());
+        assert!(!ProtocolVersion::V26_3.uses_26_4_spawn_info_format());
+        assert!(ProtocolVersion::V26_4.uses_26_4_spawn_info_format());
+        assert!(!ProtocolVersion::V26_3.uses_26_4_entity_movement());
+        assert!(ProtocolVersion::V26_4.uses_26_4_entity_movement());
+        assert!(!ProtocolVersion::V26_3.uses_26_4_explosion_format());
+        assert!(ProtocolVersion::V26_4.uses_26_4_explosion_format());
+        assert!(!ProtocolVersion::V26_3.uses_26_4_tooltip_display_split_lines());
+        assert!(ProtocolVersion::V26_4.uses_26_4_tooltip_display_split_lines());
     }
 
     #[test]

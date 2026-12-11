@@ -5,10 +5,13 @@ use crate::aabb::Aabb;
 use crate::checks::CheckType;
 use rustmc_types::{BlockPos, EntityId, GameMode, Location};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Maximum age (in ms) retained in the per-player AABB position history buffer.
 pub const POSITION_HISTORY_WINDOW_MS: u64 = 1000;
+/// Hard cap on retained per-player AABB history samples (prevents packet-flood DDA explosion).
+pub const MAX_POSITION_HISTORY: usize = 40;
 /// Maximum number of click timestamps kept for CPS and variance analysis.
 pub const MAX_CLICK_HISTORY: usize = 45;
 
@@ -16,7 +19,7 @@ pub const MAX_CLICK_HISTORY: usize = 45;
 #[derive(Clone, Debug, PartialEq)]
 pub struct AabbSample {
     pub timestamp_ms: u64,
-    pub world: String,
+    pub world: Arc<str>,
     pub location: Location,
     pub aabb: Aabb,
 }
@@ -75,7 +78,7 @@ pub struct PendingAttackFov {
 pub struct PlayerCheckData {
     pub uuid: Uuid,
     pub name: String,
-    pub world: String,
+    pub world: Arc<str>,
     pub protocol_version: i32,
     pub gamemode: GameMode,
     pub location: Location,
@@ -117,7 +120,7 @@ pub struct PlayerCheckData {
     pub last_timer_violation_tick: Option<u64>,
     pub client_tick_counter: u64,
     pub has_received_movement: bool,
-    pub vl_map: HashMap<CheckType, f64>,
+    pub vl_map: [f64; CheckType::COUNT],
     pub exempt_ticks: u32,
     pub movement_exempt_ticks: u32,
     pub plugin_movement_exempt_ticks: u32,
@@ -179,7 +182,6 @@ pub struct PlayerCheckData {
     pub step_up_accum: f64,
     pub step_up_ticks: u32,
     pub last_step_up_ms: u64,
-    pub attacks_this_tick: Vec<EntityId>,
     pub attacks_this_client_tick: Vec<(EntityId, Aabb)>,
     pub last_attack_tick: u64,
     pub last_attack_ms: u64,
@@ -220,10 +222,11 @@ impl PlayerCheckData {
         location: Location,
         gamemode: GameMode,
     ) -> Self {
+        let world: Arc<str> = Arc::from(world);
         let mut position_history = VecDeque::with_capacity(32);
         position_history.push_back(AabbSample {
             timestamp_ms: 0,
-            world: world.clone(),
+            world: Arc::clone(&world),
             location,
             aabb: Aabb::from_player_location(&location),
         });
@@ -274,7 +277,7 @@ impl PlayerCheckData {
             last_timer_violation_tick: None,
             client_tick_counter: 0,
             has_received_movement: false,
-            vl_map: HashMap::new(),
+            vl_map: [0.0; CheckType::COUNT],
             exempt_ticks: 5,
             movement_exempt_ticks: 0,
             plugin_movement_exempt_ticks: 0,
@@ -334,7 +337,6 @@ impl PlayerCheckData {
             step_up_accum: 0.0,
             step_up_ticks: 0,
             last_step_up_ms: 0,
-            attacks_this_tick: Vec::new(),
             attacks_this_client_tick: Vec::new(),
             last_attack_tick: 0,
             last_attack_ms: 0,
@@ -363,12 +365,40 @@ impl PlayerCheckData {
         }
     }
 
+    /// Returns the current VL for `check`.
+    #[inline]
+    pub fn vl(&self, check: CheckType) -> f64 {
+        self.vl_map[check.index()]
+    }
+
+    /// Materializes a [`HashMap`] snapshot of all non-zero VLs (for admin commands/API callers).
+    pub fn vl_map_snapshot(&self) -> HashMap<CheckType, f64> {
+        let mut out = HashMap::new();
+        for check in CheckType::ALL {
+            let v = self.vl_map[check.index()];
+            if v > 0.0 {
+                out.insert(check, v);
+            }
+        }
+        out
+    }
+
+    /// Zeroes all violation levels for this player.
+    #[inline]
+    pub fn clear_vl(&mut self) {
+        self.vl_map = [0.0; CheckType::COUNT];
+    }
+
     /// Appends a timestamped AABB snapshot and evicts entries older than `1000ms`.
     pub fn push_position_sample(&mut self, world: &str, location: Location, now_ms: u64) {
         self.push_position_sample_with_window(world, location, now_ms, POSITION_HISTORY_WINDOW_MS);
     }
 
     /// Appends a timestamped AABB snapshot and evicts entries older than `max(1000ms, window_ms)`.
+    ///
+    /// Coalesces consecutive identical `(world, x, y, z)` samples in-place and caps total retained
+    /// samples at [`MAX_POSITION_HISTORY`] to prevent packet floods from blowing up lag-compensated
+    /// combat checks.
     pub fn push_position_sample_with_window(
         &mut self,
         world: &str,
@@ -376,12 +406,37 @@ impl PlayerCheckData {
         now_ms: u64,
         window_ms: u64,
     ) {
-        self.position_history.push_back(AabbSample {
-            timestamp_ms: now_ms,
-            world: world.to_string(),
-            location,
-            aabb: Aabb::from_player_location(&location),
-        });
+        let coalesced = if let Some(last) = self.position_history.back_mut() {
+            if last.world.as_ref() == world
+                && now_ms >= last.timestamp_ms
+                && (last.location.x - location.x).abs() < 1e-9
+                && (last.location.y - location.y).abs() < 1e-9
+                && (last.location.z - location.z).abs() < 1e-9
+            {
+                last.timestamp_ms = now_ms;
+                last.location = location;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !coalesced {
+            let world_arc = if self.world.as_ref() == world {
+                Arc::clone(&self.world)
+            } else {
+                Arc::<str>::from(world)
+            };
+            self.position_history.push_back(AabbSample {
+                timestamp_ms: now_ms,
+                world: world_arc,
+                location,
+                aabb: Aabb::from_player_location(&location),
+            });
+        }
+
         let retention = POSITION_HISTORY_WINDOW_MS.max(window_ms);
         let cutoff = now_ms.saturating_sub(retention);
         while self.position_history.len() > 1 {
@@ -392,6 +447,9 @@ impl PlayerCheckData {
                 }
             }
             break;
+        }
+        while self.position_history.len() > MAX_POSITION_HISTORY {
+            self.position_history.pop_front();
         }
     }
 
@@ -406,14 +464,14 @@ impl PlayerCheckData {
         let prev_before = self.position_history.iter().rev().find(|s| {
             s.timestamp_ms < min_ts
                 && s.timestamp_ms >= prev_before_cutoff
-                && world.map(|w| s.world == w).unwrap_or(true)
+                && world.map(|w| s.world.as_ref() == w).unwrap_or(true)
         });
         let mut matched: Vec<&AabbSample> = Vec::with_capacity(self.position_history.len());
         if let Some(prev) = prev_before {
             matched.push(prev);
         }
         matched.extend(self.position_history.iter().filter(|s| {
-            s.timestamp_ms >= min_ts && world.map(|w| s.world == w).unwrap_or(true)
+            s.timestamp_ms >= min_ts && world.map(|w| s.world.as_ref() == w).unwrap_or(true)
         }));
 
         let mut out = Vec::with_capacity(matched.len());
@@ -442,7 +500,7 @@ impl PlayerCheckData {
             out.push(sample.aabb);
         }
 
-        if out.is_empty() && world.map(|w| self.world == w).unwrap_or(true) {
+        if out.is_empty() && world.map(|w| self.world.as_ref() == w).unwrap_or(true) {
             out.push(Aabb::from_player_location(&self.location));
         }
         out
@@ -450,7 +508,9 @@ impl PlayerCheckData {
 
     /// Clears transient movement/combat/digging buffers after a server teleport, setback, or respawn.
     pub fn reset_on_teleport(&mut self, world: &str, location: Location) {
-        self.world = world.to_string();
+        if self.world.as_ref() != world {
+            self.world = Arc::<str>::from(world);
+        }
         self.prev_location = Some(location);
         self.location = location;
         self.velocity = (0.0, 0.0, 0.0);

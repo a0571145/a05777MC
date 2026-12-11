@@ -103,8 +103,8 @@ fn prepare_resource_env() -> anyhow::Result<ResourceTestEnv> {
     std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
 
     for (file_name, map_rel) in [
-        ("lighthouse.toml", "maps/arenas/lighthouse"),
-        ("amazon.toml", "maps/arenas/amazon"),
+        ("sunspire.toml", "maps/arenas/sunspire"),
+        ("jade_pagoda.toml", "maps/arenas/jade_pagoda"),
     ] {
         let raw = std::fs::read_to_string(repo.join("config/bedwars/arenas").join(file_name))?;
         let rewritten = raw.replace(
@@ -683,9 +683,9 @@ async fn bedwars_shop_all_tabs_upgrades_quickbuy_armor_invis_multiversion_e2e() 
         (ProtocolVersion::V26_4, "BwV264"),
     ];
 
-    let arena_id = "amazon";
+    let arena_id = "jade_pagoda";
     let arena_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/amazon.toml"),
+        repo_root().join("config/bedwars/arenas/jade_pagoda.toml"),
     )?)?;
     let waiting_y = arena_cfg.waiting_lobby.y;
     let spawn_ys: Vec<f64> = arena_cfg.teams.iter().map(|t| t.spawn.y).collect();
@@ -1749,8 +1749,8 @@ fn expected_component_ids(proto: i32) -> ExpectedComponentIds {
             hide_additional_tooltip: None,
             hide_tooltip: None,
             tooltip_display: Some(18),
-            dyed_color: 47,
-            potion_contents: 53,
+            dyed_color: 48,
+            potion_contents: 54,
         },
         other => panic!("unexpected protocol {other} for expected_component_ids"),
     }
@@ -1890,18 +1890,18 @@ fn expected_wire_item_id(proto: i32, item_name: &str) -> i32 {
         (775, "potion") => 1122,
         (775, "leather_helmet") => 955,
 
-        (778, "compass") => 1151,
-        (778, "nether_star") => 1391,
-        (778, "eye_of_ender") => 1278,
-        (778, "red_bed") => 1233,
-        (778, "light_blue_bed") => 1222,
-        (778, "yellow_bed") => 1223,
-        (778, "lime_dye") => 1204,
-        (778, "gray_dye") => 1206,
-        (778, "feather") => 1063,
-        (778, "iron_golem_spawn_egg") => 1318,
-        (778, "potion") => 1271,
-        (778, "leather_helmet") => 1068,
+        (778, "compass") => 1175,
+        (778, "nether_star") => 1416,
+        (778, "eye_of_ender") => 1302,
+        (778, "red_bed") => 1257,
+        (778, "light_blue_bed") => 1246,
+        (778, "yellow_bed") => 1247,
+        (778, "lime_dye") => 1228,
+        (778, "gray_dye") => 1230,
+        (778, "feather") => 1086,
+        (778, "iron_golem_spawn_egg") => 1342,
+        (778, "potion") => 1295,
+        (778, "leather_helmet") => 1091,
 
         other => panic!("unexpected (proto, item) lookup: {other:?}"),
     }
@@ -2032,6 +2032,9 @@ fn parse_raw_slot_standalone(
         } else if Some(cid) == cids.hide_tooltip {
             bail!("hide_tooltip (id {cid}) must NEVER be emitted on proto {proto} because it hides custom_name and lore!");
         } else if Some(cid) == cids.tooltip_display {
+            if proto >= 778 {
+                let _split_lines = cur.read_bool()?;
+            }
             let hide_tooltip = cur.read_bool()?;
             let hidden_cnt = cur.read_varint()?;
             let mut hidden = Vec::with_capacity(hidden_cnt.max(0) as usize);

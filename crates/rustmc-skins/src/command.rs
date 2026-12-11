@@ -30,9 +30,7 @@ impl SkinCommand {
     }
 
     fn next_seq(&self, uuid: Uuid) -> u64 {
-        let mut entry = self.player_seq.entry(uuid).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+        crate::bump_seq(&self.player_seq, uuid)
     }
 
     fn check_and_stamp_cooldown(&self, ctx: &CommandContext, uuid: Uuid, cooldown_secs: u64) -> bool {
@@ -132,7 +130,9 @@ impl SkinCommand {
             return;
         };
         if !path.is_file() {
-            *self.config.write() = SkinsConfig::default();
+            let def = SkinsConfig::default();
+            self.storage.set_cache_ttl_secs(def.cache_ttl_secs);
+            *self.config.write() = def;
             ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                 "§a[皮肤] §f配置文件不存在，已恢复默认皮肤配置。",
                 "§a[Skins] §fConfig file not found; restored default skins configuration.",
@@ -141,6 +141,7 @@ impl SkinCommand {
         }
         match SkinsConfig::load_from_file(&path) {
             Ok(new_cfg) => {
+                self.storage.set_cache_ttl_secs(new_cfg.cache_ttl_secs);
                 *self.config.write() = new_cfg;
                 ctx.reply(ChatComponent::from_legacy_str(lang.tr(
                     "§a[皮肤] §f已成功热重载皮肤配置！",

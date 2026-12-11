@@ -3,6 +3,7 @@
 
 use crate::bungeecord::encode_mc_brand;
 use crate::error::ProtocolError;
+use crate::frame::preframe_packet;
 use crate::multiversion::generated::update_tags::{
     mining_block_tag_ids, INCORRECT_TOOL_TAG_NAMES, MINING_BLOCK_TAG_NAMES,
     SWORD_EFFICIENT_TAG_NAME,
@@ -15,8 +16,43 @@ use crate::multiversion::nbt_text::{read_text_component, write_text_component, N
 use crate::multiversion::version::ProtocolVersion;
 use crate::state::ConnectionState;
 use crate::varint::{PacketReader, PacketWriter};
+use bytes::Bytes;
 use rustmc_types::{ChatComponent, Dimension};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 use uuid::Uuid;
+
+type PostKnownPacksCache = RwLock<HashMap<(i32, bool), Arc<[(i32, Bytes)]>>>;
+type PostKnownPacksPreframedCache = RwLock<HashMap<(i32, bool, i32), Arc<[Bytes]>>>;
+type LegacyRegistryCodecKey = (i32, Option<(i32, i32)>);
+type LegacyRegistryCodecCache = RwLock<HashMap<LegacyRegistryCodecKey, Bytes>>;
+
+static POST_KNOWN_PACKS_CACHE: OnceLock<PostKnownPacksCache> = OnceLock::new();
+static POST_KNOWN_PACKS_PREFRAMED_CACHE: OnceLock<PostKnownPacksPreframedCache> = OnceLock::new();
+static UPDATE_TAGS_PACKET_CACHE: OnceLock<RwLock<HashMap<i32, Arc<ConfigClientbound>>>> =
+    OnceLock::new();
+static PLAY_UPDATE_TAGS_CACHE: OnceLock<RwLock<HashMap<i32, Bytes>>> = OnceLock::new();
+static LEGACY_REGISTRY_CODEC_CACHE: OnceLock<LegacyRegistryCodecCache> = OnceLock::new();
+static DIMENSION_TYPE_NAMED_NBT_CACHE: OnceLock<RwLock<HashMap<(i32, u8), Bytes>>> =
+    OnceLock::new();
+
+#[inline]
+const fn cache_proto_key(version: ProtocolVersion) -> i32 {
+    if version.protocol > ProtocolVersion::LATEST_KNOWN_PROTOCOL {
+        ProtocolVersion::LATEST_KNOWN_PROTOCOL
+    } else {
+        version.protocol
+    }
+}
+
+#[inline]
+const fn dimension_cache_key(dim: Dimension) -> u8 {
+    match dim {
+        Dimension::Overworld => 0,
+        Dimension::Nether => 1,
+        Dimension::End => 2,
+    }
+}
 
 /// Packet ID for `LoginAcknowledged` (C->S in `Login` state for `1.20.2+`).
 pub const LOGIN_ACKNOWLEDGED_PACKET_ID: i32 = 0x03;
@@ -736,10 +772,85 @@ pub fn build_pre_known_packs_config_packets(
     packets
 }
 
+/// Stage 2 of Configuration: returns a statically memoized slice of `(packet_id, payload)`
+/// packets (`RegistryData` + `UpdateTags` + `FinishConfiguration`) for `(version, client_accepted_core_pack)`.
+pub fn build_post_known_packs_config_packets_cached(
+    version: ProtocolVersion,
+    client_accepted_core_pack: bool,
+) -> Arc<[(i32, Bytes)]> {
+    let key = (cache_proto_key(version), client_accepted_core_pack);
+    let cache = POST_KNOWN_PACKS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache.read().expect("post known packs cache lock").get(&key).cloned() {
+        return hit;
+    }
+    let built: Arc<[(i32, Bytes)]> =
+        build_post_known_packs_config_packets_uncached(version, client_accepted_core_pack)
+            .into_iter()
+            .map(|(id, payload)| (id, Bytes::from(payload)))
+            .collect();
+    let mut guard = cache.write().expect("post known packs cache lock");
+    guard.entry(key).or_insert_with(|| Arc::clone(&built)).clone()
+}
+
+/// Stage 2 of Configuration: returns statically memoized, already-framed (and zlib-compressed)
+/// unencrypted wire frames ready for [`crate::MinecraftStream::buffer_preframed`].
+///
+/// Pass `compression_threshold < 0` for uncompressed framing.
+pub fn build_post_known_packs_config_preframed(
+    version: ProtocolVersion,
+    client_accepted_core_pack: bool,
+    compression_threshold: i32,
+) -> Arc<[Bytes]> {
+    let norm_threshold = if compression_threshold < 0 {
+        -1
+    } else {
+        compression_threshold
+    };
+    let key = (
+        cache_proto_key(version),
+        client_accepted_core_pack,
+        norm_threshold,
+    );
+    let cache = POST_KNOWN_PACKS_PREFRAMED_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .expect("post known packs preframed cache lock")
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let raw = build_post_known_packs_config_packets_cached(version, client_accepted_core_pack);
+    let frames: Arc<[Bytes]> = raw
+        .iter()
+        .map(|(id, payload)| preframe_packet(norm_threshold, *id, payload))
+        .collect();
+    let mut guard = cache
+        .write()
+        .expect("post known packs preframed cache lock");
+    if guard.len() >= 256 {
+        return frames;
+    }
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::clone(&frames))
+        .clone()
+}
+
 /// Stage 2 of Configuration: sends `RegistryData` for all required registries of `version`
 /// (using `data: None` only when `client_accepted_core_pack == true` and valid inline Network
 /// NBT when `false`), followed by `UpdateTags` and `FinishConfiguration`.
 pub fn build_post_known_packs_config_packets(
+    version: ProtocolVersion,
+    client_accepted_core_pack: bool,
+) -> Vec<(i32, Vec<u8>)> {
+    build_post_known_packs_config_packets_cached(version, client_accepted_core_pack)
+        .iter()
+        .map(|(id, payload)| (*id, payload.to_vec()))
+        .collect()
+}
+
+fn build_post_known_packs_config_packets_uncached(
     version: ProtocolVersion,
     client_accepted_core_pack: bool,
 ) -> Vec<(i32, Vec<u8>)> {
@@ -1092,9 +1203,19 @@ pub fn build_post_known_packs_config_packets(
 
             // `minecraft:block_transformer` uses a root `TAG_List` (`0x09`), NOT `TAG_Compound`!
             let empty_tag_list = NbtValue::List(Vec::new()).encode_network();
-            let transformer_entries = ["minecraft:axe", "minecraft:hoe", "minecraft:shovel"]
-                .into_iter()
-                .map(|id| RegistryEntry {
+            let transformer_ids: &[&str] = if proto >= 778 {
+                &[
+                    "minecraft:axe",
+                    "minecraft:hoe",
+                    "minecraft:honeycomb",
+                    "minecraft:shovel",
+                ]
+            } else {
+                &["minecraft:axe", "minecraft:hoe", "minecraft:shovel"]
+            };
+            let transformer_entries = transformer_ids
+                .iter()
+                .map(|&id| RegistryEntry {
                     id: id.to_string(),
                     data: inline.then(|| empty_tag_list.clone()),
                 })
@@ -1105,9 +1226,48 @@ pub fn build_post_known_packs_config_packets(
                 transformer_entries,
             ));
         }
+
+        // `26.4+` (`>= 778`): `minecraft:block_state_provider`, `minecraft:block_sound_set`,
+        // and `minecraft:dispense_behavior`.
+        if proto >= 778 {
+            packets.push(per_registry_packet(
+                version,
+                "minecraft:block_state_provider",
+                Vec::new(),
+            ));
+
+            let empty_compound = NbtValue::encode_network_compound(&[]);
+            let sound_set_entries = BLOCK_SOUND_SETS_26_4
+                .iter()
+                .map(|&name| RegistryEntry {
+                    id: format!("minecraft:{name}"),
+                    data: inline.then(|| empty_compound.clone()),
+                })
+                .collect();
+            packets.push(per_registry_packet(
+                version,
+                "minecraft:block_sound_set",
+                sound_set_entries,
+            ));
+
+            // `minecraft:dispense_behavior` uses `DispenseBehavior.LIST_CODEC` (root `TAG_List`).
+            let empty_tag_list = NbtValue::List(Vec::new()).encode_network();
+            let dispense_entries = DISPENSE_BEHAVIORS_26_4
+                .iter()
+                .map(|&name| RegistryEntry {
+                    id: format!("minecraft:{name}"),
+                    data: inline.then(|| empty_tag_list.clone()),
+                })
+                .collect();
+            packets.push(per_registry_packet(
+                version,
+                "minecraft:dispense_behavior",
+                dispense_entries,
+            ));
+        }
     }
 
-    packets.push(build_update_tags_packet(version).encode(version));
+    packets.push(build_update_tags_packet_cached(version).encode(version));
     packets.push(ConfigClientbound::FinishConfiguration.encode(version));
     packets
 }
@@ -1125,12 +1285,21 @@ fn resolved_fluid_tag_ids(proto: i32, name: &str) -> &'static [i32] {
     if !ids.is_empty() {
         return ids;
     }
-    // `minecraft:fluid` protocol IDs have been invariant since 1.13:
-    // 0=empty, 1=flowing_water, 2=water, 3=flowing_lava, 4=lava.
-    match name {
-        "lava" => &[4, 3],
-        "water" => &[2, 1],
-        _ => &[],
+    // `minecraft:fluid` protocol IDs:
+    // 1.13–26.3: 0=empty, 1=flowing_water, 2=water, 3=flowing_lava, 4=lava.
+    // 26.4+ (`>= 778`): 0=empty, 1=water, 2=lava (`flowing_*` removed).
+    if proto >= 778 {
+        match name {
+            "lava" => &[2],
+            "water" => &[1],
+            _ => &[],
+        }
+    } else {
+        match name {
+            "lava" => &[4, 3],
+            "water" => &[2, 1],
+            _ => &[],
+        }
     }
 }
 
@@ -1390,11 +1559,27 @@ const VANILLA_DAMAGE_TYPE_TAGS: &[(&str, &[&str])] = &[
     ("mace_smash", &["mace_smash"]),
 ];
 
+/// Builds a statically memoized `UpdateTags` configuration packet for `version` (`>= 764`).
+pub fn build_update_tags_packet_cached(version: ProtocolVersion) -> Arc<ConfigClientbound> {
+    let key = cache_proto_key(version);
+    let cache = UPDATE_TAGS_PACKET_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache.read().expect("update tags cache lock").get(&key).cloned() {
+        return hit;
+    }
+    let built = Arc::new(build_update_tags_packet_uncached(version));
+    let mut guard = cache.write().expect("update tags cache lock");
+    guard.entry(key).or_insert_with(|| Arc::clone(&built)).clone()
+}
+
 /// Builds the `UpdateTags` configuration packet for `version` (`>= 764`) covering
 /// `minecraft:fluid`, `minecraft:block`, `minecraft:entity_type`, `minecraft:item` (`>= 766`),
 /// `minecraft:enchantment` (`>= 767`), `minecraft:damage_type` (`>= 766`),
 /// `minecraft:timeline` (`>= 774`), and `minecraft:banner_pattern` (`>= 775`).
 pub fn build_update_tags_packet(version: ProtocolVersion) -> ConfigClientbound {
+    (*build_update_tags_packet_cached(version)).clone()
+}
+
+fn build_update_tags_packet_uncached(version: ProtocolVersion) -> ConfigClientbound {
     let proto = version.protocol;
     let mut registries: Vec<RegistryTags> = Vec::new();
 
@@ -1445,10 +1630,32 @@ pub fn build_update_tags_packet(version: ProtocolVersion) -> ConfigClientbound {
     if proto >= 773 {
         block_tags.push(("minecraft:lightning_rods".to_string(), Vec::new()));
     }
+    if proto >= 778 {
+        // `26.4+` (`>= 778`): `RegistryDataCollector.updateComponents` runs
+        // `BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(...)` during `FinishConfiguration`,
+        // which calls `getOrThrow` on these block tags for default tool/shears/sword components.
+        block_tags.push((
+            "minecraft:incorrect_for_copper_tool".to_string(),
+            mining_block_tag_ids(proto, "incorrect_for_stone_tool").to_vec(),
+        ));
+        block_tags.push((
+            "minecraft:shears_extreme_breaking_speed".to_string(),
+            block_tag_ids(proto, "leaves").to_vec(),
+        ));
+        block_tags.push((
+            "minecraft:shears_major_breaking_speed".to_string(),
+            block_tag_ids(proto, "wool").to_vec(),
+        ));
+        block_tags.push((
+            "minecraft:shears_minor_breaking_speed".to_string(),
+            Vec::new(),
+        ));
+        block_tags.push(("minecraft:sword_instantly_mines".to_string(), Vec::new()));
+    }
     registries.push(("minecraft:block".to_string(), block_tags));
 
-    // `minecraft:entity_type`: tags referenced by vanilla enchantments.
-    let entity_tags = vec![
+    // `minecraft:entity_type`: tags referenced by vanilla enchantments (and `26.4+` item component initializers).
+    let mut entity_tags = vec![
         (
             "minecraft:arrows".to_string(),
             collect_entity_tag_ids(proto, &["arrow", "spectral_arrow"]),
@@ -1478,6 +1685,28 @@ pub fn build_update_tags_packet(version: ProtocolVersion) -> ConfigClientbound {
             ),
         ),
     ];
+    if proto >= 778 {
+        entity_tags.push(("minecraft:can_equip_harness".to_string(), Vec::new()));
+        entity_tags.push((
+            "minecraft:can_equip_saddle".to_string(),
+            collect_entity_tag_ids(
+                proto,
+                &[
+                    "horse",
+                    "skeleton_horse",
+                    "zombie_horse",
+                    "donkey",
+                    "mule",
+                    "pig",
+                ],
+            ),
+        ));
+        entity_tags.push((
+            "minecraft:can_wear_horse_armor".to_string(),
+            collect_entity_tag_ids(proto, &["horse", "zombie_horse"]),
+        ));
+        entity_tags.push(("minecraft:can_wear_nautilus_armor".to_string(), Vec::new()));
+    }
     registries.push(("minecraft:entity_type".to_string(), entity_tags));
 
     // `minecraft:item` (`>= 766`): vanilla `enchantable/*` tags required by enchantments & tooltips.
@@ -1560,6 +1789,55 @@ pub fn build_update_tags_packet(version: ProtocolVersion) -> ConfigClientbound {
             item_tags.push(("minecraft:enchantable/lunge".to_string(), Vec::new()));
             item_tags.push(("minecraft:enchantable/melee_weapon".to_string(), weapons));
             item_tags.push(("minecraft:enchantable/sweeping".to_string(), swords));
+        }
+        if proto >= 778 {
+            // `26.4+` (`>= 778`): tool & armor repair item tags required by `DataComponentInitializers`.
+            item_tags.push((
+                "minecraft:wooden_tool_materials".to_string(),
+                collect_item_tag_ids(proto, &[5]),
+            ));
+            item_tags.push((
+                "minecraft:stone_tool_materials".to_string(),
+                collect_item_tag_ids(proto, &[4]),
+            ));
+            item_tags.push(("minecraft:copper_tool_materials".to_string(), Vec::new()));
+            item_tags.push((
+                "minecraft:iron_tool_materials".to_string(),
+                collect_item_tag_ids(proto, &[265]),
+            ));
+            item_tags.push((
+                "minecraft:gold_tool_materials".to_string(),
+                collect_item_tag_ids(proto, &[266]),
+            ));
+            item_tags.push((
+                "minecraft:diamond_tool_materials".to_string(),
+                collect_item_tag_ids(proto, &[264]),
+            ));
+            item_tags.push(("minecraft:netherite_tool_materials".to_string(), Vec::new()));
+            item_tags.push((
+                "minecraft:repairs_leather_armor".to_string(),
+                collect_item_tag_ids(proto, &[334]),
+            ));
+            item_tags.push((
+                "minecraft:repairs_chain_armor".to_string(),
+                collect_item_tag_ids(proto, &[265]),
+            ));
+            item_tags.push(("minecraft:repairs_copper_armor".to_string(), Vec::new()));
+            item_tags.push((
+                "minecraft:repairs_iron_armor".to_string(),
+                collect_item_tag_ids(proto, &[265]),
+            ));
+            item_tags.push((
+                "minecraft:repairs_gold_armor".to_string(),
+                collect_item_tag_ids(proto, &[266]),
+            ));
+            item_tags.push((
+                "minecraft:repairs_diamond_armor".to_string(),
+                collect_item_tag_ids(proto, &[264]),
+            ));
+            item_tags.push(("minecraft:repairs_netherite_armor".to_string(), Vec::new()));
+            item_tags.push(("minecraft:repairs_turtle_helmet".to_string(), Vec::new()));
+            item_tags.push(("minecraft:repairs_wolf_armor".to_string(), Vec::new()));
         }
         registries.push(("minecraft:item".to_string(), item_tags));
     }
@@ -1850,6 +2128,26 @@ const PLAY_STATIC_ENTITY_TAG_NAMES: &[&str] = &[
     "skeletons",
 ];
 
+/// Returns the statically memoized Play-state `UPDATE_TAGS` payload for `1.13–1.20.1` (`393..=763`).
+pub fn encode_play_update_tags_cached(version: ProtocolVersion) -> Bytes {
+    let proto = version.protocol;
+    if !(393..=763).contains(&proto) {
+        return Bytes::new();
+    }
+    let cache = PLAY_UPDATE_TAGS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .expect("play update tags cache lock")
+        .get(&proto)
+        .cloned()
+    {
+        return hit;
+    }
+    let built = Bytes::from(encode_play_update_tags_uncached(version));
+    let mut guard = cache.write().expect("play update tags cache lock");
+    guard.entry(proto).or_insert_with(|| built.clone()).clone()
+}
+
 /// Encodes the Play-state `UPDATE_TAGS` payload for `1.13–1.20.1` (`393..=763`).
 ///
 /// - `1.13–1.13.2` (`393..=404`): 3 unnamed tag lists (`blocks`, `items`, `fluids`).
@@ -1857,6 +2155,10 @@ const PLAY_STATIC_ENTITY_TAG_NAMES: &[&str] = &[
 /// - `1.17–1.20.1` (`755..=763`): generic registry-keyed format (`block`, `item`, `fluid`,
 ///   `entity_type`, `game_event`).
 pub fn encode_play_update_tags(version: ProtocolVersion) -> Vec<u8> {
+    encode_play_update_tags_cached(version).to_vec()
+}
+
+fn encode_play_update_tags_uncached(version: ProtocolVersion) -> Vec<u8> {
     let proto = version.protocol;
     if !(393..=763).contains(&proto) {
         return Vec::new();
@@ -2018,10 +2320,16 @@ fn per_registry_packet(
 // Legacy Registry Codec NBT (`1.16–1.20.4`, protocols `735..=765`)
 // ===========================================================================
 
+/// Returns the statically memoized `1.16–1.20.4` (`735..=765`) registry codec NBT compound
+/// (Named NBT for `<= 763`, anonymous Network NBT for `764..=765`).
+pub fn build_legacy_registry_codec_nbt_for_version_cached(version: ProtocolVersion) -> Bytes {
+    build_legacy_registry_codec_nbt_cached(version, None)
+}
+
 /// Builds the exact version-specific `1.16–1.20.4` (`735..=765`) registry codec NBT compound
 /// (Named NBT for `<= 763`, anonymous Network NBT for `764..=765`).
 pub fn build_legacy_registry_codec_nbt_for_version(version: ProtocolVersion) -> Vec<u8> {
-    build_legacy_registry_codec_nbt_impl(version, None)
+    build_legacy_registry_codec_nbt_cached(version, None).to_vec()
 }
 
 /// Builds a version-specific `1.16–1.20.4` (`735..=765`) registry codec NBT compound with an
@@ -2031,7 +2339,33 @@ pub fn build_legacy_registry_codec_nbt_for_version_and_height(
     overworld_height: i32,
     overworld_min_y: i32,
 ) -> Vec<u8> {
-    build_legacy_registry_codec_nbt_impl(version, Some((overworld_height, overworld_min_y)))
+    build_legacy_registry_codec_nbt_cached(version, Some((overworld_height, overworld_min_y)))
+        .to_vec()
+}
+
+fn build_legacy_registry_codec_nbt_cached(
+    version: ProtocolVersion,
+    overworld_override: Option<(i32, i32)>,
+) -> Bytes {
+    let key = (cache_proto_key(version), overworld_override);
+    let cache = LEGACY_REGISTRY_CODEC_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .expect("legacy registry codec cache lock")
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let built = Bytes::from(build_legacy_registry_codec_nbt_impl(
+        version,
+        overworld_override,
+    ));
+    let mut guard = cache.write().expect("legacy registry codec cache lock");
+    if overworld_override.is_some() && guard.len() >= 256 {
+        return built;
+    }
+    guard.entry(key).or_insert_with(|| built.clone()).clone()
 }
 
 fn build_legacy_registry_codec_nbt_impl(
@@ -2190,14 +2524,35 @@ fn build_legacy_registry_codec_nbt_impl(
     }
 }
 
-/// Encodes a single `dimension_type` Named NBT compound tailored to `version` (`735..=765`) and `dim`.
-pub fn dimension_type_named_nbt_for_version(version: ProtocolVersion, dim: Dimension) -> Vec<u8> {
+/// Returns the statically memoized `dimension_type` Named NBT compound tailored to `version`
+/// (`735..=765`) and `dim`.
+pub fn dimension_type_named_nbt_for_version_cached(
+    version: ProtocolVersion,
+    dim: Dimension,
+) -> Bytes {
+    let key = (cache_proto_key(version), dimension_cache_key(dim));
+    let cache = DIMENSION_TYPE_NAMED_NBT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .expect("dimension type named nbt cache lock")
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
     let fields = if version.protocol <= 736 {
         dimension_type_fields_1_16_0(dim, false)
     } else {
         legacy_dimension_type_fields(version.protocol, dim)
     };
-    NbtValue::encode_named_compound("", &fields)
+    let built = Bytes::from(NbtValue::encode_named_compound("", &fields));
+    let mut guard = cache.write().expect("dimension type named nbt cache lock");
+    guard.entry(key).or_insert_with(|| built.clone()).clone()
+}
+
+/// Encodes a single `dimension_type` Named NBT compound tailored to `version` (`735..=765`) and `dim`.
+pub fn dimension_type_named_nbt_for_version(version: ProtocolVersion, dim: Dimension) -> Vec<u8> {
+    dimension_type_named_nbt_for_version_cached(version, dim).to_vec()
 }
 
 /// Builds a compact `1.16–1.20.4` registry codec NBT compound for `JoinGame` / `ConfigRegistryData`.
@@ -3730,6 +4085,9 @@ fn jukebox_songs_for_protocol(protocol: i32) -> Vec<&'static str> {
     if protocol >= 776 {
         out.push("bounce");
     }
+    if protocol >= 778 {
+        out.push("flurry");
+    }
     out
 }
 
@@ -4143,6 +4501,179 @@ fn decorated_pot_pattern_nbt(name: &str) -> Vec<u8> {
         NbtValue::String(format!("minecraft:{name}_pottery_pattern")),
     )])
 }
+
+/// All 138 vanilla `minecraft:block_sound_set` entries introduced in `26.4` (`>= 778`).
+const BLOCK_SOUND_SETS_26_4: &[&str] = &[
+    "amethyst_block",
+    "amethyst_cluster",
+    "ancient_debris",
+    "anvil",
+    "azalea",
+    "azalea_leaves",
+    "bamboo",
+    "bamboo_sapling",
+    "bamboo_wood",
+    "bamboo_wood_hanging_sign",
+    "basalt",
+    "big_dripleaf",
+    "blue_ice",
+    "bone_block",
+    "brittle_ice",
+    "cactus_flower",
+    "calcite",
+    "candle",
+    "cave_vines",
+    "chain",
+    "cherry_leaves",
+    "cherry_sapling",
+    "cherry_wood",
+    "cherry_wood_hanging_sign",
+    "chiseled_bookshelf",
+    "chiseled_soulshale",
+    "cinnabar",
+    "cobweb",
+    "copper",
+    "copper_bulb",
+    "copper_golem_statue",
+    "copper_grate",
+    "coral_block",
+    "creaking_heart",
+    "crop",
+    "decorated_pot",
+    "decorated_pot_cracked",
+    "deepslate",
+    "deepslate_bricks",
+    "deepslate_tiles",
+    "dried_ghast",
+    "dripstone_block",
+    "fire",
+    "flowering_azalea",
+    "froglight",
+    "frogspawn",
+    "frosted_ice",
+    "fungus",
+    "gilded_blackstone",
+    "glass",
+    "glow_lichen",
+    "grass",
+    "gravel",
+    "hanging_roots",
+    "hanging_sign",
+    "hard_crop",
+    "heavy_core",
+    "honey_block",
+    "ice",
+    "ice_crystal",
+    "icicle",
+    "iron",
+    "ladder",
+    "lantern",
+    "large_amethyst_bud",
+    "leaf_litter",
+    "lily_pad",
+    "lodestone",
+    "mangrove_roots",
+    "medium_amethyst_bud",
+    "metal",
+    "moss",
+    "moss_carpet",
+    "mud",
+    "mud_bricks",
+    "muddy_mangrove_roots",
+    "nether_bricks",
+    "nether_gold_ore",
+    "nether_ore",
+    "nether_sprouts",
+    "nether_wart",
+    "nether_wood",
+    "nether_wood_hanging_sign",
+    "netherite_block",
+    "netherrack",
+    "nylium",
+    "packed_ice",
+    "packed_mud",
+    "pink_petals",
+    "pointed_dripstone",
+    "polished_deepslate",
+    "polished_tuff",
+    "poplar_leaves",
+    "potent_sulfur",
+    "powder_snow",
+    "red_shrub",
+    "resin",
+    "resin_bricks",
+    "rooted_dirt",
+    "roots",
+    "sand",
+    "scaffolding",
+    "sculk",
+    "sculk_catalyst",
+    "sculk_sensor",
+    "sculk_shrieker",
+    "sculk_vein",
+    "shelf",
+    "shelf_mushroom",
+    "shroomlight",
+    "slime_block",
+    "small_amethyst_bud",
+    "small_dripleaf",
+    "snow",
+    "soul_sand",
+    "soul_soil",
+    "spawner",
+    "sponge",
+    "spore_blossom",
+    "stem",
+    "stone",
+    "straw_bed",
+    "sulfur",
+    "sulfur_spike",
+    "suspicious_gravel",
+    "suspicious_sand",
+    "sweet_berry_bush",
+    "trial_spawner",
+    "tuff",
+    "tuff_bricks",
+    "vault",
+    "vine",
+    "wart_block",
+    "weeping_vines",
+    "wet_grass",
+    "wet_sponge",
+    "wood",
+    "wool",
+];
+
+/// All 27 vanilla `minecraft:dispense_behavior` entries introduced in `26.4` (`>= 778`).
+const DISPENSE_BEHAVIORS_26_4: &[&str] = &[
+    "armor_stand",
+    "boat",
+    "bone_meal",
+    "brush",
+    "carved_pumpkin",
+    "chest",
+    "default",
+    "default_projectile",
+    "dropper",
+    "empty_bucket",
+    "equipment",
+    "filled_bucket",
+    "fire_charge",
+    "firework_rocket",
+    "flint_and_steel",
+    "glass_bottle",
+    "glowstone",
+    "honeycomb",
+    "minecart",
+    "potion",
+    "shears",
+    "shulker_box",
+    "spawn_egg",
+    "thrown_potion",
+    "tnt",
+    "wind_charge",
+    "wither_skeleton_skull",
+];
 
 // ===========================================================================
 // Nameless NBT Tag Scanner (supports TAG_Compound 0x0A AND TAG_List 0x09!)
@@ -5467,5 +5998,172 @@ mod tests {
         };
         assert_eq!(chat_vals.len(), STANDARD_CHAT_TYPES.len());
         assert_eq!(chat_vals.len(), 7);
+    }
+
+    #[test]
+    fn config_phase_memoization_reuses_arc_and_matches_preframed_wire() {
+        use crate::frame::PacketCodec;
+        use bytes::BytesMut;
+
+        for ver in [
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+        ] {
+            let a = build_post_known_packs_config_packets_cached(ver, true);
+            let b = build_post_known_packs_config_packets_cached(ver, true);
+            assert!(Arc::ptr_eq(&a, &b), "expected cached Arc reuse for {ver}");
+
+            let pre_a = build_post_known_packs_config_preframed(ver, true, 256);
+            let pre_b = build_post_known_packs_config_preframed(ver, true, 256);
+            assert!(Arc::ptr_eq(&pre_a, &pre_b));
+            assert_eq!(pre_a.len(), a.len());
+
+            // Verify every preframed packet decodes cleanly back to the exact cached (id, payload)
+            let mut dec = PacketCodec::new();
+            dec.set_compression(256);
+            for (frame, (expected_id, expected_payload)) in pre_a.iter().zip(a.iter()) {
+                let mut buf = BytesMut::from(frame.as_ref());
+                let (got_id, got_payload) = dec.try_decode_frame(&mut buf).unwrap().unwrap();
+                assert_eq!(got_id, *expected_id);
+                assert_eq!(got_payload.as_slice(), expected_payload.as_ref());
+                assert!(buf.is_empty());
+            }
+
+            let tags_a = build_update_tags_packet_cached(ver);
+            let tags_b = build_update_tags_packet_cached(ver);
+            assert!(Arc::ptr_eq(&tags_a, &tags_b));
+        }
+
+        // Legacy Play UpdateTags + legacy registry codec + dimension NBT caches
+        let play_tags = encode_play_update_tags_cached(ProtocolVersion::V1_19_4);
+        assert_eq!(
+            play_tags.as_ref(),
+            encode_play_update_tags(ProtocolVersion::V1_19_4).as_slice()
+        );
+        let reg_codec = build_legacy_registry_codec_nbt_for_version_cached(ProtocolVersion::V1_20);
+        assert_eq!(
+            reg_codec.as_ref(),
+            build_legacy_registry_codec_nbt_for_version(ProtocolVersion::V1_20).as_slice()
+        );
+        let dim_nbt = dimension_type_named_nbt_for_version_cached(
+            ProtocolVersion::V1_18_2,
+            Dimension::Overworld,
+        );
+        assert_eq!(
+            dim_nbt.as_ref(),
+            dimension_type_named_nbt_for_version(ProtocolVersion::V1_18_2, Dimension::Overworld)
+                .as_slice()
+        );
+    }
+
+    #[test]
+    fn v26_4_config_phase_registries_and_tags_without_26_3_regression() {
+        // 1. Verify 26.4 includes all 3 new synchronized registries, `honeycomb` block_transformer,
+        //    and `flurry` jukebox_song, while 26.3 excludes them!
+        let pkts_264 = build_post_known_packs_config_packets(ProtocolVersion::V26_4, false);
+        let pkts_263 = build_post_known_packs_config_packets(ProtocolVersion::V26_3, false);
+
+        let decode_regs = |ver: ProtocolVersion, pkts: &[(i32, Vec<u8>)]| {
+            let mut map = HashMap::<String, Vec<RegistryEntry>>::new();
+            for (id, payload) in pkts {
+                if let ConfigClientbound::RegistryData(RegistryDataPayload::PerRegistry {
+                    registry_id,
+                    entries,
+                }) = ConfigClientbound::decode(*id, payload, ver).unwrap()
+                {
+                    map.insert(registry_id, entries);
+                }
+            }
+            map
+        };
+
+        let regs_264 = decode_regs(ProtocolVersion::V26_4, &pkts_264);
+        let regs_263 = decode_regs(ProtocolVersion::V26_3, &pkts_263);
+
+        assert!(regs_264.contains_key("minecraft:block_state_provider"));
+        assert_eq!(regs_264["minecraft:block_sound_set"].len(), 138);
+        assert_eq!(regs_264["minecraft:dispense_behavior"].len(), 27);
+        assert_eq!(
+            regs_264["minecraft:dispense_behavior"][0].data.as_deref().unwrap()[0],
+            0x09,
+            "minecraft:dispense_behavior entries must use root TAG_List (0x09)"
+        );
+        assert!(regs_264["minecraft:block_transformer"]
+            .iter()
+            .any(|e| e.id == "minecraft:honeycomb"));
+        assert!(regs_264["minecraft:jukebox_song"]
+            .iter()
+            .any(|e| e.id == "minecraft:flurry"));
+
+        // 26.3 regression guard
+        assert!(!regs_263.contains_key("minecraft:block_state_provider"));
+        assert!(!regs_263.contains_key("minecraft:block_sound_set"));
+        assert!(!regs_263.contains_key("minecraft:dispense_behavior"));
+        assert!(!regs_263["minecraft:block_transformer"]
+            .iter()
+            .any(|e| e.id == "minecraft:honeycomb"));
+        assert!(!regs_263["minecraft:jukebox_song"]
+            .iter()
+            .any(|e| e.id == "minecraft:flurry"));
+
+        // 2. Verify 26.4 UpdateTags fluid IDs (`water=[1], lava=[2]`) & DataComponentInitializers tags
+        let ConfigClientbound::UpdateTags { registries: tags_264 } =
+            build_update_tags_packet(ProtocolVersion::V26_4)
+        else {
+            panic!("expected UpdateTags for 26.4");
+        };
+        let ConfigClientbound::UpdateTags { registries: tags_263 } =
+            build_update_tags_packet(ProtocolVersion::V26_3)
+        else {
+            panic!("expected UpdateTags for 26.3");
+        };
+
+        let find_tag = |regs: &[RegistryTags], reg: &str, tag: &str| -> Option<Vec<i32>> {
+            regs.iter()
+                .find(|(r, _)| r == reg)
+                .and_then(|(_, ts)| ts.iter().find(|(t, _)| t == tag))
+                .map(|(_, ids)| ids.clone())
+        };
+
+        assert_eq!(find_tag(&tags_264, "minecraft:fluid", "minecraft:water"), Some(vec![1]));
+        assert_eq!(find_tag(&tags_264, "minecraft:fluid", "minecraft:lava"), Some(vec![2]));
+        assert_eq!(find_tag(&tags_263, "minecraft:fluid", "minecraft:water"), Some(vec![2, 1]));
+        assert_eq!(find_tag(&tags_263, "minecraft:fluid", "minecraft:lava"), Some(vec![4, 3]));
+
+        // All newly required 26.4 DataComponentInitializers tags must be present on 26.4 and absent on 26.3
+        for (reg, tag) in [
+            ("minecraft:entity_type", "minecraft:can_equip_saddle"),
+            ("minecraft:entity_type", "minecraft:can_equip_harness"),
+            ("minecraft:entity_type", "minecraft:can_wear_horse_armor"),
+            ("minecraft:entity_type", "minecraft:can_wear_nautilus_armor"),
+            ("minecraft:block", "minecraft:incorrect_for_copper_tool"),
+            ("minecraft:block", "minecraft:shears_extreme_breaking_speed"),
+            ("minecraft:block", "minecraft:shears_major_breaking_speed"),
+            ("minecraft:block", "minecraft:shears_minor_breaking_speed"),
+            ("minecraft:block", "minecraft:sword_instantly_mines"),
+            ("minecraft:item", "minecraft:wooden_tool_materials"),
+            ("minecraft:item", "minecraft:diamond_tool_materials"),
+            ("minecraft:item", "minecraft:repairs_leather_armor"),
+            ("minecraft:item", "minecraft:repairs_diamond_armor"),
+            ("minecraft:item", "minecraft:repairs_wolf_armor"),
+        ] {
+            assert!(
+                find_tag(&tags_264, reg, tag).is_some(),
+                "26.4 UpdateTags missing required tag {reg}/{tag}"
+            );
+            assert!(
+                find_tag(&tags_263, reg, tag).is_none(),
+                "26.3 UpdateTags should remain unchanged without {reg}/{tag}"
+            );
+        }
+        // Shears major breaking speed must include all 16 wool blocks for BedWars wool mining speed!
+        assert_eq!(
+            find_tag(&tags_264, "minecraft:block", "minecraft:shears_major_breaking_speed")
+                .unwrap()
+                .len(),
+            16
+        );
     }
 }

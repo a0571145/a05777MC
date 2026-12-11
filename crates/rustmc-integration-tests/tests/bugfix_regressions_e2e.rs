@@ -47,7 +47,7 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let repo = repo_root();
 
     let maps_lobby = repo.join("maps/bw_lobby");
-    let maps_lighthouse = repo.join("maps/arenas/lighthouse");
+    let maps_sunspire = repo.join("maps/arenas/sunspire");
 
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
@@ -84,11 +84,11 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
         );
     std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
 
-    for name in ["lighthouse.toml", "lighthouse_doubles.toml"] {
+    for name in ["sunspire.toml", "sunspire_doubles.toml"] {
         let arena_raw = std::fs::read_to_string(repo.join("config/bedwars/arenas").join(name))?;
         let arena_rewritten = arena_raw.replace(
-            "world_dir = \"maps/arenas/lighthouse\"",
-            &format!("world_dir = \"{}\"", maps_lighthouse.display()),
+            "world_dir = \"maps/arenas/sunspire\"",
+            &format!("world_dir = \"{}\"", maps_sunspire.display()),
         );
         std::fs::write(arenas_dir.join(name), arena_rewritten)?;
     }
@@ -268,22 +268,22 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     let mate_uuid = p_mate.uuid().expect("mate uuid");
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
     let dgen_0 = lh_cfg.diamond_generators[0].to_location();
     let dgen_1 = lh_cfg.diamond_generators[1].to_location();
 
-    // 1. Start `lighthouse` with 1.8.9 and 26.4 clients, plus 1.21.5 client as Spectator
-    bw_api.join_arena(legacy_uuid, "lighthouse")?;
-    bw_api.join_arena(future_uuid, "lighthouse")?;
+    // 1. Start `sunspire` with 1.8.9 and 26.4 clients, plus 1.21.5 client as Spectator
+    bw_api.join_arena(legacy_uuid, "sunspire")?;
+    bw_api.join_arena(future_uuid, "sunspire")?;
     wait_pos_near(&mut p_legacy, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_future, lh_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     wait_pos_near(&mut p_legacy, 65.0).await?;
     wait_pos_near(&mut p_future, 65.0).await?;
 
-    bw_api.spectate_arena(mate_uuid, "lighthouse")?;
+    bw_api.spectate_arena(mate_uuid, "sunspire")?;
     let spec_y = lh_cfg
         .spectator_spawn
         .unwrap_or(lh_cfg.waiting_lobby)
@@ -294,7 +294,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     let future_eid = handle.get_player(future_uuid).unwrap().entity_id;
 
     // 2. Verify team forge caps using fast ForgeRatesOverride while players stay away from Red forge
-    let spawns_lh = bw_api.arena_team_spawns("lighthouse");
+    let spawns_lh = bw_api.arena_team_spawns("sunspire");
     let red_forge = spawns_lh
         .iter()
         .find(|(c, _, _)| *c == TeamColor::Red)
@@ -309,7 +309,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     wait_pos_xyz(&mut p_future, high_perch).await?;
 
     assert!(bw_api.set_team_forge_rates(
-        "lighthouse",
+        "sunspire",
         red_team,
         ForgeRatesOverride {
             iron_ticks: 1,
@@ -329,8 +329,8 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
         .map(|(_, _, f)| *f)
         .unwrap_or(red_forge);
     for _ in 0..30 {
-        let iron = handle.count_dropped_items_near("arena_lighthouse", target_forge, 3.0, 265);
-        let gold = handle.count_dropped_items_near("arena_lighthouse", target_forge, 3.0, 266);
+        let iron = handle.count_dropped_items_near("arena_sunspire", target_forge, 3.0, 265);
+        let gold = handle.count_dropped_items_near("arena_sunspire", target_forge, 3.0, 266);
         if iron >= 5 && gold >= 3 {
             break;
         }
@@ -338,12 +338,12 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     }
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", target_forge, 3.0, 265),
+        handle.count_dropped_items_near("arena_sunspire", target_forge, 3.0, 265),
         5,
         "iron cap must stabilize strictly at 5"
     );
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", target_forge, 3.0, 266),
+        handle.count_dropped_items_near("arena_sunspire", target_forge, 3.0, 266),
         3,
         "gold cap must stabilize strictly at 3"
     );
@@ -352,7 +352,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     //    -> verify count_dropped_items_near accuracy AND stack merging (DestroyEntities).
     //    Position `p_legacy` above `dgen_0` (out of pickup range, inside `dgen_0`'s loaded chunk
     //    even at `view_distance = 2`) so chunk-scoped entity tracking streams the drops to `p_legacy`.
-    ensure_solid_below(&handle, "arena_lighthouse", dgen_0);
+    ensure_solid_below(&handle, "arena_sunspire", dgen_0);
     let dgen_obs = Location::new(dgen_0.x, dgen_0.y + 8.0, dgen_0.z, 0.0, 90.0, false);
     handle.teleport_player(legacy_uuid, dgen_obs)?;
     wait_pos_xyz(&mut p_legacy, dgen_obs).await?;
@@ -361,28 +361,28 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     let mut spawned_eids = Vec::new();
     for _ in 0..4 {
         spawned_eids.push(handle.spawn_dropped_item(
-            "arena_lighthouse",
+            "arena_sunspire",
             dgen_0,
             ItemStack::new(265, 2, 0),
         ));
     }
     for _ in 0..3 {
         spawned_eids.push(handle.spawn_dropped_item(
-            "arena_lighthouse",
+            "arena_sunspire",
             dgen_0,
             ItemStack::new(266, 2, 0),
         ));
     }
     for _ in 0..2 {
         spawned_eids.push(handle.spawn_dropped_item(
-            "arena_lighthouse",
+            "arena_sunspire",
             dgen_0,
             ItemStack::new(264, 2, 0),
         ));
     }
     for _ in 0..2 {
         spawned_eids.push(handle.spawn_dropped_item(
-            "arena_lighthouse",
+            "arena_sunspire",
             dgen_0,
             ItemStack::new(388, 1, 0),
         ));
@@ -409,19 +409,19 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
         "expected >= 7 absorbed drops destroyed during merge, saw {merged_destroyed}"
     );
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, 265),
+        handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, 265),
         8
     );
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, 266),
+        handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, 266),
         6
     );
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, 264),
+        handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, 264),
         4
     );
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, 388),
+        handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, 388),
         2
     );
 
@@ -430,12 +430,12 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     wait_pos_xyz(&mut p_mate, dgen_0).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, 264),
+        handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, 264),
         4,
         "spectator must never pick up dropped diamonds"
     );
     assert_eq!(
-        handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, 265),
+        handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, 265),
         8
     );
     handle.teleport_player(
@@ -483,16 +483,16 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     );
     for id in [265, 266, 264, 388] {
         assert_eq!(
-            handle.count_dropped_items_near("arena_lighthouse", dgen_0, 3.0, id),
+            handle.count_dropped_items_near("arena_sunspire", dgen_0, 3.0, id),
             0,
             "expected zero remaining ground item_id={id} after 1.8.9 pickup"
         );
     }
 
     // 6. Fast 20Hz pickup (< 500ms) for 26.4 client as well
-    ensure_solid_below(&handle, "arena_lighthouse", dgen_1);
+    ensure_solid_below(&handle, "arena_sunspire", dgen_1);
     for id in [265, 266, 264, 388] {
-        handle.spawn_dropped_item("arena_lighthouse", dgen_1, ItemStack::new(id, 3, 0));
+        handle.spawn_dropped_item("arena_sunspire", dgen_1, ItemStack::new(id, 3, 0));
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = p_future.collect_for(Duration::from_millis(60), true).await?;
@@ -524,14 +524,14 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     assert!(start_26.elapsed() < Duration::from_millis(500));
     for id in [265, 266, 264, 388] {
         assert_eq!(
-            handle.count_dropped_items_near("arena_lighthouse", dgen_1, 3.0, id),
+            handle.count_dropped_items_near("arena_sunspire", dgen_1, 3.0, id),
             0
         );
     }
 
-    // 7. Hypixel Forge Splitting in `lighthouse_doubles`: pair (legacy, mate) via PartyHook, future as opponent
+    // 7. Hypixel Forge Splitting in `sunspire_doubles`: pair (legacy, mate) via PartyHook, future as opponent
     bw_api.leave_arena(mate_uuid)?;
-    bw_api.force_stop("lighthouse")?;
+    bw_api.force_stop("sunspire")?;
     for (cli, uid) in [
         (&mut p_legacy, legacy_uuid),
         (&mut p_future, future_uuid),
@@ -546,17 +546,17 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
         a: legacy_uuid,
         b: mate_uuid,
     }));
-    bw_api.join_arena(legacy_uuid, "lighthouse_doubles")?;
-    bw_api.join_arena(mate_uuid, "lighthouse_doubles")?;
-    bw_api.join_arena(future_uuid, "lighthouse_doubles")?;
+    bw_api.join_arena(legacy_uuid, "sunspire_doubles")?;
+    bw_api.join_arena(mate_uuid, "sunspire_doubles")?;
+    bw_api.join_arena(future_uuid, "sunspire_doubles")?;
     let lh_dbl_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse_doubles.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire_doubles.toml"),
     )?)?;
     wait_pos_near(&mut p_legacy, lh_dbl_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_mate, lh_dbl_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_future, lh_dbl_cfg.waiting_lobby.y).await?;
 
-    bw_api.force_start("lighthouse_doubles")?;
+    bw_api.force_start("sunspire_doubles")?;
     wait_pos_near(&mut p_legacy, 65.0).await?;
     wait_pos_near(&mut p_mate, 65.0).await?;
     wait_pos_near(&mut p_future, 65.0).await?;
@@ -565,19 +565,19 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     assert_eq!(
         bw_api.player_team(mate_uuid),
         Some(shared_team),
-        "party hook must place both teammates on the same team in lighthouse_doubles"
+        "party hook must place both teammates on the same team in sunspire_doubles"
     );
     assert_ne!(bw_api.player_team(future_uuid), Some(shared_team));
 
     let shared_forge = bw_api
-        .arena_team_spawns("lighthouse_doubles")
+        .arena_team_spawns("sunspire_doubles")
         .into_iter()
         .find(|(c, _, _)| *c == shared_team)
         .map(|(_, _, f)| f)
         .expect("shared forge");
     // Freeze automatic forge timer during deterministic split verification
     bw_api.set_team_forge_rates(
-        "lighthouse_doubles",
+        "sunspire_doubles",
         shared_team,
         ForgeRatesOverride {
             iron_ticks: 100_000,
@@ -600,8 +600,8 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
         0.0,
         true,
     );
-    ensure_solid_below(&handle, "arena_lighthouse_doubles", shared_forge);
-    ensure_solid_below(&handle, "arena_lighthouse_doubles", mate_spot);
+    ensure_solid_below(&handle, "arena_sunspire_doubles", shared_forge);
+    ensure_solid_below(&handle, "arena_sunspire_doubles", mate_spot);
 
     handle.teleport_player(legacy_uuid, shared_forge)?;
     handle.teleport_player(mate_uuid, mate_spot)?;
@@ -615,7 +615,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
 
     // 1. Verify anti-dupe: manually dropped Iron inside forge does NOT split to teammate
     handle.spawn_dropped_item(
-        "arena_lighthouse_doubles",
+        "arena_sunspire_doubles",
         shared_forge,
         ItemStack::new(265, 2, 0),
     );
@@ -635,7 +635,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     let mate_iron_split_base = count_inventory_item(&handle, mate_uuid, 265);
     let _ = p_mate.collect_for(Duration::from_millis(60), true).await?;
     bw_api.set_team_forge_rates(
-        "lighthouse_doubles",
+        "sunspire_doubles",
         shared_team,
         ForgeRatesOverride {
             iron_ticks: 2,
@@ -662,7 +662,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
         .await?;
     // Freeze forge again before checking inventory counts
     bw_api.set_team_forge_rates(
-        "lighthouse_doubles",
+        "sunspire_doubles",
         shared_team,
         ForgeRatesOverride {
             iron_ticks: 100_000,
@@ -741,13 +741,13 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
     let legacy_eid = handle.get_player(legacy_uuid).unwrap().entity_id;
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
 
-    // Drain lobby packets, then enter arena_lighthouse and record ALL ChunkData packets
+    // Drain lobby packets, then enter arena_sunspire and record ALL ChunkData packets
     let _ = p_legacy.collect_for(Duration::from_millis(80), true).await?;
-    bw_api.join_arena(legacy_uuid, "lighthouse")?;
-    bw_api.join_arena(modern_uuid, "lighthouse")?;
+    bw_api.join_arena(legacy_uuid, "sunspire")?;
+    bw_api.join_arena(modern_uuid, "sunspire")?;
 
     let mut legacy_arena_chunks: Vec<(i32, i32, u16, usize)> = Vec::new();
     let join_pkts = wait_pos_near(&mut p_legacy, lh_cfg.waiting_lobby.y).await?;
@@ -775,10 +775,10 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
     }
     assert!(
         !legacy_arena_chunks.is_empty(),
-        "expected non-empty ChunkData packets when entering arena_lighthouse"
+        "expected non-empty ChunkData packets when entering arena_sunspire"
     );
 
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     let start_pkts = wait_pos_near(&mut p_legacy, 65.0).await?;
     wait_pos_near(&mut p_1215, 65.0).await?;
     for p in start_pkts
@@ -833,7 +833,7 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
                 for lz in 0..16 {
                     for y in 35..=110 {
                         if !handle
-                            .get_block_in("arena_lighthouse", BlockPos::new(min_x + lx, y, min_z + lz))
+                            .get_block_in("arena_sunspire", BlockPos::new(min_x + lx, y, min_z + lz))
                             .is_air()
                         {
                             return false;
@@ -843,15 +843,15 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
             }
             true
         })
-        .expect("expected an empty void chunk inside lighthouse bounds");
+        .expect("expected an empty void chunk inside sunspire bounds");
 
     let ax = void_cx * 16 + 4;
     let az = void_cz * 16 + 4;
     let anchor = BlockPos::new(ax, 64, az);
     // Stone anchor for 1.8.9 bridging, plus twin stone support blocks for 1.21.5 placement test
-    handle.set_block_in("arena_lighthouse", anchor, BlockState::new(1, 0));
-    handle.set_block_in("arena_lighthouse", BlockPos::new(ax + 3, 64, az), BlockState::new(1, 0));
-    handle.set_block_in("arena_lighthouse", BlockPos::new(ax + 5, 64, az), BlockState::new(1, 0));
+    handle.set_block_in("arena_sunspire", anchor, BlockState::new(1, 0));
+    handle.set_block_in("arena_sunspire", BlockPos::new(ax + 3, 64, az), BlockState::new(1, 0));
+    handle.set_block_in("arena_sunspire", BlockPos::new(ax + 5, 64, az), BlockState::new(1, 0));
 
     let legacy_start = Location::new(ax as f64 + 0.5, 65.0, az as f64 + 0.5, 180.0, 72.0, true);
     let modern_start = Location::new(ax as f64 + 3.5, 65.0, az as f64 + 0.5, -90.0, 55.0, true);
@@ -998,7 +998,7 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
     for step in 1..=6 {
         let pos = BlockPos::new(ax, 64, az + step);
         assert_eq!(
-            handle.get_block_in("arena_lighthouse", pos).block_id(),
+            handle.get_block_in("arena_sunspire", pos).block_id(),
             35,
             "bridged wool block {step} at {pos:?} missing on server"
         );
@@ -1041,7 +1041,7 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
         .await?;
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", BlockPos::new(ax + 4, 64, az))
+            .get_block_in("arena_sunspire", BlockPos::new(ax + 4, 64, az))
             .block_id(),
         35
     );
@@ -1087,13 +1087,13 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     let vic_uuid = p_vic.uuid().expect("vic uuid");
 
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
-    bw_api.join_arena(att_uuid, "lighthouse")?;
-    bw_api.join_arena(vic_uuid, "lighthouse")?;
+    bw_api.join_arena(att_uuid, "sunspire")?;
+    bw_api.join_arena(vic_uuid, "sunspire")?;
     wait_pos_near(&mut p_att, lh_cfg.waiting_lobby.y).await?;
     wait_pos_near(&mut p_vic, lh_cfg.waiting_lobby.y).await?;
-    bw_api.force_start("lighthouse")?;
+    bw_api.force_start("sunspire")?;
     wait_pos_near(&mut p_att, 65.0).await?;
     wait_pos_near(&mut p_vic, 65.0).await?;
 
@@ -1105,13 +1105,13 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     for dx in -2..=4 {
         for dz in -1..=12 {
             handle.set_block_in(
-                "arena_lighthouse",
+                "arena_sunspire",
                 BlockPos::new(pad_x + dx, 64, pad_z + dz),
                 BlockState::new(1, 0),
             );
             for dy in 1..=3 {
                 handle.set_block_in(
-                    "arena_lighthouse",
+                    "arena_sunspire",
                     BlockPos::new(pad_x + dx, 64 + dy, pad_z + dz),
                     BlockState::AIR,
                 );
@@ -1195,7 +1195,7 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         handle
-            .get_block_in("arena_lighthouse", fb_wool_top)
+            .get_block_in("arena_sunspire", fb_wool_top)
             .block_id(),
         35
     );
@@ -1218,7 +1218,7 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
         .await?;
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", fb_wool_top),
+        handle.get_block_in("arena_sunspire", fb_wool_top),
         BlockState::AIR,
         "fireball raycast explosion should break player-placed wool target"
     );
@@ -1228,9 +1228,9 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     );
 
     // 3. Ender Pearl (368): aim at solid backstop wall at z = pad_z + 8, y = 65 -> lands on pad & consumes pearl
-    handle.set_block_in("arena_lighthouse", fb_wool_pos, BlockState::AIR);
+    handle.set_block_in("arena_sunspire", fb_wool_pos, BlockState::AIR);
     handle.set_block_in(
-        "arena_lighthouse",
+        "arena_sunspire",
         BlockPos::new(pad_x, 65, pad_z + 8),
         BlockState::new(1, 0),
     );
@@ -1274,7 +1274,7 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     let water_base = BlockPos::new(pad_x + 2, 64, pad_z + 6);
     let water_pos = BlockPos::new(pad_x + 2, 65, pad_z + 6);
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", water_pos),
+        handle.get_block_in("arena_sunspire", water_pos),
         BlockState::AIR
     );
     assert!(handle.set_player_slot(att_uuid, 39, Some(ItemStack::new(326, 1, 0))));
@@ -1316,7 +1316,7 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
         })
         .await?;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", water_pos).block_id(),
+        handle.get_block_in("arena_sunspire", water_pos).block_id(),
         9
     );
     assert_eq!(
@@ -1327,10 +1327,10 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     );
 
     // Arena reset cleans up water back to AIR
-    bw_api.force_stop("lighthouse")?;
+    bw_api.force_stop("sunspire")?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        handle.get_block_in("arena_lighthouse", water_pos),
+        handle.get_block_in("arena_sunspire", water_pos),
         BlockState::AIR,
         "arena reset must roll back water block (9) to AIR"
     );
@@ -1342,13 +1342,13 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     // 5. Read-only `.mca` template protection with disk persistence enabled
     let ro_tmp = tempfile::tempdir()?;
     let primary_world_dir = ro_tmp.path().join("primary_world");
-    let ro_arena_dir = ro_tmp.path().join("ro_lighthouse");
+    let ro_arena_dir = ro_tmp.path().join("ro_sunspire");
     let ro_region_dir = ro_arena_dir.join("region");
     std::fs::create_dir_all(&primary_world_dir)?;
     std::fs::create_dir_all(&ro_region_dir)?;
 
     let mut before_mcas: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    for entry in std::fs::read_dir(repo_root().join("maps/arenas/lighthouse/region"))? {
+    for entry in std::fs::read_dir(repo_root().join("maps/arenas/sunspire/region"))? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("mca") {
@@ -1376,12 +1376,12 @@ async fn bedwars_knockback_stick_fireball_raycast_pearl_water_and_readonly_mca_e
     let ro_handle = ro_server.server_handle();
     ro_handle.load_world_readonly("ro_arena_template", &ro_arena_dir, "empty")?;
 
-    // Verify real Lighthouse bed exists, mutate multiple loaded chunks, then save_world + shutdown
-    let red_bed = BlockPos::new(-23, 66, -75);
+    // Verify real Sunspire bed exists, mutate multiple loaded chunks, then save_world + shutdown
+    let red_bed = BlockPos::new(-30, 65, -61);
     assert_eq!(ro_handle.get_block_in("ro_arena_template", red_bed).block_id(), 26);
     assert!(ro_handle.set_block_in("ro_arena_template", red_bed, BlockState::new(35, 14)));
     assert!(ro_handle.set_block_in("ro_arena_template", BlockPos::new(0, 64, 0), BlockState::new(49, 0)));
-    assert!(ro_handle.set_block_in("ro_arena_template", BlockPos::new(29, 66, -75), BlockState::AIR));
+    assert!(ro_handle.set_block_in("ro_arena_template", BlockPos::new(30, 65, -61), BlockState::AIR));
     assert_eq!(ro_handle.get_block_in("ro_arena_template", red_bed).block_id(), 35);
 
     ro_handle.save_world()?;
@@ -1521,15 +1521,15 @@ async fn lobby_visibility_toggle_setlobby_guard_and_killtitle_sync_e2e() -> anyh
     assert_eq!(injected_child.color, Some(ChatColor::Gray));
     assert_ne!(injected_child.bold, Some(true));
 
-    // 4. `/setlobby` run by OP inside a BedWars arena world (`arena_lighthouse`) must be rejected
+    // 4. `/setlobby` run by OP inside a BedWars arena world (`arena_sunspire`) must be rejected
     let lh_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
-        repo_root().join("config/bedwars/arenas/lighthouse.toml"),
+        repo_root().join("config/bedwars/arenas/sunspire.toml"),
     )?)?;
-    other.send_command("bw join lighthouse").await?;
+    other.send_command("bw join sunspire").await?;
     wait_pos_near(&mut other, lh_cfg.waiting_lobby.y).await?;
     assert_eq!(
         handle.player_world(other_uuid).as_deref(),
-        Some("arena_lighthouse")
+        Some("arena_sunspire")
     );
     let _ = other.collect_for(Duration::from_millis(60), true).await?;
 
@@ -1545,7 +1545,7 @@ async fn lobby_visibility_toggle_setlobby_guard_and_killtitle_sync_e2e() -> anyh
         })
         .await?
         .0;
-    assert!(reject_txt.contains("arena_lighthouse"), "{reject_txt}");
+    assert!(reject_txt.contains("arena_sunspire"), "{reject_txt}");
     assert_eq!(lobby_rt.world_name(), "bw_lobby");
     assert_eq!(
         std::fs::read_to_string(&cfgs.lobby_toml)?,
@@ -1609,8 +1609,8 @@ fn all_139_arena_configs_bounds_min_le_void_y() -> anyhow::Result<()> {
     }
     toml_files.sort();
     assert!(
-        toml_files.len() >= 139,
-        "expected >= 139 arena TOMLs in {}, found {}",
+        toml_files.len() == 36,
+        "expected 36 original arena TOMLs in {}, found {}",
         arenas_dir.display(),
         toml_files.len()
     );

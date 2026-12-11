@@ -9,6 +9,7 @@ pub mod generator;
 pub mod hypixel_importer;
 pub mod manager;
 pub mod map_builder;
+pub mod original_maps;
 pub mod schematic;
 pub mod world;
 
@@ -2168,5 +2169,125 @@ mod tests {
         );
         disk_world.prewarm_existing_chunks().unwrap();
         assert_parkour_reachable(&disk_world, "maps/bw_lobby");
+    }
+
+    #[test]
+    fn chunk_revision_sample_block_box_empty_void_fast_path_and_skybridge_lighting() {
+        // 1. Chunk revision is globally monotonic (>= 1) and increments on block, biome, block-entity, and lighting ops.
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        let initial_rev = chunk.revision();
+        assert!(initial_rev >= 1);
+        chunk.set_block(1, 64, 1, BlockState::new(block::STONE, 0));
+        let rev_after_block = chunk.revision();
+        assert!(rev_after_block > initial_rev);
+        chunk.set_biome(1, 1, 2);
+        let rev_after_biome = chunk.revision();
+        assert!(rev_after_biome > rev_after_block);
+        chunk.set_block_entity(ChunkBlockEntity {
+            x: 1,
+            y: 64,
+            z: 1,
+            id: "Sign".to_string(),
+            nbt: Vec::new(),
+        });
+        let rev_after_be = chunk.revision();
+        assert!(rev_after_be > rev_after_biome);
+        assert!(chunk.remove_block_entity(BlockPos::new(1, 64, 1)).is_some());
+        let rev_after_rm = chunk.revision();
+        assert!(rev_after_rm > rev_after_be);
+        chunk.recalculate_skylight();
+        assert!(chunk.revision() > rev_after_rm);
+
+        // 2. Empty-void fast path: read-only queries & chunk payload streaming do NOT cache empty chunks!
+        let dir = tempfile::tempdir().unwrap();
+        let void_world = World::new(
+            "empty_void_fast",
+            Arc::new(EmptyGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let empty_cpos = ChunkPos::new(12, -8);
+        assert_eq!(void_world.get_chunk_revision(empty_cpos), None);
+        assert_eq!(void_world.get_block(BlockPos::new(192, 64, -128)), BlockState::AIR);
+        assert!(void_world.get_chunk_block_entities(empty_cpos).is_empty());
+        let (mask, payload) = void_world.get_or_load_chunk_payload_1_8_9(empty_cpos, true);
+        assert_eq!(mask, 0x0001);
+        assert_eq!(payload.len(), 8192 + 2048 + 2048 + 256);
+        assert_eq!(void_world.loaded_chunk_count(), 0);
+        assert!(!void_world.is_chunk_loaded(empty_cpos));
+
+        // Bridging into void with set_block creates and caches the chunk on demand.
+        let bridge_pos = BlockPos::new(192, 64, -128);
+        void_world.set_block(bridge_pos, BlockState::new(block::WOOL, 14));
+        assert_eq!(void_world.loaded_chunk_count(), 1);
+        assert!(void_world.is_chunk_loaded(empty_cpos));
+        assert!(void_world.get_chunk_revision(empty_cpos).unwrap() > 1);
+        assert_eq!(void_world.get_block(bridge_pos), BlockState::new(block::WOOL, 14));
+
+        // 3. sample_block_box matches get_block_if_loaded across chunk boundaries, negative coords, and OOB Y.
+        let sample_world = World::new(
+            "sample_box",
+            Arc::new(EmptyGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let p_neg = BlockPos::new(-1, 0, -1);
+        let p_pos = BlockPos::new(0, 1, 0);
+        let p_mid = BlockPos::new(1, 2, -2);
+        sample_world.set_block(p_neg, BlockState::new(block::STONE, 0));
+        sample_world.set_block(p_pos, BlockState::new(block::WOOL, 11));
+        sample_world.set_block(p_mid, BlockState::new(block::GLASS, 0));
+        let (min_x, min_y, min_z) = (-2, -1, -2);
+        let (dx, dy, dz) = (4, 5, 4);
+        let mut out = vec![BlockState::new(block::BEDROCK, 0); dx * dy * dz];
+        sample_world.sample_block_box(min_x, min_y, min_z, dx, dy, dz, &mut out);
+        for iy in 0..dy {
+            for iz in 0..dz {
+                for ix in 0..dx {
+                    let pos = BlockPos::new(min_x + ix as i32, min_y + iy as i32, min_z + iz as i32);
+                    let expected = sample_world.get_block_if_loaded(pos).unwrap_or(BlockState::AIR);
+                    assert_eq!(out[(iy * dz + iz) * dx + ix], expected, "mismatch at {pos:?}");
+                }
+            }
+        }
+
+        // 4. Incremental skybridge placement above empty sections matches full recalculate_skylight.
+        let mut inc_chunk = Chunk::new(ChunkPos::new(0, 0));
+        let mut full_chunk = Chunk::new(ChunkPos::new(0, 0));
+        let stone = BlockState::new(block::STONE, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                inc_chunk.set_block(x, 0, z, stone);
+                full_chunk.set_block(x, 0, z, stone);
+            }
+        }
+        inc_chunk.recalculate_skylight();
+        let wool = BlockState::new(block::WOOL, 0);
+        for x in 4..10 {
+            let prev = inc_chunk.set_block(x, 64, 7, wool);
+            inc_chunk.update_lighting_at(x, 64, 7, prev, wool);
+            full_chunk.set_block(x, 64, 7, wool);
+        }
+        full_chunk.recalculate_skylight();
+        assert_eq!(
+            inc_chunk.sections[0].as_ref().unwrap().sky_light,
+            full_chunk.sections[0].as_ref().unwrap().sky_light
+        );
+        assert_eq!(
+            inc_chunk.sections[4].as_ref().unwrap().sky_light,
+            full_chunk.sections[4].as_ref().unwrap().sky_light
+        );
+
+        // 5. ArenaChangeTracker shrinks capacity cleanly after rollback > 256 entries.
+        let mut tracker = ArenaChangeTracker::new();
+        for i in 0..400 {
+            let pos = BlockPos::new(i, 64, 0);
+            tracker.record_change(pos, BlockState::AIR, true);
+        }
+        let _ = tracker.rollback(&sample_world);
+        assert_eq!(tracker.changed_count(), 0);
+        assert_eq!(tracker.player_placed_count(), 0);
     }
 }

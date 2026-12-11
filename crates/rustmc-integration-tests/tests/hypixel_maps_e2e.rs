@@ -177,7 +177,7 @@ async fn all_139_hypixel_maps_lazy_loading_and_5_mode_categories_e2e() -> anyhow
 
     assert!(
         bw_elapsed < Duration::from_secs(2),
-        "loading 139 Hypixel arena configs took {bw_elapsed:?} (expected < 2s thanks to lazy world loading)"
+        "loading 36 original BedWars arena configs took {bw_elapsed:?} (expected < 2s thanks to lazy world loading)"
     );
 
     let handle = server.server_handle();
@@ -186,19 +186,19 @@ async fn all_139_hypixel_maps_lazy_loading_and_5_mode_categories_e2e() -> anyhow
         .get::<Arc<dyn BedwarsApi>>()
         .expect("BedwarsApi registered");
     let reload_start = Instant::now();
-    assert_eq!(bw_api.reload_arenas()?, 139);
+    assert_eq!(bw_api.reload_arenas()?, 36);
     assert!(
         reload_start.elapsed() < Duration::from_secs(2),
-        "reload_arenas across 139 TOMLs took {:?}",
+        "reload_arenas across 36 TOMLs took {:?}",
         reload_start.elapsed()
     );
 
-    // 1. All 139 arena configs loaded, and NONE of the 71 arena worlds eagerly loaded in WorldManager
+    // 1. All 36 arena configs loaded, and NONE of the 18 arena worlds eagerly loaded in WorldManager
     let arenas = bw_api.arenas();
     assert_eq!(
         arenas.len(),
-        139,
-        "expected all 139 arena configs (136 Hypixel TOMLs + invasion + 2 Rush special-mode arenas)"
+        36,
+        "expected all 36 original arena configs across 18 worlds (Solo/Doubles/Trios/Quads/4v4/Rush)"
     );
     let initial_worlds = handle.world_names();
     assert!(
@@ -221,7 +221,7 @@ async fn all_139_hypixel_maps_lazy_loading_and_5_mode_categories_e2e() -> anyhow
     let mut p_modern = login_lobby(addr, ProtocolVersion::V1_21_4, "HypixelModern").await?;
     let modern_uuid = p_modern.uuid().expect("modern uuid");
 
-    // 2. Verify Chinese `/bw list` pagination and mode filtering across all 139 arenas
+    // 2. Verify Chinese `/bw list` pagination and mode filtering across all 36 original arenas
     p_legacy.send_command("bw list").await?;
     let (list_p1, _) = p_legacy
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
@@ -234,7 +234,7 @@ async fn all_139_hypixel_maps_lazy_loading_and_5_mode_categories_e2e() -> anyhow
         })
         .await?;
     assert!(
-        list_p1.contains("共 139 张") && list_p1.contains("第 1/12 页"),
+        list_p1.contains("共 36 张") && list_p1.contains("第 1/3 页"),
         "unexpected /bw list page 1 header: {list_p1}"
     );
 
@@ -242,14 +242,14 @@ async fn all_139_hypixel_maps_lazy_loading_and_5_mode_categories_e2e() -> anyhow
     let (list_p2, _) = p_legacy
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
             PlayClientbound::ChatMessage { message, .. }
-                if message.to_plain_text().contains("第 2/12 页") =>
+                if message.to_plain_text().contains("第 2/3 页") =>
             {
                 Some(message.to_plain_text())
             }
             _ => None,
         })
         .await?;
-    assert!(list_p2.contains("共 139 张"));
+    assert!(list_p2.contains("共 36 张"));
 
     p_legacy.send_command("bw list quads").await?;
     let (quads_item, _) = p_legacy
@@ -268,22 +268,22 @@ async fn all_139_hypixel_maps_lazy_loading_and_5_mode_categories_e2e() -> anyhow
     let (dreams_item, _) = p_legacy
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
             PlayClientbound::ChatMessage { message, .. }
-                if message.to_plain_text().contains("picnic_4v4") =>
+                if message.to_plain_text().contains("twin_keeps_4v4") =>
             {
                 Some(message.to_plain_text())
             }
             _ => None,
         })
         .await?;
-    assert!(dreams_item.contains("野餐") || dreams_item.contains("4v4 对决"));
+    assert!(dreams_item.contains("双城对峙") || dreams_item.contains("4v4 对决"));
 
-    // 3. Test 5 distinct real downloaded Hypixel maps spanning every mode category
+    // 3. Test 5 distinct original themed worlds spanning every mode category
     let targets = [
-        ("speedway", "极速赛道 (Speedway)", 8usize),
-        ("airshow_doubles", "空中表演", 8usize),
-        ("aquarium_quads", "水族馆 (Aquarium)", 4usize),
-        ("dreamgrove_trios", "梦境树林", 4usize),
-        ("picnic_4v4", "野餐绿洲", 2usize),
+        ("sunspire", "耀日尖塔 (Sunspire)", 8usize),
+        ("frostfjord_doubles", "霜雪峡湾", 8usize),
+        ("venetian_canals_quads", "水城钟楼 (Venetian Canals)", 4usize),
+        ("sky_citadel_trios", "云端要塞", 4usize),
+        ("twin_keeps_4v4", "双城对峙", 2usize),
     ];
 
     for (arena_id, expected_name_substr, expected_teams) in targets {

@@ -667,6 +667,7 @@ fn push_modified_utf8_char(out: &mut Vec<u8>, ch: char, max_bytes: usize) -> boo
     true
 }
 
+#[cfg(test)]
 pub(crate) fn encode_modified_utf8_truncated(s: &str, max_bytes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len().min(max_bytes));
     for ch in s.chars() {
@@ -675,6 +676,37 @@ pub(crate) fn encode_modified_utf8_truncated(s: &str, max_bytes: usize) -> Vec<u
         }
     }
     out
+}
+
+/// Writes an NBT length-prefixed (`u16` BE) Java Modified UTF-8 string (truncated to at most
+/// `u16::MAX` encoded bytes) directly into `out` with zero intermediate heap allocations.
+///
+/// Uses a single-memcpy fast path when `s` is pure non-NUL ASCII.
+#[inline]
+pub(crate) fn write_nbt_str_into(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if bytes.is_ascii() && !bytes.contains(&0) {
+        let len = bytes.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.extend_from_slice(&bytes[..len]);
+        return;
+    }
+    write_nbt_str_slow(out, s);
+}
+
+#[inline(never)]
+fn write_nbt_str_slow(out: &mut Vec<u8>, s: &str) {
+    let len_pos = out.len();
+    out.extend_from_slice(&[0u8, 0u8]);
+    let start = out.len();
+    let max_end = start + (u16::MAX as usize);
+    for ch in s.chars() {
+        if !push_modified_utf8_char(out, ch, max_end) {
+            break;
+        }
+    }
+    let written = (out.len() - start) as u16;
+    out[len_pos..len_pos + 2].copy_from_slice(&written.to_be_bytes());
 }
 
 pub(crate) fn encode_modified_utf8_exact(s: &str, max_bytes: usize) -> Result<Vec<u8>, usize> {
@@ -837,6 +869,12 @@ impl PacketWriter {
     /// Returns the written bytes so far.
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
+    }
+
+    /// Returns a mutable reference to the backing byte vector for zero-copy streaming encoders.
+    #[inline]
+    pub(crate) fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
     }
 
     /// Consumes the writer and returns the backing byte vector.

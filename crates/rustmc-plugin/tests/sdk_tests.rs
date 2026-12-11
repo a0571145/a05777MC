@@ -2346,3 +2346,105 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
         assert_eq!(pm.services().get::<HostKeepService>(), Some(HostKeepService(77)));
     }
 }
+
+#[test]
+fn server_handle_lightweight_queries_and_scheduler_heap_compaction() {
+    let (mock, srv) = test_server();
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 25565));
+    let p1 = Uuid::new_v4();
+    let p2 = Uuid::new_v4();
+    let p3 = Uuid::new_v4();
+
+    let mut s1 = PlayerSnapshot::new(
+        EntityId(1),
+        p1,
+        "Alice",
+        Location::new(0.0, 64.0, 0.0, 0.0, 0.0, true),
+        addr,
+    );
+    s1.world = "lobby".to_string();
+    let mut s2 = PlayerSnapshot::new(
+        EntityId(2),
+        p2,
+        "Bob",
+        Location::new(10.0, 64.0, 10.0, 0.0, 0.0, true),
+        addr,
+    );
+    s2.world = "arena_1".to_string();
+    let mut s3 = PlayerSnapshot::new(
+        EntityId(3),
+        p3,
+        "Carol",
+        Location::new(20.0, 64.0, 20.0, 0.0, 0.0, true),
+        addr,
+    );
+    s3.world = "arena_1".to_string();
+
+    mock.add_player(s1);
+    mock.add_player(s2);
+    mock.add_player(s3);
+
+    assert_eq!(srv.online_player_count(), 3);
+    let arena_players = srv.online_players_in_world("arena_1");
+    assert_eq!(arena_players.len(), 2);
+    assert!(arena_players.iter().all(|p| p.world == "arena_1"));
+    assert!(srv.online_players_in_world("nonexistent").is_empty());
+
+    // Batch visibility toggle.
+    srv.set_players_hidden_batch(p1, &[p2, p3], true).unwrap();
+    assert!(mock.is_player_hidden(p1, p2));
+    assert!(mock.is_player_hidden(p1, p3));
+    srv.set_players_hidden_batch(p1, &[p2], false).unwrap();
+    assert!(!mock.is_player_hidden(p1, p2));
+    assert!(mock.is_player_hidden(p1, p3));
+
+    // World unloading on MockServerHandle.
+    assert!(srv.set_block_in("arena_1", BlockPos::new(0, 64, 0), BlockState::new(1, 0)));
+    assert!(srv.unload_world("arena_1"));
+    assert!(!srv.unload_world("arena_1"));
+    assert_eq!(srv.get_block_in("arena_1", BlockPos::new(0, 64, 0)), BlockState::AIR);
+
+    // Scheduler heap compaction after cancelling many far-future tasks + exact ordering.
+    let scheduler = TaskScheduler::new();
+    let order = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    // Schedule and cancel 150 far-future tasks to trigger heap compaction.
+    let mut cancelled_ids = Vec::new();
+    for i in 0..150u64 {
+        let id = scheduler.run_later("churn", 1000 + i, |_| {
+            panic!("cancelled task must never run");
+        });
+        cancelled_ids.push(id);
+    }
+    for id in cancelled_ids {
+        assert!(scheduler.cancel(id));
+    }
+    assert_eq!(scheduler.pending_count(), 0);
+
+    // Schedule tasks with distinct ticks and tied ticks.
+    let o = Arc::clone(&order);
+    scheduler.run_later("order", 5, move |_| o.lock().push(50));
+    let o = Arc::clone(&order);
+    scheduler.run_later("order", 3, move |_| o.lock().push(30));
+    let o = Arc::clone(&order);
+    scheduler.run_later("order", 3, move |_| o.lock().push(31));
+    let o = Arc::clone(&order);
+    let timer_id = scheduler.run_timer("order", 2, 2, move |_| o.lock().push(20));
+
+    // Quiet ticks before tick 2 do nothing.
+    scheduler.tick(0, srv.as_ref());
+    scheduler.tick(1, srv.as_ref());
+    assert!(order.lock().is_empty());
+
+    // Tick 2 -> timer fires (20).
+    scheduler.tick(2, srv.as_ref());
+    // Tick 3 -> tied one-shots fire in TaskId order (30, 31).
+    scheduler.tick(3, srv.as_ref());
+    // Tick 4 -> timer fires again (20).
+    scheduler.tick(4, srv.as_ref());
+    // Tick 5 -> one-shot fires (50).
+    scheduler.tick(5, srv.as_ref());
+    assert!(scheduler.cancel(timer_id));
+    assert_eq!(scheduler.pending_count(), 0);
+    assert_eq!(*order.lock(), vec![20, 30, 31, 20, 50]);
+}

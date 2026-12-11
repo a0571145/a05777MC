@@ -11,6 +11,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+dashmap.workspace = true
 parking_lot.workspace = true
 rustmc-bedwars-api.workspace = true
 rustmc-plugin.workspace = true

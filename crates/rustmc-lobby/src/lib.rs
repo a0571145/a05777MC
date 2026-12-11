@@ -181,9 +181,11 @@ impl Plugin for LobbyPlugin {
             ctx.register_listener(EventPriority::Normal, move |ev: &mut PlayerWorldChangeEvent| {
                 let lobby_world = rt.world_name();
                 if ev.from_world == lobby_world && ev.to_world != lobby_world {
+                    rt.selector_rendered_state.remove(&ev.uuid);
                     if rt.open_selectors.write().remove(&ev.uuid) {
                         server.close_window(ev.uuid, GAME_SELECTOR_WINDOW_ID);
                     }
+                    rt.last_scoreboard.remove(&ev.uuid);
                     server.clear_sidebar_scoreboard(ev.uuid);
                     rt.clear_visibility_pairs(server.as_ref(), ev.uuid);
                 }
@@ -204,6 +206,8 @@ impl Plugin for LobbyPlugin {
                 rt.visibility_cooldowns.write().remove(&ev.uuid);
                 rt.clear_npc_click_cooldowns(ev.uuid);
                 rt.open_selectors.write().remove(&ev.uuid);
+                rt.selector_rendered_state.remove(&ev.uuid);
+                rt.last_scoreboard.remove(&ev.uuid);
                 rt.pending_lobby_transfers.write().remove(&ev.uuid);
             });
         }
@@ -265,26 +269,30 @@ impl Plugin for LobbyPlugin {
                 if ev.cancelled {
                     return;
                 }
-                let (world_name, void_y, spawn) = {
+                let spawn = {
                     let cfg = rt.config.read();
-                    (cfg.world_name.clone(), cfg.void_y, cfg.spawn.to_location())
+                    if ev.to.y >= cfg.void_y {
+                        return;
+                    }
+                    let spawn = cfg.spawn.to_location();
+                    if spawn.y < cfg.void_y
+                        || server.player_world(ev.uuid).as_deref() != Some(cfg.world_name.as_str())
+                    {
+                        return;
+                    }
+                    spawn
                 };
-                if spawn.y >= void_y
-                    && ev.to.y < void_y
-                    && server.player_world(ev.uuid).as_deref() == Some(&world_name)
-                {
-                    ev.cancelled = true;
-                    server.anticheat_exempt_ticks(ev.uuid, 40);
-                    let _ = server.teleport_player(ev.uuid, spawn);
-                    server.play_sound(ev.uuid, "random.orb", spawn, 1.0, 1.2);
-                    let _ = server.send_action_bar(
-                        ev.uuid,
-                        rustmc_types::ChatComponent::from_legacy_str(server.language().tr(
-                            "§e你掉出了主大厅边界，已传送回出生点！",
-                            "§eYou fell into the void and were teleported back to spawn!",
-                        )),
-                    );
-                }
+                ev.cancelled = true;
+                server.anticheat_exempt_ticks(ev.uuid, 40);
+                let _ = server.teleport_player(ev.uuid, spawn);
+                server.play_sound(ev.uuid, "random.orb", spawn, 1.0, 1.2);
+                let _ = server.send_action_bar(
+                    ev.uuid,
+                    rustmc_types::ChatComponent::from_legacy_str(server.language().tr(
+                        "§e你掉出了主大厅边界，已传送回出生点！",
+                        "§eYou fell into the void and were teleported back to spawn!",
+                    )),
+                );
             });
         }
 
@@ -453,6 +461,7 @@ impl Plugin for LobbyPlugin {
                         return;
                     }
                     if let Some(act) = selector_action_for_slot(ev.slot) {
+                        rt.selector_rendered_state.remove(&ev.uuid);
                         if rt.open_selectors.write().remove(&ev.uuid) {
                             server.close_window(ev.uuid, GAME_SELECTOR_WINDOW_ID);
                             rt.execute_action(server.as_ref(), &services, &bungee, ev.uuid, act);
@@ -466,6 +475,7 @@ impl Plugin for LobbyPlugin {
             ctx.register_listener(EventPriority::Monitor, move |ev: &mut InventoryCloseEvent| {
                 if ev.window_id == GAME_SELECTOR_WINDOW_ID {
                     rt.open_selectors.write().remove(&ev.uuid);
+                    rt.selector_rendered_state.remove(&ev.uuid);
                 }
             });
         }
@@ -512,6 +522,8 @@ impl Plugin for LobbyPlugin {
     fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
         self.runtime.despawn_all_npcs(ctx.server.as_ref());
         let open: Vec<uuid::Uuid> = self.runtime.open_selectors.write().drain().collect();
+        self.runtime.selector_rendered_state.clear();
+        self.runtime.last_scoreboard.clear();
         for uuid in open {
             ctx.server.close_window(uuid, GAME_SELECTOR_WINDOW_ID);
         }
@@ -3003,6 +3015,52 @@ mod tests {
                 assert!(!has_cjk(&l), "selector item lore has CJK: {l}");
             }
         }
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn npc_look_quantization_skips_unchanged_angles_and_scoreboard_cache_clears_on_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let plugin = LobbyPlugin::with_config(LobbyConfig::default());
+        let rt = plugin.runtime();
+        let mut manager = PluginManager::new();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let npc_loc = rt.active_npcs()[0].location;
+        let alice = uuid::Uuid::new_v4();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let mut snap = PlayerSnapshot::new(
+            EntityId(1),
+            alice,
+            "Alice",
+            Location::new(npc_loc.x + 2.0, npc_loc.y, npc_loc.z + 2.0, 0.0, 0.0, true),
+            addr,
+        );
+        snap.world = "bw_lobby".to_string();
+        server.add_player(snap);
+
+        // First look tick updates quantized byte angle; second tick with stationary player skips redundant work
+        rt.update_npc_looks(server.as_ref());
+        let after_first = rt.active_npcs()[0].clone();
+        rt.update_npc_looks(server.as_ref());
+        let after_second = rt.active_npcs()[0].clone();
+        assert_eq!(after_first.last_yaw_byte, after_second.last_yaw_byte);
+        assert_eq!(after_first.last_pitch_byte, after_second.last_pitch_byte);
+
+        // Scoreboard diff cache populates on refresh and clears cleanly on PlayerQuitEvent
+        rt.refresh_all_scoreboards(server.as_ref(), manager.services());
+        assert!(rt.last_scoreboard.contains_key(&alice));
+        manager.events().fire(&mut PlayerQuitEvent {
+            uuid: alice,
+            username: "Alice".to_string(),
+            quit_message: None,
+        });
+        assert!(!rt.last_scoreboard.contains_key(&alice));
 
         manager.disable_all();
     }

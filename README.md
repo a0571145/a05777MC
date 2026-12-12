@@ -1,26 +1,36 @@
 # a05777MC
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+[![Release](https://img.shields.io/github/v/release/a0571145/a05777MC)](https://github.com/a0571145/a05777MC/releases/latest)
+[![Website](https://img.shields.io/badge/Website-rustmc.dev-blue)](https://rustmc.dev)
 
 **English** | [简体中文](README.zh-CN.md)
 
-Test server:
-```text
-test.rustmc.dev
-```
+- **Live test server** (Java `1.8.9`–`26.4+`): `test.rustmc.dev`
+- **Website**: [rustmc.dev](https://rustmc.dev)
+- **Prebuilt binaries**: [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux & Windows x86_64)
 
 a05777MC is a Minecraft server and BedWars engine written in Rust on top of Tokio. The internal Cargo workspace crates still use the `rustmc-*` prefix.
 
-The server models blocks, items, and entities strictly as **Minecraft 1.8.9 (Protocol 47)**, since BedWars combat and block physics expect 1.8.9 rules. Rather than requiring a separate ViaVersion proxy, a per-connection translator at the network edge lets Java clients from **1.8.9 through 26.4+** (Protocol `47`–`778+`) connect directly. Beyond the core server, the workspace ships Anvil `.mca` storage, built-in Mojang session verification, BungeeCord/Waterfall forwarding, a dynamic (`cdylib`) plugin SDK, a basic built-in anticheat, a hub lobby, and a BedWars suite with bundled maps.
+The server models blocks, items, and entities strictly as **Minecraft 1.8.9 (Protocol 47)**, since BedWars combat and block physics expect 1.8.9 rules. Rather than requiring a separate ViaVersion proxy, a per-connection translator at the network edge lets Java clients from **1.8.9 through 26.4+** (Protocol `47`–`778+`) connect directly. Beyond the core server, the workspace ships Anvil `.mca` storage, built-in Mojang session verification (including pure-Rust 26.4 Login encryption), BungeeCord/Waterfall forwarding, a dual-mode (`cdylib`/`rlib`) plugin SDK, a basic built-in anticheat, a hub lobby, and a full BedWars suite with **18 original, copyright-clean procedurally generated maps**.
 
 ## What's Included
 
-- **Multi-version connections (`1.8.9`–`26.4+`)** — `VersionTranslator` covers 30 protocol eras and forward-maps newer protocols onto the latest era. Protocol 47 clients use the native codec; newer clients get the `1.20.2+` Configuration phase, 24-section chunks, Network NBT text, `1.20.5+` Data Components, flattened block/item IDs, and `generic.attack_speed = 1024.0` to remove `1.9+` swing cooldowns.
+- **Multi-version connections (`1.8.9`–`26.4+`)** — `VersionTranslator` covers 30 protocol eras and forward-maps newer protocols onto the latest era (live-verified with the official Minecraft 26.4 client). Protocol 47 clients use the native codec; newer clients get the `1.20.2+` Configuration phase, 24-section chunks, Network NBT text, `1.20.5+` Data Components, flattened block/item IDs, `generic.attack_speed = 1024.0` to remove `1.9+` swing cooldowns, and pure-Rust zero-external-dependency 26.4 Login encryption (`X25519` + `HKDF-SHA256` + `HMAC-SHA256` + `AES-128-CFB8`) with deferred compression.
 - **Basic built-in anticheat (`rustmc-anticheat`)** — Runs 14 simple movement, combat, digging, and bed-break checks inside the packet pipeline. It does not catch serious or modern hacked clients well — treat it as a bare minimum, not a replacement for a real anticheat. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
-- **BedWars and hub lobby (`rustmc-bedwars`, `rustmc-lobby`)** — Ships 70 Hypixel 1.8.9 maps plus `Invasion` (71 arena worlds, 139 arena configs including 2 Rush configs) and the [bw_lobby](maps/bw_lobby) hub with 7 live-count NPCs and an 11-step East Parkour spiral. Worlds lazy-load on first join, idle arenas skip full ticks, and post-match resets revert only modified blocks.
-- **Dynamic `cdylib` plugin SDK and `BedwarsApi`** — Plugins build as static `rlib`s or loadable `.so`/`.dylib`/`.dll` libraries sharing 26 system events, 17 BedWars events, and `Arc<dyn BedwarsApi>`. See [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md) for cross-library type lookup and ABI rules.
+- **Playable BedWars & 18 original procedural maps (`rustmc-bedwars`, `rustmc-lobby`)** — Ships **18 original, copyright-clean themed Anvil worlds (36 arena configs: 8 Solo, 8 Doubles, 6 Trios, 6 Quads, 4 4v4, 4 Rush)** deterministically generated in Rust via `cargo run --release -p rustmc-world --bin build_maps` with 0.0-block symmetry, 3D IoU diversity gates (`<= 0.45`), minimum light `>= 8` checks, and Rush 3-layer bed-defense validation (see [maps/SOURCES.md](maps/SOURCES.md)), plus the [bw_lobby](maps/bw_lobby) hub with 7 live-count NPCs and an 11-step East Parkour spiral. Worlds lazy-load on first join, idle arenas skip full ticks and unload automatically, and post-match **diff rollback** reverts only modified blocks.
+- **Dual-mode `cdylib` + `rlib` plugin SDK and `BedwarsApi`** — Plugins build as static `rlib`s or dynamically loaded `.so`/`.dylib`/`.dll` libraries sharing 26 system events, 17 BedWars events, 10 extension hooks, and `Arc<dyn BedwarsApi>`. `EventBus` and `ServiceRegistry` resolve cross-library types by type name, layout, and ABI fingerprint rather than `TypeId`. See [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md).
 - **Async networking, Mojang auth, and BungeeCord** — Each client gets a Tokio task and bounded `mpsc::channel(4096)` outbound queue so one stalled socket cannot block the 20 TPS tick loop. Direct `online_mode = true` logins use `MojangSessionVerifier` (optional `prevent_proxy_connections` and `session_server_url`); BungeeCord supports `\0` / `\0FML\0` handshakes, a `trusted_proxies` CIDR allowlist, and all 14 subchannels.
 - **Bilingual server (`en` / `zh`)** — Switch all built-in commands, BedWars menus/arenas, lobby UI, anticheat alerts, and addon messages between Simplified Chinese (default) and English via `language = "en"` in `server.toml` or `--lang en`. Ready-to-run [server.en.toml](server.en.toml) and [config/lobby.en.toml](config/lobby.en.toml) ship in the repository.
+
+## Benchmarks (`v0.0.4`, `--release`)
+
+| Scenario | TPS | Tick Time (Mean / P95) | Total Process RSS | Highlights |
+| :--- | :---: | :---: | :---: | :--- |
+| **200-player single lobby** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB` (`~0.115 MiB/player`) | `521k+ pkt/s`, `0.00 MiB` leak drift across waves |
+| **160-player 10-arena BedWars** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` main-tick `fsync` stalls, auto idle-arena unload |
+
+Key performance internals: SIMD `zlib-rs` with thread-local reusable compressors, compact `<= 32 B` `OutboundPacket` channels, bounded `ChunkWireCache` with empty-void fast path, reverse `tracked_by` index + combined 20 Hz movement pre-framing, spatial chunk bucketing for items & arrows, copy-on-write `EventBus` + `BinaryHeap` scheduler, and async coalescing `FileStatsStorage`. Verified with **688 / 688** passing workspace tests and **0** Clippy warnings (`-D warnings`).
 
 ## Workspace Crates (16)
 
@@ -29,12 +39,12 @@ The server models blocks, items, and entities strictly as **Minecraft 1.8.9 (Pro
 | `rustmc-types` | Shared coordinates, block states, slots, chat components, profiles, and `ServerConfig`. | [crates/rustmc-types](crates/rustmc-types) |
 | `rustmc-nbt` | Binary NBT codec (Modified UTF-8, Gzip/Zlib, depth guard) and SNBT formatter. | [crates/rustmc-nbt](crates/rustmc-nbt) |
 | `rustmc-protocol` | Protocol 47 codecs, framing, `VersionTranslator` (1.8.9–26.4+), Config phase, and BungeeCord wire codecs. | [crates/rustmc-protocol](crates/rustmc-protocol) |
-| `rustmc-world` | Chunk sections, lighting, `WorldManager`, diff rollback, `.mca` storage, and map/schematic importers. | [crates/rustmc-world](crates/rustmc-world) |
+| `rustmc-world` | Chunk sections, lighting, `WorldManager`, diff rollback, `.mca` storage, and deterministic procedural map builder (`build_maps`). | [crates/rustmc-world](crates/rustmc-world) |
 | `rustmc-anticheat` | Basic in-process anticheat with 14 checks, lag compensation, and staff alerts. | [crates/rustmc-anticheat](crates/rustmc-anticheat) |
 | `rustmc-plugin` | Plugin SDK: `Plugin`, `PluginManager`, `EventBus`, `ServiceRegistry`, commands, scheduler, `ServerHandle`, `BungeeApi`. | [crates/rustmc-plugin](crates/rustmc-plugin) |
 | `rustmc-example-plugin` | Reference `rlib` + `cdylib` plugin (bedrock protection, join title, `/hub`, `/bcinfo`, `/welcome`). | [crates/rustmc-example-plugin](crates/rustmc-example-plugin) |
 | `rustmc-bedwars-api` | Lightweight contract crate defining `BedwarsApi`, 17 BedWars events, and 10 extension hooks. | [crates/rustmc-bedwars-api](crates/rustmc-bedwars-api) |
-| `rustmc-bedwars` | Multi-arena BedWars engine (`rlib` + `cdylib`) supporting lazy loading across 139 arena configs. | [crates/rustmc-bedwars](crates/rustmc-bedwars) |
+| `rustmc-bedwars` | Multi-arena BedWars engine (`rlib` + `cdylib`) supporting lazy loading across 18 original worlds (36 arena configs). | [crates/rustmc-bedwars](crates/rustmc-bedwars) |
 | `rustmc-lobby` | Hub lobby plugin (`rlib` + `cdylib`) for 7 NPCs, holograms, mode selector GUI, and scoreboard. | [crates/rustmc-lobby](crates/rustmc-lobby) |
 | `rustmc-bwaddons` | BedWars gameplay addons (`rlib` + `cdylib`): Quick Deposit and Rush Mode. | [crates/rustmc-bwaddons](crates/rustmc-bwaddons) |
 | `rustmc-killtitle` | Persistent 4-tier kill titles (`rlib` + `cdylib`) with chat prefixes and Tablist sorting. | [crates/rustmc-killtitle](crates/rustmc-killtitle) |
@@ -155,7 +165,8 @@ Defined in [crates/rustmc-server/src/commands.rs](crates/rustmc-server/src/comma
 - [BedWars Engine](docs/BEDWARS.md) — Arena lifecycle, phase timers, forges, shop, upgrades, traps, tactical items, rollback, and `/bw`.
 - [Gameplay & Utility Plugins](docs/SPECIAL_PLUGINS.md) — `rustmc-bwaddons`, `rustmc-killtitle`, `rustmc-owner-announcer`, and `rustmc-skins`.
 - [BedWars Extension API](docs/BEDWARS_API.md) — `BedwarsApi`, 17 BedWars events, 10 extension hooks, and a full addon example.
-- [Hub Lobby & Hypixel Maps](docs/LOBBY_AND_MAPS.md) — Bundled maps, `import_hypixel_maps`, `bw_lobby` NPCs and East Parkour, and integrity tests.
+- [Original Map Inventory](maps/SOURCES.md) — All 18 original procedurally generated BedWars worlds (36 configs), symmetry/IoU/lighting gates, and `bw_lobby`.
+- [Hub Lobby & Map Tooling](docs/LOBBY_AND_MAPS.md) — `bw_lobby` NPCs, 11-step East Parkour spiral, and map tooling architecture.
 - [BungeeCord / Waterfall Guide](docs/BUNGEECORD.md) — Proxy setup, firewall checklist, `\0` handshakes, subchannels, and `BungeeApi`.
 - [Plugin Development](docs/PLUGIN_DEVELOPMENT.md) — `Plugin` trait, `cdylib` loading, `EventBus`, `ServiceRegistry`, scheduler, `MockServerHandle`, and ABI safety.
 - [Configuration Reference](docs/CONFIGURATION.md) — Full field tables for `server.toml`, `server.en.toml`, plugin configs, all 22 CLI flags, and `server.properties` migration.
@@ -165,4 +176,4 @@ Defined in [crates/rustmc-server/src/commands.rs](crates/rustmc-server/src/comma
 
 a05777MC source code is licensed under **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE).
 
-> **Third-party map assets**: Maps under `maps/` stay under their original authors' licenses and attributions (for example, NetherGames assets are CC BY 4.0; see [maps/SOURCES.md](maps/SOURCES.md)) and are not relicensed under AGPL-3.0.
+> **Original copyright-clean maps**: All 18 active BedWars arena worlds under `maps/arenas/` and the `maps/bw_lobby/` hub are 100% original procedurally generated assets (`cargo run --release -p rustmc-world --bin build_maps`) licensed under **AGPL-3.0-only**, with zero third-party copyrighted maps. See [maps/SOURCES.md](maps/SOURCES.md).

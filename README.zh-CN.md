@@ -1,30 +1,31 @@
 # a05777MC
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+[![Release](https://img.shields.io/github/v/release/a0571145/a05777MC)](https://github.com/a0571145/a05777MC/releases/latest)
+[![Website](https://img.shields.io/badge/Website-rustmc.dev-blue)](https://rustmc.dev)
 
 [English](README.md) | **简体中文**
 
-测试服地址：
-```text
-test.rustmc.dev
-```
+- **在线测试服**（Java `1.8.9`–`26.4+` 直连）：`test.rustmc.dev`
+- **项目官网**：[rustmc.dev](https://rustmc.dev)
+- **预编译发行包**：[GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest)（Linux & Windows x86_64）
 
 a05777MC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战争引擎。为了保持包名兼容，仓库内部的 Cargo Crate 和可执行文件沿用 `rustmc-*` 前缀，下文涉及代码路径和命令时均按源码命名写作 `rustmc-*`。
 
-服务端内部统一按 **Minecraft 1.8.9（Protocol 47）** 的方块、物品和实体模型运行，同时在网络边缘内置了 **1.8.9–26.4+（Protocol 47–778+）** 双向协议翻译器，不需要额外架设 ViaVersion 代理即可直接接入各版本 Java 客户端。在此之上，仓库自带正版会话校验、基础内置反作弊、多世界 Anvil `.mca` 存储、BungeeCord/Waterfall 转发、动态库插件 SDK，以及一套开箱可跑的主大厅、70+ 实景地图和起床战争玩法插件。
+服务端内部统一按 **Minecraft 1.8.9（Protocol 47）** 的方块、物品和实体模型运行，同时在网络边缘内置了 **1.8.9–26.4+（Protocol 47–778+）** 双向协议翻译器，不需要额外架设 ViaVersion 代理即可直接接入各版本 Java 客户端。在此之上，仓库自带正版会话校验（含零外部依赖的纯 Rust 26.4 Login 加密）、基础内置反作弊、多世界 Anvil `.mca` 存储、BungeeCord/Waterfall 转发、`cdylib`/`rlib` 双模式插件 SDK，以及一套开箱可跑的主大厅、**18 张 100% 原创程序化构建的起床战争地图（36 份模式配置）**与完整起床战争引擎。
 
 把内核锚定在 1.8.9 主要是出于实用考量：起床战争这类竞技小游戏的战斗与方块手感以 1.8.9 为事实标准，把版本差异全部收敛在连接层的翻译器里，世界存储、反作弊和插件逻辑就只需维护一套稳定的数据结构。
 
 ## 主要能力
 
 **跨版本直连（1.8.9–26.4+）**
-`rustmc-protocol` 中的 `VersionTranslator` 覆盖 30 个协议纪元，并在开启 `allow_future_protocols` 后向前兼容更高协议号。1.8.9 客户端直接走原生帧编解码；新版本客户端由连接层自动处理 1.20.2+ Configuration 阶段、24 截面区块与光照包、1.20.3+ 匿名 Network NBT 文本、1.20.5+ Data Components 物品格式，以及方块/物品扁平化映射。向 1.9+ 客户端发送 `JoinGame` 时会自动下发 `generic.attack_speed = 1024.0`，还原 1.8.9 无冷却挥刀手感。
+`rustmc-protocol` 中的 `VersionTranslator` 覆盖 30 个协议纪元，并在开启 `allow_future_protocols` 后向前兼容更高协议号。1.8.9 客户端直接走原生帧编解码；新版本客户端由连接层自动处理 1.20.2+ Configuration 阶段、24 截面区块与光照包、1.20.3+ 匿名 Network NBT 文本、1.20.5+ Data Components 物品格式，以及方块/物品扁平化映射。向 1.9+ 客户端发送 `JoinGame` 时会自动下发 `generic.attack_speed = 1024.0`，还原 1.8.9 无冷却挥刀手感。已通过官方 Minecraft 26.4 正式客户端实机联调，内置纯 Rust 零外部依赖的 26.4 正版加密（`X25519` + `HKDF-SHA256` + `HMAC-SHA256` + `AES-128-CFB8`）与延迟 Login 压缩。
 
 **基础内置反作弊**
 自带一个很基础的反作弊，即使抓作弊者的性能不太好。详见 [ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
 
 **多竞技场起床战争与主大厅**
-仓库收录了 70 张经过坐标校验的 Hypixel 1.8.9 地图与原创地图 `Invasion`，共计 71 个竞技场世界与 139 份房间配置，并附带含 7 个实时人数 NPC 与东侧 11 阶螺旋跑酷的 [bw_lobby](maps/bw_lobby) 主大厅，完整资产清单见 [LOBBY_AND_MAPS.md](docs/zh-CN/LOBBY_AND_MAPS.md)。引擎支持 Solo、Doubles、Trios、Quads、`4v4` 与 `rush` 极速起床；竞技场在首位玩家进入时按需加载，空闲房间跳过完整 Tick，赛后按变动表增量回滚而无需重载 `.mca` 文件。局内提供 8 分类商店、持久化快捷购买、4 阶可降级工具、永久护甲、团队升级、3 槽 FIFO 陷阱与 10 种战术道具。
+仓库内置 **18 张 100% 原创程序化构建（零第三方版权资产、统一 AGPL-3.0）的主题起床战争 1.8.9 世界与 36 份模式配置**（8 张单人、8 张双人、6 张三人、6 张四人、4 张 4v4、4 张 Rush 极速），由 `cargo run --release -p rustmc-world --bin build_maps` 确定性生成并通过 0.0 格对称性、反换皮 3D IoU（`<= 0.45`）、全图光照（`>= 8`）与 Rush 3 层自动包床门禁校验，完整清单见 [maps/SOURCES.md](maps/SOURCES.md)；配套含 7 个实时人数 NPC 与东侧 11 阶螺旋跑酷的 [bw_lobby](maps/bw_lobby) 主大厅。引擎支持 Solo、Doubles、Trios、Quads、`4v4` 与 `rush` 极速起床；竞技场在首位玩家进入时按需加载，空闲房间跳过完整 Tick 并自动卸载，赛后按变动表增量回滚（**diff rollback**）而无需重载 `.mca` 文件。局内提供 8 分类商店、持久化快捷购买、4 阶可降级工具、永久护甲、团队升级、3 槽 FIFO 陷阱与 10 种战术道具。
 
 **跨 `cdylib` 插件系统与 `BedwarsApi`**
 `EventBus` 与 `ServiceRegistry` 不依赖跨库易失配的 `TypeId`，而是基于类型名、尺寸对齐与 ABI 指纹解析类型，因此外部编译的 `.so`/`.dylib`/`.dll` 也能与宿主机共享 26 类系统事件、17 类 BedWars 事件及 `Arc<dyn BedwarsApi>` 服务，原理见 [PLUGIN_DEVELOPMENT.md](docs/zh-CN/PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
@@ -33,7 +34,16 @@ a05777MC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战�
 每个连接运行在独立 Tokio 任务中，出站经有界通道 `mpsc::channel(4096)` 非阻塞投递，慢连接不会拖慢 20 TPS 主循环。直连正版模式由内置 `MojangSessionVerifier` 完成 RSA-1024 / AES-128-CFB8 与 Mojang `hasJoined` 会话校验，支持 `prevent_proxy_connections` 及自定义 Yggdrasil 接口地址；代理部署支持 BungeeCord 3/4 段及 `\0FML\0` 握手、`trusted_proxies` CIDR 白名单与全部 14 个 `"BungeeCord"` 子通道。
 
 **中英双语服务端**
-在 `server.toml` 顶层设置 `language = "en"` 或启动时传入 `--lang en`，即可将全部 19 条核心指令、起床战争 139 张地图名与商店/升级/计分板/全息、大厅界面、反作弊警报，以及全部 6 个交互式内置插件切换为英文；只有 `config/owner_announcer.toml` 的横幅文案保持服主自定义。仓库已附带英文预设 [server.en.toml](server.en.toml) 与 [config/lobby.en.toml](config/lobby.en.toml)。
+在 `server.toml` 顶层设置 `language = "en"` 或启动时传入 `--lang en`，即可将全部 19 条核心指令、起床战争全部 36 份竞技场配置名称与商店/升级/计分板/全息、大厅界面、反作弊警报，以及全部 6 个交互式内置插件切换为英文；只有 `config/owner_announcer.toml` 的横幅文案保持服主自定义。仓库已附带英文预设 [server.en.toml](server.en.toml) 与 [config/lobby.en.toml](config/lobby.en.toml)。
+
+## 性能基准（`v0.0.4`，`--release`）
+
+| 压测场景 | TPS | Tick 耗时（均值 / P95） | 进程总 RSS 内存 | 关键指标 |
+| :--- | :---: | :---: | :---: | :--- |
+| **200 人单大厅压测** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB`（`~0.115 MiB/人`） | `521k+ pkt/s`，多波次 `0.00 MiB` 内存漂移 |
+| **160 人 10 局并发起床战争** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` 次主循环 `fsync` 卡顿，空闲竞技场自动卸载 |
+
+核心优化包括：SIMD `zlib-rs` 线程局部复用压缩器、`<= 32 B` 紧凑 `OutboundPacket` 通道、带空虚空快路径的有界 `ChunkWireCache`、反向 `tracked_by` 索引与 20 Hz 合并移动预封包、物品/箭矢空间分桶、写时复制 `EventBus` + `BinaryHeap` 调度器、异步合并落盘 `FileStatsStorage`。工作区 **688 / 688** 项测试全部通过，Clippy（`-D warnings`）**0** 警告。
 
 ## 工作区结构
 
@@ -44,7 +54,7 @@ a05777MC 是一个用 Rust 和 Tokio 编写的 Minecraft 服务端与起床战�
 | `rustmc-types` | 坐标、方块状态、物品槽位、聊天组件、玩家档案、`NpcSpec`/`HologramSpec` 与 `ServerConfig`。 | [crates/rustmc-types](crates/rustmc-types) |
 | `rustmc-nbt` | 二进制 NBT 编解码，支持 Modified UTF-8、Gzip/Zlib、递归深度保护与 SNBT 格式化。 | [crates/rustmc-nbt](crates/rustmc-nbt) |
 | `rustmc-protocol` | Protocol 47 编解码、`PacketCodec`、`MinecraftStream`、`VersionTranslator`、Configuration 阶段与 BungeeCord 协议。 | [crates/rustmc-protocol](crates/rustmc-protocol) |
-| `rustmc-world` | 区块截面、1.8.9 非交错序列化、光照传播、`WorldManager`、差异回滚、Schematic、地图导入与 `.mca` 存储。 | [crates/rustmc-world](crates/rustmc-world) |
+| `rustmc-world` | 区块截面、1.8.9 非交错序列化、光照传播、`WorldManager`、差异回滚、确定性原创地图生成器（`build_maps`）与 `.mca` 存储。 | [crates/rustmc-world](crates/rustmc-world) |
 | `rustmc-anticheat` | 基础内置反作弊：14 项基础检测、延迟补偿与双语管理员警报。 | [crates/rustmc-anticheat](crates/rustmc-anticheat) |
 | `rustmc-plugin` | 插件 SDK：`Plugin`、`PluginManager`、`declare_plugin!`、`EventBus`、`ServiceRegistry`、`ServerHandle` 与 `MockServerHandle`。 | [crates/rustmc-plugin](crates/rustmc-plugin) |
 | `rustmc-example-plugin` | `rlib` + `cdylib` 双模式双语示例插件，演示基岩保护、入服标题、`/hub`、`/bcinfo`、`/welcome` 与定时心跳。 | [crates/rustmc-example-plugin](crates/rustmc-example-plugin) |
@@ -177,7 +187,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [起床战争引擎指南](docs/zh-CN/BEDWARS.md) — 惰性加载与锁隔离、对局阶段、熔炉、8 分类商店与快捷购买、升级陷阱、10 种战术道具、增量回滚及 `/bw` 参考。
 - [特色玩法与运营插件指南](docs/zh-CN/SPECIAL_PLUGINS.md) — `rustmc-bwaddons`、`rustmc-killtitle`、`rustmc-owner-announcer` 与 `rustmc-skins` 的实现细节与配置。
 - [BedWars 扩展开发指南](docs/zh-CN/BEDWARS_API.md) — 获取 `Arc<dyn BedwarsApi>`、17 类事件、10 组扩展钩子、特殊玩法辅助方法与完整 Addon 示例。
-- [主大厅与 Hypixel 地图资产指南](docs/zh-CN/LOBBY_AND_MAPS.md) — 70 张 Hypixel 地图、71 个世界与 139 份房间配置明细、导入工具、`bw_lobby` 跑酷与 7 个 NPC。
+- [原创地图资产清单](maps/SOURCES.md) — 全部 18 张原创程序化生成起床战争世界（36 份模式配置）、3D IoU/对称/光照门禁说明与 `bw_lobby`。
+- [主大厅与地图工具指南](docs/zh-CN/LOBBY_AND_MAPS.md) — `bw_lobby` 7 个实时 NPC、东侧 11 阶螺旋跑酷与地图工具链架构。
 - [BungeeCord / Waterfall 部署与开发者指南](docs/zh-CN/BUNGEECORD.md) — 代理配置、CIDR 与防火墙清单、`\0` 握手格式、`"BungeeCord"` 子通道与 `BungeeApi` 示例。
 - [插件开发教程](docs/zh-CN/PLUGIN_DEVELOPMENT.md) — `Plugin` trait、静态与 `cdylib` 插件、`ServiceRegistry`、`EventBus`、指令权限、调度器、`ServerHandle` 与 ABI 安全。
 - [配置与 CLI 参数参考](docs/zh-CN/CONFIGURATION.md) — `server.toml` / `server.en.toml`、全部插件 TOML、22 项 CLI 参数与 `server.properties` 迁移。
@@ -187,4 +198,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 a05777MC 源代码采用 **GNU Affero General Public License v3.0（`AGPL-3.0-only`）** 发布，完整条款见根目录 [LICENSE](LICENSE)。
 
-> **第三方地图资产说明**：`maps/` 目录下收录的第三方地图遵循各自原作者的许可协议与出处声明，例如 NetherGames 资产采用 CC BY 4.0，详见 [maps/SOURCES.md](maps/SOURCES.md)，不自动并入本项目的 AGPL-3.0 源码授权范围。
+> **原创地图与版权合规说明**：`maps/arenas/` 下全部 18 张活跃起床战争竞技场世界与 `maps/bw_lobby/` 主大厅均为 100% 原创程序化生成资产（`cargo run --release -p rustmc-world --bin build_maps`），零第三方版权地图，统一按 **AGPL-3.0-only** 开源。详见 [maps/SOURCES.md](maps/SOURCES.md)。

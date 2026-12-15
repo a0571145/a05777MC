@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/ARCHITECTURE.md)
 
-a05777MC is split into 16 Cargo crates (`rustmc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4+` clients at the socket edge.
+a05777MC is split into 16 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4+` clients at the socket edge.
 
 ## 1. Workspace Structure (16 Crates)
 
@@ -10,43 +10,43 @@ a05777MC is split into 16 Cargo crates (`rustmc-*`) built on Rust and Tokio. All
 
 | Crate | Manifest | Responsibility |
 | :--- | :--- | :--- |
-| `rustmc-types` | [Cargo.toml](../crates/rustmc-types/Cargo.toml) | Value types (`BlockPos`, `Location`, `BlockState`, `ItemStack`, `ChatComponent`, `GameProfile`, `NpcSpec`) and `ServerConfig`. |
-| `rustmc-nbt` | [Cargo.toml](../crates/rustmc-nbt/Cargo.toml) | Binary NBT reader/writer (Modified UTF-8, Gzip/Zlib, max depth 512) and SNBT formatting. |
-| `rustmc-protocol` | [Cargo.toml](../crates/rustmc-protocol/Cargo.toml) | Protocol 47 codecs, framing (`PacketCodec`, `MinecraftStream`), `VersionTranslator`, Configuration phase, Network NBT, and BungeeCord framing. |
-| `rustmc-world` | [Cargo.toml](../crates/rustmc-world/Cargo.toml) | Block registry, chunk sections, lighting, `WorldManager`, `ArenaChangeTracker`, `AnvilStorage`, `Schematic`, `hypixel_importer`, and `map_builder`. |
-| `rustmc-plugin` | [Cargo.toml](../crates/rustmc-plugin/Cargo.toml) | Plugin SDK: `Plugin`, `PluginManager`, `declare_plugin!`, `EventBus`, `ServiceRegistry`, commands, `TaskScheduler`, `ServerHandle`, `MockServerHandle`, `BungeeApi`. |
-| `rustmc-anticheat` | [Cargo.toml](../crates/rustmc-anticheat/Cargo.toml) | Basic in-process anticheat (`AnticheatEngine`) with 14 checks, 1000 ms AABB history, `BlockLookup`, alerts, and VL escalation. |
-| `rustmc-server` | [Cargo.toml](../crates/rustmc-server/Cargo.toml) | Async server core (`ServerBuilder`/`Server`/`RunningServer`), 20 TPS tick loop, `MojangSessionVerifier`, `anticheat_bridge`, virtual entities, and CLI binary. |
-| `rustmc-example-plugin` | [Cargo.toml](../crates/rustmc-example-plugin/Cargo.toml) | Dual `rlib` + `cdylib` example plugin demonstrating events, commands, timers, and `BungeeApi`. |
-| `rustmc-bedwars-api` | [Cargo.toml](../crates/rustmc-bedwars-api/Cargo.toml) | Contract crate defining `BedwarsApi`, 17 `Bedwars*Event` structs, 10 extension hooks, and stats/config models. |
-| `rustmc-bedwars` | [Cargo.toml](../crates/rustmc-bedwars/Cargo.toml) | Multi-arena BedWars engine (`rlib` + `cdylib`): lazy arena loading, idle tick-skipping, shop, upgrades, traps, tactical items, rollback, and stats. |
-| `rustmc-lobby` | [Cargo.toml](../crates/rustmc-lobby/Cargo.toml) | Hub lobby plugin (`rlib` + `cdylib`): 7 NPCs, live holograms, head tracking, protection, mode selector GUI, and scoreboard. |
-| `rustmc-bwaddons` | [Cargo.toml](../crates/rustmc-bwaddons/Cargo.toml) | BedWars gameplay extensions (`rlib` + `cdylib`): Quick Deposit and Rush Mode. |
-| `rustmc-killtitle` | [Cargo.toml](../crates/rustmc-killtitle/Cargo.toml) | Persistent 4-tier kill titles (`rlib` + `cdylib`), chat prefixes, Tablist sorting, and `data/kill_titles.json` storage. |
-| `rustmc-owner-announcer` | [Cargo.toml](../crates/rustmc-owner-announcer/Cargo.toml) | Config-driven join banners (`rlib` + `cdylib`) matching UUID first and case-insensitive usernames second. |
-| `rustmc-skins` | [Cargo.toml](../crates/rustmc-skins/Cargo.toml) | Offline skin restoration and live `/skin` switcher (`rlib` + `cdylib`) using pure-Rust TLS and disk caching. |
-| `rustmc-integration-tests` | [Cargo.toml](../crates/rustmc-integration-tests/Cargo.toml) | Real-TCP end-to-end tests using a multi-version `MockMcClient`. |
+| `a05777mc-types` | [Cargo.toml](../crates/a05777mc-types/Cargo.toml) | Value types (`BlockPos`, `Location`, `BlockState`, `ItemStack`, `ChatComponent`, `GameProfile`, `NpcSpec`) and `ServerConfig`. |
+| `a05777mc-nbt` | [Cargo.toml](../crates/a05777mc-nbt/Cargo.toml) | Binary NBT reader/writer (Modified UTF-8, Gzip/Zlib, max depth 512) and SNBT formatting. |
+| `a05777mc-protocol` | [Cargo.toml](../crates/a05777mc-protocol/Cargo.toml) | Protocol 47 codecs, framing (`PacketCodec`, `MinecraftStream`), `VersionTranslator`, Configuration phase, Network NBT, and BungeeCord framing. |
+| `a05777mc-world` | [Cargo.toml](../crates/a05777mc-world/Cargo.toml) | Block registry, chunk sections, lighting, `WorldManager`, `ArenaChangeTracker`, `AnvilStorage`, `Schematic`, `hypixel_importer`, and `map_builder`. |
+| `a05777mc-plugin` | [Cargo.toml](../crates/a05777mc-plugin/Cargo.toml) | Plugin SDK: `Plugin`, `PluginManager`, `declare_plugin!`, `EventBus`, `ServiceRegistry`, commands, `TaskScheduler`, `ServerHandle`, `MockServerHandle`, `BungeeApi`. |
+| `a05777mc-anticheat` | [Cargo.toml](../crates/a05777mc-anticheat/Cargo.toml) | Basic in-process anticheat (`AnticheatEngine`) with 14 checks, 1000 ms AABB history, `BlockLookup`, alerts, and VL escalation. |
+| `a05777mc-server` | [Cargo.toml](../crates/a05777mc-server/Cargo.toml) | Async server core (`ServerBuilder`/`Server`/`RunningServer`), 20 TPS tick loop, `MojangSessionVerifier`, `anticheat_bridge`, virtual entities, and CLI binary. |
+| `a05777mc-example-plugin` | [Cargo.toml](../crates/a05777mc-example-plugin/Cargo.toml) | Dual `rlib` + `cdylib` example plugin demonstrating events, commands, timers, and `BungeeApi`. |
+| `a05777mc-bedwars-api` | [Cargo.toml](../crates/a05777mc-bedwars-api/Cargo.toml) | Contract crate defining `BedwarsApi`, 17 `Bedwars*Event` structs, 10 extension hooks, and stats/config models. |
+| `a05777mc-bedwars` | [Cargo.toml](../crates/a05777mc-bedwars/Cargo.toml) | Multi-arena BedWars engine (`rlib` + `cdylib`): lazy arena loading, idle tick-skipping, shop, upgrades, traps, tactical items, rollback, and stats. |
+| `a05777mc-lobby` | [Cargo.toml](../crates/a05777mc-lobby/Cargo.toml) | Hub lobby plugin (`rlib` + `cdylib`): 7 NPCs, live holograms, head tracking, protection, mode selector GUI, and scoreboard. |
+| `a05777mc-bwaddons` | [Cargo.toml](../crates/a05777mc-bwaddons/Cargo.toml) | BedWars gameplay extensions (`rlib` + `cdylib`): Quick Deposit and Rush Mode. |
+| `a05777mc-killtitle` | [Cargo.toml](../crates/a05777mc-killtitle/Cargo.toml) | Persistent 4-tier kill titles (`rlib` + `cdylib`), chat prefixes, Tablist sorting, and `data/kill_titles.json` storage. |
+| `a05777mc-owner-announcer` | [Cargo.toml](../crates/a05777mc-owner-announcer/Cargo.toml) | Config-driven join banners (`rlib` + `cdylib`) matching UUID first and case-insensitive usernames second. |
+| `a05777mc-skins` | [Cargo.toml](../crates/a05777mc-skins/Cargo.toml) | Offline skin restoration and live `/skin` switcher (`rlib` + `cdylib`) using pure-Rust TLS and disk caching. |
+| `a05777mc-integration-tests` | [Cargo.toml](../crates/a05777mc-integration-tests/Cargo.toml) | Real-TCP end-to-end tests using a multi-version `MockMcClient`. |
 
 ### 1.2 Dependency Graph
 
 ```mermaid
 flowchart TD
-    types["rustmc-types"]
-    nbt["rustmc-nbt"]
-    protocol["rustmc-protocol"]
-    world["rustmc-world"]
-    plugin["rustmc-plugin"]
-    anticheat["rustmc-anticheat"]
-    example["rustmc-example-plugin"]
-    bwapi["rustmc-bedwars-api"]
-    bedwars["rustmc-bedwars"]
-    lobby["rustmc-lobby"]
-    bwaddons["rustmc-bwaddons"]
-    killtitle["rustmc-killtitle"]
-    owner["rustmc-owner-announcer"]
-    skins["rustmc-skins"]
-    server["rustmc-server"]
-    tests["rustmc-integration-tests"]
+    types["a05777mc-types"]
+    nbt["a05777mc-nbt"]
+    protocol["a05777mc-protocol"]
+    world["a05777mc-world"]
+    plugin["a05777mc-plugin"]
+    anticheat["a05777mc-anticheat"]
+    example["a05777mc-example-plugin"]
+    bwapi["a05777mc-bedwars-api"]
+    bedwars["a05777mc-bedwars"]
+    lobby["a05777mc-lobby"]
+    bwaddons["a05777mc-bwaddons"]
+    killtitle["a05777mc-killtitle"]
+    owner["a05777mc-owner-announcer"]
+    skins["a05777mc-skins"]
+    server["a05777mc-server"]
+    tests["a05777mc-integration-tests"]
 
     types --> nbt
     protocol --> types
@@ -109,7 +109,7 @@ flowchart TD
 
 ## 2. Tokio Network I/O and the 20 TPS Tick Loop
 
-`Server::start` in [crates/rustmc-server/src/server.rs](../crates/rustmc-server/src/server.rs) spawns three long-lived tasks coordinated through a `tokio::sync::watch` shutdown signal:
+`Server::start` in [crates/a05777mc-server/src/server.rs](../crates/a05777mc-server/src/server.rs) spawns three long-lived tasks coordinated through a `tokio::sync::watch` shutdown signal:
 
 ```mermaid
 flowchart LR
@@ -138,13 +138,13 @@ The loop ticks every `1000 / performance.tps.max(1)` ms (50 ms at 20 TPS) using 
 
 ## 3. Connection Lifecycle and Multi-Version Pipeline
 
-Each connection owns a `VersionTranslator` ([crates/rustmc-protocol/src/multiversion/mod.rs](../crates/rustmc-protocol/src/multiversion/mod.rs), [crates/rustmc-server/src/network/connection.rs](../crates/rustmc-server/src/network/connection.rs)):
+Each connection owns a `VersionTranslator` ([crates/a05777mc-protocol/src/multiversion/mod.rs](../crates/a05777mc-protocol/src/multiversion/mod.rs), [crates/a05777mc-server/src/network/connection.rs](../crates/a05777mc-server/src/network/connection.rs)):
 
 ```mermaid
 flowchart LR
     Client["Minecraft Client (1.8.9 - 26.4+ / Proto 47..778+)"] <-->|"target wire format (flattened IDs / 24-section chunks / Network NBT)"| Trans["VersionTranslator + Config Phase"]
-    Trans <-->|"canonical Protocol 47 (PlayServerbound / PlayClientbound)"| Core["rustmc-server Handler & ServerInner"]
-    Core <-->|"AABB / BlockLookup / Tick"| AC["rustmc-anticheat (AnticheatEngine)"]
+    Trans <-->|"canonical Protocol 47 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
+    Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
     Core <-->|"multi-world / events / services"| Plugins["Plugins (BedWars / Lobby / Skins / Addons)"]
 ```
 
@@ -155,7 +155,7 @@ A client moves through four phases from TCP accept to gameplay:
    - `resolve_login_protocol` validates the client against `min_protocol..=max_protocol` and `allow_future_protocols`, then constructs `VersionTranslator`.
    - In BungeeCord mode, the server validates the TCP peer against `trusted_proxies` and parses forwarded IP/UUID/properties from `server_address`.
    - For direct `online_mode = true` logins, the server runs RSA-1024 + AES-128/CFB8 and verifies the session via `MojangSessionVerifier` (`hasJoined`, with optional `prevent_proxy_connections` and custom `session_server_url`). If an embedded caller builds `ServerBuilder` with `online_mode = true` and no `SessionVerifier`, login fails closed rather than letting unverified accounts through.
-   - After duplicate-login and `max_players` checks, the server fires `PlayerPreLoginEvent` (`rustmc-skins` injects cached textures here before `LoginSuccess`), enables Zlib compression if configured, and sends `LoginSuccess`.
+   - After duplicate-login and `max_players` checks, the server fires `PlayerPreLoginEvent` (`a05777mc-skins` injects cached textures here before `LoginSuccess`), enables Zlib compression if configured, and sends `LoginSuccess`.
 3. **`1.20.2+` Configuration Phase**: Clients at protocol `>= 764` send `LoginAcknowledged`, receive brand info, known packs, and registries from `build_initial_config_packets`, exchange `ClientInformation`, and enter `Play` after `AcknowledgeFinishConfiguration`.
 4. **Play Join and Select Loop**:
    - On join, the server sends `JoinGame` (adding `generic.attack_speed = 1024.0` for `1.9+` clients when `legacy_pvp_1_8 = true`), initial world chunks, inventory, global `PlayerListItem`, and position sync.
@@ -164,7 +164,7 @@ A client moves through four phases from TCP accept to gameplay:
 
 ## 4. In-Process Anticheat Pipeline
 
-`AnticheatEngine` ([crates/rustmc-anticheat/src/lib.rs](../crates/rustmc-anticheat/src/lib.rs)) hooks directly into packet dispatch via [crates/rustmc-server/src/anticheat_bridge.rs](../crates/rustmc-server/src/anticheat_bridge.rs). Because it runs inside the server process, `WorldManagerBlockLookup` reads chunk collision shapes, fluids, ladders, and hardness straight out of `WorldManager` without cloning chunks or running a separate packet-intercept plugin.
+`AnticheatEngine` ([crates/a05777mc-anticheat/src/lib.rs](../crates/a05777mc-anticheat/src/lib.rs)) hooks directly into packet dispatch via [crates/a05777mc-server/src/anticheat_bridge.rs](../crates/a05777mc-server/src/anticheat_bridge.rs). Because it runs inside the server process, `WorldManagerBlockLookup` reads chunk collision shapes, fluids, ladders, and hardness straight out of `WorldManager` without cloning chunks or running a separate packet-intercept plugin.
 
 The bridge hooks five packet paths: movement packets (`check_movement`), attacks (`check_attack`), digging (`check_dig`), block placement (`check_block_place`), and hotbar slot switches (`check_held_slot`). When a check flags, `process_violations` fires cancellable `AnticheatViolationEvent`, notifies staff who have not muted alerts, and then applies `Cancel`, `Setback` (sending `PlayerPositionAndLook` and resyncing teleport state), or fires `AnticheatPunishEvent` before kicking or banning. See [ANTICHEAT.md](./ANTICHEAT.md) for check details and limitations.
 
@@ -192,7 +192,7 @@ Shared registries (`players`, `players_by_name`, `npcs`, `holograms`, `dropped_i
 
 ### 6.2 Anvil `.mca` Persistence
 
-[crates/rustmc-world/src/anvil.rs](../crates/rustmc-world/src/anvil.rs) implements standard Minecraft 1.8.9 Anvil region storage:
+[crates/a05777mc-world/src/anvil.rs](../crates/a05777mc-world/src/anvil.rs) implements standard Minecraft 1.8.9 Anvil region storage:
 
 - Each `.mca` file covers `32 × 32` chunks (1024 total) at `<world_dir>/region/r.<rx>.<rz>.mca`, where `rx = chunk_x >> 5` and `rz = chunk_z >> 5`.
 - The file starts with an 8 KiB header (4 KiB sector offsets/lengths + 4 KiB timestamps), followed by 4 KiB-aligned Zlib-compressed `"Level"` compound NBT payloads (the reader also accepts Gzip) with in-place sector reuse on overwrite.

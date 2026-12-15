@@ -1,4 +1,4 @@
-# RustMC SkinsRestorer 风格皮肤修复与换肤插件配置文件
+# a05777MC SkinsRestorer 风格皮肤修复与换肤插件配置文件
 # 默认路径：config/skins.toml（可通过 --skins-config <PATH> 覆盖）
 
 # 是否启用皮肤修复与 /skin 换肤功能
@@ -14,7 +14,7 @@ overwrite_existing_textures = false
 # 皮肤缓存有效期（秒），默认 21600 秒（6 小时）
 cache_ttl_secs = 21600
 
-# 普通玩家执行 /skin 换肤指令的冷却时间（秒），管理员（rustmc.skins.admin）不受限制
+# 普通玩家执行 /skin 换肤指令的冷却时间（秒），管理员（a05777mc.skins.admin）不受限制
 command_cooldown_secs = 10
 
 # 请求 Mojang / 备用皮肤接口的 HTTP 超时时间（秒，范围 1..=30）

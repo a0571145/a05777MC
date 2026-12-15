@@ -1,29 +1,29 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rustmc-types",
-    "crates/rustmc-nbt",
-    "crates/rustmc-protocol",
-    "crates/rustmc-world",
-    "crates/rustmc-plugin",
-    "crates/rustmc-server",
-    "crates/rustmc-example-plugin",
-    "crates/rustmc-integration-tests",
-    "crates/rustmc-anticheat",
-    "crates/rustmc-bedwars-api",
-    "crates/rustmc-bedwars",
-    "crates/rustmc-lobby",
-    "crates/rustmc-bwaddons",
-    "crates/rustmc-killtitle",
-    "crates/rustmc-owner-announcer",
-    "crates/rustmc-skins",
+    "crates/a05777mc-types",
+    "crates/a05777mc-nbt",
+    "crates/a05777mc-protocol",
+    "crates/a05777mc-world",
+    "crates/a05777mc-plugin",
+    "crates/a05777mc-server",
+    "crates/a05777mc-example-plugin",
+    "crates/a05777mc-integration-tests",
+    "crates/a05777mc-anticheat",
+    "crates/a05777mc-bedwars-api",
+    "crates/a05777mc-bedwars",
+    "crates/a05777mc-lobby",
+    "crates/a05777mc-bwaddons",
+    "crates/a05777mc-killtitle",
+    "crates/a05777mc-owner-announcer",
+    "crates/a05777mc-skins",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-authors = ["RustMC Contributors"]
+authors = ["a05777MC Contributors"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -55,18 +55,18 @@ chrono = { version = "0.4", features = ["serde"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 
 # Internal workspace crates
-rustmc-types = { path = "crates/rustmc-types" }
-rustmc-nbt = { path = "crates/rustmc-nbt" }
-rustmc-protocol = { path = "crates/rustmc-protocol" }
-rustmc-world = { path = "crates/rustmc-world" }
-rustmc-plugin = { path = "crates/rustmc-plugin" }
-rustmc-server = { path = "crates/rustmc-server" }
-rustmc-example-plugin = { path = "crates/rustmc-example-plugin" }
-rustmc-anticheat = { path = "crates/rustmc-anticheat" }
-rustmc-bedwars-api = { path = "crates/rustmc-bedwars-api" }
-rustmc-bedwars = { path = "crates/rustmc-bedwars" }
-rustmc-lobby = { path = "crates/rustmc-lobby" }
-rustmc-bwaddons = { path = "crates/rustmc-bwaddons" }
-rustmc-killtitle = { path = "crates/rustmc-killtitle" }
-rustmc-owner-announcer = { path = "crates/rustmc-owner-announcer" }
-rustmc-skins = { path = "crates/rustmc-skins" }
+a05777mc-types = { path = "crates/a05777mc-types" }
+a05777mc-nbt = { path = "crates/a05777mc-nbt" }
+a05777mc-protocol = { path = "crates/a05777mc-protocol" }
+a05777mc-world = { path = "crates/a05777mc-world" }
+a05777mc-plugin = { path = "crates/a05777mc-plugin" }
+a05777mc-server = { path = "crates/a05777mc-server" }
+a05777mc-example-plugin = { path = "crates/a05777mc-example-plugin" }
+a05777mc-anticheat = { path = "crates/a05777mc-anticheat" }
+a05777mc-bedwars-api = { path = "crates/a05777mc-bedwars-api" }
+a05777mc-bedwars = { path = "crates/a05777mc-bedwars" }
+a05777mc-lobby = { path = "crates/a05777mc-lobby" }
+a05777mc-bwaddons = { path = "crates/a05777mc-bwaddons" }
+a05777mc-killtitle = { path = "crates/a05777mc-killtitle" }
+a05777mc-owner-announcer = { path = "crates/a05777mc-owner-announcer" }
+a05777mc-skins = { path = "crates/a05777mc-skins" }

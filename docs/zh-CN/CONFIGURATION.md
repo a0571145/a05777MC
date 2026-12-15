@@ -2,7 +2,7 @@
 
 [English](../CONFIGURATION.md) | **简体中文**
 
-a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应 `rustmc_types::config::ServerConfig`，源码见 [crates/rustmc-types/src/config.rs](../../crates/rustmc-types/src/config.rs)），以及 `config/` 目录下各官方插件的独立 TOML 文件。
+a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应 `a05777mc_types::config::ServerConfig`，源码见 [crates/a05777mc-types/src/config.rs](../../crates/a05777mc-types/src/config.rs)），以及 `config/` 目录下各官方插件的独立 TOML 文件。
 
 仓库附带中文注释模板 [server.toml.example](../../server.toml.example) 与英文预设 [server.en.toml](../../server.en.toml)。启动路径不存在时 `ServerConfig::load_or_create` 会自动生成默认配置；所有字段均带 `#[serde(default)]`，升级版本无需重写整份文件。
 
@@ -22,7 +22,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | :--- | :--- | :--- | :--- |
 | `bind_address` | `String` | `"0.0.0.0:25565"` | TCP 监听地址；运行在 BungeeCord 后端时建议绑 `"127.0.0.1:25566"`。 |
 | `max_players` | `u32` | `100` | Server List Ping 展示及登录校验的最大在线人数。 |
-| `motd` | `String` | `"§a§lRustMC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | 服务器列表标语，支持 `§` 颜色与格式代码。 |
+| `motd` | `String` | `"§a§la05777MC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | 服务器列表标语，支持 `§` 颜色与格式代码。 |
 | `online_mode` | `bool` | `true` | 开启后通过内置 `MojangSessionVerifier` 执行 Mojang 会话校验与 AES-128/CFB8 加密；本地离线测试或代理后端需设为 `false`。 |
 | `prevent_proxy_connections` | `bool` | `false` | 开启 `online_mode` 时是否向 `hasJoined` 请求附带玩家 IP，对应原版 `prevent-proxy-connections`。 |
 | `session_server_url` | `Option<String>` | `None` | 自定义 Yggdrasil `hasJoined` 接口地址，留空默认使用 Mojang 官方地址。 |
@@ -89,8 +89,8 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` | 基础内置反作弊总开关。 |
-| `alert_permission` | `String` | `"rustmc.anticheat.alerts"` | 接收实时反作弊警报所需权限节点。 |
-| `bypass_permission` | `String` | `"rustmc.anticheat.bypass"` | 完全豁免检测的权限节点。 |
+| `alert_permission` | `String` | `"a05777mc.anticheat.alerts"` | 接收实时反作弊警报所需权限节点。 |
+| `bypass_permission` | `String` | `"a05777mc.anticheat.bypass"` | 完全豁免检测的权限节点。 |
 | `vl_decay_interval_secs` | `u64` | `30` | VL 周期衰减间隔秒数。 |
 | `vl_decay_amount` | `f64` | `1.0` | 每次衰减扣减的 VL 值。 |
 | `lag_compensation_ms` | `u64` | `500` | 战斗延迟补偿回溯窗口毫秒数，内部历史上限 1000 ms。 |
@@ -127,7 +127,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | `world_name` | `"bw_lobby"` | 主大厅世界名称。 |
 | `world_dir` | `"maps/bw_lobby"` | 主大厅 `.mca` 地图目录。 |
 | `void_y` | `40.0` | 跌破该高度时自动传回出生点。 |
-| `protect_blocks` | `true` | 禁止无 `rustmc.lobby.build` 权限的玩家破坏或放置方块。 |
+| `protect_blocks` | `true` | 禁止无 `a05777mc.lobby.build` 权限的玩家破坏或放置方块。 |
 | `disable_pvp` | `true` | 禁用大厅内玩家伤害。 |
 | `scoreboard_title` | `"§e§l起床战争大厅"` | 侧边栏计分板标题，英文版为 `"§e§lBED WARS LOBBY"`。 |
 | `scoreboard_footer` | `"§etest.rustmc.dev"` | 侧边栏与 Tab 页脚地址文本。 |
@@ -196,8 +196,8 @@ participation_xp = 25
 ### 2.5 其他插件配置与数据文件
 
 - **[config/owner_announcer.toml](../../config/owner_announcer.toml)**：配置 `[announcements_by_uuid]`、忽略大小写的 `[announcements]` 与 `allow_offline_username_match`。横幅文本完全由服主自定义，不随 `language` 自动翻译；文件缺失时回退空配置。
-- **`data/kill_titles.json`**：由 `rustmc-killtitle` 自动维护的 Pretty JSON 文件，按 UUID 排序记录每位玩家的累计击杀数。
-- **[config/skins.toml](../../config/skins.toml)** 与 **`data/skins_cache.json`**：控制 `rustmc-skins` 皮肤修复与 `/skin` 换肤，完整字段如下：
+- **`data/kill_titles.json`**：由 `a05777mc-killtitle` 自动维护的 Pretty JSON 文件，按 UUID 排序记录每位玩家的累计击杀数。
+- **[config/skins.toml](../../config/skins.toml)** 与 **`data/skins_cache.json`**：控制 `a05777mc-skins` 皮肤修复与 `/skin` 换肤，完整字段如下：
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -212,7 +212,7 @@ participation_xp = 25
 
 ## 3. CLI 启动参数完整列表
 
-以下 22 项参数全部定义在 [crates/rustmc-server/src/main.rs](../../crates/rustmc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
+以下 22 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -255,7 +255,7 @@ participation_xp = 25
 转换示例：
 
 ```rust
-use rustmc_types::ServerConfig;
+use a05777mc_types::ServerConfig;
 
 let props = std::fs::read_to_string("server.properties")?;
 let cfg = ServerConfig::from_server_properties_str(&props);

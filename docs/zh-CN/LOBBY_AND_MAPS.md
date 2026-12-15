@@ -2,7 +2,7 @@
 
 [English](../LOBBY_AND_MAPS.md) | **简体中文**
 
-仓库内置了主大厅插件 [`rustmc-lobby`](../../crates/rustmc-lobby/src/lib.rs)、经过坐标校验的 70 张真实 Hypixel 1.8.9 起床战争地图与原创地图 `Invasion`，以及 `.mca` / `.schematic` / `.schem` 地图导入与完整性巡检工具。第三方地图出处与许可声明汇总在 [maps/SOURCES.md](../../maps/SOURCES.md)。
+仓库内置了主大厅插件 [`a05777mc-lobby`](../../crates/a05777mc-lobby/src/lib.rs)、经过坐标校验的 70 张真实 Hypixel 1.8.9 起床战争地图与原创地图 `Invasion`，以及 `.mca` / `.schematic` / `.schem` 地图导入与完整性巡检工具。第三方地图出处与许可声明汇总在 [maps/SOURCES.md](../../maps/SOURCES.md)。
 
 ## 1. 地图来源与资产清单
 
@@ -12,7 +12,7 @@
 | :--- | :--- |
 | `maps/downloaded/hypixel-bedwars-maps/` | 源自 [Odsodium/Hypixel-Bedwars-Maps](https://github.com/Odsodium/Hypixel-Bedwars-Maps)，收录 70 张真实 Hypixel 1.8.9 地图：36 张单/双人图、30 张三/四人图、4 张 Dreams 4v4 / Capture 图。 |
 | `maps/downloaded/nethergames/` | 源自 [NetherGamesMC/assets](https://github.com/NetherGamesMC/assets)（CC BY 4.0）的 `arenas.yml` 参考文件。 |
-| `maps/bw_lobby/` | 主大厅世界 `bw_lobby`，含 24 个区块、出生点 `(0.5, 65.0, 0.5)`、7 个互动 NPC 展台、西侧排行榜区域与东侧 11 阶螺旋跑酷；可运行 `cargo run -p rustmc-world --bin build_maps maps` 由 [map_builder.rs](../../crates/rustmc-world/src/map_builder.rs) 重建。 |
+| `maps/bw_lobby/` | 主大厅世界 `bw_lobby`，含 24 个区块、出生点 `(0.5, 65.0, 0.5)`、7 个互动 NPC 展台、西侧排行榜区域与东侧 11 阶螺旋跑酷；可运行 `cargo run -p a05777mc-world --bin build_maps maps` 由 [map_builder.rs](../../crates/a05777mc-world/src/map_builder.rs) 重建。 |
 | `maps/arenas/invasion/` | 原创太空主题 4 队对称地图 `Invasion`，40 个区块，配置见 [config/bedwars/arenas/invasion.toml](../../config/bedwars/arenas/invasion.toml)。 |
 | `maps/arenas/<slug>/` | 经导入器处理后的 70 个 Hypixel `.mca` 世界，与 `invasion` 共同组成 71 个竞技场世界。 |
 | `config/bedwars/arenas/*.toml` | 共 139 份房间配置：70 张 Hypixel 图生成 136 份标准配置（36×2 单双人 + 30×2 三四人 + 4 份 4v4），加上 `invasion.toml` 和 2 份复用已有 `.mca` 世界的极速起床配置 `rush_speedway.toml` / `rush_lighthouse.toml`。 |
@@ -27,10 +27,10 @@
 
 ### 1.2 Hypixel 地图自动导入
 
-通过 [hypixel_importer.rs](../../crates/rustmc-world/src/hypixel_importer.rs) 和 CLI 工具 [import_hypixel_maps.rs](../../crates/rustmc-world/src/bin/import_hypixel_maps.rs)，可以重新分析并生成全部 70 张 Hypixel 地图及其双语 TOML 配置：
+通过 [hypixel_importer.rs](../../crates/a05777mc-world/src/hypixel_importer.rs) 和 CLI 工具 [import_hypixel_maps.rs](../../crates/a05777mc-world/src/bin/import_hypixel_maps.rs)，可以重新分析并生成全部 70 张 Hypixel 地图及其双语 TOML 配置：
 
 ```bash
-cargo run --release -p rustmc-world --bin import_hypixel_maps
+cargo run --release -p a05777mc-world --bin import_hypixel_maps
 ```
 
 导入器针对每张地图自动完成五步提取：先扫描 `ID 26` 方块配对双格床并按周边羊毛/粘土/玻璃颜色分队；随后在各岛寻找脚下实心、上方两格空气的安全坐标分配出生点、熔炉与双 NPC；再扫描钻石块和绿宝石块定位中立生成台，必要时在对称岛补全；接着在地图最高点上方 15 格搭建高空玻璃等待区并推导边界与虚空高度；最后写出双语房间 TOML。
@@ -41,7 +41,7 @@ cargo run --release -p rustmc-world --bin import_hypixel_maps
 
 主大厅默认提供中文 [config/lobby.toml](../../config/lobby.toml) 和英文 [config/lobby.en.toml](../../config/lobby.en.toml) 两份配置，坐标与 NPC 动作完全一致。当 `language = "en"` 或传入 `--lang en` 且未自定义 `--lobby-config` 时，服务端自动加载 `config/lobby.en.toml`。字段说明见 [CONFIGURATION.md](./CONFIGURATION.md#21-configlobbytoml-与-configlobbyentoml)。
 
-在仓库根目录启动 `rustmc-server` 时，只要配置文件与 `maps/bw_lobby/` 就位，服务端会自动启用 `LobbyPlugin` 与 `BedwarsPlugin`，并将默认进服大厅设为 `bw_lobby`；若 `plugins/` 目录已有同 ID 的外部动态库则优先使用外部版本。
+在仓库根目录启动 `a05777mc-server` 时，只要配置文件与 `maps/bw_lobby/` 就位，服务端会自动启用 `LobbyPlugin` 与 `BedwarsPlugin`，并将默认进服大厅设为 `bw_lobby`；若 `plugins/` 目录已有同 ID 的外部动态库则优先使用外部版本。
 
 ### 2.2 7 个交互 NPC
 
@@ -70,25 +70,25 @@ NPC 头顶 `y + 2.2` 的在线人数全息每秒检查一次，仅在文本变�
 - 快捷栏 5（槽位 `40`，绿宝石）：查看个人战绩与排行榜。
 - 快捷栏 9（槽位 `44`，绿/灰染料）：切换大厅玩家可见性，带 `500 ms` 冷却防连点。
 
-大厅内默认禁止破坏或放置方块（持有 `rustmc.lobby.build` 权限除外）并关闭 PvP，跌破 `void_y` 会立刻传回出生点。Tab 标头展示 `a05777MC` 品牌，侧边栏每秒刷新玩家的等级、硬币、胜场、最终击杀、拆床数、连胜与在线人数，未加载 `BedwarsApi` 时战绩字段自动显示默认值。
+大厅内默认禁止破坏或放置方块（持有 `a05777mc.lobby.build` 权限除外）并关闭 PvP，跌破 `void_y` 会立刻传回出生点。Tab 标头展示 `a05777MC` 品牌，侧边栏每秒刷新玩家的等级、硬币、胜场、最终击杀、拆床数、连胜与在线人数，未加载 `BedwarsApi` 时战绩字段自动显示默认值。
 
 ### 2.4 大厅指令
 
 | 指令 | 别名 | 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `/lobby` | `l` | 无 | 若在竞技场内则先退出，随后传回主大厅并恢复快捷栏与计分板；插件另单独注册了 `/hub` 主指令。 |
-| `/npc <list\|reload\|tp <id>>` | — | `rustmc.lobby.admin` | 列出大厅 NPC、热重载当前大厅配置并重建 NPC，或传送至指定 NPC。 |
-| `/setlobby` | — | `rustmc.lobby.admin` | 将执行者当前所在世界和坐标写回当前加载的大厅配置文件（默认 `config/lobby.toml`，英文模式默认 `config/lobby.en.toml`）。 |
+| `/npc <list\|reload\|tp <id>>` | — | `a05777mc.lobby.admin` | 列出大厅 NPC、热重载当前大厅配置并重建 NPC，或传送至指定 NPC。 |
+| `/setlobby` | — | `a05777mc.lobby.admin` | 将执行者当前所在世界和坐标写回当前加载的大厅配置文件（默认 `config/lobby.toml`，英文模式默认 `config/lobby.en.toml`）。 |
 
 ## 3. 导入自定义地图与资产完整性巡检
 
 ### 3.1 导入 `.schematic` / `.schem` / `.mca`
 
-[`Schematic`](../../crates/rustmc-world/src/schematic.rs) 支持加载 MCEdit `.schematic`（自动识别 GZip/Zlib/裸 NBT）和 Sponge `.schem` v2：
+[`Schematic`](../../crates/a05777mc-world/src/schematic.rs) 支持加载 MCEdit `.schematic`（自动识别 GZip/Zlib/裸 NBT）和 Sponge `.schem` v2：
 
 ```rust
-use rustmc_types::{BlockPos, Difficulty, Dimension};
-use rustmc_world::{AnvilStorage, EmptyGenerator, Schematic, World};
+use a05777mc_types::{BlockPos, Difficulty, Dimension};
+use a05777mc_world::{AnvilStorage, EmptyGenerator, Schematic, World};
 use std::sync::Arc;
 
 let schem = Schematic::from_file("my_arena.schematic")?;
@@ -108,7 +108,7 @@ world.save_all_dirty()?;
 
 ### 3.2 资产完整性巡检
 
-地图和 TOML 配置最容易在手动调整坐标后出现出生点悬空、NPC 卡墙或床坐标偏移。[crates/rustmc-world/tests/assets_integrity.rs](../../crates/rustmc-world/tests/assets_integrity.rs) 通过共享世界缓存并行巡检全部资产：
+地图和 TOML 配置最容易在手动调整坐标后出现出生点悬空、NPC 卡墙或床坐标偏移。[crates/a05777mc-world/tests/assets_integrity.rs](../../crates/a05777mc-world/tests/assets_integrity.rs) 通过共享世界缓存并行巡检全部资产：
 
 1. **可站立检查**：校验大厅出生点、7 个 NPC 以及全部 139 份房间配置的等待区、各队出生点、熔炉、商店/升级 NPC 和中立生成台，要求脚下实心、头顶两格空气。
 2. **真床方块检查**：校验每队 `bed_foot` 与 `bed_head` 曼哈顿距离为 1、方块 ID 均为 `26`，且床脚与床头元数据标志位正确。
@@ -117,5 +117,5 @@ world.save_all_dirty()?;
 单独运行巡检：
 
 ```bash
-cargo test -p rustmc-world --test assets_integrity
+cargo test -p a05777mc-world --test assets_integrity
 ```

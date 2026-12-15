@@ -1,8 +1,8 @@
-# Built-In Anticheat (`rustmc-anticheat`)
+# Built-In Anticheat (`a05777mc-anticheat`)
 
 **English** | [简体中文](zh-CN/ANTICHEAT.md)
 
-`rustmc-anticheat` ([crates/rustmc-anticheat/src/lib.rs](../crates/rustmc-anticheat/src/lib.rs)) is a basic anticheat wired directly into the server's packet decode and tick pipeline. Running in-process gives it direct read access to `WorldManager` chunks, player state, and packet timestamps without an external intercept plugin.
+`a05777mc-anticheat` ([crates/a05777mc-anticheat/src/lib.rs](../crates/a05777mc-anticheat/src/lib.rs)) is a basic anticheat wired directly into the server's packet decode and tick pipeline. Running in-process gives it direct read access to `WorldManager` chunks, player state, and packet timestamps without an external intercept plugin.
 
 Be realistic about what it does: **this is a basic built-in anticheat, and it will not stop dedicated modern hacked clients.** It catches blatant cheats — vanilla flight, high speed, obvious reach/killaura, breaking beds through walls, malformed packets — while spending most of its complexity avoiding false setbacks during normal gameplay.
 
@@ -10,7 +10,7 @@ Be realistic about what it does: **this is a basic built-in anticheat, and it wi
 
 If you wonder why it underperforms against serious cheats, the trade-offs are straightforward:
 
-- **Threshold heuristics, not full client simulation.** Dedicated anticheats like Grim replay the exact Minecraft physics engine tick-by-tick against client inputs. `rustmc-anticheat` instead checks simplified bounds (gravity curve, horizontal speed caps, token-bucket timing, raycasts), which leaves room for subtle bypasses.
+- **Threshold heuristics, not full client simulation.** Dedicated anticheats like Grim replay the exact Minecraft physics engine tick-by-tick against client inputs. `a05777mc-anticheat` instead checks simplified bounds (gravity curve, horizontal speed caps, token-bucket timing, raycasts), which leaves room for subtle bypasses.
 - **Wide margins for lag and BedWars mechanics.** To avoid rubber-banding legitimate players across 1.8.9–26.4+ clients, high ping, fireball jumps, and TNT launches, the engine grants generous knockback grace windows, ping buffers, and skips strict timing/velocity checks above 250 ms RTT.
 - **Weak against ghost clients.** Low-reach (3.1–3.2 blocks), subtle velocity reduction, legit-scaffold timing, and well-randomized autoclickers will generally slip past these checks.
 
@@ -70,8 +70,8 @@ Default `setback_vl`, `max_vl`, and `punish_action` values for every check are l
 ```toml
 [anticheat]
 enabled = true
-alert_permission = "rustmc.anticheat.alerts"
-bypass_permission = "rustmc.anticheat.bypass"
+alert_permission = "a05777mc.anticheat.alerts"
+bypass_permission = "a05777mc.anticheat.bypass"
 vl_decay_interval_secs = 30
 vl_decay_amount = 1.0
 lag_compensation_ms = 500
@@ -89,13 +89,13 @@ Every check accepts `enabled`, `max_vl`, `setback_vl`, and `punish_action` (`"al
 
 ### 4.2 Permission Nodes
 
-- `rustmc.anticheat.alerts` — receive live staff alerts; can be muted per player via `/ac alerts` or `AnticheatEngine::toggle_alerts`.
-- `rustmc.anticheat.bypass` — skip strict anticheat checks.
-- `rustmc.anticheat.admin` — run `/ac` management subcommands.
+- `a05777mc.anticheat.alerts` — receive live staff alerts; can be muted per player via `/ac alerts` or `AnticheatEngine::toggle_alerts`.
+- `a05777mc.anticheat.bypass` — skip strict anticheat checks.
+- `a05777mc.anticheat.admin` — run `/ac` management subcommands.
 
 ### 4.3 Admin Command `/ac` (Alias `/anticheat`)
 
-Handled by [crates/rustmc-server/src/anticheat_bridge.rs](../crates/rustmc-server/src/anticheat_bridge.rs). Staff alerts and `/ac` output follow the server language (`ServerConfig.language`): `CheckType::localized_name(lang)` and `CheckViolation::format_staff_alert_localized(lang)` emit `[AntiCheat]` English alerts when `language = "en"` and `[反作弊]` Chinese alerts when `language = "zh"`.
+Handled by [crates/a05777mc-server/src/anticheat_bridge.rs](../crates/a05777mc-server/src/anticheat_bridge.rs). Staff alerts and `/ac` output follow the server language (`ServerConfig.language`): `CheckType::localized_name(lang)` and `CheckViolation::format_staff_alert_localized(lang)` emit `[AntiCheat]` English alerts when `language = "en"` and `[反作弊]` Chinese alerts when `language = "zh"`.
 
 - `/ac status` — show master toggle, enabled check count, lag compensation window, high-ping cutoff, and auto-kick state.
 - `/ac alerts` — mute or unmute live staff alerts for yourself (console always logs them).
@@ -125,7 +125,7 @@ Two cancellable events let external plugins filter flags or plug in custom ban h
 - `AnticheatPunishEvent` (`uuid`, `username`, `check_name`, `vl`, `action`, `cancelled`) — fires right before an automatic kick or ban.
 
 ```rust
-use rustmc_plugin::{AnticheatPunishEvent, EventPriority};
+use a05777mc_plugin::{AnticheatPunishEvent, EventPriority};
 
 ctx.register_listener::<AnticheatPunishEvent, _>(EventPriority::Normal, |ev| {
     tracing::warn!(

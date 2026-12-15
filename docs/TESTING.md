@@ -2,11 +2,11 @@
 
 **English** | [简体中文](zh-CN/TESTING.md)
 
-Dynamic-loading tests in the 7 plugin crates and `rustmc-integration-tests` load compiled shared libraries directly from `target/debug/`. Build those 7 `cdylib` targets before running `cargo test --workspace`:
+Dynamic-loading tests in the 7 plugin crates and `a05777mc-integration-tests` load compiled shared libraries directly from `target/debug/`. Build those 7 `cdylib` targets before running `cargo test --workspace`:
 
 ```bash
 # 1. Build debug shared libraries for all 7 plugins
-cargo build --lib -p rustmc-example-plugin -p rustmc-bedwars -p rustmc-lobby -p rustmc-bwaddons -p rustmc-killtitle -p rustmc-owner-announcer -p rustmc-skins
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
 
 # 2. Run unit, asset-integrity, and real-TCP integration tests across all 16 crates
 cargo test --workspace
@@ -21,55 +21,55 @@ When iterating on a single area, run just the relevant crates or integration tes
 
 ```bash
 # Types, NBT, multi-version protocol, world storage, and asset integrity
-cargo test -p rustmc-types -p rustmc-nbt -p rustmc-protocol -p rustmc-world
+cargo test -p a05777mc-types -p a05777mc-nbt -p a05777mc-protocol -p a05777mc-world
 
 # Built-in anticheat (14 checks + physics regressions)
-cargo test -p rustmc-anticheat
+cargo test -p a05777mc-anticheat
 
 # Audit all bundled .mca worlds, bw_lobby NPCs, arena TOMLs, and addon configs
-cargo test -p rustmc-world --test assets_integrity
+cargo test -p a05777mc-world --test assets_integrity
 
 # Server core unit tests
-cargo test -p rustmc-server
+cargo test -p a05777mc-server
 
 # Skins real-TCP E2E (1.8.9 + 1.21.4 + cdylib)
-cargo build --lib -p rustmc-skins
-cargo test -p rustmc-integration-tests --test skins_e2e
+cargo build --lib -p a05777mc-skins
+cargo test -p a05777mc-integration-tests --test skins_e2e
 
 # Hypixel multi-arena lazy-load & pagination E2E
-cargo test -p rustmc-integration-tests --test hypixel_maps_e2e
+cargo test -p a05777mc-integration-tests --test hypixel_maps_e2e
 
 # Addons (bwaddons / killtitle / owner-announcer) & cdylib E2E
-cargo build --lib -p rustmc-bedwars -p rustmc-bwaddons -p rustmc-killtitle -p rustmc-owner-announcer
-cargo test -p rustmc-integration-tests --test special_plugins_e2e
+cargo build --lib -p a05777mc-bedwars -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer
+cargo test -p a05777mc-integration-tests --test special_plugins_e2e
 
 # All real-TCP integration tests
-cargo build --lib -p rustmc-example-plugin -p rustmc-bedwars -p rustmc-lobby -p rustmc-bwaddons -p rustmc-killtitle -p rustmc-owner-announcer -p rustmc-skins
-cargo test -p rustmc-integration-tests
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo test -p a05777mc-integration-tests
 ```
 
 ## 2. Test Coverage by Crate
 
 | Crate | What Is Tested |
 | :--- | :--- |
-| `rustmc-types` | `Position` 26/12/26 bit-packing, chat components (including `1.21.5+` HoverEvent), offline UUIDs, `BlockState`/`GameMode`, config validation, `NpcSpec`/`HologramSpec`, BungeeCord CIDR rules. |
-| `rustmc-nbt` | All 11 NBT tags, Modified UTF-8, Gzip/Zlib, SNBT, recursion depth limits, malformed payloads. |
-| `rustmc-protocol` | Protocol 47 codecs, Zlib/AES-128/CFB8, zip-bomb guards, BungeeCord handshakes/subchannels, all 30 protocol eras (`1.8.9`–`26.4+`, including mounts, dismounts, block entities, Data Components), and `1.20.2+` Configuration phase. |
-| `rustmc-world` | 1.8.9 non-interleaved chunks, sky/block lighting, `.mca` region locking, `Schematic` import, `WorldManager` isolation, `bw_lobby` East Parkour jump reachability, plus `tests/assets_integrity.rs` (verifying `bw_lobby` + 7 NPCs, all 71 `.mca` arena worlds against all 139 arena TOMLs, and addon configs). |
-| `rustmc-anticheat` | Positive/negative unit tests for all 14 checks, 1000 ms AABB rewind, DDA raycasts, knockback grace, tool break times, plus `tests/fly_physics_audit.rs` (false-positive regressions for slabs, stairs, bed bounces, slime, ladders, knockback, and East Parkour). |
-| `rustmc-plugin` | `EventBus` priority/re-entrancy, cross-DSO `ServiceRegistry`, commands and wildcards, `TaskScheduler`, `BungeeApi`, ABI fingerprinting, panic isolation, `DrainGate`, and `MockServerHandle`. |
-| `rustmc-example-plugin` | Static and `.so` loading, directory discovery, `/hub` override protection, `/bcinfo` permission checks, bedrock protection. |
-| `rustmc-bedwars-api` | Team/mode enums (including `4v4`), prestige/level math, config round-trips, all 17 BedWars events. |
-| `rustmc-bedwars` | Parsing all 139 arena configs, lazy world loads, shop/upgrades/traps/tactical items, addon hooks, container resets, reconnect grace, deadlock-free callbacks, and block rollback. |
-| `rustmc-lobby` | Loading [config/lobby.toml](../config/lobby.toml), fallback without `BedwarsApi`, atomic `/setlobby`, visibility toggle debounce, NPC cooldowns, `.so` loading. |
-| `rustmc-bwaddons` | [config/bwaddons.toml](../config/bwaddons.toml), Quick Deposit (chests, ender chests, full-container remainder), Rush 3-layer bed wrap / Tier-4 forge / Fast Bridge cancellation, `.so` loading. |
-| `rustmc-killtitle` | 4-tier thresholds, rank-up broadcasts, BedWars vs. vanilla kill deduplication, Tablist sorting and post-match resync, duplicate chat-prefix guard, background JSON writer, `.so` loading. |
-| `rustmc-owner-announcer` | [config/owner_announcer.toml](../config/owner_announcer.toml), UUID priority, offline spoof guard, case-insensitive banners, static and `.so` loading. |
-| `rustmc-skins` | `config/skins.toml`, Mojang/Ashcon parsing, HTTP 429 fallback and 64 KiB cap, PreLogin cache injection, deduplicated async fetches, `/skin` cooldowns/permissions/reload, `.so` loading. |
-| `rustmc-server` | `MojangSessionVerifier` + RSA/SHA-1 auth, BungeeCord policy, multi-version handshake/Config phase, multi-world and virtual entities, built-in commands and `/ac`, PvP/bows/potions/fall damage, container clicks, cross-version `set_player_skin`, Tablist cleanup. |
-| `rustmc-integration-tests` | Multi-version codec parity (`1.8.9` through `26.4`) plus real-TCP E2E tests over loopback sockets using [mock_client.rs](../crates/rustmc-integration-tests/src/mock_client.rs) and [multiversion_codec.rs](../crates/rustmc-integration-tests/src/multiversion_codec.rs). |
+| `a05777mc-types` | `Position` 26/12/26 bit-packing, chat components (including `1.21.5+` HoverEvent), offline UUIDs, `BlockState`/`GameMode`, config validation, `NpcSpec`/`HologramSpec`, BungeeCord CIDR rules. |
+| `a05777mc-nbt` | All 11 NBT tags, Modified UTF-8, Gzip/Zlib, SNBT, recursion depth limits, malformed payloads. |
+| `a05777mc-protocol` | Protocol 47 codecs, Zlib/AES-128/CFB8, zip-bomb guards, BungeeCord handshakes/subchannels, all 30 protocol eras (`1.8.9`–`26.4+`, including mounts, dismounts, block entities, Data Components), and `1.20.2+` Configuration phase. |
+| `a05777mc-world` | 1.8.9 non-interleaved chunks, sky/block lighting, `.mca` region locking, `Schematic` import, `WorldManager` isolation, `bw_lobby` East Parkour jump reachability, plus `tests/assets_integrity.rs` (verifying `bw_lobby` + 7 NPCs, all 71 `.mca` arena worlds against all 139 arena TOMLs, and addon configs). |
+| `a05777mc-anticheat` | Positive/negative unit tests for all 14 checks, 1000 ms AABB rewind, DDA raycasts, knockback grace, tool break times, plus `tests/fly_physics_audit.rs` (false-positive regressions for slabs, stairs, bed bounces, slime, ladders, knockback, and East Parkour). |
+| `a05777mc-plugin` | `EventBus` priority/re-entrancy, cross-DSO `ServiceRegistry`, commands and wildcards, `TaskScheduler`, `BungeeApi`, ABI fingerprinting, panic isolation, `DrainGate`, and `MockServerHandle`. |
+| `a05777mc-example-plugin` | Static and `.so` loading, directory discovery, `/hub` override protection, `/bcinfo` permission checks, bedrock protection. |
+| `a05777mc-bedwars-api` | Team/mode enums (including `4v4`), prestige/level math, config round-trips, all 17 BedWars events. |
+| `a05777mc-bedwars` | Parsing all 139 arena configs, lazy world loads, shop/upgrades/traps/tactical items, addon hooks, container resets, reconnect grace, deadlock-free callbacks, and block rollback. |
+| `a05777mc-lobby` | Loading [config/lobby.toml](../config/lobby.toml), fallback without `BedwarsApi`, atomic `/setlobby`, visibility toggle debounce, NPC cooldowns, `.so` loading. |
+| `a05777mc-bwaddons` | [config/bwaddons.toml](../config/bwaddons.toml), Quick Deposit (chests, ender chests, full-container remainder), Rush 3-layer bed wrap / Tier-4 forge / Fast Bridge cancellation, `.so` loading. |
+| `a05777mc-killtitle` | 4-tier thresholds, rank-up broadcasts, BedWars vs. vanilla kill deduplication, Tablist sorting and post-match resync, duplicate chat-prefix guard, background JSON writer, `.so` loading. |
+| `a05777mc-owner-announcer` | [config/owner_announcer.toml](../config/owner_announcer.toml), UUID priority, offline spoof guard, case-insensitive banners, static and `.so` loading. |
+| `a05777mc-skins` | `config/skins.toml`, Mojang/Ashcon parsing, HTTP 429 fallback and 64 KiB cap, PreLogin cache injection, deduplicated async fetches, `/skin` cooldowns/permissions/reload, `.so` loading. |
+| `a05777mc-server` | `MojangSessionVerifier` + RSA/SHA-1 auth, BungeeCord policy, multi-version handshake/Config phase, multi-world and virtual entities, built-in commands and `/ac`, PvP/bows/potions/fall damage, container clicks, cross-version `set_player_skin`, Tablist cleanup. |
+| `a05777mc-integration-tests` | Multi-version codec parity (`1.8.9` through `26.4`) plus real-TCP E2E tests over loopback sockets using [mock_client.rs](../crates/a05777mc-integration-tests/src/mock_client.rs) and [multiversion_codec.rs](../crates/a05777mc-integration-tests/src/multiversion_codec.rs). |
 
-### Real-TCP Integration Suites (`rustmc-integration-tests`)
+### Real-TCP Integration Suites (`a05777mc-integration-tests`)
 
 - **Core protocol & multi-version** (`e2e_tests.rs`, `multiversion_e2e.rs`, `legacy_1_8_9_chunks_and_visibility_e2e.rs`) — Status ping, direct login, 9-version concurrent play (`1.8.9` through `26.4`), cross-version visibility and chat, BungeeCord forwarding, `.mca` persistence, and `cdylib` loading.
 - **Anticheat** (`anticheat_e2e.rs`, `anticheat_comprehensive_e2e.rs`, `fly_false_positive_audit_e2e.rs`) — Real-TCP triggers for Fly/Speed/NoFall/Reach/BedFucker/BadPackets, `/ac` admin commands, and false-positive regression tests for parkour and normal movement.
@@ -83,7 +83,7 @@ cargo test -p rustmc-integration-tests
 1. Copy the template config. For local offline-client testing, set `online_mode = false` under `[network]` (leave `true` for Mojang accounts):
    ```bash
    cp server.toml.example server.toml
-   cargo run -p rustmc-server -- --config server.toml
+   cargo run -p a05777mc-server -- --config server.toml
    ```
    Running from the repo root auto-enables all 7 built-in plugins and spawns players in `bw_lobby`. Use `--no-*` flags (see [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags)) to turn off individual plugins.
 2. Connect to `127.0.0.1:25565` from any Java client (`1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, up to `26.4`).
@@ -100,7 +100,7 @@ To test loading all 7 plugins strictly as release `cdylib` files from `plugins/`
 
 1. Start the backend on `127.0.0.1:25566` with BungeeCord mode on:
    ```bash
-   cargo run -p rustmc-server -- --bind 127.0.0.1:25566 --bungeecord
+   cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
    ```
 2. In BungeeCord/Waterfall `config.yml`, set `ip_forward: true` (`online_mode: true` for Mojang accounts, or `false` for local offline tests) and point a server entry to `127.0.0.1:25566`.
 3. Connect to the proxy (default port `25577`) on `1.8.9` or `1.20.4+` and verify `/bungee servers`, `/bcinfo`, `/hub <server>`, or a lobby NPC with `action = "bungee:<server>"`.

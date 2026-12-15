@@ -1,4 +1,4 @@
-# a05777MC (RustMC) BedWars Main Lobby Configuration (English)
+# a05777MC BedWars Main Lobby Configuration (English)
 # Coordinates strictly verified against maps/bw_lobby/region/*.mca
 
 world_name = "bw_lobby"

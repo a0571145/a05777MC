@@ -2,13 +2,13 @@
 
 [English](../PLUGIN_DEVELOPMENT.md) | **简体中文**
 
-`rustmc-plugin`（[crates/rustmc-plugin/src/lib.rs](../../crates/rustmc-plugin/src/lib.rs)）是 a05777MC 的插件开发接口层。同一份插件代码既可以作为普通 `rlib` 静态链接进服务端或测试程序，也可以编成动态共享库（`.so` / `.dylib` / `.dll`）放进 `plugins/` 目录加载。
+`a05777mc-plugin`（[crates/a05777mc-plugin/src/lib.rs](../../crates/a05777mc-plugin/src/lib.rs)）是 a05777MC 的插件开发接口层。同一份插件代码既可以作为普通 `rlib` 静态链接进服务端或测试程序，也可以编成动态共享库（`.so` / `.dylib` / `.dll`）放进 `plugins/` 目录加载。
 
 ## 1. 核心架构与生命周期
 
 ### 1.1 `Plugin` Trait 与 `PluginMetadata`
 
-每个插件都需要实现 `Send + Sync` 的 `rustmc_plugin::Plugin`：
+每个插件都需要实现 `Send + Sync` 的 `a05777mc_plugin::Plugin`：
 
 ```rust
 pub const PLUGIN_API_VERSION: u32 = 1;
@@ -69,7 +69,7 @@ pub trait Plugin: Send + Sync {
 `ServiceRegistry` 不依赖跨动态库不稳定的 `TypeId`，完整跨库类型解析原理见 [第 8 节](#8-动态插件的-abi-与卸载安全)。服务提供方与消费方典型用法如下（扩展实战见 [BEDWARS_API.md](./BEDWARS_API.md)）：
 
 ```rust
-// 提供方（如 rustmc-bedwars）在 on_enable 中注册，卸载时自动移除：
+// 提供方（如 a05777mc-bedwars）在 on_enable 中注册，卸载时自动移除：
 let api: Arc<dyn BedwarsApi> = Arc::clone(&manager) as Arc<dyn BedwarsApi>;
 ctx.services.register_scoped(&ctx.plugin_id, api);
 
@@ -83,11 +83,11 @@ if let Some(bw) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
 
 ### 2.1 动态插件
 
-在插件的 `Cargo.toml` 中声明 `crate-type = ["rlib", "cdylib"]`，引入 `rustmc-types` 与 `rustmc-plugin`：
+在插件的 `Cargo.toml` 中声明 `crate-type = ["rlib", "cdylib"]`，引入 `a05777mc-types` 与 `a05777mc-plugin`：
 
 ```toml
 [package]
-name = "my-rustmc-plugin"
+name = "my-a05777mc-plugin"
 version = "0.1.0"
 edition = "2021"
 
@@ -95,8 +95,8 @@ edition = "2021"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-rustmc-types = { path = "../crates/rustmc-types" }
-rustmc-plugin = { path = "../crates/rustmc-plugin" }
+a05777mc-types = { path = "../crates/a05777mc-types" }
+a05777mc-plugin = { path = "../crates/a05777mc-plugin" }
 anyhow = "1"
 tracing = "0.1"
 ```
@@ -104,7 +104,7 @@ tracing = "0.1"
 在 `src/lib.rs` 中实现 `Default + Plugin`，并在末尾调用 `declare_plugin!` 导出 4 个 C ABI 入口符号（API 版本、ABI 指纹、构造与销毁函数）：
 
 ```rust
-use rustmc_plugin::{declare_plugin, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION};
+use a05777mc_plugin::{declare_plugin, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION};
 
 #[derive(Default)]
 pub struct MyPlugin;
@@ -134,9 +134,9 @@ declare_plugin!(MyPlugin);
 编译后将共享库复制到 `plugins/` 目录即可由服务端自动发现：
 
 ```bash
-cargo build --release -p my-rustmc-plugin
+cargo build --release -p my-a05777mc-plugin
 mkdir -p plugins
-cp target/release/libmy_rustmc_plugin.so plugins/
+cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
 仓库内置的全部 7 个官方插件均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#4-编译并加载全部-7-个动态插件)。
@@ -188,7 +188,7 @@ manager.register_static(Box::new(MyPlugin::default()))?;
 | `AnticheatViolationEvent` | 是 | `uuid`, `username`, `check_name`, `vl`, `max_vl`, `detail`, `cancelled` |
 | `AnticheatPunishEvent` | 是 | `uuid`, `username`, `check_name`, `vl`, `action`, `cancelled` |
 
-> `DamageCause` 包含 `Melee`、`Projectile`、`Explosion`、`Void`、`Fall`、`Fire`、`Mob`、`Custom`。除此之外，`rustmc-bedwars-api` 还通过同一条总线派发 17 类 BedWars 专属事件，见 [BEDWARS_API.md](./BEDWARS_API.md)。
+> `DamageCause` 包含 `Melee`、`Projectile`、`Explosion`、`Void`、`Fall`、`Fire`、`Mob`、`Custom`。除此之外，`a05777mc-bedwars-api` 还通过同一条总线派发 17 类 BedWars 专属事件，见 [BEDWARS_API.md](./BEDWARS_API.md)。
 
 ### 3.3 自定义事件
 
@@ -214,8 +214,8 @@ ctx.events.fire(&mut ev);
 ### 4.1 注册指令
 
 ```rust
-use rustmc_plugin::{CommandContext, CommandHandler, CommandSpec};
-use rustmc_types::{ChatColor, ChatComponent};
+use a05777mc_plugin::{CommandContext, CommandHandler, CommandSpec};
+use a05777mc_types::{ChatColor, ChatComponent};
 
 struct GreetCommand;
 
@@ -253,7 +253,7 @@ ctx.register_command(std::sync::Arc::new(GreetCommand));
 
 ### 4.2 权限通配符
 
-`DefaultPermissionManager` 支持四类规则：控制台与 OP 默认拥有全部权限；精确节点（如 `"rustmc.admin.kick"`）；全局通配符 `"*"`；以及前缀通配符 `"prefix.*"`——匹配 `"prefix"` 本身及其以 `"prefix."` 开头的所有子节点，不会误命中 `"prefix_extra.foo"`。
+`DefaultPermissionManager` 支持四类规则：控制台与 OP 默认拥有全部权限；精确节点（如 `"a05777mc.admin.kick"`）；全局通配符 `"*"`；以及前缀通配符 `"prefix.*"`——匹配 `"prefix"` 本身及其以 `"prefix."` 开头的所有子节点，不会误命中 `"prefix_extra.foo"`。
 
 ## 5. Tick 调度器
 
@@ -275,7 +275,7 @@ ctx.scheduler.cancel(once_id);
 
 ## 6. `ServerHandle` 与 `BungeeApi` 能力概览
 
-`ServerHandle` 是线程安全的服务端核心 Trait，完整签名与文档注释见 [crates/rustmc-plugin/src/server_api.rs](../../crates/rustmc-plugin/src/server_api.rs)。按能力分为以下 9 类：
+`ServerHandle` 是线程安全的服务端核心 Trait，完整签名与文档注释见 [crates/a05777mc-plugin/src/server_api.rs](../../crates/a05777mc-plugin/src/server_api.rs)。按能力分为以下 9 类：
 
 | 能力领域 | 覆盖功能与代表方法 |
 | :--- | :--- |
@@ -293,20 +293,20 @@ ctx.scheduler.cancel(once_id);
 
 ## 7. 示例插件走读与单元测试
 
-### 7.1 `rustmc-example-plugin` 拆解
+### 7.1 `a05777mc-example-plugin` 拆解
 
-[crates/rustmc-example-plugin/src/lib.rs](../../crates/rustmc-example-plugin/src/lib.rs) 展示了事件、指令、调度器、代理通信与双语适配的最小组合：
+[crates/a05777mc-example-plugin/src/lib.rs](../../crates/a05777mc-example-plugin/src/lib.rs) 展示了事件、指令、调度器、代理通信与双语适配的最小组合：
 
-1. **事件与双语消息**：通过 `server.language()` 随 `language = "zh" | "en"` 自动切换中英文——`PlayerJoinEvent` 发送对应语言的欢迎语和入服标题；`BlockBreakEvent` 在 `y <= 4` 处保护基岩并弹出双语警告；`PluginMessageEvent` 仅向拥有 `rustmc.command.bungee` 权限且发起过查询的请求方回显代理响应。
-2. **指令与心跳**：注册 `/hub`、`/bcinfo` 和富文本 `/welcome`（启用 `rustmc-lobby` 时 `/hub` 由大厅插件接管），并通过 `schedule_timer` 每秒更新一次心跳计数。
+1. **事件与双语消息**：通过 `server.language()` 随 `language = "zh" | "en"` 自动切换中英文——`PlayerJoinEvent` 发送对应语言的欢迎语和入服标题；`BlockBreakEvent` 在 `y <= 4` 处保护基岩并弹出双语警告；`PluginMessageEvent` 仅向拥有 `a05777mc.command.bungee` 权限且发起过查询的请求方回显代理响应。
+2. **指令与心跳**：注册 `/hub`、`/bcinfo` 和富文本 `/welcome`（启用 `a05777mc-lobby` 时 `/hub` 由大厅插件接管），并通过 `schedule_timer` 每秒更新一次心跳计数。
 
 ### 7.2 使用 `MockServerHandle` 写单元测试
 
-测试插件逻辑无需启动真实 TCP 服务器。`rustmc_plugin::testing::MockServerHandle` 会在内存中记录服务端调用（例如 `sent_messages()`、`sent_titles()`、`kicks()`、`skin_changes()` 等），并支持 `MockServerHandle::with_language(...)` 单独验证中英文输出：
+测试插件逻辑无需启动真实 TCP 服务器。`a05777mc_plugin::testing::MockServerHandle` 会在内存中记录服务端调用（例如 `sent_messages()`、`sent_titles()`、`kicks()`、`skin_changes()` 等），并支持 `MockServerHandle::with_language(...)` 单独验证中英文输出：
 
 ```rust
-use rustmc_plugin::testing::MockServerHandle;
-use rustmc_plugin::{PlayerJoinEvent, PluginManager, ServerHandle, Uuid};
+use a05777mc_plugin::testing::MockServerHandle;
+use a05777mc_plugin::{PlayerJoinEvent, PluginManager, ServerHandle, Uuid};
 use std::sync::Arc;
 
 #[test]
@@ -341,7 +341,7 @@ Rust 不保证跨编译器版本或编译参数的二进制 ABI 兼容，编发 
 
 ### 8.1 工具链与 ABI 指纹校验
 
-外部共享库必须与宿主机 `rustmc-server` 使用完全相同的 `rustc` 版本、构建 Profile 与工作区 SDK 编译。`PluginManager::load_dynamic_file` 在实例化插件前，会先校验 `rustmc_plugin_api_version() == PLUGIN_API_VERSION` 以及 `rustmc_plugin_abi_fingerprint() == RUSTMC_ABI_FINGERPRINT`——该指纹由 `rustmc-plugin/build.rs` 结合编译器版本、优化/调试/panic 配置和 `rustmc-plugin`/`rustmc-types` 的 ABI 源码哈希算出，不匹配会直接拒绝加载。
+外部共享库必须与宿主机 `a05777mc-server` 使用完全相同的 `rustc` 版本、构建 Profile 与工作区 SDK 编译。`PluginManager::load_dynamic_file` 在实例化插件前，会先校验 `a05777mc_plugin_api_version() == PLUGIN_API_VERSION` 以及 `a05777mc_plugin_abi_fingerprint() == A05777MC_ABI_FINGERPRINT`——该指纹由 `a05777mc-plugin/build.rs` 结合编译器版本、优化/调试/panic 配置和 `a05777mc-plugin`/`a05777mc-types` 的 ABI 源码哈希算出，不匹配会直接拒绝加载。
 
 ### 8.2 为什么跨库不依赖 `TypeId`
 
@@ -349,7 +349,7 @@ Rust 不保证跨编译器版本或编译参数的二进制 ABI 兼容，编发 
 
 ### 8.3 为什么不调用 `dlclose`
 
-卸载插件时，`PluginManager::disable_all` 按启用逆序调用 `on_disable`，撤除该插件注册的事件、指令、调度任务和服务，再通过 `DrainGate` 等待在途回调全部退出，最后调用 `rustmc_destroy_plugin` 释放插件堆对象。
+卸载插件时，`PluginManager::disable_all` 按启用逆序调用 `on_disable`，撤除该插件注册的事件、指令、调度任务和服务，再通过 `DrainGate` 等待在途回调全部退出，最后调用 `a05777mc_destroy_plugin` 释放插件堆对象。
 
 但底层的 `libloading::Library` 句柄会被刻意保留在进程级 `PINNED_LIBRARIES` 中直到进程退出，而**不执行 `dlclose`**。只要某个跨库 `Arc`、线程局部析构器或异步回调哪怕晚释放一微秒，提前 `dlclose` 卸载代码段就会直接触发段错误；让映射常驻到进程结束是最稳妥的做法。
 

@@ -1,10 +1,10 @@
-# RustMC 原创起床战争地图与大厅资产清单（18 张原创主题世界 · 36 份模式配置）
+# a05777MC 原创起床战争地图与大厅资产清单（18 张原创主题世界 · 36 份模式配置）
 
-本目录包含 `a05777MC` (`RustMC`) **100% 原创程序化构建（AGPL-3.0）** 的全部 **18 张多主题起床战争 1.8.9 `.mca` 竞技场世界**（覆盖 **Solo / Doubles / Trios / Quads / 4v4 / Rush** 全部 6 大模式，共 **36 份竞技场配置**）以及 **BedWars 主大厅（`bw_lobby`）**。
+本目录包含 `a05777MC` **100% 原创程序化构建（AGPL-3.0）** 的全部 **18 张多主题起床战争 1.8.9 `.mca` 竞技场世界**（覆盖 **Solo / Doubles / Trios / Quads / 4v4 / Rush** 全部 6 大模式，共 **36 份竞技场配置**）以及 **BedWars 主大厅（`bw_lobby`）**。
 
-> **版权与合规声明**：活跃服务器目录 `maps/arenas/` 与 `config/bedwars/arenas/` 中 **零第三方 Hypixel 地图版权资产**；历史参考用 Hypixel 地图已全部移出活跃服并归档于本地 `.gitignore` 忽略目录 `maps/hypixel_archive/`。全部活跃世界均由 `crates/rustmc-world/src/original_maps/` 与 `crates/rustmc-world/src/map_builder.rs` 确定性生成并经过全自动 P0 几何/光照/对称/反换皮 3D IoU 门禁校验：
+> **版权与合规声明**：活跃服务器目录 `maps/arenas/` 与 `config/bedwars/arenas/` 中 **零第三方 Hypixel 地图版权资产**；历史参考用 Hypixel 地图已全部移出活跃服并归档于本地 `.gitignore` 忽略目录 `maps/hypixel_archive/`。全部活跃世界均由 `crates/a05777mc-world/src/original_maps/` 与 `crates/a05777mc-world/src/map_builder.rs` 确定性生成并经过全自动 P0 几何/光照/对称/反换皮 3D IoU 门禁校验：
 > ```bash
-> cargo run --release -p rustmc-world --bin build_maps
+> cargo run --release -p a05777mc-world --bin build_maps
 > ```
 
 ## 主大厅世界 (`maps/bw_lobby/`)

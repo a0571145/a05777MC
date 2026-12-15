@@ -1,4 +1,4 @@
-# a05777MC (RustMC) Ready-to-Run English Server Configuration
+# a05777MC Ready-to-Run English Server Configuration
 # Supports Minecraft 1.8.9 - 26.4+ (Protocol 47..=778+)
 
 # Server UI and log language: "en" (English) or "zh" (Simplified Chinese, default).
@@ -150,10 +150,10 @@ legacy_pvp_1_8 = true
 enabled = true
 
 # Permission node required to receive live staff anticheat alerts.
-alert_permission = "rustmc.anticheat.alerts"
+alert_permission = "a05777mc.anticheat.alerts"
 
 # Permission node that exempts a player from anticheat checks.
-bypass_permission = "rustmc.anticheat.bypass"
+bypass_permission = "a05777mc.anticheat.bypass"
 
 # Violation Level (VL) decay interval in seconds.
 vl_decay_interval_secs = 30

@@ -2,11 +2,11 @@
 
 **English** | [简体中文](zh-CN/MULTIVERSION.md)
 
-Rather than requiring a ViaVersion proxy, [`rustmc_protocol::multiversion`](../crates/rustmc-protocol/src/multiversion/mod.rs) translates wire packets directly inside each connection task. Clients from **1.8.9 (Protocol 47)** through **26.4 (Protocol 778)** — plus newer versions when `allow_future_protocols = true` — connect over standard TCP while the rest of the server sees canonical 1.8.9 packets.
+Rather than requiring a ViaVersion proxy, [`a05777mc_protocol::multiversion`](../crates/a05777mc-protocol/src/multiversion/mod.rs) translates wire packets directly inside each connection task. Clients from **1.8.9 (Protocol 47)** through **26.4 (Protocol 778)** — plus newer versions when `allow_future_protocols = true` — connect over standard TCP while the rest of the server sees canonical 1.8.9 packets.
 
 ## 1. Supported Versions and 30 Protocol Eras
 
-Version policies live in [version.rs](../crates/rustmc-protocol/src/multiversion/version.rs). During login, `ProtocolVersion::from_protocol_with_policy` checks `min_protocol`, `max_protocol`, and `allow_future_protocols` under `[multiversion]` and assigns one of 30 `ProtocolEra` values:
+Version policies live in [version.rs](../crates/a05777mc-protocol/src/multiversion/version.rs). During login, `ProtocolVersion::from_protocol_with_policy` checks `min_protocol`, `max_protocol`, and `allow_future_protocols` under `[multiversion]` and assigns one of 30 `ProtocolEra` values:
 
 | Minecraft Version | Protocol | `ProtocolEra` | Key Wire Changes |
 | :--- | :--- | :--- | :--- |
@@ -53,7 +53,7 @@ Version policies live in [version.rs](../crates/rustmc-protocol/src/multiversion
     `- Inbound:  target wire frame                 -> decode_play_serverbound() -> Option<PlayServerbound (1.8.9)>
           |
           v
-  rustmc-server core (World / Anticheat / EventBus / BedWars / Lobby)
+  a05777mc-server core (World / Anticheat / EventBus / BedWars / Lobby)
 ```
 
 Protocol 47 clients bypass translation and go straight through the native codec. For `1.9`–`26.4+` clients, `VersionTranslator` tracks per-connection state (`next_teleport_id`, `pending_teleports`, `window_state_id`, and passenger-to-vehicle bindings) and expands single canonical packets into multiple target packets where required — for example, `JoinGame` into `JoinGame + EntityProperties`, or `1.17+` `Title` into `SetTitleText`, `SetSubtitleText`, and `SetTitleTimes`.
@@ -62,7 +62,7 @@ Acknowledgements that do not exist in 1.8.9 (`ConfirmTeleportation`, `ClientTick
 
 ## 3. `1.20.2+` Configuration Phase (Protocol `>= 764`)
 
-Starting with 1.20.2 (`764`), clients enter `Configuration` between `Login` and `Play` to exchange brand info, known packs, and registries ([config_phase.rs](../crates/rustmc-protocol/src/multiversion/config_phase.rs)):
+Starting with 1.20.2 (`764`), clients enter `Configuration` between `Login` and `Play` to exchange brand info, known packs, and registries ([config_phase.rs](../crates/a05777mc-protocol/src/multiversion/config_phase.rs)):
 
 ```mermaid
 sequenceDiagram
@@ -104,7 +104,7 @@ Item slots (`encode_slot` / `decode_slot`) switch across four eras:
 
 ### 4.2 Chunk Translation (`chunk_translator.rs`)
 
-Implemented in [chunk_translator.rs](../crates/rustmc-protocol/src/multiversion/chunk_translator.rs):
+Implemented in [chunk_translator.rs](../crates/a05777mc-protocol/src/multiversion/chunk_translator.rs):
 
 1. `1.8.9` (`47`) passes non-interleaved bytes straight through.
 2. `1.9`–`1.12.2` (`107..=340`) re-encodes into 16 paletted sections with block light, sky light, and 256-byte biomes.
@@ -126,7 +126,7 @@ Leaving `1.9+` swing cooldowns active puts modern clients at a steep disadvantag
 
 ### 4.5 Bidirectional Mount and Dismount Translation
 
-Outbound entity mounting translates canonical `0x1B AttachEntity` into `SetPassengers` for `1.9`–`26.4+` clients (exact per-era packet IDs live in [packet_ids.rs](../crates/rustmc-protocol/src/multiversion/packet_ids.rs)). Each connection keeps a `passenger_to_vehicle` map: attaching records the pair and sends `SetPassengers(vehicle_id, [entity_id])`; detaching (`vehicle_id < 0`, `leash = false`) looks up the previous vehicle and sends an empty passenger list; leash packets are ignored.
+Outbound entity mounting translates canonical `0x1B AttachEntity` into `SetPassengers` for `1.9`–`26.4+` clients (exact per-era packet IDs live in [packet_ids.rs](../crates/a05777mc-protocol/src/multiversion/packet_ids.rs)). Each connection keeps a `passenger_to_vehicle` map: attaching records the pair and sends `SetPassengers(vehicle_id, [entity_id])`; detaching (`vehicle_id < 0`, `leash = false`) looks up the previous vehicle and sends an empty passenger list; leash packets are ignored.
 
 Inbound dismount handling normalizes `SteerVehicle` (`1.8.9`–`1.21.1`) and `1.21.2+` `PlayerInput` (`0x29`) into canonical `PlayServerbound::SteerVehicle`. On `protocol >= 768`, the single-byte input bitmask maps directional bits (`0x01`/`0x02`/`0x04`/`0x08`) to `forward`/`sideways`, `0x10` to `JUMP`, and `0x20` (sneak) to `UNMOUNT`, which triggers `EntityDismountEvent` on the server.
 

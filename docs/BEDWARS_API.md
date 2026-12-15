@@ -1,12 +1,12 @@
-# BedWars Extension API (`rustmc-bedwars-api`)
+# BedWars Extension API (`a05777mc-bedwars-api`)
 
 **English** | [简体中文](zh-CN/BEDWARS_API.md)
 
-[`crates/rustmc-bedwars-api`](../crates/rustmc-bedwars-api/src/lib.rs) separates the BedWars public contract from the engine implementation. Addons depend only on `rustmc-types`, `rustmc-plugin`, and `rustmc-bedwars-api` — never `rustmc-bedwars` or `rustmc-server` — keeping build times short for both static and dynamic plugins. For a complete in-repo example built on this crate, see [`rustmc-bwaddons`](../crates/rustmc-bwaddons/src/lib.rs) and [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md).
+[`crates/a05777mc-bedwars-api`](../crates/a05777mc-bedwars-api/src/lib.rs) separates the BedWars public contract from the engine implementation. Addons depend only on `a05777mc-types`, `a05777mc-plugin`, and `a05777mc-bedwars-api` — never `a05777mc-bedwars` or `a05777mc-server` — keeping build times short for both static and dynamic plugins. For a complete in-repo example built on this crate, see [`a05777mc-bwaddons`](../crates/a05777mc-bwaddons/src/lib.rs) and [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md).
 
 ## 1. Obtaining `BedwarsApi`
 
-During `on_enable`, `rustmc-bedwars` registers `Arc<dyn BedwarsApi>` in `PluginContext::services` ([services.rs](../crates/rustmc-plugin/src/services.rs)). External `.so` / `.dylib` / `.dll` plugins retrieve the same trait object through `ServiceRegistry`'s cross-library type lookup (see [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#13-plugincontext-and-serviceregistry)).
+During `on_enable`, `a05777mc-bedwars` registers `Arc<dyn BedwarsApi>` in `PluginContext::services` ([services.rs](../crates/a05777mc-plugin/src/services.rs)). External `.so` / `.dylib` / `.dll` plugins retrieve the same trait object through `ServiceRegistry`'s cross-library type lookup (see [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#13-plugincontext-and-serviceregistry)).
 
 ### 1.1 Addon `Cargo.toml`
 
@@ -20,17 +20,17 @@ edition = "2021"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-rustmc-types = { path = "../crates/rustmc-types" }
-rustmc-plugin = { path = "../crates/rustmc-plugin" }
-rustmc-bedwars-api = { path = "../crates/rustmc-bedwars-api" }
+a05777mc-types = { path = "../crates/a05777mc-types" }
+a05777mc-plugin = { path = "../crates/a05777mc-plugin" }
+a05777mc-bedwars-api = { path = "../crates/a05777mc-bedwars-api" }
 anyhow = "1"
 ```
 
 ### 1.2 Declaring Dependency and Fetching the Service
 
 ```rust
-// Declare dependency on "rustmc-bedwars" in PluginMetadata so it enables first:
-dependencies: vec!["rustmc-bedwars".to_string()],
+// Declare dependency on "a05777mc-bedwars" in PluginMetadata so it enables first:
+dependencies: vec!["a05777mc-bedwars".to_string()],
 
 // Fetch Arc<dyn BedwarsApi> inside on_enable(ctx):
 let bw_api = ctx
@@ -41,7 +41,7 @@ let bw_api = ctx
 
 ## 2. All 17 BedWars Events
 
-Defined in [events.rs](../crates/rustmc-bedwars-api/src/events.rs) and subscribed via `ctx.register_listener::<EventType, _>(priority, ...)`:
+Defined in [events.rs](../crates/a05777mc-bedwars-api/src/events.rs) and subscribed via `ctx.register_listener::<EventType, _>(priority, ...)`:
 
 | Event Struct | `Cancellable` | Key Fields |
 | :--- | :---: | :--- |
@@ -65,7 +65,7 @@ Defined in [events.rs](../crates/rustmc-bedwars-api/src/events.rs) and subscribe
 
 ## 3. `BedwarsApi` Method Reference
 
-Full trait definition in [api.rs](../crates/rustmc-bedwars-api/src/api.rs).
+Full trait definition in [api.rs](../crates/a05777mc-bedwars-api/src/api.rs).
 
 ### 3.1 Matchmaking & Arena Control
 
@@ -109,7 +109,7 @@ All 10 registration methods on `BedwarsApi`:
 
 ### 3.4 Custom Mode & Per-Arena Helpers
 
-These helpers support custom variants like Rush Mode (`rustmc-bwaddons`) and ship with default trait implementations so custom `BedwarsApi` mocks do not break:
+These helpers support custom variants like Rush Mode (`a05777mc-bwaddons`) and ship with default trait implementations so custom `BedwarsApi` mocks do not break:
 
 | Method | Purpose |
 | :--- | :--- |
@@ -121,7 +121,7 @@ These helpers support custom variants like Rush Mode (`rustmc-bwaddons`) and shi
 
 ## 4. Extension Traits & Structs
 
-Defined in [extensions.rs](../crates/rustmc-bedwars-api/src/extensions.rs) and [models.rs](../crates/rustmc-bedwars-api/src/models.rs):
+Defined in [extensions.rs](../crates/a05777mc-bedwars-api/src/extensions.rs) and [models.rs](../crates/a05777mc-bedwars-api/src/models.rs):
 
 | Trait / Struct | Purpose | Key Methods / Fields |
 | :--- | :--- | :--- |
@@ -142,15 +142,15 @@ Defined in [extensions.rs](../crates/rustmc-bedwars-api/src/extensions.rs) and [
 This standalone plugin adds a shop item, a custom base trap, bed-break/victory cosmetics, and a `BedwarsBedBreakEvent` listener:
 
 ```rust
-use rustmc_bedwars_api::{
+use a05777mc_bedwars_api::{
     BedwarsApi, BedwarsBedBreakEvent, CosmeticHook, Currency, CustomTrapHandler, ShopItemDef,
     TeamColor,
 };
-use rustmc_plugin::{
+use a05777mc_plugin::{
     declare_plugin, Cancellable, EventPriority, Plugin, PluginContext, PluginMetadata,
     ServerHandle, PLUGIN_API_VERSION,
 };
-use rustmc_types::{ChatColor, ChatComponent, ItemStack, Location};
+use a05777mc_types::{ChatColor, ChatComponent, ItemStack, Location};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -250,7 +250,7 @@ impl Plugin for MyBedwarsAddon {
             version: "0.1.0".to_string(),
             authors: vec!["Addon Author".to_string()],
             description: "Custom BedWars item, trap, bed-break listener & cosmetics".to_string(),
-            dependencies: vec!["rustmc-bedwars".to_string()],
+            dependencies: vec!["a05777mc-bedwars".to_string()],
             api_version: PLUGIN_API_VERSION,
         }
     }

@@ -1,0 +1,19 @@
+[package]
+name = "a05777mc-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+dashmap.workspace = true
+parking_lot.workspace = true
+a05777mc-nbt.workspace = true
+a05777mc-types.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+tempfile.workspace = true
+toml.workspace = true

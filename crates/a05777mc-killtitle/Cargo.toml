@@ -1,0 +1,25 @@
+[package]
+name = "a05777mc-killtitle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Kill-count rank title plugin (chat prefix, tablist teams, rank-up broadcasts) for a05777MC"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+a05777mc-types = { workspace = true }
+a05777mc-plugin = { workspace = true }
+a05777mc-bedwars-api = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

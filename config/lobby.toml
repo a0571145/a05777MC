@@ -1,4 +1,4 @@
-# RustMC 起床战争主大厅配置
+# a05777MC 起床战争主大厅配置
 # 坐标已与 maps/bw_lobby/region/*.mca 严格校验
 
 world_name = "bw_lobby"

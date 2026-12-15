@@ -1,8 +1,8 @@
-# 内置反作弊说明（`rustmc-anticheat`）
+# 内置反作弊说明（`a05777mc-anticheat`）
 
 [English](../ANTICHEAT.md) | **简体中文**
 
-`rustmc-anticheat`（[crates/rustmc-anticheat/src/lib.rs](../../crates/rustmc-anticheat/src/lib.rs)）是直接嵌在服务端数据包处理路径里的基础反作弊模块。它的定位很明确：**不装外部协议代理也能拦住明显的飞行、加速、穿墙、超远攻击、连点器和隔墙拆床**，同时让起床战争和大厅插件能直接登记击退豁免或接管处罚。
+`a05777mc-anticheat`（[crates/a05777mc-anticheat/src/lib.rs](../../crates/a05777mc-anticheat/src/lib.rs)）是直接嵌在服务端数据包处理路径里的基础反作弊模块。它的定位很明确：**不装外部协议代理也能拦住明显的飞行、加速、穿墙、超远攻击、连点器和隔墙拆床**，同时让起床战争和大厅插件能直接登记击退豁免或接管处罚。
 
 它并不是一套高精度竞技反作弊。如果你运营公开高强度 PvP 服，了解它的边界比看检测列表更重要。
 
@@ -80,13 +80,13 @@ punish_action = "kick"
 
 ### 4.2 权限节点
 
-- `rustmc.anticheat.alerts`：接收实时反作弊警报，可用 `/ac alerts` 随时静音。
-- `rustmc.anticheat.bypass`：跳过反作弊严格检测。
-- `rustmc.anticheat.admin`：使用 `/ac` 管理指令。
+- `a05777mc.anticheat.alerts`：接收实时反作弊警报，可用 `/ac alerts` 随时静音。
+- `a05777mc.anticheat.bypass`：跳过反作弊严格检测。
+- `a05777mc.anticheat.admin`：使用 `/ac` 管理指令。
 
 ### 4.3 管理员指令 `/ac`
 
-`/ac`（别名 `/anticheat`）由 `rustmc-server` 内置，桥接实现见 [crates/rustmc-server/src/anticheat_bridge.rs](../../crates/rustmc-server/src/anticheat_bridge.rs)：
+`/ac`（别名 `/anticheat`）由 `a05777mc-server` 内置，桥接实现见 [crates/a05777mc-server/src/anticheat_bridge.rs](../../crates/a05777mc-server/src/anticheat_bridge.rs)：
 
 - `/ac status` — 查看总开关、已启用检测数量、延迟补偿窗口、高 Ping 阈值与自动踢出状态。
 - `/ac alerts` — 切换当前玩家是否接收实时警报，控制台默认始终记录日志。
@@ -112,7 +112,7 @@ ctx.server.anticheat_exempt_ticks(player_uuid, 20);
 - `AnticheatPunishEvent`：自动踢出或封禁前触发，包含 `uuid`、`username`、`check_name`、`vl`、`action`，适合接管处罚流程。
 
 ```rust
-use rustmc_plugin::{AnticheatPunishEvent, EventPriority};
+use a05777mc_plugin::{AnticheatPunishEvent, EventPriority};
 
 ctx.register_listener::<AnticheatPunishEvent, _>(EventPriority::Normal, |ev| {
     tracing::warn!(

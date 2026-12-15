@@ -3,6 +3,279 @@
 version = 4
 
 [[package]]
+name = "a05777mc-anticheat"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-types",
+ "a05777mc-world",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-bedwars"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "parking_lot",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-bedwars-api"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-bwaddons"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars",
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-example-plugin"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "a05777mc-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-anticheat",
+ "a05777mc-bedwars",
+ "a05777mc-bedwars-api",
+ "a05777mc-bwaddons",
+ "a05777mc-example-plugin",
+ "a05777mc-killtitle",
+ "a05777mc-lobby",
+ "a05777mc-owner-announcer",
+ "a05777mc-plugin",
+ "a05777mc-protocol",
+ "a05777mc-server",
+ "a05777mc-skins",
+ "a05777mc-types",
+ "a05777mc-world",
+ "anyhow",
+ "bytes",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-killtitle"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-lobby"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-nbt"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "thiserror",
+]
+
+[[package]]
+name = "a05777mc-owner-announcer"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "parking_lot",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-plugin"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-types",
+ "anyhow",
+ "libloading",
+ "parking_lot",
+ "serde",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-protocol"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-types",
+ "aes",
+ "bytes",
+ "cfb8",
+ "cipher",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-server"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-anticheat",
+ "a05777mc-bedwars",
+ "a05777mc-bwaddons",
+ "a05777mc-example-plugin",
+ "a05777mc-killtitle",
+ "a05777mc-lobby",
+ "a05777mc-nbt",
+ "a05777mc-owner-announcer",
+ "a05777mc-plugin",
+ "a05777mc-protocol",
+ "a05777mc-skins",
+ "a05777mc-types",
+ "a05777mc-world",
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "clap",
+ "dashmap",
+ "num-bigint",
+ "parking_lot",
+ "rand",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-skins"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-types"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-nbt",
+ "ipnet",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-world"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-nbt",
+ "a05777mc-types",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1141,279 +1414,6 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
-]
-
-[[package]]
-name = "rustmc-anticheat"
-version = "0.1.0"
-dependencies = [
- "dashmap",
- "parking_lot",
- "rustmc-types",
- "rustmc-world",
- "serde",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-bedwars"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "parking_lot",
- "rustmc-bedwars-api",
- "rustmc-plugin",
- "rustmc-types",
- "serde_json",
- "tempfile",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-bedwars-api"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "rustmc-plugin",
- "rustmc-types",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-bwaddons"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dashmap",
- "parking_lot",
- "rustmc-bedwars",
- "rustmc-bedwars-api",
- "rustmc-plugin",
- "rustmc-types",
- "serde",
- "tempfile",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-example-plugin"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rustmc-plugin",
- "rustmc-types",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "rustmc-integration-tests"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "rustmc-anticheat",
- "rustmc-bedwars",
- "rustmc-bedwars-api",
- "rustmc-bwaddons",
- "rustmc-example-plugin",
- "rustmc-killtitle",
- "rustmc-lobby",
- "rustmc-owner-announcer",
- "rustmc-plugin",
- "rustmc-protocol",
- "rustmc-server",
- "rustmc-skins",
- "rustmc-types",
- "rustmc-world",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-killtitle"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dashmap",
- "parking_lot",
- "rustmc-bedwars-api",
- "rustmc-plugin",
- "rustmc-types",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-lobby"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "dashmap",
- "parking_lot",
- "rustmc-bedwars-api",
- "rustmc-plugin",
- "rustmc-types",
- "serde",
- "tempfile",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-nbt"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "thiserror",
-]
-
-[[package]]
-name = "rustmc-owner-announcer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "parking_lot",
- "rustmc-plugin",
- "rustmc-types",
- "serde",
- "tempfile",
- "toml",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-plugin"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "libloading",
- "parking_lot",
- "rustmc-types",
- "serde",
- "tempfile",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-protocol"
-version = "0.1.0"
-dependencies = [
- "aes",
- "bytes",
- "cfb8",
- "cipher",
- "flate2",
- "rustmc-types",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "clap",
- "dashmap",
- "num-bigint",
- "parking_lot",
- "rand",
- "rsa",
- "rustmc-anticheat",
- "rustmc-bedwars",
- "rustmc-bwaddons",
- "rustmc-example-plugin",
- "rustmc-killtitle",
- "rustmc-lobby",
- "rustmc-nbt",
- "rustmc-owner-announcer",
- "rustmc-plugin",
- "rustmc-protocol",
- "rustmc-skins",
- "rustmc-types",
- "rustmc-world",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "ureq",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-skins"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dashmap",
- "parking_lot",
- "rustmc-plugin",
- "rustmc-types",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "tracing",
- "ureq",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-types"
-version = "0.1.0"
-dependencies = [
- "ipnet",
- "rustmc-nbt",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "uuid",
-]
-
-[[package]]
-name = "rustmc-world"
-version = "0.1.0"
-dependencies = [
- "dashmap",
- "parking_lot",
- "rustmc-nbt",
- "rustmc-types",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
 ]
 
 [[package]]

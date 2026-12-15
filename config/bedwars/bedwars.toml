@@ -1,4 +1,4 @@
-# RustMC Commercial BedWars Global Configuration
+# a05777MC Commercial BedWars Global Configuration
 
 lobby_world = "bw_lobby"
 stats_file = "data/bedwars_stats.json"

@@ -1,0 +1,43 @@
+[package]
+name = "a05777mc-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+a05777mc-types.workspace = true
+a05777mc-nbt.workspace = true
+a05777mc-protocol.workspace = true
+a05777mc-world.workspace = true
+a05777mc-plugin.workspace = true
+a05777mc-anticheat.workspace = true
+a05777mc-example-plugin.workspace = true
+a05777mc-bedwars.workspace = true
+a05777mc-bwaddons.workspace = true
+a05777mc-lobby.workspace = true
+a05777mc-killtitle.workspace = true
+a05777mc-owner-announcer.workspace = true
+a05777mc-skins.workspace = true
+
+tokio.workspace = true
+bytes.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+num-bigint.workspace = true
+rand.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+clap.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

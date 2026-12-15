@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/CONFIGURATION.md)
 
-Configuration is split between `server.toml` at the repository root (`rustmc_types::config::ServerConfig` in [config.rs](../crates/rustmc-types/src/config.rs)) and per-plugin TOML files under `config/`.
+Configuration is split between `server.toml` at the repository root (`a05777mc_types::config::ServerConfig` in [config.rs](../crates/a05777mc-types/src/config.rs)) and per-plugin TOML files under `config/`.
 
 Copy [server.toml.example](../server.toml.example) (Simplified Chinese default) or use the ready-to-run [server.en.toml](../server.en.toml) (English, `online_mode = false` for local play). If `--config` points to a missing file, `ServerConfig::load_or_create` writes defaults there automatically. Omitted keys fall back to `#[serde(default)]`, so existing configs keep working across updates.
 
@@ -22,7 +22,7 @@ When `language = "en"` (or `--lang en`), the CLI automatically replaces an untou
 | :--- | :--- | :--- | :--- |
 | `bind_address` | `String` | `"0.0.0.0:25565"` | TCP listen address (`IP:port`). Behind BungeeCord, bind `"127.0.0.1:25566"` or a private interface. |
 | `max_players` | `u32` | `100` | Concurrent player cap shown in Server List Ping and enforced on login. |
-| `motd` | `String` | `"§a§lRustMC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | Server list MOTD supporting `§` formatting codes (auto-switches to English default when `language = "en"`). |
+| `motd` | `String` | `"§a§la05777MC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | Server list MOTD supporting `§` formatting codes (auto-switches to English default when `language = "en"`). |
 | `online_mode` | `bool` | `true` | Enables AES-128/CFB8 encryption and `MojangSessionVerifier` (`hasJoined`). Set `false` for offline testing or behind BungeeCord. |
 | `prevent_proxy_connections` | `bool` | `false` | When `online_mode = true`, appends `&ip=<client_ip>` to Mojang `hasJoined` queries. |
 | `session_server_url` | `Option<String>` | `None` | Optional custom Yggdrasil `hasJoined` URL (`http://` or `https://`). Defaults to `https://sessionserver.mojang.com/session/minecraft/hasJoined`. |
@@ -88,9 +88,9 @@ When `language = "en"` (or `--lang en`), the CLI automatically replaces an untou
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `true` | Master toggle for `rustmc-anticheat`. |
-| `alert_permission` | `String` | `"rustmc.anticheat.alerts"` | Permission required to receive live staff alerts. |
-| `bypass_permission` | `String` | `"rustmc.anticheat.bypass"` | Permission that bypasses strict checks. |
+| `enabled` | `bool` | `true` | Master toggle for `a05777mc-anticheat`. |
+| `alert_permission` | `String` | `"a05777mc.anticheat.alerts"` | Permission required to receive live staff alerts. |
+| `bypass_permission` | `String` | `"a05777mc.anticheat.bypass"` | Permission that bypasses strict checks. |
 | `vl_decay_interval_secs` | `u64` | `30` | Interval in seconds between VL decay passes. |
 | `vl_decay_amount` | `f64` | `1.0` | VL subtracted per decay interval. |
 | `lag_compensation_ms` | `u64` | `500` | Combat rewind window in ms (internal history retains up to `1000` ms). |
@@ -118,7 +118,7 @@ Default per-check thresholds under `[anticheat.checks.<name>]` (`AnticheatCheckC
 
 ## 2. Built-In Plugin Configs (`config/`)
 
-### 2.1 `config/lobby.toml` and `config/lobby.en.toml` (`rustmc-lobby`)
+### 2.1 `config/lobby.toml` and `config/lobby.en.toml` (`a05777mc-lobby`)
 
 [config/lobby.toml](../config/lobby.toml) (`zh`) and [config/lobby.en.toml](../config/lobby.en.toml) (`en`, auto-selected when `language = "en"` and `--lobby-config` is left at its default) share identical verified coordinates and NPC actions (`LobbyConfig`):
 
@@ -127,7 +127,7 @@ Default per-check thresholds under `[anticheat.checks.<name>]` (`AnticheatCheckC
 | `world_name` | `"bw_lobby"` | Lobby world name. |
 | `world_dir` | `"maps/bw_lobby"` | Lobby `.mca` world directory. |
 | `void_y` | `40.0` | Teleport players back to spawn if they fall below this Y. |
-| `protect_blocks` | `true` | Block edits in the lobby without `rustmc.lobby.build`. |
+| `protect_blocks` | `true` | Block edits in the lobby without `a05777mc.lobby.build`. |
 | `disable_pvp` | `true` | Disable player damage inside the lobby. |
 | `scoreboard_title` | `"§e§l起床战争大厅"` / `"§e§lBED WARS LOBBY"` | Sidebar title (Tab header uses `a05777MC`; sidebar footer ends with `by a05777`). |
 | `scoreboard_footer` | `"§etest.rustmc.dev"` | Footer address shown on sidebar and Tablist. |
@@ -183,7 +183,7 @@ Arena configs under [config/bedwars/arenas/](../config/bedwars/arenas/) (example
 - `[[teams]]`: per-team `color`, `spawn`, `bed_foot`, `bed_head`, `forge`, `shop_npc`, `upgrade_npc`.
 - `[[diamond_generators]]` and `[[emerald_generators]]`: coordinates `(x, y, z)` and optional `tier_override`.
 
-### 2.4 `config/bwaddons.toml` (`rustmc-bwaddons`)
+### 2.4 `config/bwaddons.toml` (`a05777mc-bwaddons`)
 
 Defined in [config/bwaddons.toml](../config/bwaddons.toml) (`BwAddonsConfig`):
 
@@ -197,9 +197,9 @@ Defined in [config/bwaddons.toml](../config/bwaddons.toml) (`BwAddonsConfig`):
 ### 2.5 `config/owner_announcer.toml` and `data/kill_titles.json`
 
 - [config/owner_announcer.toml](../config/owner_announcer.toml) (`OwnerAnnouncerConfig`) configures `[announcements_by_uuid]`, case-insensitive `[announcements]` (bundled examples cover `a05777`, `a057`, `ikev2`, `kk9x`; missing file defaults to empty), and `allow_offline_username_match`.
-- `data/kill_titles.json` is written automatically by `rustmc-killtitle` as sorted JSON mapping UUIDs to cumulative kill counts.
+- `data/kill_titles.json` is written automatically by `a05777mc-killtitle` as sorted JSON mapping UUIDs to cumulative kill counts.
 
-### 2.6 `config/skins.toml` (`rustmc-skins`)
+### 2.6 `config/skins.toml` (`a05777mc-skins`)
 
 Settings in [config/skins.toml](../config/skins.toml) (`SkinsConfig`); cached textures and custom bindings persist to `data/skins_cache.json`:
 
@@ -216,7 +216,7 @@ Settings in [config/skins.toml](../config/skins.toml) (`SkinsConfig`); cached te
 
 ## 3. CLI Flags
 
-All 22 command-line flags accepted by `rustmc-server` ([crates/rustmc-server/src/main.rs](../crates/rustmc-server/src/main.rs)):
+All 22 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -267,7 +267,7 @@ All 22 command-line flags accepted by `rustmc-server` ([crates/rustmc-server/src
 | `generate-structures` | `world.generate_structures` | Parsed as `bool`. |
 
 ```rust
-use rustmc_types::ServerConfig;
+use a05777mc_types::ServerConfig;
 
 let props = std::fs::read_to_string("server.properties")?;
 let cfg = ServerConfig::from_server_properties_str(&props);

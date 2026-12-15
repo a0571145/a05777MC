@@ -2,22 +2,22 @@
 
 [English](../PROTOCOL_1_8_9.md) | **简体中文**
 
-a05777MC 内部统一以 **Minecraft 1.8.9（Protocol 47）** 作为规范数据模型，无论是直连 1.8.9 客户端还是维护 `VersionTranslator` 跨版本转换，都绕不开 Protocol 47 的二进制细节。这里把 `rustmc-types`、`rustmc-protocol`、`rustmc-nbt` 与 `rustmc-world` 实现的线协议约定集中整理，方便查阅。
+a05777MC 内部统一以 **Minecraft 1.8.9（Protocol 47）** 作为规范数据模型，无论是直连 1.8.9 客户端还是维护 `VersionTranslator` 跨版本转换，都绕不开 Protocol 47 的二进制细节。这里把 `a05777mc-types`、`a05777mc-protocol`、`a05777mc-nbt` 与 `a05777mc-world` 实现的线协议约定集中整理，方便查阅。
 
 1.8.9 协议中有不少历史特例：例如 `JoinGame` 的维度是 `i8` 而 `Respawn` 是 `i32`、`KeepAlive` 用的是 `VarInt` 而非后来的 `i64`、`LoginSuccess` 传的是 36 字符带连字符的 UUID 字符串、`EntityMetadata` 的终止字节 `0x7F` 恰好与 `(type=3, index=31)` 撞车——下文都会标出。
 
 > 参考实现：
-> - 基础类型与位打包：[position.rs](../../crates/rustmc-types/src/position.rs)、[game.rs](../../crates/rustmc-types/src/game.rs)、[item.rs](../../crates/rustmc-types/src/item.rs)
-> - 帧编解码、压缩与加密：[frame.rs](../../crates/rustmc-protocol/src/frame.rs)
-> - 原始数据类型与 Slot NBT：[varint.rs](../../crates/rustmc-protocol/src/varint.rs)
-> - 实体元数据：[metadata.rs](../../crates/rustmc-protocol/src/metadata.rs)
-> - 数据包定义：[packets/mod.rs](../../crates/rustmc-protocol/src/packets/mod.rs)
-> - 正版认证与会话校验：[auth.rs](../../crates/rustmc-server/src/auth.rs)
-> - 区块二进制序列化：[chunk.rs](../../crates/rustmc-world/src/chunk.rs)
+> - 基础类型与位打包：[position.rs](../../crates/a05777mc-types/src/position.rs)、[game.rs](../../crates/a05777mc-types/src/game.rs)、[item.rs](../../crates/a05777mc-types/src/item.rs)
+> - 帧编解码、压缩与加密：[frame.rs](../../crates/a05777mc-protocol/src/frame.rs)
+> - 原始数据类型与 Slot NBT：[varint.rs](../../crates/a05777mc-protocol/src/varint.rs)
+> - 实体元数据：[metadata.rs](../../crates/a05777mc-protocol/src/metadata.rs)
+> - 数据包定义：[packets/mod.rs](../../crates/a05777mc-protocol/src/packets/mod.rs)
+> - 正版认证与会话校验：[auth.rs](../../crates/a05777mc-server/src/auth.rs)
+> - 区块二进制序列化：[chunk.rs](../../crates/a05777mc-world/src/chunk.rs)
 
 ## 1. 连接状态机
 
-Minecraft 1.8.9 的 TCP 连接分为 4 个状态，对应 `rustmc_protocol::ConnectionState`：
+Minecraft 1.8.9 的 TCP 连接分为 4 个状态，对应 `a05777mc_protocol::ConnectionState`：
 
 | 状态枚举 | 数值 | 说明 |
 | :--- | :--- | :--- |
@@ -166,7 +166,7 @@ Protocol 47 的 `0x21 ChunkData` 与 `0x26 MapChunkBulk` 使用非交错排列�
 4. 调用 `SessionVerifier` 验证该 `serverId` 与玩家档案是否合法。
 5. 双方紧接着启用 AES-128/CFB8 流加密，`shared_secret` 同时作为 Key 与 IV，覆盖后续整帧字节。`MinecraftStream::enable_encryption` 会就地解密 `read_buf` 中已预读的流水线字节，避免后续帧解码错位。
 
-内置的 [`MojangSessionVerifier`](../../crates/rustmc-server/src/auth.rs) 通过纯 Rust TLS 请求 Mojang `hasJoined` 接口，支持 `prevent_proxy_connections` 附带客户端 IP，也可通过 `session_server_url` 指向自定义 Yggdrasil 外置登录，并校验 1.19–1.19.2 聊天公钥证书。通过 `rustmc-server` CLI 启动时会自动装配该验证器；以库方式调用 `ServerBuilder` 时若开启 `online_mode = true` 却未调用 `.with_auth_provider(...)`，服务端将默认 fail-closed 拒绝所有未验证登录。
+内置的 [`MojangSessionVerifier`](../../crates/a05777mc-server/src/auth.rs) 通过纯 Rust TLS 请求 Mojang `hasJoined` 接口，支持 `prevent_proxy_connections` 附带客户端 IP，也可通过 `session_server_url` 指向自定义 Yggdrasil 外置登录，并校验 1.19–1.19.2 聊天公钥证书。通过 `a05777mc-server` CLI 启动时会自动装配该验证器；以库方式调用 `ServerBuilder` 时若开启 `online_mode = true` 却未调用 `.with_auth_provider(...)`，服务端将默认 fail-closed 拒绝所有未验证登录。
 
 ## 5. 完整数据包 ID 映射表（Protocol 47）
 

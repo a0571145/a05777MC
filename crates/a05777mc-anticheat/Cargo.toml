@@ -1,0 +1,16 @@
+[package]
+name = "a05777mc-anticheat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core-layer commercial anticheat engine for a05777MC (GrimAC/Polar/Vulcan-inspired physics and combat checks)"
+
+[dependencies]
+a05777mc-types = { workspace = true }
+a05777mc-world = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }

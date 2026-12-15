@@ -2,21 +2,21 @@
 
 **English** | [简体中文](zh-CN/PROTOCOL_1_8_9.md)
 
-This reference documents the **Minecraft 1.8.9 (Protocol 47)** wire formats implemented across `rustmc-types`, `rustmc-protocol`, `rustmc-nbt`, and `rustmc-world`. Both native 1.8.9 packet handling and `VersionTranslator` target these definitions.
+This reference documents the **Minecraft 1.8.9 (Protocol 47)** wire formats implemented across `a05777mc-types`, `a05777mc-protocol`, `a05777mc-nbt`, and `a05777mc-world`. Both native 1.8.9 packet handling and `VersionTranslator` target these definitions.
 
 Protocol 47 carries a handful of well-known quirks: `JoinGame` sends dimension as `i8` while `Respawn` uses `i32`, `KeepAlive` uses a `VarInt` rather than `i64`, `LoginSuccess` encodes UUIDs as 36-character hyphenated strings, and `EntityMetadata`'s `0x7F` terminator collides with `(type = 3, index = 31)`. Each one is flagged in the sections below.
 
 > Source files:
-> - Base types and bit-packing: [position.rs](../crates/rustmc-types/src/position.rs), [game.rs](../crates/rustmc-types/src/game.rs), [item.rs](../crates/rustmc-types/src/item.rs)
-> - Framing, compression, and encryption: [frame.rs](../crates/rustmc-protocol/src/frame.rs)
-> - Primitives and Slot NBT: [varint.rs](../crates/rustmc-protocol/src/varint.rs)
-> - Entity metadata: [metadata.rs](../crates/rustmc-protocol/src/metadata.rs)
-> - Packet definitions: [packets/mod.rs](../crates/rustmc-protocol/src/packets/mod.rs)
-> - Chunk serialization: [chunk.rs](../crates/rustmc-world/src/chunk.rs)
+> - Base types and bit-packing: [position.rs](../crates/a05777mc-types/src/position.rs), [game.rs](../crates/a05777mc-types/src/game.rs), [item.rs](../crates/a05777mc-types/src/item.rs)
+> - Framing, compression, and encryption: [frame.rs](../crates/a05777mc-protocol/src/frame.rs)
+> - Primitives and Slot NBT: [varint.rs](../crates/a05777mc-protocol/src/varint.rs)
+> - Entity metadata: [metadata.rs](../crates/a05777mc-protocol/src/metadata.rs)
+> - Packet definitions: [packets/mod.rs](../crates/a05777mc-protocol/src/packets/mod.rs)
+> - Chunk serialization: [chunk.rs](../crates/a05777mc-world/src/chunk.rs)
 
 ## 1. Connection State Machine (`ConnectionState`)
 
-A Protocol 47 TCP connection transitions through four states defined by `rustmc_protocol::ConnectionState`:
+A Protocol 47 TCP connection transitions through four states defined by `a05777mc_protocol::ConnectionState`:
 
 | Enum Variant | Value | Purpose |
 | :--- | :---: | :--- |
@@ -92,7 +92,7 @@ Entity spawns and relative moves in 1.8.9 encode positions as fixed-point intege
 
 ### 2.5 `EntityMetadata` (`DataWatcher`, `0x7F` Terminator)
 
-`EntityMetadata` ([metadata.rs](../crates/rustmc-protocol/src/metadata.rs)) is a flat stream of `(header, value)` entries ending with **`METADATA_TERMINATOR = 0x7F`**. Each `header: u8` packs `((type_id & 0x07) << 5) | (index & 0x1F)` — high 3 bits for `type_id` (`0..=7`), low 5 bits for `index` (`0..=31`). Because `(type_id == 3, index == 31)` produces `0x7F`, the decoder stops there and the encoder skips that combination rather than corrupting the stream.
+`EntityMetadata` ([metadata.rs](../crates/a05777mc-protocol/src/metadata.rs)) is a flat stream of `(header, value)` entries ending with **`METADATA_TERMINATOR = 0x7F`**. Each `header: u8` packs `((type_id & 0x07) << 5) | (index & 0x1F)` — high 3 bits for `type_id` (`0..=7`), low 5 bits for `index` (`0..=31`). Because `(type_id == 3, index == 31)` produces `0x7F`, the decoder stops there and the encoder skips that combination rather than corrupting the stream.
 
 | `type_id` | `MetadataValue` Variant | Wire Format |
 | :---: | :--- | :--- |
@@ -109,7 +109,7 @@ Common indices: index `0` (`Byte`) holds `entity_flags` (`ON_FIRE = 0x01`, `CROU
 
 ## 3. Non-Interleaved 1.8.9 Chunk Layout
 
-Unlike `1.9+` section-by-section paletted chunks, Protocol 47 `0x21 ChunkData` and `0x26 MapChunkBulk` group each array across all `N` non-empty `16×16×16` sections present in `primary_bit_mask`. Implemented in `Chunk::encode_1_8_9_chunk_data` ([chunk.rs](../crates/rustmc-world/src/chunk.rs)):
+Unlike `1.9+` section-by-section paletted chunks, Protocol 47 `0x21 ChunkData` and `0x26 MapChunkBulk` group each array across all `N` non-empty `16×16×16` sections present in `primary_bit_mask`. Implemented in `Chunk::encode_1_8_9_chunk_data` ([chunk.rs](../crates/a05777mc-world/src/chunk.rs)):
 
 ```text
 +------------------------------------------------------------------+
@@ -132,7 +132,7 @@ Unlike `1.9+` section-by-section paletted chunks, Protocol 47 `0x21 ChunkData` a
 
 ## 4. Packet Framing, Zlib Compression, and AES-128/CFB8
 
-Framing lives in `PacketCodec` and `MinecraftStream` ([frame.rs](../crates/rustmc-protocol/src/frame.rs)), enforcing `MAX_PACKET_SIZE = 2 * 1024 * 1024` (2 MiB).
+Framing lives in `PacketCodec` and `MinecraftStream` ([frame.rs](../crates/a05777mc-protocol/src/frame.rs)), enforcing `MAX_PACKET_SIZE = 2 * 1024 * 1024` (2 MiB).
 
 ### 4.1 Uncompressed Frame (Initial State)
 

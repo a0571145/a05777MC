@@ -2,13 +2,13 @@
 
 **English** | [简体中文](zh-CN/PLUGIN_DEVELOPMENT.md)
 
-`rustmc-plugin` ([crates/rustmc-plugin/src/lib.rs](../crates/rustmc-plugin/src/lib.rs)) provides the plugin SDK. The same plugin crate can link statically as an `rlib` for embedded servers and unit tests, or compile as a `cdylib` (`.so` / `.dylib` / `.dll`) and load from `plugins/` at startup.
+`a05777mc-plugin` ([crates/a05777mc-plugin/src/lib.rs](../crates/a05777mc-plugin/src/lib.rs)) provides the plugin SDK. The same plugin crate can link statically as an `rlib` for embedded servers and unit tests, or compile as a `cdylib` (`.so` / `.dylib` / `.dll`) and load from `plugins/` at startup.
 
 ## 1. Plugin Trait, Lifecycle, and Services
 
 ### 1.1 `Plugin`, `PluginMetadata`, and `PLUGIN_API_VERSION`
 
-Every plugin implements `rustmc_plugin::Plugin` (`Send + Sync`):
+Every plugin implements `a05777mc_plugin::Plugin` (`Send + Sync`):
 
 ```rust
 pub const PLUGIN_API_VERSION: u32 = 1;
@@ -57,11 +57,11 @@ pub trait Plugin: Send + Sync {
 Using `std::any::TypeId::of::<T>()` across Rust dynamic libraries breaks easily: even on the same `rustc` version, Cargo feature unification can cause the host binary and an external `.so` / `.dylib` / `.dll` to compute different crate SVH hashes — and therefore different `TypeId`s — for the exact same struct. Both `ServiceRegistry` and `EventBus` resolve cross-library types by `(type_name::<T>(), size_of::<T>(), align_of::<T>())` paired with an ABI fingerprint instead:
 
 ```rust
-// Provider (e.g. rustmc-bedwars) in on_enable:
+// Provider (e.g. a05777mc-bedwars) in on_enable:
 let api: Arc<dyn BedwarsApi> = Arc::clone(&manager) as Arc<dyn BedwarsApi>;
 ctx.services.register_scoped(&ctx.plugin_id, api);
 
-// Consumer (declares "rustmc-bedwars" in metadata.dependencies):
+// Consumer (declares "a05777mc-bedwars" in metadata.dependencies):
 if let Some(bw) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
     let count = bw.arenas().len();
     tracing::info!(arenas = count, "Hooked into BedWars API");
@@ -78,7 +78,7 @@ Set `crate-type = ["rlib", "cdylib"]` (or `["cdylib"]`) in `Cargo.toml`:
 
 ```toml
 [package]
-name = "my-rustmc-plugin"
+name = "my-a05777mc-plugin"
 version = "0.1.0"
 edition = "2021"
 
@@ -86,8 +86,8 @@ edition = "2021"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-rustmc-types = { path = "../crates/rustmc-types" }
-rustmc-plugin = { path = "../crates/rustmc-plugin" }
+a05777mc-types = { path = "../crates/a05777mc-types" }
+a05777mc-plugin = { path = "../crates/a05777mc-plugin" }
 anyhow = "1"
 tracing = "0.1"
 ```
@@ -95,7 +95,7 @@ tracing = "0.1"
 Implement `Default + Plugin` and invoke **`declare_plugin!`** at the bottom of `src/lib.rs`:
 
 ```rust
-use rustmc_plugin::{declare_plugin, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION};
+use a05777mc_plugin::{declare_plugin, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION};
 
 #[derive(Default)]
 pub struct MyPlugin;
@@ -122,18 +122,18 @@ impl Plugin for MyPlugin {
 declare_plugin!(MyPlugin);
 ```
 
-`declare_plugin!` exports four `#[no_mangle] pub extern "C"` symbols: `rustmc_plugin_api_version() -> u32`, `rustmc_plugin_abi_fingerprint() -> u64` (hashed at build time by `rustmc-plugin/build.rs`), `rustmc_create_plugin() -> *mut c_void` (double-boxed `Box<Box<dyn Plugin>>`), and `rustmc_destroy_plugin(ptr: *mut c_void)`.
+`declare_plugin!` exports four `#[no_mangle] pub extern "C"` symbols: `a05777mc_plugin_api_version() -> u32`, `a05777mc_plugin_abi_fingerprint() -> u64` (hashed at build time by `a05777mc-plugin/build.rs`), `a05777mc_create_plugin() -> *mut c_void` (double-boxed `Box<Box<dyn Plugin>>`), and `a05777mc_destroy_plugin(ptr: *mut c_void)`.
 
 Build and place the shared library into `plugins/`:
 
 ```bash
-cargo build --release -p my-rustmc-plugin
+cargo build --release -p my-a05777mc-plugin
 mkdir -p plugins
 # .so on Linux, .dylib on macOS, .dll on Windows
-cp target/release/libmy_rustmc_plugin.so plugins/
+cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 7 built-in plugins (`rustmc-example-plugin`, `rustmc-bedwars`, `rustmc-lobby`, `rustmc-bwaddons`, `rustmc-killtitle`, `rustmc-owner-announcer`, `rustmc-skins`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
+When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 7 built-in plugins (`a05777mc-example-plugin`, `a05777mc-bedwars`, `a05777mc-lobby`, `a05777mc-bwaddons`, `a05777mc-killtitle`, `a05777mc-owner-announcer`, `a05777mc-skins`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
 
 ### 2.2 Static Plugins
 
@@ -184,7 +184,7 @@ Events implementing `Cancellable` expose `is_cancelled()` and `set_cancelled(tru
 | `AnticheatViolationEvent` | Yes | `uuid`, `username`, `check_name`, `vl`, `max_vl`, `detail`, `cancelled` |
 | `AnticheatPunishEvent` | Yes | `uuid`, `username`, `check_name`, `vl`, `action`, `cancelled` |
 
-`DamageCause` covers `Melee`, `Projectile`, `Explosion`, `Void`, `Fall`, `Fire`, `Mob`, and `Custom`. `rustmc-bedwars-api` dispatches 17 additional BedWars events on the same bus (see [BEDWARS_API.md](./BEDWARS_API.md)).
+`DamageCause` covers `Melee`, `Projectile`, `Explosion`, `Void`, `Fall`, `Fire`, `Mob`, and `Custom`. `a05777mc-bedwars-api` dispatches 17 additional BedWars events on the same bus (see [BEDWARS_API.md](./BEDWARS_API.md)).
 
 ### 3.3 Custom Plugin Events
 
@@ -210,8 +210,8 @@ ctx.events.fire(&mut ev);
 ### 4.1 Registering Commands (`CommandHandler` & `CommandSpec`)
 
 ```rust
-use rustmc_plugin::{CommandContext, CommandHandler, CommandSpec};
-use rustmc_types::{ChatColor, ChatComponent};
+use a05777mc_plugin::{CommandContext, CommandHandler, CommandSpec};
+use a05777mc_types::{ChatColor, ChatComponent};
 
 struct GreetCommand;
 
@@ -250,7 +250,7 @@ ctx.register_command(std::sync::Arc::new(GreetCommand));
 
 ### 4.2 Permission Nodes and Wildcards (`DefaultPermissionManager`)
 
-Console and OP players (`add_op(uuid)`) pass all permission checks. Otherwise nodes match by exact string (`"rustmc.admin.kick"`), global wildcard (`"*"`), or segment-aware prefix wildcard (`"rustmc.admin.*"` matches `"rustmc.admin"`, `"rustmc.admin.kick"`, and `"rustmc.admin.ban.temp"`, but not `"rustmc.admin_extra.foo"`).
+Console and OP players (`add_op(uuid)`) pass all permission checks. Otherwise nodes match by exact string (`"a05777mc.admin.kick"`), global wildcard (`"*"`), or segment-aware prefix wildcard (`"a05777mc.admin.*"` matches `"a05777mc.admin"`, `"a05777mc.admin.kick"`, and `"a05777mc.admin.ban.temp"`, but not `"a05777mc.admin_extra.foo"`).
 
 ## 5. Tick Scheduler (`TaskScheduler`)
 
@@ -272,7 +272,7 @@ ctx.scheduler.cancel(once_id);
 
 ## 6. `ServerHandle` and `BungeeApi` Capabilities
 
-Rather than exposing internal server locks directly, `ServerHandle` ([server_api.rs](../crates/rustmc-plugin/src/server_api.rs)) groups every plugin-safe operation behind one `Send + Sync` trait:
+Rather than exposing internal server locks directly, `ServerHandle` ([server_api.rs](../crates/a05777mc-plugin/src/server_api.rs)) groups every plugin-safe operation behind one `Send + Sync` trait:
 
 | Area | Capabilities |
 | :--- | :--- |
@@ -286,23 +286,23 @@ Rather than exposing internal server locks directly, `ServerHandle` ([server_api
 
 `BungeeApi` wraps all 14 `"BungeeCord"` subchannels (`connect_player`, `connect_other`, `request_*`, `forward`, `forward_to_player`, `send_proxy_message`, `kick_proxy_player`). See [BUNGEECORD.md](./BUNGEECORD.md) for wire formats and examples.
 
-## 7. `rustmc-example-plugin` and Unit Testing
+## 7. `a05777mc-example-plugin` and Unit Testing
 
 ### 7.1 Example Plugin Walkthrough
 
-[crates/rustmc-example-plugin/src/lib.rs](../crates/rustmc-example-plugin/src/lib.rs) wires together a minimal working plugin:
+[crates/a05777mc-example-plugin/src/lib.rs](../crates/a05777mc-example-plugin/src/lib.rs) wires together a minimal working plugin:
 
-- **Listeners**: customizes `PlayerJoinEvent` with a welcome title, blocks mining below `y <= 4` in `BlockBreakEvent`, and parses `"BungeeCord"` replies in `PluginMessageEvent` for callers who ran `/bcinfo` with `rustmc.command.bungee`.
-- **Commands**: registers `/hub [server]` (overridden by `rustmc-lobby` when the lobby plugin is active), `/bcinfo`, and `/welcome [text]` (showing click-suggest and hover chat components).
+- **Listeners**: customizes `PlayerJoinEvent` with a welcome title, blocks mining below `y <= 4` in `BlockBreakEvent`, and parses `"BungeeCord"` replies in `PluginMessageEvent` for callers who ran `/bcinfo` with `a05777mc.command.bungee`.
+- **Commands**: registers `/hub [server]` (overridden by `a05777mc-lobby` when the lobby plugin is active), `/bcinfo`, and `/welcome [text]` (showing click-suggest and hover chat components).
 - **Scheduler & export**: runs a 1-second heartbeat timer and exports itself via `declare_plugin!(ExamplePlugin)` for both static and `cdylib` loading.
 
 ### 7.2 Unit Testing with `MockServerHandle`
 
-`rustmc_plugin::testing::MockServerHandle` records calls in memory (`sent_messages`, `sent_titles`, `plugin_messages`, `kicks`, `teleports`, `skin_changes`, `save_count`, etc.), so you can test plugin handlers without starting a TCP server:
+`a05777mc_plugin::testing::MockServerHandle` records calls in memory (`sent_messages`, `sent_titles`, `plugin_messages`, `kicks`, `teleports`, `skin_changes`, `save_count`, etc.), so you can test plugin handlers without starting a TCP server:
 
 ```rust
-use rustmc_plugin::testing::MockServerHandle;
-use rustmc_plugin::{PlayerJoinEvent, PluginManager, ServerHandle, Uuid};
+use a05777mc_plugin::testing::MockServerHandle;
+use a05777mc_plugin::{PlayerJoinEvent, PluginManager, ServerHandle, Uuid};
 use std::sync::Arc;
 
 #[test]
@@ -313,7 +313,7 @@ fn test_my_plugin() {
 
     let mut manager = PluginManager::new();
     // Static:  manager.register_static(Box::new(ExamplePlugin::default())).unwrap();
-    // Dynamic: manager.load_dynamic_file(Path::new("target/debug/librustmc_example_plugin.so")).unwrap();
+    // Dynamic: manager.load_dynamic_file(Path::new("target/debug/liba05777mc_example_plugin.so")).unwrap();
     manager.register_static(Box::new(ExamplePlugin::default())).unwrap();
     manager.enable_all(dir.path(), Arc::clone(&server)).unwrap();
 
@@ -339,11 +339,11 @@ Rust provides no stable ABI across compiler versions or build profiles, so `cdyl
 
 ### 8.1 Match Toolchain, Profile, and SDK
 
-Compile `.so` / `.dylib` / `.dll` plugins with the exact same `rustc` release, build profile, and workspace SDK as `rustmc-server`. Before instantiating a plugin, `PluginManager::load_dynamic_file` verifies both `rustmc_plugin_api_version() == PLUGIN_API_VERSION` and `rustmc_plugin_abi_fingerprint() == RUSTMC_ABI_FINGERPRINT` (hashed from `rustc --version`, optimization/debug/panic flags, and `rustmc-plugin`/`rustmc-types` ABI sources) and rejects mismatches early.
+Compile `.so` / `.dylib` / `.dll` plugins with the exact same `rustc` release, build profile, and workspace SDK as `a05777mc-server`. Before instantiating a plugin, `PluginManager::load_dynamic_file` verifies both `a05777mc_plugin_api_version() == PLUGIN_API_VERSION` and `a05777mc_plugin_abi_fingerprint() == A05777MC_ABI_FINGERPRINT` (hashed from `rustc --version`, optimization/debug/panic flags, and `a05777mc-plugin`/`a05777mc-types` ABI sources) and rejects mismatches early.
 
 ### 8.2 Why `dlclose` Is Skipped (`PINNED_LIBRARIES`)
 
-On shutdown, `PluginManager::disable_all` calls `on_disable` in reverse order, strips all listeners/commands/tasks/services, waits on `DrainGate` until active callbacks finish, and drops the plugin via `rustmc_destroy_plugin`. The `libloading::Library` handle itself is kept in `PINNED_LIBRARIES` until process exit instead of calling `dlclose`: if any cross-library `Arc`, thread-local destructor, or async drop runs even slightly after `dlclose`, unmapping the shared library's code segment crashes the process.
+On shutdown, `PluginManager::disable_all` calls `on_disable` in reverse order, strips all listeners/commands/tasks/services, waits on `DrainGate` until active callbacks finish, and drops the plugin via `a05777mc_destroy_plugin`. The `libloading::Library` handle itself is kept in `PINNED_LIBRARIES` until process exit instead of calling `dlclose`: if any cross-library `Arc`, thread-local destructor, or async drop runs even slightly after `dlclose`, unmapping the shared library's code segment crashes the process.
 
 ### 8.3 No Global Cross-Library Pointers
 

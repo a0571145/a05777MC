@@ -1,10 +1,10 @@
-# 起床战争引擎（`rustmc-bedwars`）
+# 起床战争引擎（`a05777mc-bedwars`）
 
 [English](../BEDWARS.md) | **简体中文**
 
-> 相关文档：[crates/rustmc-bedwars/](../../crates/rustmc-bedwars/) ｜ 特色玩法扩展：[SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md) ｜ 扩展开发接口：[BEDWARS_API.md](./BEDWARS_API.md) ｜ 大厅与地图资产：[LOBBY_AND_MAPS.md](./LOBBY_AND_MAPS.md) ｜ 全局配置：[CONFIGURATION.md](./CONFIGURATION.md)
+> 相关文档：[crates/a05777mc-bedwars/](../../crates/a05777mc-bedwars/) ｜ 特色玩法扩展：[SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md) ｜ 扩展开发接口：[BEDWARS_API.md](./BEDWARS_API.md) ｜ 大厅与地图资产：[LOBBY_AND_MAPS.md](./LOBBY_AND_MAPS.md) ｜ 全局配置：[CONFIGURATION.md](./CONFIGURATION.md)
 
-`rustmc-bedwars` 是 a05777MC 内置的多竞技场起床战争引擎，插件 ID 为 `"rustmc-bedwars"`，支持静态链接或作为 `cdylib` 动态库加载。它借助 [ServerHandle](../../crates/rustmc-plugin/src/server_api.rs) 的多世界隔离和虚拟实体能力，在单个服务端进程中并行托管多张地图与多局对局。
+`a05777mc-bedwars` 是 a05777MC 内置的多竞技场起床战争引擎，插件 ID 为 `"a05777mc-bedwars"`，支持静态链接或作为 `cdylib` 动态库加载。它借助 [ServerHandle](../../crates/a05777mc-plugin/src/server_api.rs) 的多世界隔离和虚拟实体能力，在单个服务端进程中并行托管多张地图与多局对局。
 
 ## 1. 启动流程、并发设计与房间生命周期
 
@@ -15,7 +15,7 @@
 1. 读取全局配置 [config/bedwars/bedwars.toml](../../config/bedwars/bedwars.toml)，文件缺失时回退默认值。
 2. 打开 `FileStatsStorage` 战绩文件；若 `stats_file` 为相对路径，则拼接在插件数据目录 `ctx.data_dir` 下。
 3. 扫描 `arenas_dir` 下全部 139 份房间 TOML 并建立只读快照缓存，启动阶段**不会**急加载磁盘上的 `.mca` 世界，完整地图与房间清单见 [LOBBY_AND_MAPS.md](./LOBBY_AND_MAPS.md#1-地图来源与资产清单)。
-4. 向 `ServiceRegistry` 注册 `Arc<dyn BedwarsApi>`，供 `rustmc-lobby`、`rustmc-bwaddons`、`rustmc-killtitle` 或第三方 Addon 调用。
+4. 向 `ServiceRegistry` 注册 `Arc<dyn BedwarsApi>`，供 `a05777mc-lobby`、`a05777mc-bwaddons`、`a05777mc-killtitle` 或第三方 Addon 调用。
 5. 注册 `/bw` 指令、各类游戏事件监听器，并启动每 Tick 运行一次的 `BedwarsManager::tick()`。
 
 ### 1.2 并发锁隔离与空闲优化
@@ -82,7 +82,7 @@ stateDiagram-v2
 
 ## 3. 8 分类物品商店与快捷购买
 
-右键基地商店 NPC 或执行 `/bw shop` 会打开 54 格箱子菜单（实现见 [shop.rs](../../crates/rustmc-bedwars/src/shop.rs)）。第 0 行槽位 `0..=7` 为 8 个内置分类，外部扩展分类从槽位 `8` 顺延；第 1 行槽位 `9..=17` 为灰色玻璃板分隔栏；第 2 至 5 行槽位 `18..=53` 展示商品。
+右键基地商店 NPC 或执行 `/bw shop` 会打开 54 格箱子菜单（实现见 [shop.rs](../../crates/a05777mc-bedwars/src/shop.rs)）。第 0 行槽位 `0..=7` 为 8 个内置分类，外部扩展分类从槽位 `8` 顺延；第 1 行槽位 `9..=17` 为灰色玻璃板分隔栏；第 2 至 5 行槽位 `18..=53` 展示商品。
 
 ### 3.1 内置商品清单
 
@@ -131,7 +131,7 @@ stateDiagram-v2
 
 ## 4. 团队升级与 FIFO 陷阱队列
 
-右键升级 NPC 或输入 `/bw upgrades` 打开 54 格升级菜单（实现见 [upgrades.rs](../../crates/rustmc-bedwars/src/upgrades.rs)），所有项目均消耗钻石并对全队生效。外部插件可通过 `BedwarsApi` 挂载自定义升级或陷阱，详见 [BEDWARS_API.md](./BEDWARS_API.md)。
+右键升级 NPC 或输入 `/bw upgrades` 打开 54 格升级菜单（实现见 [upgrades.rs](../../crates/a05777mc-bedwars/src/upgrades.rs)），所有项目均消耗钻石并对全队生效。外部插件可通过 `BedwarsApi` 挂载自定义升级或陷阱，详见 [BEDWARS_API.md](./BEDWARS_API.md)。
 
 ### 4.1 团队永久升级
 
@@ -159,7 +159,7 @@ stateDiagram-v2
 
 ## 5. 10 种特殊战术道具
 
-使用或放置下列道具前，引擎都会先触发可取消的 `BedwarsSpecialItemUseEvent`，实现见 [special_items.rs](../../crates/rustmc-bedwars/src/special_items.rs)：
+使用或放置下列道具前，引擎都会先触发可取消的 `BedwarsSpecialItemUseEvent`，实现见 [special_items.rs](../../crates/a05777mc-bedwars/src/special_items.rs)：
 
 | 道具 | 触发方式与 Item ID | 行为与关键参数 |
 | :--- | :--- | :--- |
@@ -215,9 +215,9 @@ stateDiagram-v2
 | `/bw upgrades` | 无 | 局内打开团队升级与陷阱 GUI |
 | `/bw shout <message>` | 无 | 在当前对局发送全图公屏喊话 |
 | `/bw list [页码\|模式]` | 无 | 每页 12 项分页列出全部房间，显示 ID、双语名、模式、状态与人数 |
-| `/bw forcestart [arena]` | `rustmc.bedwars.admin` | 忽略最低人数直接开局，至少需 1 名玩家 |
-| `/bw forcestop [arena]` | `rustmc.bedwars.admin` | 强制结束比赛并触发方块回滚 |
-| `/bw admin reload` | `rustmc.bedwars.admin` | 重载磁盘上的 `bedwars.toml` 与 `arenas/*.toml` |
-| `/bw admin enable <arena>` | `rustmc.bedwars.admin` | 将指定竞技场从 `Disabled` 恢复为 `Waiting` |
-| `/bw admin disable <arena>` | `rustmc.bedwars.admin` | 将处于 `Waiting` 的竞技场设为 `Disabled` |
-| `/bw admin setlobby [world]` | `rustmc.bedwars.admin` | 运行期修改起床战争的默认返回大厅世界名 |
+| `/bw forcestart [arena]` | `a05777mc.bedwars.admin` | 忽略最低人数直接开局，至少需 1 名玩家 |
+| `/bw forcestop [arena]` | `a05777mc.bedwars.admin` | 强制结束比赛并触发方块回滚 |
+| `/bw admin reload` | `a05777mc.bedwars.admin` | 重载磁盘上的 `bedwars.toml` 与 `arenas/*.toml` |
+| `/bw admin enable <arena>` | `a05777mc.bedwars.admin` | 将指定竞技场从 `Disabled` 恢复为 `Waiting` |
+| `/bw admin disable <arena>` | `a05777mc.bedwars.admin` | 将处于 `Waiting` 的竞技场设为 `Disabled` |
+| `/bw admin setlobby [world]` | `a05777mc.bedwars.admin` | 运行期修改起床战争的默认返回大厅世界名 |

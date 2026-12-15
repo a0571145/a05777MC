@@ -1,0 +1,18 @@
+[package]
+name = "a05777mc-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+a05777mc-types = { workspace = true }
+anyhow = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+libloading = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

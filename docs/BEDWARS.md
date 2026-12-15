@@ -1,8 +1,8 @@
-# BedWars Engine (`rustmc-bedwars`)
+# BedWars Engine (`a05777mc-bedwars`)
 
 **English** | [简体中文](zh-CN/BEDWARS.md)
 
-`rustmc-bedwars` ([crates/rustmc-bedwars/](../crates/rustmc-bedwars/)) is the built-in multi-arena BedWars engine (`id = "rustmc-bedwars"`), following Hypixel and BedWars1058 mechanics. It builds as both `rlib` and `cdylib` and uses [ServerHandle](../crates/rustmc-plugin/src/server_api.rs) world isolation and virtual entities to run multiple maps in one server process.
+`a05777mc-bedwars` ([crates/a05777mc-bedwars/](../crates/a05777mc-bedwars/)) is the built-in multi-arena BedWars engine (`id = "a05777mc-bedwars"`), following Hypixel and BedWars1058 mechanics. It builds as both `rlib` and `cdylib` and uses [ServerHandle](../crates/a05777mc-plugin/src/server_api.rs) world isolation and virtual entities to run multiple maps in one server process.
 
 Related docs: [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md) (Quick Deposit and Rush), [BEDWARS_API.md](./BEDWARS_API.md) (extension hooks), [LOBBY_AND_MAPS.md](./LOBBY_AND_MAPS.md) (hub and bundled maps), and [CONFIGURATION.md](./CONFIGURATION.md) (global config).
 
@@ -13,9 +13,9 @@ Related docs: [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md) (Quick Deposit and Rush
 When `BedwarsPlugin::on_enable` runs, it performs five steps:
 
 1. Reads [config/bedwars/bedwars.toml](../config/bedwars/bedwars.toml), falling back to `BedwarsGlobalConfig::default()` if the file is missing.
-2. Opens `FileStatsStorage`. Absolute `stats_file` paths are used directly; relative paths resolve under `ctx.data_dir` (for example, `data/bedwars_stats.json` writes under `<plugins_data_dir>/rustmc-bedwars/data/bedwars_stats.json`).
+2. Opens `FileStatsStorage`. Absolute `stats_file` paths are used directly; relative paths resolve under `ctx.data_dir` (for example, `data/bedwars_stats.json` writes under `<plugins_data_dir>/a05777mc-bedwars/data/bedwars_stats.json`).
 3. Scans `arenas_dir` (`config/bedwars/arenas` by default) and parses every arena TOML into an in-memory snapshot cache without loading any `.mca` worlds from disk.
-4. Registers `Arc<dyn BedwarsApi>` in `ServiceRegistry` so `rustmc-bwaddons`, `rustmc-killtitle`, `rustmc-lobby`, and third-party addons can access it across dynamic library boundaries.
+4. Registers `Arc<dyn BedwarsApi>` in `ServiceRegistry` so `a05777mc-bwaddons`, `a05777mc-killtitle`, `a05777mc-lobby`, and third-party addons can access it across dynamic library boundaries.
 5. Registers `/bw` (`/bedwars`), attaches 16 gameplay event listeners, and starts the 20 Hz `BedwarsManager::tick` loop.
 
 ### 1.2 Concurrency, Lazy Loading, and Idle Skipping
@@ -213,9 +213,9 @@ Subcommands and arena IDs support tab completion:
 | `/bw upgrades` | none | Open the team upgrades and traps menu during a match. |
 | `/bw shout <message>` | none | Send an arena-wide shout message during a match. |
 | `/bw list [page\|mode]` | none | Paginate arenas 12 per page (e.g. `/bw list 2` or `/bw list rush 1`). |
-| `/bw forcestart [arena]` | `rustmc.bedwars.admin` | Ignore `min_players` and start immediately (needs at least 1 player). |
-| `/bw forcestop [arena]` | `rustmc.bedwars.admin` | End a match immediately and run block rollback. |
-| `/bw admin reload` | `rustmc.bedwars.admin` | Reload `bedwars.toml` and `arenas/*.toml` from disk. |
-| `/bw admin enable <arena>` | `rustmc.bedwars.admin` | Move an arena from `Disabled` back to `Waiting`. |
-| `/bw admin disable <arena>` | `rustmc.bedwars.admin` | Move a `Waiting` arena to `Disabled`. |
-| `/bw admin setlobby [world]` | `rustmc.bedwars.admin` | Change the BedWars return lobby world at runtime (defaults to caller's current world). |
+| `/bw forcestart [arena]` | `a05777mc.bedwars.admin` | Ignore `min_players` and start immediately (needs at least 1 player). |
+| `/bw forcestop [arena]` | `a05777mc.bedwars.admin` | End a match immediately and run block rollback. |
+| `/bw admin reload` | `a05777mc.bedwars.admin` | Reload `bedwars.toml` and `arenas/*.toml` from disk. |
+| `/bw admin enable <arena>` | `a05777mc.bedwars.admin` | Move an arena from `Disabled` back to `Waiting`. |
+| `/bw admin disable <arena>` | `a05777mc.bedwars.admin` | Move a `Waiting` arena to `Disabled`. |
+| `/bw admin setlobby [world]` | `a05777mc.bedwars.admin` | Change the BedWars return lobby world at runtime (defaults to caller's current world). |

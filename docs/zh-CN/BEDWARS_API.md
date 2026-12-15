@@ -1,14 +1,14 @@
-# BedWars 扩展开发指南（`rustmc-bedwars-api`）
+# BedWars 扩展开发指南（`a05777mc-bedwars-api`）
 
 [English](../BEDWARS_API.md) | **简体中文**
 
-> 官方示例：[SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md) 中的 [`rustmc-bwaddons`](../../crates/rustmc-bwaddons/src/lib.rs) 即基于这套 API 编写。
+> 官方示例：[SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md) 中的 [`a05777mc-bwaddons`](../../crates/a05777mc-bwaddons/src/lib.rs) 即基于这套 API 编写。
 
-[`crates/rustmc-bedwars-api`](../../crates/rustmc-bedwars-api/src/lib.rs) 是从起床战争引擎抽离出来的纯接口层。第三方 Addon 无需依赖 `rustmc-bedwars` 实现或 `rustmc-server` 核心，只需引入 `rustmc-types`、`rustmc-plugin` 和 `rustmc-bedwars-api`，编译速度快得多，同时支持静态链接与 `cdylib` 动态加载。
+[`crates/a05777mc-bedwars-api`](../../crates/a05777mc-bedwars-api/src/lib.rs) 是从起床战争引擎抽离出来的纯接口层。第三方 Addon 无需依赖 `a05777mc-bedwars` 实现或 `a05777mc-server` 核心，只需引入 `a05777mc-types`、`a05777mc-plugin` 和 `a05777mc-bedwars-api`，编译速度快得多，同时支持静态链接与 `cdylib` 动态加载。
 
 ## 1. 跨 `cdylib` 获取 `BedwarsApi` 服务
 
-`rustmc-bedwars` 启用时会向 `PluginContext::services` 注册 `Arc<dyn BedwarsApi>`。由于 `ServiceRegistry` 与 `EventBus` 基于类型名、布局与 ABI 指纹而非 `TypeId` 解析类型，独立编译的 `.so`/`.dylib`/`.dll` 也能安全获取同一个服务对象，底层机制见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
+`a05777mc-bedwars` 启用时会向 `PluginContext::services` 注册 `Arc<dyn BedwarsApi>`。由于 `ServiceRegistry` 与 `EventBus` 基于类型名、布局与 ABI 指纹而非 `TypeId` 解析类型，独立编译的 `.so`/`.dylib`/`.dll` 也能安全获取同一个服务对象，底层机制见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
 
 ### 1.1 Addon `Cargo.toml` 模板
 
@@ -22,17 +22,17 @@ edition = "2021"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-rustmc-types = { path = "../crates/rustmc-types" }
-rustmc-plugin = { path = "../crates/rustmc-plugin" }
-rustmc-bedwars-api = { path = "../crates/rustmc-bedwars-api" }
+a05777mc-types = { path = "../crates/a05777mc-types" }
+a05777mc-plugin = { path = "../crates/a05777mc-plugin" }
+a05777mc-bedwars-api = { path = "../crates/a05777mc-bedwars-api" }
 anyhow = "1"
 ```
 
 ### 1.2 声明依赖并获取服务
 
 ```rust
-// 在 PluginMetadata 中声明依赖 "rustmc-bedwars"，保证拓扑排序先启用引擎：
-dependencies: vec!["rustmc-bedwars".to_string()],
+// 在 PluginMetadata 中声明依赖 "a05777mc-bedwars"，保证拓扑排序先启用引擎：
+dependencies: vec!["a05777mc-bedwars".to_string()],
 
 // 在 on_enable(ctx) 中取出 Arc<dyn BedwarsApi>：
 let bw_api = ctx
@@ -43,7 +43,7 @@ let bw_api = ctx
 
 ## 2. 全部 17 类 BedWars 事件
 
-事件定义见 [crates/rustmc-bedwars-api/src/events.rs](../../crates/rustmc-bedwars-api/src/events.rs)，均通过 `ctx.register_listener::<EventType, _>(priority, ...)` 订阅：
+事件定义见 [crates/a05777mc-bedwars-api/src/events.rs](../../crates/a05777mc-bedwars-api/src/events.rs)，均通过 `ctx.register_listener::<EventType, _>(priority, ...)` 订阅：
 
 | 事件结构体 | 是否 `Cancellable` | 主要字段 |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ let bw_api = ctx
 
 ## 3. `BedwarsApi` 方法索引
 
-完整 Trait 定义见 [crates/rustmc-bedwars-api/src/api.rs](../../crates/rustmc-bedwars-api/src/api.rs)。
+完整 Trait 定义见 [crates/a05777mc-bedwars-api/src/api.rs](../../crates/a05777mc-bedwars-api/src/api.rs)。
 
 ### 3.1 匹配与房间控制
 
@@ -99,7 +99,7 @@ let bw_api = ctx
 
 ### 3.4 特殊玩法辅助方法
 
-这组方法最初为实现 `rustmc-bwaddons` 极速起床提炼，均提供向后兼容的默认实现：
+这组方法最初为实现 `a05777mc-bwaddons` 极速起床提炼，均提供向后兼容的默认实现：
 
 - `register_placed_block(arena_id, pos)` — 将插件代放的方块登记进 `ArenaBlockTracker`，确保局内可破坏且赛后自动回滚。
 - `arena_team_beds(arena_id)` — 返回竞技场所有参战队伍的 `(TeamColor, bed_foot, bed_head)` 坐标列表。
@@ -109,7 +109,7 @@ let bw_api = ctx
 
 ## 4. 10 组扩展钩子与核心模型
 
-以下 10 组注册方法与对应 Trait/结构体定义于 [api.rs](../../crates/rustmc-bedwars-api/src/api.rs)、[extensions.rs](../../crates/rustmc-bedwars-api/src/extensions.rs) 和 [models.rs](../../crates/rustmc-bedwars-api/src/models.rs)：
+以下 10 组注册方法与对应 Trait/结构体定义于 [api.rs](../../crates/a05777mc-bedwars-api/src/api.rs)、[extensions.rs](../../crates/a05777mc-bedwars-api/src/extensions.rs) 和 [models.rs](../../crates/a05777mc-bedwars-api/src/models.rs)：
 
 | `BedwarsApi` 注册方法 | Trait / 结构体 | 用途与关键方法/字段 |
 | :--- | :--- | :--- |
@@ -131,15 +131,15 @@ let bw_api = ctx
 下面的示例演示了注册自定义商店商品、自定义基地陷阱、监听拆床事件以及接入拆床与胜利特效：
 
 ```rust
-use rustmc_bedwars_api::{
+use a05777mc_bedwars_api::{
     BedwarsApi, BedwarsBedBreakEvent, CosmeticHook, Currency, CustomTrapHandler, ShopItemDef,
     TeamColor,
 };
-use rustmc_plugin::{
+use a05777mc_plugin::{
     declare_plugin, Cancellable, EventPriority, Plugin, PluginContext, PluginMetadata,
     ServerHandle, PLUGIN_API_VERSION,
 };
-use rustmc_types::{ChatColor, ChatComponent, ItemStack, Location};
+use a05777mc_types::{ChatColor, ChatComponent, ItemStack, Location};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -235,7 +235,7 @@ impl Plugin for MyBedwarsAddon {
             version: "0.1.0".to_string(),
             authors: vec!["Addon Author".to_string()],
             description: "Custom BedWars item, trap, bed-break listener & cosmetics".to_string(),
-            dependencies: vec!["rustmc-bedwars".to_string()],
+            dependencies: vec!["a05777mc-bedwars".to_string()],
             api_version: PLUGIN_API_VERSION,
         }
     }

@@ -5,9 +5,9 @@
 a05777MC supports BungeeCord and Waterfall IP forwarding, Mojang `textures` property forwarding, and all 14 `"BungeeCord"` plugin message subchannels (mapped to `"bungeecord:main"` automatically for `1.13+` clients).
 
 > Source files:
-> - Handshake parser and plugin message codec: [bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)
-> - Trusted proxy CIDR matching and config: [config.rs](../crates/rustmc-types/src/config.rs)
-> - Plugin-side `BungeeApi`: [bungee_api.rs](../crates/rustmc-plugin/src/bungee_api.rs)
+> - Handshake parser and plugin message codec: [bungeecord.rs](../crates/a05777mc-protocol/src/bungeecord.rs)
+> - Trusted proxy CIDR matching and config: [config.rs](../crates/a05777mc-types/src/config.rs)
+> - Plugin-side `BungeeApi`: [bungee_api.rs](../crates/a05777mc-plugin/src/bungee_api.rs)
 
 ## 1. Deployment Configuration
 
@@ -45,7 +45,7 @@ forward_forge_fml = false
 You can also toggle both flags from the command line:
 
 ```bash
-cargo run -p rustmc-server -- --bind 127.0.0.1:25566 --bungeecord
+cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
 ```
 
 `network.online_mode` must stay `false` behind BungeeCord because Mojang authentication already happened on the proxy. With `bungeecord.enabled = true`, the backend extracts the client's real IP, UUID, and skin properties from the handshake's `server_address` field.
@@ -66,7 +66,7 @@ Pre-launch checklist:
 
 ## 3. BungeeCord Handshake Wire Format
 
-When connecting to a backend, BungeeCord appends client metadata to `0x00 Handshake`'s `server_address` using ASCII NUL (`\0`) delimiters. `parse_bungeecord_handshake` ([bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)) handles all three standard layouts.
+When connecting to a backend, BungeeCord appends client metadata to `0x00 Handshake`'s `server_address` using ASCII NUL (`\0`) delimiters. `parse_bungeecord_handshake` ([bungeecord.rs](../crates/a05777mc-protocol/src/bungeecord.rs)) handles all three standard layouts.
 
 ### 3.1 3-Part Format (No Profile Properties)
 
@@ -125,7 +125,7 @@ Because BungeeCord has no separate control socket, every message rides on an onl
 | `ServerIP` | `UTF("ServerIP")`, `UTF(server)` | `UTF("ServerIP")`, `UTF(server)`, `UTF(ip)`, `u16(port)` | `request_server_ip(via_player, server)` → `BungeeResponse::ServerIp { server, ip, port }` |
 | `KickPlayer` | `UTF("KickPlayer")`, `UTF(player)`, `UTF(reason)` | None | `kick_proxy_player(via_player, target_player_name, reason)` |
 
-At the protocol layer, `BungeeCordPluginMessage` ([bungeecord.rs](../crates/rustmc-protocol/src/bungeecord.rs)) also provides `encode`, `decode_request`, `decode_response`, and `encode_mc_brand` / `decode_mc_brand` for `"MC|Brand"`.
+At the protocol layer, `BungeeCordPluginMessage` ([bungeecord.rs](../crates/a05777mc-protocol/src/bungeecord.rs)) also provides `encode`, `decode_request`, `decode_response`, and `encode_mc_brand` / `decode_mc_brand` for `"MC|Brand"`.
 
 ## 5. Plugin Examples (`BungeeApi`)
 
@@ -133,11 +133,11 @@ Plugins call proxy operations via `PluginContext::bungee` or `CommandContext::bu
 
 ### 5.1 Server-Switch Command
 
-This example registers `/goto` (avoiding collisions with `rustmc-lobby`, which owns `/lobby` and `/hub` when enabled):
+This example registers `/goto` (avoiding collisions with `a05777mc-lobby`, which owns `/lobby` and `/hub` when enabled):
 
 ```rust
-use rustmc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
-use rustmc_types::{ChatColor, ChatComponent};
+use a05777mc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
+use a05777mc_types::{ChatColor, ChatComponent};
 
 struct GotoCommand;
 
@@ -168,11 +168,11 @@ impl CommandHandler for GotoCommand {
 ### 5.2 Handling `"BungeeCord"` Replies and Forwarded Messages
 
 ```rust
-use rustmc_plugin::{
+use a05777mc_plugin::{
     parse_bungee_response, BungeeResponse, EventPriority, PluginContext, PluginMessageEvent,
     BUNGEECORD_CHANNEL,
 };
-use rustmc_types::{ChatColor, ChatComponent};
+use a05777mc_types::{ChatColor, ChatComponent};
 use std::sync::Arc;
 
 pub fn register_bungee_listeners(ctx: &PluginContext) {

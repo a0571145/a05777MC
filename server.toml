@@ -1,4 +1,4 @@
-# RustMC 服务端开箱即用配置文件（支持 Minecraft 1.8.9 - 26.4+ / 协议 47..=778+）
+# a05777MC 服务端开箱即用配置文件（支持 Minecraft 1.8.9 - 26.4+ / 协议 47..=778+）
 
 # 服务端语言设置：可选 "zh"（简体中文，默认）或 "en"（英文），也可通过启动参数 `--lang en` 覆盖。
 # language = "zh"
@@ -11,7 +11,7 @@ bind_address = "0.0.0.0:25565"
 max_players = 100
 
 # 多人游戏列表显示的服务端标语 MOTD（支持 § 传统颜色与格式代码）。
-motd = "§a§lRustMC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"
+motd = "§a§la05777MC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"
 
 # 是否启用 Mojang 正版会话验证与 AES/CFB8 流量加密。
 # 默认设为 `false` 方便开箱直接离线/局域网游玩；如需正版验证请改为 `true`。
@@ -148,10 +148,10 @@ legacy_pvp_1_8 = true
 enabled = true
 
 # 接收实时反作弊工作人员警报所需的权限节点。
-alert_permission = "rustmc.anticheat.alerts"
+alert_permission = "a05777mc.anticheat.alerts"
 
 # 完全豁免反作弊检测的权限节点。
-bypass_permission = "rustmc.anticheat.bypass"
+bypass_permission = "a05777mc.anticheat.bypass"
 
 # 违规等级（VL）衰减周期（秒）。
 vl_decay_interval_secs = 30

@@ -5,9 +5,9 @@
 a05777MC 原生支持 BungeeCord 与 Waterfall 代理层的 IP 转发、Mojang `textures` 皮肤属性透传，以及全部 14 个 `"BungeeCord"` 插件消息子通道；面对 1.13+ 客户端时，协议层会自动将其映射为 `"bungeecord:main"`。
 
 > 相关源码：
-> - 握手解析与插件消息编解码：[crates/rustmc-protocol/src/bungeecord.rs](../../crates/rustmc-protocol/src/bungeecord.rs)
-> - 信任代理 CIDR 校验与配置：[crates/rustmc-types/src/config.rs](../../crates/rustmc-types/src/config.rs)
-> - 插件侧 `BungeeApi` 封装：[crates/rustmc-plugin/src/bungee_api.rs](../../crates/rustmc-plugin/src/bungee_api.rs)
+> - 握手解析与插件消息编解码：[crates/a05777mc-protocol/src/bungeecord.rs](../../crates/a05777mc-protocol/src/bungeecord.rs)
+> - 信任代理 CIDR 校验与配置：[crates/a05777mc-types/src/config.rs](../../crates/a05777mc-types/src/config.rs)
+> - 插件侧 `BungeeApi` 封装：[crates/a05777mc-plugin/src/bungee_api.rs](../../crates/a05777mc-plugin/src/bungee_api.rs)
 
 ## 1. 部署配置
 
@@ -45,7 +45,7 @@ forward_forge_fml = false
 也可以直接通过 CLI 启动，等价于开启 `bungeecord.enabled = true` 并关闭 `network.online_mode`：
 
 ```bash
-cargo run -p rustmc-server -- --bind 127.0.0.1:25566 --bungeecord
+cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
 ```
 
 > 代理后端的 `network.online_mode` 必须为 `false`，因为 Mojang 加密握手已在代理层完成；开启 `bungeecord.enabled` 后，服务端会在 Handshaking 阶段从 `server_address` 中提取转发的客户端 IP、UUID 与皮肤属性。
@@ -119,7 +119,7 @@ Forge 客户端会在 `server_address` 附加 `\0FML\0`，解析器兼容以下�
 | `ServerIP` | `UTF("ServerIP")`, `UTF(server)` | `UTF("ServerIP")`, `UTF(server)`, `UTF(ip)`, `u16(port)` | `request_server_ip(via_player, server)` → `ServerIp` |
 | `KickPlayer` | `UTF("KickPlayer")`, `UTF(player)`, `UTF(reason)` | 无响应 | `kick_proxy_player(via_player, target_player_name, reason)` |
 
-底层 `BungeeCordPluginMessage`（[crates/rustmc-protocol/src/bungeecord.rs](../../crates/rustmc-protocol/src/bungeecord.rs)）还暴露了 `encode()`、`decode_request()`、`decode_response()` 以及 `"MC|Brand"` 编解码工具，方便编写协议测试或代理模拟器。
+底层 `BungeeCordPluginMessage`（[crates/a05777mc-protocol/src/bungeecord.rs](../../crates/a05777mc-protocol/src/bungeecord.rs)）还暴露了 `encode()`、`decode_request()`、`decode_response()` 以及 `"MC|Brand"` 编解码工具，方便编写协议测试或代理模拟器。
 
 ## 5. 插件开发示例
 
@@ -127,11 +127,11 @@ Forge 客户端会在 `server_address` 附加 `\0FML\0`，解析器兼容以下�
 
 ### 5.1 跨服传送指令
 
-下面示例注册 `/goto` 与别名 `/server`，刻意避开 `/lobby` 和 `/hub`——这两个指令已由内置主大厅插件 `rustmc-lobby` 占用，避免在群组大厅服里发生指令冲突：
+下面示例注册 `/goto` 与别名 `/server`，刻意避开 `/lobby` 和 `/hub`——这两个指令已由内置主大厅插件 `a05777mc-lobby` 占用，避免在群组大厅服里发生指令冲突：
 
 ```rust
-use rustmc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
-use rustmc_types::{ChatColor, ChatComponent};
+use a05777mc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
+use a05777mc_types::{ChatColor, ChatComponent};
 
 struct GotoCommand;
 
@@ -162,11 +162,11 @@ impl CommandHandler for GotoCommand {
 ### 5.2 监听代理响应与自定义转发消息
 
 ```rust
-use rustmc_plugin::{
+use a05777mc_plugin::{
     parse_bungee_response, BungeeResponse, EventPriority, PluginContext, PluginMessageEvent,
     BUNGEECORD_CHANNEL,
 };
-use rustmc_types::{ChatColor, ChatComponent};
+use a05777mc_types::{ChatColor, ChatComponent};
 use std::sync::Arc;
 
 pub fn register_bungee_listeners(ctx: &PluginContext) {

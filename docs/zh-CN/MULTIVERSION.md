@@ -2,13 +2,13 @@
 
 [English](../MULTIVERSION.md) | **简体中文**
 
-传统跨版本服往往要在前面套一层 ViaVersion 代理；a05777MC 把双向协议翻译直接做进了协议层 [`rustmc_protocol::multiversion`](../../crates/rustmc-protocol/src/multiversion/mod.rs) 与连接循环里。服务端内部始终只维护 **Minecraft 1.8.9（Protocol 47）** 一套方块、物品与实体模型，但对外可从 **1.8.9（47）** 直连到 **26.4（778）**，开启 `allow_future_protocols` 后还能沿用最新纪元向前兼容更高协议号。
+传统跨版本服往往要在前面套一层 ViaVersion 代理；a05777MC 把双向协议翻译直接做进了协议层 [`a05777mc_protocol::multiversion`](../../crates/a05777mc-protocol/src/multiversion/mod.rs) 与连接循环里。服务端内部始终只维护 **Minecraft 1.8.9（Protocol 47）** 一套方块、物品与实体模型，但对外可从 **1.8.9（47）** 直连到 **26.4（778）**，开启 `allow_future_protocols` 后还能沿用最新纪元向前兼容更高协议号。
 
 这样拆分的好处很直接：除多版本模块本身外，世界引擎、反作弊、插件 SDK 与起床战争都不用堆 `if protocol >= ...` 分支，版本差异被完全收拢在连接边缘。
 
 ## 1. 支持版本与 30 个协议纪元
 
-版本枚举位于 [crates/rustmc-protocol/src/multiversion/version.rs](../../crates/rustmc-protocol/src/multiversion/version.rs)。登录阶段结合 `[multiversion]` 中的 `min_protocol`、`max_protocol` 和 `allow_future_protocols` 确定该连接使用的 `ProtocolEra`：
+版本枚举位于 [crates/a05777mc-protocol/src/multiversion/version.rs](../../crates/a05777mc-protocol/src/multiversion/version.rs)。登录阶段结合 `[multiversion]` 中的 `min_protocol`、`max_protocol` 和 `allow_future_protocols` 确定该连接使用的 `ProtocolEra`：
 
 | Minecraft 版本 | 协议号 | `ProtocolEra` | 关键线格式演进 |
 | :--- | :--- | :--- | :--- |
@@ -55,7 +55,7 @@
     └─ 入站: 目标版本帧 ────────────────────► decode_play_serverbound() ──► Option<PlayServerbound (1.8.9)>
           │
           ▼
-  rustmc-server 核心逻辑 (World / Anticheat / Plugin EventBus / BedWars / Lobby)
+  a05777mc-server 核心逻辑 (World / Anticheat / Plugin EventBus / BedWars / Lobby)
 ```
 
 每条连接持有独立的 `VersionTranslator`。1.8.9 连接直接走原生编解码分支，几乎不引入额外分配。对于 1.9 及以上版本，翻译器在连接内维护待确认传送队列和窗口状态 ID，并处理一对多拆包——比如在 1.17+ 把单个 `Title` 拆成 `SetTitleText`、`SetSubtitleText` 和 `SetTitleTimes`。
@@ -64,7 +64,7 @@
 
 ## 3. `1.20.2+` Configuration 阶段
 
-自 Minecraft 1.20.2（Protocol 764）起，客户端收到 `LoginSuccess` 后先切入 `Configuration` 阶段交换品牌与注册表，实现见 [config_phase.rs](../../crates/rustmc-protocol/src/multiversion/config_phase.rs)：
+自 Minecraft 1.20.2（Protocol 764）起，客户端收到 `LoginSuccess` 后先切入 `Configuration` 阶段交换品牌与注册表，实现见 [config_phase.rs](../../crates/a05777mc-protocol/src/multiversion/config_phase.rs)：
 
 ```mermaid
 sequenceDiagram
@@ -101,7 +101,7 @@ sequenceDiagram
 
 ### 4.2 区块转换与卸载
 
-实现见 [chunk_translator.rs](../../crates/rustmc-protocol/src/multiversion/chunk_translator.rs)：
+实现见 [chunk_translator.rs](../../crates/a05777mc-protocol/src/multiversion/chunk_translator.rs)：
 
 1. **1.8.9**：直接透传非交错原始字节。
 2. **1.9–1.12.2**：转为 16 个带调色板的截面，附带方块光、天空光与 256 字节生物群系。
@@ -126,7 +126,7 @@ sequenceDiagram
 
 为保证全版本骑乘与下马行为一致，`VersionTranslator` 在连接内维护了 `passenger_to_vehicle` 映射：
 
-- **出站挂载**：1.8.9 直接发 `0x1B AttachEntity`；1.9+ 将非拴绳挂载翻译为目标版本的 `SetPassengers`（绑定时发单乘客列表，解绑时按缓存记录发空乘客列表）。各纪元的 `SetPassengers` 数据包 ID 完整对照见 [packet_ids.rs](../../crates/rustmc-protocol/src/multiversion/packet_ids.rs)。
+- **出站挂载**：1.8.9 直接发 `0x1B AttachEntity`；1.9+ 将非拴绳挂载翻译为目标版本的 `SetPassengers`（绑定时发单乘客列表，解绑时按缓存记录发空乘客列表）。各纪元的 `SetPassengers` 数据包 ID 完整对照见 [packet_ids.rs](../../crates/a05777mc-protocol/src/multiversion/packet_ids.rs)。
 - **入站下马**：1.8.9–1.21.1 直接解码 `SteerVehicle` 中的方向浮点与标志位；1.21.2+（Protocol `>= 768`）则解析单字节位掩码格式的新 `PlayerInput` 包，将移动、跳跃和潜行位（`0x20`）还原成 `PlayServerbound::SteerVehicle` 并触发 `EntityDismountEvent`。
 
 ## 5. 配置与插件查询

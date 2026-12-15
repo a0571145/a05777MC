@@ -97,16 +97,25 @@ pub enum CommandDispatchResult {
     Error(String),
 }
 
-type SpecErasedFn = unsafe fn(*const (), &mut dyn FnMut(&str)) -> Option<CommandSpec>;
+/// Borrowed-field sink passed across the `cdylib` command boundary so [`CommandSpec`] is
+/// constructed in the host's heap while the plugin's [`CommandSpec`] is dropped inside the
+/// registering DSO's allocator.
+trait CommandSpecSink {
+    fn set_fields(&mut self, name: &str, description: &str, usage: &str, permission: Option<&str>);
+    fn push_alias(&mut self, alias: &str);
+}
+
+type SpecErasedFn = unsafe fn(*const (), &mut dyn CommandSpecSink, &mut dyn FnMut(&str)) -> bool;
 type ExecuteErasedFn =
     unsafe fn(*const (), &CommandContext, &mut dyn FnMut(&str), &mut dyn FnMut(&str)) -> bool;
 type TabCompleteErasedFn =
-    unsafe fn(*const (), &CommandContext, &mut dyn FnMut(&str)) -> Vec<String>;
+    unsafe fn(*const (), &CommandContext, &mut dyn FnMut(&str), &mut dyn FnMut(&str));
 type DropErasedFn = unsafe fn(*mut (), &mut dyn FnMut(&str));
 
 /// Type-erased command handler whose allocation, method invocations, and destruction all run
 /// inside the registering DSO with panics contained so unwinding never crosses a `cdylib`
-/// boundary and `ArcInner` is always freed in the registering DSO's allocator.
+/// boundary and `ArcInner`, [`CommandSpec`], [`anyhow::Error`], and tab-completion `Vec<String>`
+/// allocations are always freed in the registering DSO's allocator.
 struct ErasedCommandHandler {
     data: *mut (),
     spec_fn: SpecErasedFn,
@@ -124,19 +133,32 @@ impl ErasedCommandHandler {
     fn new(handler: Arc<dyn CommandHandler>) -> Self {
         unsafe fn spec_erased(
             data: *const (),
+            sink: &mut dyn CommandSpecSink,
             on_panic: &mut dyn FnMut(&str),
-        ) -> Option<CommandSpec> {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ) -> bool {
+            let spec = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let handler = unsafe { &*data.cast::<Arc<dyn CommandHandler>>() };
                 handler.spec()
             })) {
-                Ok(spec) => Some(spec),
+                Ok(spec) => spec,
                 Err(payload) => {
                     let msg = crate::panic_payload_to_string(payload);
                     on_panic(&msg);
-                    None
+                    return false;
                 }
+            };
+            sink.set_fields(
+                &spec.name,
+                &spec.description,
+                &spec.usage,
+                spec.permission.as_deref(),
+            );
+            for alias in &spec.aliases {
+                sink.push_alias(alias);
             }
+            // Drop registering-DSO `CommandSpec` inside the registering DSO.
+            drop(spec);
+            true
         }
 
         unsafe fn execute_erased(
@@ -145,13 +167,16 @@ impl ErasedCommandHandler {
             on_err: &mut dyn FnMut(&str),
             on_panic: &mut dyn FnMut(&str),
         ) -> bool {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let handler = unsafe { &*data.cast::<Arc<dyn CommandHandler>>() };
-                handler.execute(ctx)
-            })) {
+                match handler.execute(ctx) {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                }
+            }));
+            match result {
                 Ok(Ok(())) => true,
-                Ok(Err(err)) => {
-                    let msg = err.to_string();
+                Ok(Err(msg)) => {
                     on_err(&msg);
                     false
                 }
@@ -166,9 +191,10 @@ impl ErasedCommandHandler {
         unsafe fn tab_complete_erased(
             data: *const (),
             ctx: &CommandContext,
+            on_item: &mut dyn FnMut(&str),
             on_panic: &mut dyn FnMut(&str),
-        ) -> Vec<String> {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ) {
+            let completions = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let handler = unsafe { &*data.cast::<Arc<dyn CommandHandler>>() };
                 handler.tab_complete(ctx)
             })) {
@@ -176,9 +202,14 @@ impl ErasedCommandHandler {
                 Err(payload) => {
                     let msg = crate::panic_payload_to_string(payload);
                     on_panic(&msg);
-                    Vec::new()
+                    return;
                 }
+            };
+            for item in &completions {
+                on_item(item);
             }
+            // Drop registering-DSO `Vec<String>` inside the registering DSO.
+            drop(completions);
         }
 
         unsafe fn drop_erased(data: *mut (), on_panic: &mut dyn FnMut(&str)) {
@@ -201,7 +232,46 @@ impl ErasedCommandHandler {
     }
 
     fn spec(&self, on_panic: &mut dyn FnMut(&str)) -> Option<CommandSpec> {
-        unsafe { (self.spec_fn)(self.data, on_panic) }
+        struct HostCommandSpecBuilder {
+            populated: bool,
+            spec: CommandSpec,
+        }
+        impl CommandSpecSink for HostCommandSpecBuilder {
+            fn set_fields(
+                &mut self,
+                name: &str,
+                description: &str,
+                usage: &str,
+                permission: Option<&str>,
+            ) {
+                self.populated = true;
+                self.spec.name = name.to_owned();
+                self.spec.description = description.to_owned();
+                self.spec.usage = usage.to_owned();
+                self.spec.permission = permission.map(str::to_owned);
+            }
+
+            fn push_alias(&mut self, alias: &str) {
+                self.spec.aliases.push(alias.to_owned());
+            }
+        }
+
+        let mut builder = HostCommandSpecBuilder {
+            populated: false,
+            spec: CommandSpec {
+                name: String::new(),
+                aliases: Vec::new(),
+                description: String::new(),
+                usage: String::new(),
+                permission: None,
+            },
+        };
+        let ok = unsafe { (self.spec_fn)(self.data, &mut builder, on_panic) };
+        if ok && builder.populated {
+            Some(builder.spec)
+        } else {
+            None
+        }
     }
 
     fn execute(
@@ -214,7 +284,16 @@ impl ErasedCommandHandler {
     }
 
     fn tab_complete(&self, ctx: &CommandContext, on_panic: &mut dyn FnMut(&str)) -> Vec<String> {
-        unsafe { (self.tab_complete_fn)(self.data, ctx, on_panic) }
+        let mut result = Vec::new();
+        unsafe {
+            (self.tab_complete_fn)(
+                self.data,
+                ctx,
+                &mut |item| result.push(item.to_owned()),
+                on_panic,
+            );
+        }
+        result
     }
 }
 
@@ -752,5 +831,143 @@ impl CommandRegistry {
     /// Returns all registered [`CommandSpec`]s sorted alphabetically by command name.
     pub fn list_commands(&self) -> Vec<CommandSpec> {
         self.backend.list_commands()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permission::DefaultPermissionManager;
+    use crate::server_api::testing::MockServerHandle;
+
+    #[test]
+    fn erased_command_handler_transfers_spec_errors_and_tab_completions_via_callbacks() {
+        struct SampleCmd;
+        impl CommandHandler for SampleCmd {
+            fn spec(&self) -> CommandSpec {
+                CommandSpec {
+                    name: "sample".to_string(),
+                    aliases: vec!["s1".to_string(), "s2".to_string()],
+                    description: "Sample command".to_string(),
+                    usage: "/sample <arg>".to_string(),
+                    permission: Some("sample.use".to_string()),
+                }
+            }
+            fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+                if ctx.args.first().map(String::as_str) == Some("err") {
+                    anyhow::bail!("sample execute failure");
+                }
+                Ok(())
+            }
+            fn tab_complete(&self, _ctx: &CommandContext) -> Vec<String> {
+                vec!["alpha".to_string(), "beta".to_string()]
+            }
+        }
+
+        let erased = ErasedCommandHandler::new(Arc::new(SampleCmd));
+        let mut panicked = false;
+        let spec = erased.spec(&mut |_| panicked = true).unwrap();
+        assert!(!panicked);
+        assert_eq!(spec.name, "sample");
+        assert_eq!(spec.aliases, vec!["s1", "s2"]);
+        assert_eq!(spec.description, "Sample command");
+        assert_eq!(spec.usage, "/sample <arg>");
+        assert_eq!(spec.permission.as_deref(), Some("sample.use"));
+
+        let server: Arc<dyn ServerHandle> = Arc::new(MockServerHandle::new());
+        let ctx = CommandContext {
+            sender: CommandSender::Console,
+            label: "sample".to_string(),
+            args: vec!["err".to_string()],
+            server: Arc::clone(&server),
+            bungee: BungeeApi::new(server),
+            permissions: Arc::new(DefaultPermissionManager::new()),
+            services: Arc::new(ServiceRegistry::new()),
+        };
+
+        let mut err_msg = None;
+        let mut panic_msg = None;
+        assert!(!erased.execute(
+            &ctx,
+            &mut |m| err_msg = Some(m.to_owned()),
+            &mut |m| panic_msg = Some(m.to_owned()),
+        ));
+        assert_eq!(err_msg.as_deref(), Some("sample execute failure"));
+        assert!(panic_msg.is_none());
+
+        let completions = erased.tab_complete(&ctx, &mut |_| panicked = true);
+        assert!(!panicked);
+        assert_eq!(completions, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn erased_command_handler_contains_drop_bomb_in_all_hooks_and_drop() {
+        struct SecondaryDropBomb;
+        impl Drop for SecondaryDropBomb {
+            fn drop(&mut self) {
+                panic!("secondary drop bomb must never be dropped");
+            }
+        }
+
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(SecondaryDropBomb);
+            }
+        }
+
+        struct DropBombCmd;
+        impl Drop for DropBombCmd {
+            fn drop(&mut self) {
+                std::panic::panic_any(DropBomb);
+            }
+        }
+        impl CommandHandler for DropBombCmd {
+            fn spec(&self) -> CommandSpec {
+                std::panic::panic_any(DropBomb)
+            }
+            fn execute(&self, _ctx: &CommandContext) -> anyhow::Result<()> {
+                std::panic::panic_any(DropBomb)
+            }
+            fn tab_complete(&self, _ctx: &CommandContext) -> Vec<String> {
+                std::panic::panic_any(DropBomb)
+            }
+        }
+
+        let erased = ErasedCommandHandler::new(Arc::new(DropBombCmd));
+
+        let mut spec_panic = None;
+        assert!(erased.spec(&mut |m| spec_panic = Some(m.to_owned())).is_none());
+        assert_eq!(spec_panic.as_deref(), Some("non-string panic payload"));
+
+        let server: Arc<dyn ServerHandle> = Arc::new(MockServerHandle::new());
+        let ctx = CommandContext {
+            sender: CommandSender::Console,
+            label: "bomb".to_string(),
+            args: Vec::new(),
+            server: Arc::clone(&server),
+            bungee: BungeeApi::new(server),
+            permissions: Arc::new(DefaultPermissionManager::new()),
+            services: Arc::new(ServiceRegistry::new()),
+        };
+
+        let mut exec_err = None;
+        let mut exec_panic = None;
+        assert!(!erased.execute(
+            &ctx,
+            &mut |m| exec_err = Some(m.to_owned()),
+            &mut |m| exec_panic = Some(m.to_owned()),
+        ));
+        assert!(exec_err.is_none());
+        assert_eq!(exec_panic.as_deref(), Some("non-string panic payload"));
+
+        let mut tab_panic = None;
+        assert!(erased
+            .tab_complete(&ctx, &mut |m| tab_panic = Some(m.to_owned()))
+            .is_empty());
+        assert_eq!(tab_panic.as_deref(), Some("non-string panic payload"));
+
+        // Dropping ErasedCommandHandler runs DropBombCmd::drop inside drop_erased without unwinding.
+        drop(erased);
     }
 }

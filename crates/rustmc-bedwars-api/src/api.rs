@@ -224,3 +224,17 @@ pub trait BedwarsApi: Send + Sync {
         Ok(chosen)
     }
 }
+
+/// Globally unique 128-bit cross-DSO schema identifier for `dyn BedwarsApi`
+/// (from which `Arc<dyn BedwarsApi>` derives its cross-DSO service schema ID).
+pub const BEDWARS_API_SCHEMA_ID: u128 = 0x7b4c_9e2a_51d0_4f83_a619_3c8e_02f4_9b51;
+
+// SAFETY: `rustmc-plugin`'s `build.rs` hashes `rustmc-bedwars-api/src` and `Cargo.toml`
+// (along with `rustmc-plugin`, `rustmc-types`, and workspace `Cargo.lock`) into
+// `PLUGIN_ABI_FINGERPRINT`, guaranteeing that any two DSOs matching `PLUGIN_ABI_FINGERPRINT`
+// compiled the exact same `BedwarsApi` trait definition, vtable layout, and ABI.
+// `Arc<dyn BedwarsApi>` automatically implements `CrossDsoService` via `rustmc-plugin`'s
+// blanket `Arc<T: CrossDsoService + ?Sized>` impl.
+unsafe impl rustmc_plugin::CrossDsoService for dyn BedwarsApi {
+    const SCHEMA_ID: u128 = BEDWARS_API_SCHEMA_ID;
+}

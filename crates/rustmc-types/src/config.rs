@@ -215,6 +215,9 @@ impl ServerConfig {
         if self.network.bind_address.trim().is_empty() {
             return Err("network.bind_address must not be empty".to_string());
         }
+        if self.network.handshake_timeout_secs == 0 {
+            return Err("network.handshake_timeout_secs must be greater than 0".to_string());
+        }
         if let Some(url) = &self.network.session_server_url {
             let trimmed = url.trim();
             if trimmed.is_empty()
@@ -246,6 +249,12 @@ impl ServerConfig {
         }
         if self.performance.tps == 0 {
             return Err("performance.tps must be greater than 0".to_string());
+        }
+        if self.performance.chunk_load_threads > 64 {
+            return Err(format!(
+                "performance.chunk_load_threads ({}) must be in 0..=64",
+                self.performance.chunk_load_threads
+            ));
         }
         if !self.performance.entity_activation_range.is_finite()
             || self.performance.entity_activation_range <= 0.0
@@ -291,6 +300,18 @@ impl ServerConfig {
     }
 }
 
+fn default_handshake_timeout_secs() -> u64 {
+    5
+}
+
+fn default_max_unauthenticated_conns_per_ip() -> usize {
+    8
+}
+
+fn default_max_play_packets_per_sec() -> u32 {
+    300
+}
+
 /// Network listener and protocol settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -304,6 +325,12 @@ pub struct NetworkConfig {
     pub compression_threshold: i32,
     pub favicon_path: Option<String>,
     pub read_timeout_secs: u64,
+    #[serde(default = "default_handshake_timeout_secs")]
+    pub handshake_timeout_secs: u64,
+    #[serde(default = "default_max_unauthenticated_conns_per_ip")]
+    pub max_unauthenticated_conns_per_ip: usize,
+    #[serde(default = "default_max_play_packets_per_sec")]
+    pub max_play_packets_per_sec: u32,
 }
 
 impl Default for NetworkConfig {
@@ -318,6 +345,9 @@ impl Default for NetworkConfig {
             compression_threshold: 256,
             favicon_path: None,
             read_timeout_secs: 30,
+            handshake_timeout_secs: default_handshake_timeout_secs(),
+            max_unauthenticated_conns_per_ip: default_max_unauthenticated_conns_per_ip(),
+            max_play_packets_per_sec: default_max_play_packets_per_sec(),
         }
     }
 }
@@ -434,6 +464,8 @@ pub struct PluginConfig {
     pub enabled: bool,
     pub directory: String,
     pub load_order: Vec<String>,
+    #[serde(default)]
+    pub example_plugin: bool,
 }
 
 impl Default for PluginConfig {
@@ -442,6 +474,7 @@ impl Default for PluginConfig {
             enabled: true,
             directory: "plugins".to_string(),
             load_order: Vec::new(),
+            example_plugin: false,
         }
     }
 }

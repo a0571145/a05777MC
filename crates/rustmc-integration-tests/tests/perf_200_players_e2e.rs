@@ -1301,6 +1301,9 @@ async fn perf_200_players_lobby_concurrent_load_and_memory() -> anyhow::Result<(
     cfg.network.max_players = 256;
     cfg.network.compression_threshold = 256;
     cfg.network.online_mode = false;
+    // Synthetic localhost wave tests open up to 25 concurrent pre-auth sockets from 127.0.0.1
+    // (exceeding the hardened production default of 8).
+    cfg.network.max_unauthenticated_conns_per_ip = 64;
     cfg.world.view_distance = 8;
     cfg.world.level_type = "empty".to_string();
     cfg.world.maps_dir = repo_root().join("maps").display().to_string();
@@ -1933,6 +1936,9 @@ async fn perf_160_players_multi_arena_bedwars_load() -> anyhow::Result<()> {
     cfg.network.max_players = 200;
     cfg.network.compression_threshold = 256;
     cfg.network.online_mode = false;
+    // Synthetic localhost wave tests open up to 25 concurrent pre-auth sockets from 127.0.0.1
+    // (exceeding the hardened production default of 8).
+    cfg.network.max_unauthenticated_conns_per_ip = 64;
     cfg.world.view_distance = 6;
     cfg.world.level_type = "empty".to_string();
     cfg.world.maps_dir = repo_root().join("maps").display().to_string();

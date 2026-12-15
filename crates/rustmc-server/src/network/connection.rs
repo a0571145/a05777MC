@@ -25,10 +25,11 @@ use rustmc_protocol::{
     StatusServerbound, VersionInfo, MC_BRAND_CHANNEL,
 };
 use rustmc_types::{
-    format_uuid_hyphenated, ChatComponent, GameProfile, MultiVersionConfig,
-    PlayerAbilities, ServerLanguage, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
+    format_uuid_hyphenated, ChatComponent, ChunkPos, EntityId, GameMode, GameProfile, Location,
+    MultiVersionConfig, PlayerAbilities, ServerLanguage, Slot, MC_VERSION_1_8_9,
+    PROTOCOL_VERSION_1_8_9,
 };
-use rustmc_world::PlayerState;
+use rustmc_world::{PlayerState, World};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -49,6 +50,13 @@ const CONFIG_PHASE_MAX_DURATION: Duration = Duration::from_secs(30);
 /// Timeout for external `SessionVerifier::verify_session` calls.
 const SESSION_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+type BeforePromoteHook = Arc<dyn Fn(&ServerInner, Uuid) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_BEFORE_PROMOTE_HOOK: parking_lot::Mutex<Option<BeforePromoteHook>> =
+    parking_lot::Mutex::new(None);
+
 struct ActiveConnGuard {
     server: Arc<ServerInner>,
 }
@@ -64,6 +72,47 @@ impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         if self.server.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.server.connections_drained.notify_waiters();
+        }
+    }
+}
+
+/// Per-connection token bucket limiting inbound Play-phase packets per second (PPS).
+///
+/// Configured via `network.max_play_packets_per_sec` (default `300`, burst `600`; `0` disables).
+struct PlayPpsLimiter {
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl PlayPpsLimiter {
+    fn new(max_pps: u32) -> Option<Self> {
+        if max_pps == 0 {
+            return None;
+        }
+        let rate = f64::from(max_pps);
+        let burst = (rate * 2.0).max(rate);
+        Some(Self {
+            rate,
+            burst,
+            tokens: burst,
+            last_refill: Instant::now(),
+        })
+    }
+
+    #[inline]
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
         }
     }
 }
@@ -212,6 +261,7 @@ impl PlayerSessionGuard {
                 .is_some()
         };
         if removed_current {
+            self.server.clear_player_chunk_stream(&self.player);
             if self.player.chunk_resync_due.lock().take().is_some() {
                 let _ = self.server.pending_chunk_resync_count.try_update(
                     Ordering::AcqRel,
@@ -368,10 +418,11 @@ pub fn resolve_login_protocol_localized(
 }
 
 /// Handles a single accepted TCP client connection from Handshaking through Play disconnect.
-pub async fn handle_connection(
+pub(crate) async fn handle_connection(
     server: Arc<ServerInner>,
     tcp_stream: TcpStream,
     peer_addr: SocketAddr,
+    unauth_guard: Option<crate::server::UnauthConnGuard>,
 ) -> anyhow::Result<()> {
     let _conn_guard = ActiveConnGuard::enter(Arc::clone(&server));
     let mut shutdown_rx = server.shutdown_rx.clone();
@@ -382,6 +433,8 @@ pub async fn handle_connection(
     // Cap pre-auth inbound packets tightly (64 KiB) to prevent memory amplification before login.
     stream.set_max_inbound_packet_size(64 * 1024);
     let timeout = Duration::from_secs(server.config.network.read_timeout_secs.max(5));
+    let handshake_timeout =
+        Duration::from_secs(server.config.network.handshake_timeout_secs.max(1)).min(timeout);
 
     let HandshakingServerbound::Handshake {
         protocol_version,
@@ -392,14 +445,15 @@ pub async fn handle_connection(
         _ = shutdown_rx.changed() => {
             return Ok(());
         }
-        res = tokio::time::timeout(timeout, stream.read_packet()) => {
+        res = tokio::time::timeout(handshake_timeout, stream.read_packet()) => {
             res??
         }
     };
 
     match next_state {
         NextState::Status => {
-            handle_status(server, stream, peer_addr, protocol_version, timeout).await
+            let _unauth_guard = unauth_guard;
+            handle_status(server, stream, peer_addr, protocol_version, handshake_timeout).await
         }
         NextState::Login => {
             handle_login_and_play(
@@ -409,6 +463,8 @@ pub async fn handle_connection(
                 protocol_version,
                 server_address,
                 timeout,
+                handshake_timeout,
+                unauth_guard,
             )
             .await
         }
@@ -433,6 +489,8 @@ pub async fn handle_connection(
                 protocol_version,
                 server_address,
                 timeout,
+                handshake_timeout,
+                unauth_guard,
             )
             .await
         }
@@ -506,8 +564,10 @@ async fn run_configuration_phase(
     translator: &VersionTranslator,
     version: ProtocolVersion,
     timeout: Duration,
+    ack_timeout: Duration,
     deferred_compression: Option<i32>,
 ) -> anyhow::Result<Option<ConfigPhaseResult>> {
+    const MAX_CONFIG_PHASE_PACKETS: usize = 64;
     let lang = server.config.language;
     let mut shutdown_rx = server.shutdown_rx.clone();
     if *shutdown_rx.borrow() {
@@ -516,7 +576,7 @@ async fn run_configuration_phase(
     }
 
     let hard_deadline = tokio::time::Instant::now() + CONFIG_PHASE_MAX_DURATION;
-    let ack_deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
+    let ack_deadline = (tokio::time::Instant::now() + ack_timeout).min(hard_deadline);
 
     let (ack_id, ack_payload) = tokio::select! {
         _ = shutdown_rx.changed() => {
@@ -572,6 +632,7 @@ async fn run_configuration_phase(
     ka_interval.tick().await;
     let mut next_ka_id: i64 = 1;
     let mut last_sent_ka_id: Option<i64> = None;
+    let mut config_packets: usize = 0;
 
     // Stage 1: buffer minecraft:brand + (on >= 766) ClientboundKnownPacks and flush ONCE.
     for (cfg_id, cfg_payload) in build_pre_known_packs_config_packets(version, "RustMC 1.8.9-26.4")
@@ -613,6 +674,25 @@ async fn run_configuration_phase(
                         Ok(pkt) => pkt,
                         Err(err) => return Err(err.into()),
                     };
+                    config_packets += 1;
+                    if config_packets > MAX_CONFIG_PHASE_PACKETS {
+                        tracing::warn!(
+                            version = %version,
+                            config_packets,
+                            limit = MAX_CONFIG_PHASE_PACKETS,
+                            "disconnecting client for exceeding configuration phase packet limit"
+                        );
+                        send_config_disconnect(
+                            stream,
+                            version,
+                            lang.tr(
+                                "§c配置阶段数据包过多，已断开连接。",
+                                "§cDisconnected: too many configuration packets.",
+                            ),
+                        )
+                        .await;
+                        return Err(anyhow::anyhow!("too many configuration phase packets"));
+                    }
                     deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
                     match ConfigServerbound::decode(cid, &cpayload, version) {
                         Ok(ConfigServerbound::ClientInformation {
@@ -729,6 +809,25 @@ async fn run_configuration_phase(
                     Ok(pkt) => pkt,
                     Err(err) => return Err(err.into()),
                 };
+                config_packets += 1;
+                if config_packets > MAX_CONFIG_PHASE_PACKETS {
+                    tracing::warn!(
+                        version = %version,
+                        config_packets,
+                        limit = MAX_CONFIG_PHASE_PACKETS,
+                        "disconnecting client for exceeding configuration phase packet limit"
+                    );
+                    send_config_disconnect(
+                        stream,
+                        version,
+                        lang.tr(
+                            "§c配置阶段数据包过多，已断开连接。",
+                            "§cDisconnected: too many configuration packets.",
+                        ),
+                    )
+                    .await;
+                    return Err(anyhow::anyhow!("too many configuration phase packets"));
+                }
                 deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
                 match ConfigServerbound::decode(cid, &cpayload, version) {
                     Ok(ConfigServerbound::ClientInformation {
@@ -794,15 +893,26 @@ async fn handle_status(
     mut stream: MinecraftStream<TcpStream>,
     peer_addr: SocketAddr,
     client_protocol: i32,
-    timeout: Duration,
+    handshake_timeout: Duration,
 ) -> anyhow::Result<()> {
     let mut shutdown_rx = server.shutdown_rx.clone();
     if *shutdown_rx.borrow() {
         return Ok(());
     }
+    let status_deadline = tokio::time::Instant::now() + handshake_timeout.saturating_mul(2);
+    let step_timeout = || -> Duration {
+        status_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(handshake_timeout)
+    };
+
+    let req_timeout = step_timeout();
+    if req_timeout.is_zero() {
+        anyhow::bail!("Status 请求超时");
+    }
     let req: StatusServerbound = tokio::select! {
         _ = shutdown_rx.changed() => return Ok(()),
-        res = tokio::time::timeout(timeout, stream.read_packet()) => res??,
+        res = tokio::time::timeout(req_timeout, stream.read_packet()) => res??,
     };
     if !matches!(req, StatusServerbound::Request) {
         anyhow::bail!("expected Status Request packet");
@@ -869,20 +979,37 @@ async fn handle_status(
     };
 
     let status_pkt = StatusClientbound::from_status_response_for_protocol(&status, client_protocol)?;
-    tokio::time::timeout(WRITE_TIMEOUT, stream.write_packet(&status_pkt))
+    let resp_timeout = step_timeout();
+    if resp_timeout.is_zero() {
+        anyhow::bail!("Status 响应写入超时");
+    }
+    tokio::time::timeout(resp_timeout, stream.write_packet(&status_pkt))
         .await
         .map_err(|_| anyhow::anyhow!("Status 响应写入超时"))??;
 
+    let ping_timeout = step_timeout();
+    if ping_timeout.is_zero() {
+        anyhow::bail!("Status Ping 读取超时");
+    }
     let ping_res = tokio::select! {
         _ = shutdown_rx.changed() => return Ok(()),
-        res = tokio::time::timeout(timeout, stream.read_packet::<StatusServerbound>()) => res,
+        res = tokio::time::timeout(ping_timeout, stream.read_packet::<StatusServerbound>()) => res,
     };
-    if let Ok(Ok(StatusServerbound::Ping { payload })) = ping_res {
-        let _ = tokio::time::timeout(
-            WRITE_TIMEOUT,
-            stream.write_packet(&StatusClientbound::Pong { payload }),
-        )
-        .await;
+    match ping_res {
+        Ok(Ok(StatusServerbound::Ping { payload })) => {
+            let pong_timeout = step_timeout();
+            if pong_timeout.is_zero() {
+                anyhow::bail!("Status Pong 写入超时");
+            }
+            tokio::time::timeout(
+                pong_timeout,
+                stream.write_packet(&StatusClientbound::Pong { payload }),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Status Pong 写入超时"))??;
+        }
+        Err(_) => anyhow::bail!("Status Ping 读取超时"),
+        Ok(Ok(_)) | Ok(Err(_)) => {}
     }
 
     Ok(())
@@ -919,7 +1046,7 @@ async fn flush_with_timeout(
     Ok(())
 }
 
-async fn write_translated_buffered(
+fn buffer_translated_only(
     stream: &mut MinecraftStream<TcpStream>,
     translator: &mut VersionTranslator,
     pkt: &PlayClientbound,
@@ -927,10 +1054,218 @@ async fn write_translated_buffered(
     let frames = translator.encode_play_clientbound(pkt)?;
     for (id, payload) in frames {
         stream.buffer_raw_packet(id, &payload)?;
-        if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
-            flush_with_timeout(stream, WRITE_TIMEOUT).await?;
+    }
+    Ok(())
+}
+
+struct PlayJoinPreChunkContext<'a> {
+    version: ProtocolVersion,
+    server: &'a ServerInner,
+    initial_world: &'a World,
+    entity_id: EntityId,
+    gamemode: GameMode,
+    spawn_loc: Location,
+    spawn_chunk: ChunkPos,
+    health: f32,
+    food: i32,
+    food_saturation: f32,
+    inventory_slots: Vec<Slot>,
+}
+
+struct LegacyJoinPayload {
+    prepared_chunks: Vec<(ChunkPos, Arc<[Arc<bytes::Bytes>]>)>,
+    tab_entries: Vec<PlayerListAddEntry>,
+    inventory_slots: Vec<Slot>,
+}
+
+/// Buffers Play Join Sequence packets 1..10b (`JoinGame` through `SetCenterChunk`) into
+/// `stream.write_buf` purely in memory (zero `.await`, zero threshold flushes).
+fn buffer_play_join_pre_chunks(
+    stream: &mut MinecraftStream<TcpStream>,
+    translator: &mut VersionTranslator,
+    ctx: PlayJoinPreChunkContext<'_>,
+) -> anyhow::Result<()> {
+    // 1. JoinGame (VersionTranslator also emits generic.attack_speed=1024.0 for 1.9+ when legacy_pvp_1_8=true)
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::JoinGame {
+            entity_id: ctx.entity_id,
+            gamemode: ctx.gamemode,
+            hardcore: ctx.server.config.world.hardcore,
+            dimension: ctx.initial_world.dimension(),
+            difficulty: ctx.initial_world.difficulty(),
+            max_players: ctx.server.config.network.max_players.min(u8::MAX as u32) as u8,
+            level_type: ctx.initial_world.level_type().to_string(),
+            reduced_debug_info: false,
+        },
+    )?;
+
+    // 2. MC|Brand (omitted on 1.20.2+ since minecraft:brand is already sent in Configuration)
+    if !ctx.version.uses_configuration_state() {
+        buffer_translated_only(
+            stream,
+            translator,
+            &PlayClientbound::PluginMessage {
+                channel: MC_BRAND_CHANNEL.to_string(),
+                data: encode_mc_brand("RustMC 1.8.9"),
+            },
+        )?;
+    }
+
+    // 2b. Play-state UpdateTags (emitted ONLY for 1.13–1.20.1 / 393..=763 using static cache;
+    // fixes water swimming/buoyancy & ladder climbing on real 1.13–1.20.1 clients, no-op otherwise)
+    if (393..=763).contains(&ctx.version.protocol) {
+        let tags_id = ctx.version.clientbound_ids_ref().update_tags;
+        if tags_id != NO_PACKET_ID {
+            let payload = encode_play_update_tags_cached(ctx.version);
+            stream.buffer_raw_packet(tags_id, &payload)?;
         }
     }
+
+    // 3. ServerDifficulty
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::ServerDifficulty {
+            difficulty: ctx.initial_world.difficulty(),
+        },
+    )?;
+
+    // 4. SpawnPosition
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::SpawnPosition {
+            location: ctx.spawn_loc.block_pos(),
+        },
+    )?;
+
+    // 5. PlayerAbilities
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::PlayerAbilities(PlayerAbilities::from_gamemode(ctx.gamemode)),
+    )?;
+
+    // 6. HeldItemChange(0)
+    buffer_translated_only(stream, translator, &PlayClientbound::HeldItemChange { slot: 0 })?;
+
+    // 7. TimeUpdate
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::TimeUpdate {
+            world_age: ctx.initial_world.world_age(),
+            time_of_day: ctx.initial_world.time_of_day(),
+        },
+    )?;
+
+    // 8. UpdateHealth
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::UpdateHealth {
+            health: ctx.health,
+            food: ctx.food,
+            food_saturation: ctx.food_saturation,
+        },
+    )?;
+
+    // 9. WindowItems (45 slots)
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: ctx.inventory_slots,
+        },
+    )?;
+
+    // 10. Pre-chunk state packets
+    // 1.20.3+ (>= 765) requires ChangeGameState(13 = Start waiting for level chunks) before chunks.
+    if ctx.version.protocol >= 765 {
+        buffer_translated_only(
+            stream,
+            translator,
+            &PlayClientbound::ChangeGameState {
+                reason: 13,
+                value: 0.0,
+            },
+        )?;
+    }
+    // 1.14+ (>= 477) requires SetCenterChunk before initial chunks.
+    if ctx.version.protocol >= 477 {
+        buffer_translated_only(
+            stream,
+            translator,
+            &PlayClientbound::SetCenterChunk {
+                chunk_x: ctx.spawn_chunk.x,
+                chunk_z: ctx.spawn_chunk.z,
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Buffers Play Join Sequence packets 11..13 (`PlayerListItem` through
+/// `PlayerListHeaderAndFooter`) into `stream.write_buf` purely in memory (zero `.await`).
+fn buffer_play_join_post_chunks(
+    stream: &mut MinecraftStream<TcpStream>,
+    translator: &mut VersionTranslator,
+    lang: ServerLanguage,
+    tab_entries: Vec<PlayerListAddEntry>,
+    spawn_loc: Location,
+    initial_ka_id: i32,
+) -> anyhow::Result<()> {
+    // 11. PlayerListItem(AddPlayer) for self + all currently online players (preserving textures!)
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(tab_entries)),
+    )?;
+
+    // 12. PlayerPositionAndLook
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::PlayerPositionAndLook {
+            x: spawn_loc.x,
+            y: spawn_loc.y,
+            z: spawn_loc.z,
+            yaw: spawn_loc.yaw,
+            pitch: spawn_loc.pitch,
+            flags: 0,
+        },
+    )?;
+
+    // 12b. Initial KeepAlive challenge sent before PlayerListHeaderAndFooter so clients
+    // echo it immediately upon completing login and sample true RTT within 1 round-trip.
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::KeepAlive {
+            keep_alive_id: initial_ka_id,
+        },
+    )?;
+
+    // 13. PlayerListHeaderAndFooter
+    buffer_translated_only(
+        stream,
+        translator,
+        &PlayClientbound::PlayerListHeaderAndFooter {
+            header: ChatComponent::from_legacy_str(lang.tr(
+                "§e§lRustMC §f全版本服务器",
+                "§e§la05777MC §fMulti-Version Server",
+            )),
+            footer: ChatComponent::from_legacy_str(lang.tr(
+                "§7支持 Minecraft 1.8.9 - 26.4+ • 祝你游戏愉快！",
+                "§7Minecraft 1.8.9 - 26.4+ • Have Fun!",
+            )),
+        },
+    )?;
+
     Ok(())
 }
 
@@ -1007,6 +1342,15 @@ async fn buffer_play_cancellable(
         }
         OutboundPacket::Play(pkt) => {
             let is_disconnect = matches!(**pkt, PlayClientbound::Disconnect { .. });
+            let is_non_essential = matches!(
+                **pkt,
+                PlayClientbound::EntityEquipment { .. }
+                    | PlayClientbound::EntityMetadata { .. }
+                    | PlayClientbound::SoundEffect { .. }
+                    | PlayClientbound::Particle { .. }
+                    | PlayClientbound::ChatMessage { .. }
+                    | PlayClientbound::Title(_)
+            );
             let teleport_dest = match &**pkt {
                 PlayClientbound::PlayerPositionAndLook { x, y, z, .. } => Some((*x, *y, *z)),
                 _ => None,
@@ -1022,12 +1366,37 @@ async fn buffer_play_cancellable(
                 );
                 *pending_teleport_dest = Some((tx, ty, tz, Instant::now()));
             }
-            let Ok(frames) = encoded else {
-                return PlayWriteStatus::IoError;
+            let frames = match encoded {
+                Ok(frames) => frames,
+                Err(rustmc_protocol::ProtocolError::PacketTooLarge { size, max })
+                    if is_non_essential =>
+                {
+                    tracing::warn!(
+                        player = %player.profile.name,
+                        size,
+                        max,
+                        "skipping oversized non-essential outbound Play packet during encoding"
+                    );
+                    return PlayWriteStatus::Ok;
+                }
+                Err(_) => return PlayWriteStatus::IoError,
             };
             for (id, payload) in frames {
-                if stream.buffer_raw_packet(id, &payload).is_err() {
-                    return PlayWriteStatus::IoError;
+                match stream.buffer_raw_packet(id, &payload) {
+                    Ok(()) => {}
+                    Err(rustmc_protocol::ProtocolError::PacketTooLarge { size, max })
+                        if is_non_essential =>
+                    {
+                        tracing::warn!(
+                            player = %player.profile.name,
+                            packet_id = id,
+                            size,
+                            max,
+                            "skipping oversized non-essential outbound Play frame"
+                        );
+                        continue;
+                    }
+                    Err(_) => return PlayWriteStatus::IoError,
                 }
                 if !is_disconnect && stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
                     let status = flush_play_cancellable(stream, player, shutdown_rx).await;
@@ -1041,6 +1410,7 @@ async fn buffer_play_cancellable(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_login_and_play(
     server: Arc<ServerInner>,
     mut stream: MinecraftStream<TcpStream>,
@@ -1048,6 +1418,8 @@ async fn handle_login_and_play(
     protocol_version: i32,
     server_address: String,
     timeout: Duration,
+    handshake_timeout: Duration,
+    mut unauth_guard: Option<crate::server::UnauthConnGuard>,
 ) -> anyhow::Result<()> {
     let lang = server.config.language;
     let mut shutdown_rx = server.shutdown_rx.clone();
@@ -1091,12 +1463,38 @@ async fn handle_login_and_play(
         }
     };
 
+    // Bound total pre-auth Login duration tightly so slowloris Login clients cannot hold
+    // unauthenticated slots across multi-step Login reads.
+    let login_deadline = Instant::now()
+        + handshake_timeout
+            .saturating_mul(3)
+            .clamp(Duration::from_secs(10), Duration::from_secs(20));
+    let step_timeout = |max_dur: Duration| -> Duration {
+        login_deadline
+            .saturating_duration_since(Instant::now())
+            .min(max_dur)
+    };
+    let enc_step_cap = handshake_timeout
+        .saturating_mul(2)
+        .min(Duration::from_secs(10));
+
+    let login_start_timeout = step_timeout(handshake_timeout);
+    if login_start_timeout.is_zero() {
+        send_login_disconnect(
+            &mut stream,
+            &translator,
+            lang.tr("§c登录握手超时。", "§cLogin handshake timed out."),
+        )
+        .await;
+        return Ok(());
+    }
+
     let (login_pkt_id, login_payload) = tokio::select! {
         _ = shutdown_rx.changed() => {
             send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
             return Ok(());
         }
-        res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
+        res = tokio::time::timeout(login_start_timeout, stream.read_raw_packet()) => {
             match res {
                 Ok(Ok(pkt)) => pkt,
                 Ok(Err(err)) => return Err(err.into()),
@@ -1111,7 +1509,7 @@ async fn handle_login_and_play(
             }
         }
     };
-    let (name, _client_uuid, profile_public_key) =
+    let (name, client_uuid, profile_public_key) =
         match translator.decode_login_start_full(login_pkt_id, &login_payload) {
             Ok(decoded) => decoded,
             Err(err) => {
@@ -1168,6 +1566,11 @@ async fn handle_login_and_play(
             rand::rngs::OsRng.fill_bytes(&mut salt_bytes);
             let salt = i64::from_be_bytes(salt_bytes);
             let server_kp = rustmc_protocol::X25519KeyPair::from_private_bytes(priv_bytes);
+            for b in &mut priv_bytes {
+                // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
             let should_authenticate = server.session_verifier.should_authenticate();
 
             let (req_id, req_payload) = translator.encode_v26_4_key_request(
@@ -1178,12 +1581,22 @@ async fn handle_login_and_play(
             );
             write_raw_with_timeout(&mut stream, req_id, &req_payload, WRITE_TIMEOUT).await?;
 
+            let enc_resp_timeout = step_timeout(enc_step_cap);
+            if enc_resp_timeout.is_zero() {
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr("§c加密握手超时。", "§cEncryption handshake timed out."),
+                )
+                .await;
+                return Ok(());
+            }
             let (resp_id, resp_payload) = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                     return Ok(());
                 }
-                res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
+                res = tokio::time::timeout(enc_resp_timeout, stream.read_raw_packet()) => {
                     match res {
                         Ok(Ok(pkt)) => pkt,
                         Ok(Err(err)) => return Err(err.into()),
@@ -1216,12 +1629,25 @@ async fn handle_login_and_play(
                     }
                 };
 
+            let crypto_wait_timeout = step_timeout(enc_step_cap);
+            if crypto_wait_timeout.is_zero() {
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr(
+                        "§c认证队列繁忙，请稍后重试。",
+                        "§cAuthentication queue is busy. Please try again shortly.",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
             let _crypto_permit = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                     return Ok(());
                 }
-                res = tokio::time::timeout(timeout, Arc::clone(&server.crypto_semaphore).acquire_owned()) => {
+                res = tokio::time::timeout(crypto_wait_timeout, Arc::clone(&server.crypto_semaphore).acquire_owned()) => {
                     match res {
                         Ok(Ok(p)) => p,
                         _ => {
@@ -1312,14 +1738,18 @@ async fn handle_login_and_play(
                     match res {
                         Ok(Ok(prof)) => prof,
                         Ok(Err(err)) => {
+                            tracing::debug!(
+                                player = %name,
+                                error = %err,
+                                "26.4+ online session verification failed"
+                            );
                             send_login_disconnect(
                                 &mut stream,
                                 &translator,
-                                &if lang.is_en() {
-                                    format!("§cSession verification failed: {err}")
-                                } else {
-                                    format!("§c正版会话验证失败：{err}")
-                                },
+                                lang.tr(
+                                    "§c正版会话验证失败，请重启正版客户端后重试。",
+                                    "§cFailed to verify your Minecraft session. Please restart your client and try again.",
+                                ),
                             )
                             .await;
                             return Ok(());
@@ -1352,12 +1782,25 @@ async fn handle_login_and_play(
                 &iv_pair.outbound_iv(rustmc_protocol::SessionSide::Server),
             );
 
+            let opts_ack_timeout = step_timeout(enc_step_cap);
+            if opts_ack_timeout.is_zero() {
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr(
+                        "§c等待客户端加密确认超时。",
+                        "§cTimed out waiting for encryption options acknowledgement.",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
             let (ack_id, ack_payload) = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                     return Ok(());
                 }
-                res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
+                res = tokio::time::timeout(opts_ack_timeout, stream.read_raw_packet()) => {
                     match res {
                         Ok(Ok(pkt)) => pkt,
                         Ok(Err(err)) => return Err(err.into()),
@@ -1426,7 +1869,7 @@ async fn handle_login_and_play(
         }
 
         let mut verify_token = [0u8; 4];
-        rand::thread_rng().fill_bytes(&mut verify_token);
+        rand::rngs::OsRng.fill_bytes(&mut verify_token);
 
         let should_authenticate = server.session_verifier.should_authenticate();
         let (req_id, req_payload) = translator.encode_encryption_request(
@@ -1437,12 +1880,22 @@ async fn handle_login_and_play(
         );
         write_raw_with_timeout(&mut stream, req_id, &req_payload, WRITE_TIMEOUT).await?;
 
+        let enc_resp_timeout = step_timeout(enc_step_cap);
+        if enc_resp_timeout.is_zero() {
+            send_login_disconnect(
+                &mut stream,
+                &translator,
+                lang.tr("§c加密握手超时。", "§cEncryption handshake timed out."),
+            )
+            .await;
+            return Ok(());
+        }
         let (resp_id, resp_payload) = tokio::select! {
             _ = shutdown_rx.changed() => {
                 send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                 return Ok(());
             }
-            res = tokio::time::timeout(timeout, stream.read_raw_packet()) => {
+            res = tokio::time::timeout(enc_resp_timeout, stream.read_raw_packet()) => {
                 match res {
                     Ok(Ok(pkt)) => pkt,
                     Ok(Err(err)) => return Err(err.into()),
@@ -1475,12 +1928,25 @@ async fn handle_login_and_play(
                 }
             };
 
+        let crypto_wait_timeout = step_timeout(enc_step_cap);
+        if crypto_wait_timeout.is_zero() {
+            send_login_disconnect(
+                &mut stream,
+                &translator,
+                lang.tr(
+                    "§c认证队列繁忙，请稍后重试。",
+                    "§cAuthentication queue is busy. Please try again shortly.",
+                ),
+            )
+            .await;
+            return Ok(());
+        }
         let _crypto_permit = tokio::select! {
             _ = shutdown_rx.changed() => {
                 send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
                 return Ok(());
             }
-            res = tokio::time::timeout(timeout, Arc::clone(&server.crypto_semaphore).acquire_owned()) => {
+            res = tokio::time::timeout(crypto_wait_timeout, Arc::clone(&server.crypto_semaphore).acquire_owned()) => {
                 match res {
                     Ok(Ok(p)) => p,
                     _ => {
@@ -1498,36 +1964,52 @@ async fn handle_login_and_play(
             }
         };
 
-        match challenge {
+        let mut secret_16 = match challenge {
             EncryptionVerifyChallenge::EncryptedToken(encrypted_token) => {
                 let kp = server.rsa_keypair.clone();
-                let decrypt_res =
-                    tokio::task::spawn_blocking(move || kp.decrypt_pkcs1(&encrypted_token)).await;
-                let decrypted_token = match decrypt_res {
-                    Ok(Ok(tok)) => tok,
-                    _ => {
+                let expected_token = verify_token;
+                // Unconditionally decrypt BOTH encrypted_token and shared_secret in ONE blocking
+                // task (never short-circuiting on token failure) so timing and error paths cannot
+                // act as a Bleichenbacher PKCS#1 v1.5 padding oracle.
+                let decrypt_res = tokio::task::spawn_blocking(move || {
+                    let token_valid = kp
+                        .decrypt_pkcs1(&encrypted_token)
+                        .is_ok_and(|tok| rustmc_protocol::ct_eq(&tok, &expected_token));
+                    let secret = kp.decrypt_pkcs1_implicit_reject(&shared_secret);
+                    (token_valid, secret)
+                })
+                .await;
+                match decrypt_res {
+                    Ok((true, secret)) => secret,
+                    Ok((false, mut secret)) => {
+                        for b in &mut secret {
+                            // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+                            unsafe { std::ptr::write_volatile(b, 0) };
+                        }
+                        std::sync::atomic::compiler_fence(Ordering::SeqCst);
                         send_login_disconnect(
                             &mut stream,
                             &translator,
                             lang.tr(
-                                "§c加密校验令牌解密失败。",
-                                "§cFailed to decrypt encryption verify token.",
+                                "§c加密握手验证失败。",
+                                "§cEncryption handshake verification failed.",
                             ),
                         )
                         .await;
                         return Ok(());
                     }
-                };
-                if decrypted_token.as_slice() != verify_token {
-                    send_login_disconnect(
-                        &mut stream,
-                        &translator,
-                        lang.tr(
-                            "§c加密校验令牌不匹配。",
-                            "§cEncryption verify token mismatch.",
-                        ),
-                    ).await;
-                    return Ok(());
+                    Err(_) => {
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            lang.tr(
+                                "§c加密握手验证失败。",
+                                "§cEncryption handshake verification failed.",
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
                 }
             }
             EncryptionVerifyChallenge::SignedSalt { salt, signature } => {
@@ -1567,72 +2049,79 @@ async fn handle_login_and_play(
                     .await;
                     return Ok(());
                 }
-                if !server
-                    .session_verifier
-                    .verify_profile_public_key(version.protocol, _client_uuid, pk)
-                {
-                    send_login_disconnect(
-                        &mut stream,
-                        &translator,
-                        lang.tr(
-                            "§c无法验证玩家公钥的 Mojang 签名证书。",
-                            "§cFailed to verify Mojang certificate for player public key.",
-                        ),
-                    )
-                    .await;
-                    return Ok(());
-                }
                 let mut signed_msg = Vec::with_capacity(verify_token.len() + 8);
                 signed_msg.extend_from_slice(&verify_token);
                 signed_msg.extend_from_slice(&salt.to_be_bytes());
-                let pubkey_der = pk.public_key.clone();
-                let sig_ok = tokio::task::spawn_blocking(move || {
-                    verify_pkcs1v15_sha256_der(&pubkey_der, &signed_msg, &signature)
-                })
-                .await
-                .unwrap_or(false);
-                if !sig_ok {
-                    send_login_disconnect(
-                        &mut stream,
-                        &translator,
-                        lang.tr(
-                            "§c加密挑战签名校验失败。",
-                            "§cEncryption challenge signature verification failed.",
-                        ),
-                    )
-                    .await;
-                    return Ok(());
-                }
-            }
-        }
+                let verifier = Arc::clone(&server.session_verifier);
+                let kp = server.rsa_keypair.clone();
+                let pk_owned = pk.clone();
+                let proto = version.protocol;
 
-        let kp = server.rsa_keypair.clone();
-        let decrypted_secret = match tokio::task::spawn_blocking(move || kp.decrypt_pkcs1(&shared_secret)).await {
-            Ok(Ok(sec)) => sec,
-            _ => {
-                send_login_disconnect(
-                    &mut stream,
-                    &translator,
-                    lang.tr("§c共享密钥解密失败。", "§cFailed to decrypt shared secret."),
-                ).await;
-                return Ok(());
+                enum SignedSaltOutcome {
+                    CertInvalid,
+                    SigInvalid,
+                    Verified([u8; 16]),
+                }
+
+                // Run RSA-4096 cert verification, player RSA-SHA256 signature verification, and
+                // RSA-1024 implicit-rejection decryption inside one blocking task so CPU-heavy
+                // RSA verification never blocks Tokio async workers.
+                let outcome = tokio::task::spawn_blocking(move || {
+                    if !verifier.verify_profile_public_key(proto, client_uuid, &pk_owned) {
+                        return SignedSaltOutcome::CertInvalid;
+                    }
+                    if !verify_pkcs1v15_sha256_der(&pk_owned.public_key, &signed_msg, &signature) {
+                        return SignedSaltOutcome::SigInvalid;
+                    }
+                    SignedSaltOutcome::Verified(kp.decrypt_pkcs1_implicit_reject(&shared_secret))
+                })
+                .await;
+
+                match outcome {
+                    Ok(SignedSaltOutcome::Verified(secret)) => secret,
+                    Ok(SignedSaltOutcome::CertInvalid) => {
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            lang.tr(
+                                "§c无法验证玩家公钥的 Mojang 签名证书。",
+                                "§cFailed to verify Mojang certificate for player public key.",
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    Ok(SignedSaltOutcome::SigInvalid) | Err(_) => {
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            lang.tr(
+                                "§c加密挑战签名校验失败。",
+                                "§cEncryption challenge signature verification failed.",
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
             }
         };
         drop(_crypto_permit);
 
-        let Ok(secret_16): Result<[u8; 16], _> = decrypted_secret.try_into() else {
-            send_login_disconnect(
-                &mut stream,
-                &translator,
-                lang.tr("§c无效的 AES 共享密钥长度。", "§cInvalid AES shared secret length."),
-            ).await;
-            return Ok(());
-        };
-
+        // RFC 5246 §7.4.7.1 + draft-irtf-cfrg-rsa-guidance-10 §7.2 Deterministic Implicit
+        // Rejection: unconditionally enable stream encryption and run session verification
+        // without branching on padding validity or secret length, so valid, wrong-length, and
+        // invalid-padding ciphertexts are indistinguishable across single AND repeated queries.
         stream.enable_encryption(&secret_16);
 
         let server_hash =
             mojang_server_hash("", &secret_16, server.rsa_keypair.public_key_der());
+        for b in &mut secret_16 {
+            // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+
         let verified_profile = tokio::select! {
             _ = shutdown_rx.changed() => {
                 send_login_disconnect(&mut stream, &translator, shutdown_disconnect_msg(lang)).await;
@@ -1645,14 +2134,18 @@ async fn handle_login_and_play(
                 match res {
                     Ok(Ok(prof)) => prof,
                     Ok(Err(err)) => {
+                        tracing::debug!(
+                            player = %name,
+                            error = %err,
+                            "online session verification failed"
+                        );
                         send_login_disconnect(
                             &mut stream,
                             &translator,
-                            &if lang.is_en() {
-                                format!("§cSession verification failed: {err}")
-                            } else {
-                                format!("§c正版会话验证失败：{err}")
-                            },
+                            lang.tr(
+                                "§c正版会话验证失败，请重启正版客户端后重试。",
+                                "§cFailed to verify your Minecraft session. Please restart your client and try again.",
+                            ),
                         )
                         .await;
                         return Ok(());
@@ -1672,6 +2165,25 @@ async fn handle_login_and_play(
                 }
             }
         };
+
+        // V-02: Minecraft 1.19.1-1.19.2 (protocol 760) V2 ProfilePublicKey certificates bind
+        // `client_uuid` from LoginStart; enforce equality with the Mojang-authenticated UUID.
+        if version.protocol == 760
+            && profile_public_key.is_some()
+            && client_uuid != Some(verified_profile.uuid)
+        {
+            send_login_disconnect(
+                &mut stream,
+                &translator,
+                lang.tr(
+                    "§c玩家公钥证书 UUID 与正版会话账号不匹配。",
+                    "§cPlayer public key UUID does not match authenticated profile.",
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+
         (verified_profile, peer_addr, false)
         }
     } else {
@@ -1735,45 +2247,86 @@ async fn handle_login_and_play(
         None
     };
 
-    // LoginSuccess (version-specific UUID/properties/options format)
-    let (succ_id, succ_payload) =
-        translator.encode_login_success(profile.uuid, &profile.name, &profile.properties);
-    write_raw_with_timeout(&mut stream, succ_id, &succ_payload, WRITE_TIMEOUT).await?;
-
-    // Raise inbound limit for Config/Play (256 KiB — well above vanilla's 32 KiB serverbound
-    // PluginMessage/Book limit while blocking 8 MiB inbound zlib decompression amplification).
-    stream.set_max_inbound_packet_size(256 * 1024);
-
-    // === 1.20.2+ (Protocol 764+) Two-Stage Configuration Phase ===
-    let mut config_view_distance: Option<u8> = None;
-    let mut config_skin_parts: Option<u8> = None;
-    let mut config_brand: Option<String> = None;
-
-    if version.uses_configuration_state() {
-        let Some(cfg_res) = run_configuration_phase(
-            &server,
-            &mut stream,
-            &translator,
-            version,
-            timeout,
-            deferred_compression,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        config_view_distance = cfg_res.view_distance;
-        config_skin_parts = cfg_res.skin_parts;
-        config_brand = cfg_res.brand;
-    }
-
-    // === Play Join Sequence ===
-    let entity_id = server.allocate_entity_id();
+    let norm_threshold = if threshold < 0 { -1 } else { threshold };
     let initial_world_name = server.default_world_name.clone();
     let initial_world = server.default_world();
     let spawn_loc = initial_world.spawn_location();
-    let gamemode = server.config.world.gamemode;
+    let spawn_chunk = spawn_loc.chunk_pos();
     let server_vd_cap = server.config.world.view_distance.clamp(2, 16);
+
+    // LoginSuccess payload (version-specific UUID/properties/options format)
+    let (succ_id, succ_payload) =
+        translator.encode_login_success(profile.uuid, &profile.name, &profile.properties);
+
+    // For `< 1.20.2` (no Configuration phase), view distance is already known. Pre-encode the
+    // immediate initial chunks off-Tokio BEFORE `login_reservation.promote(...)` and BEFORE
+    // buffering `LoginSuccess`, so:
+    //   1. Banned/shutdown/rejected clients at `promote()` receive ONLY `LoginClientbound::Disconnect`
+    //      with zero buffered or flushed Play/Chunk/TabList packets.
+    //   2. Once `promote()` succeeds, `LoginSuccess..HeaderAndFooter` -> chunk stream queueing ->
+    //      tablist/entity sync -> `PlayerJoinEvent` executes 100% synchronously (zero `.await`,
+    //      zero `?`), followed by a single cancellable flush (`flush_play_cancellable`).
+    let (legacy_pre_encoded, config_view_distance, config_skin_parts, config_brand) =
+        if !version.uses_configuration_state() {
+            let legacy_chunks = chunks_in_radius(spawn_chunk, server_vd_cap as i32);
+            let budget = server.effective_max_chunks_per_tick();
+            let immediate_count = budget
+                .min(legacy_chunks.len())
+                .max(1)
+                .min(legacy_chunks.len());
+            let encoded: Vec<_> = server
+                .get_or_encode_chunks_async(
+                    &initial_world_name,
+                    &initial_world,
+                    &legacy_chunks[..immediate_count],
+                    version,
+                    norm_threshold,
+                )
+                .await
+                .into_iter()
+                .filter(|(_, frames)| !frames.is_empty())
+                .collect();
+            (Some((legacy_chunks, immediate_count, encoded)), None, None, None)
+        } else {
+            // === 1.20.2+ (Protocol 764+) Two-Stage Configuration Phase ===
+            write_raw_with_timeout(&mut stream, succ_id, &succ_payload, WRITE_TIMEOUT).await?;
+
+            // Raise inbound limit for Config/Play (256 KiB — well above vanilla's 32 KiB serverbound
+            // PluginMessage/Book limit while blocking 8 MiB inbound zlib decompression amplification).
+            stream.set_max_inbound_packet_size(256 * 1024);
+
+            let ack_timeout = step_timeout(handshake_timeout);
+            if ack_timeout.is_zero() {
+                send_login_disconnect(
+                    &mut stream,
+                    &translator,
+                    lang.tr(
+                        "§c等待 LoginAcknowledged 超时。",
+                        "§cTimed out waiting for LoginAcknowledged.",
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            let Some(cfg_res) = run_configuration_phase(
+                &server,
+                &mut stream,
+                &translator,
+                version,
+                timeout,
+                ack_timeout,
+                deferred_compression,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            (None, cfg_res.view_distance, cfg_res.skin_parts, cfg_res.brand)
+        };
+
+    // === Play Join Sequence ===
+    let entity_id = server.allocate_entity_id();
+    let gamemode = server.config.world.gamemode;
     let view_distance = config_view_distance
         .unwrap_or(server_vd_cap)
         .clamp(2, server_vd_cap);
@@ -1797,261 +2350,164 @@ async fn handle_login_and_play(
         player_state.client_brand = Some(brand);
     }
 
-    // 1..9 + pre-chunk metadata: buffer initial Play Join state packets and flush in ONE batch.
-    // 1. JoinGame (VersionTranslator also emits generic.attack_speed=1024.0 for 1.9+ when legacy_pvp_1_8=true)
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::JoinGame {
-            entity_id,
+    let initial_health = player_state.health;
+    let initial_food = player_state.food;
+    let initial_saturation = player_state.food_saturation;
+    let initial_slots = player_state.inventory.slots().to_vec();
+
+    let (
+        initial_chunks,
+        immediate_count,
+        seen_in_initial_tab,
+        initial_ka_id,
+        initial_ka_sent_at,
+        legacy_join_payload,
+    ) = if let Some((legacy_chunks, immediate_count, prepared_initial)) = legacy_pre_encoded {
+        // `< 1.20.2`: record loaded initial chunks and snapshot initial TabList BEFORE promote(),
+        // keeping `stream.write_buf` completely empty until `promote()` succeeds.
+        for (cpos, _) in &prepared_initial {
+            player_state.loaded_chunks.insert(*cpos);
+        }
+        let existing_players = server.all_players();
+        let seen_in_initial_tab: HashSet<Uuid> =
+            existing_players.iter().map(|p| p.profile.uuid).collect();
+        let self_entry = PlayerListAddEntry {
+            profile: profile.clone(),
             gamemode,
-            hardcore: server.config.world.hardcore,
-            dimension: initial_world.dimension(),
-            difficulty: initial_world.difficulty(),
-            max_players: server.config.network.max_players.min(u8::MAX as u32) as u8,
-            level_type: initial_world.level_type().to_string(),
-            reduced_debug_info: false,
-        },
-    )
-    .await?;
-
-    // 2. MC|Brand (omitted on 1.20.2+ since minecraft:brand is already sent in Configuration)
-    if !version.uses_configuration_state() {
-        write_translated_buffered(
+            ping: 0,
+            display_name: None,
+        };
+        let mut tab_entries = Vec::with_capacity(existing_players.len() + 1);
+        tab_entries.push(self_entry);
+        for other in &existing_players {
+            tab_entries.push(other.to_player_list_entry());
+        }
+        let initial_ka_id = server.next_keep_alive_id();
+        let initial_ka_sent_at = Instant::now();
+        (
+            legacy_chunks,
+            immediate_count,
+            seen_in_initial_tab,
+            initial_ka_id,
+            initial_ka_sent_at,
+            Some(LegacyJoinPayload {
+                prepared_chunks: prepared_initial,
+                tab_entries,
+                inventory_slots: initial_slots,
+            }),
+        )
+    } else {
+        // `>= 1.20.2`: LoginSuccess + Configuration phase already ran on the wire, so stream the
+        // Play Join Sequence (1..13) BEFORE promoting into `server.players`.
+        buffer_play_join_pre_chunks(
             &mut stream,
             &mut translator,
-            &PlayClientbound::PluginMessage {
-                channel: MC_BRAND_CHANNEL.to_string(),
-                data: encode_mc_brand("RustMC 1.8.9"),
+            PlayJoinPreChunkContext {
+                version,
+                server: &server,
+                initial_world: &initial_world,
+                entity_id,
+                gamemode,
+                spawn_loc,
+                spawn_chunk,
+                health: initial_health,
+                food: initial_food,
+                food_saturation: initial_saturation,
+                inventory_slots: initial_slots,
             },
-        )
-        .await?;
-    }
+        )?;
+        flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
 
-    // 2b. Play-state UpdateTags (emitted ONLY for 1.13–1.20.1 / 393..=763 using static cache;
-    // fixes water swimming/buoyancy & ladder climbing on real 1.13–1.20.1 clients, no-op otherwise)
-    if (393..=763).contains(&version.protocol) {
-        let tags_id = version.clientbound_ids_ref().update_tags;
-        if tags_id != NO_PACKET_ID {
-            let payload = encode_play_update_tags_cached(version);
-            stream.buffer_raw_packet(tags_id, &payload)?;
-            if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+        let initial_chunks = chunks_in_radius(spawn_chunk, view_distance as i32);
+        let budget = server.effective_max_chunks_per_tick();
+        let immediate_count = budget
+            .min(initial_chunks.len())
+            .max(1)
+            .min(initial_chunks.len());
+        // Offload initial chunk disk I/O + wire encoding to the bounded ChunkLoadPool (off-Tokio).
+        // Zero locks are held across this `.await`.
+        let prepared_initial: Vec<_> = server
+            .get_or_encode_chunks_async(
+                &initial_world_name,
+                &initial_world,
+                &initial_chunks[..immediate_count],
+                version,
+                norm_threshold,
+            )
+            .await
+            .into_iter()
+            .filter(|(_, frames)| !frames.is_empty())
+            .collect();
+
+        let initial_chunk_count = prepared_initial.len() as i32;
+        if version.protocol >= 764 && initial_chunk_count > 0 {
+            buffer_translated_only(
+                &mut stream,
+                &mut translator,
+                &PlayClientbound::ChunkBatchStart,
+            )?;
+        }
+        let mut chunks_since_flush = 0usize;
+        for (cpos, frames) in prepared_initial {
+            for frame in frames.iter() {
+                stream.buffer_preframed(frame.as_ref());
+            }
+            player_state.loaded_chunks.insert(cpos);
+            chunks_since_flush += 1;
+            if chunks_since_flush >= 16
+                || stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES
+            {
                 flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
+                chunks_since_flush = 0;
             }
         }
-    }
-
-    // 3. ServerDifficulty
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::ServerDifficulty {
-            difficulty: initial_world.difficulty(),
-        },
-    )
-    .await?;
-
-    // 4. SpawnPosition
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::SpawnPosition {
-            location: spawn_loc.block_pos(),
-        },
-    )
-    .await?;
-
-    // 5. PlayerAbilities
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::PlayerAbilities(PlayerAbilities::from_gamemode(gamemode)),
-    )
-    .await?;
-
-    // 6. HeldItemChange(0)
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::HeldItemChange { slot: 0 },
-    )
-    .await?;
-
-    // 7. TimeUpdate
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::TimeUpdate {
-            world_age: initial_world.world_age(),
-            time_of_day: initial_world.time_of_day(),
-        },
-    )
-    .await?;
-
-    // 8. UpdateHealth
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::UpdateHealth {
-            health: player_state.health,
-            food: player_state.food,
-            food_saturation: player_state.food_saturation,
-        },
-    )
-    .await?;
-
-    // 9. WindowItems (45 slots)
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::WindowItems {
-            window_id: 0,
-            slots: player_state.inventory.slots().to_vec(),
-        },
-    )
-    .await?;
-
-    // 10. Initial ChunkData batch within view distance
-    // 1.20.3+ (>= 765) requires ChangeGameState(13 = Start waiting for level chunks) before chunks.
-    if version.protocol >= 765 {
-        write_translated_buffered(
-            &mut stream,
-            &mut translator,
-            &PlayClientbound::ChangeGameState {
-                reason: 13,
-                value: 0.0,
-            },
-        )
-        .await?;
-    }
-    let spawn_chunk = spawn_loc.chunk_pos();
-    // 1.14+ (>= 477) requires SetCenterChunk before initial chunks.
-    if version.protocol >= 477 {
-        write_translated_buffered(
-            &mut stream,
-            &mut translator,
-            &PlayClientbound::SetCenterChunk {
-                chunk_x: spawn_chunk.x,
-                chunk_z: spawn_chunk.z,
-            },
-        )
-        .await?;
-    }
-    flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
-
-    let norm_threshold = if threshold < 0 { -1 } else { threshold };
-    let initial_chunks = chunks_in_radius(spawn_chunk, view_distance as i32);
-    let mut prepared_initial = Vec::with_capacity(initial_chunks.len());
-    for cpos in initial_chunks {
-        if let Some(frames) =
-            server.get_or_encode_chunk_wire_frames(&initial_world, cpos, version, norm_threshold)
-        {
-            if !frames.is_empty() {
-                prepared_initial.push((cpos, frames));
-            }
+        if version.protocol >= 764 && initial_chunk_count > 0 {
+            buffer_translated_only(
+                &mut stream,
+                &mut translator,
+                &PlayClientbound::ChunkBatchFinished {
+                    batch_size: initial_chunk_count,
+                },
+            )?;
         }
-    }
-    let initial_chunk_count = prepared_initial.len() as i32;
-    if version.protocol >= 764 && initial_chunk_count > 0 {
-        write_translated_buffered(
-            &mut stream,
-            &mut translator,
-            &PlayClientbound::ChunkBatchStart,
-        )
-        .await?;
-    }
-    let mut chunks_since_flush = 0usize;
-    for (cpos, frames) in prepared_initial {
-        for frame in frames.iter() {
-            stream.buffer_preframed(frame.as_ref());
-        }
-        player_state.loaded_chunks.insert(cpos);
-        chunks_since_flush += 1;
-        if chunks_since_flush >= 16 || stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
-            flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
-            chunks_since_flush = 0;
-        }
-    }
-    if version.protocol >= 764 && initial_chunk_count > 0 {
-        write_translated_buffered(
-            &mut stream,
-            &mut translator,
-            &PlayClientbound::ChunkBatchFinished {
-                batch_size: initial_chunk_count,
-            },
-        )
-        .await?;
-    }
-    flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
+        flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
 
-    // 11..13: buffer TabList + PlayerPositionAndLook + Initial KeepAlive + Header/Footer and flush ONCE.
-    // 11. PlayerListItem(AddPlayer) for self + all currently online players (preserving textures!)
-    let existing_players = server.all_players();
-    let seen_in_initial_tab: HashSet<Uuid> =
-        existing_players.iter().map(|p| p.profile.uuid).collect();
-    let self_entry = PlayerListAddEntry {
-        profile: profile.clone(),
-        gamemode,
-        ping: 0,
-        display_name: None,
+        // 11..13: buffer TabList + PlayerPositionAndLook + Initial KeepAlive + Header/Footer and flush ONCE.
+        let existing_players = server.all_players();
+        let seen_in_initial_tab: HashSet<Uuid> =
+            existing_players.iter().map(|p| p.profile.uuid).collect();
+        let self_entry = PlayerListAddEntry {
+            profile: profile.clone(),
+            gamemode,
+            ping: 0,
+            display_name: None,
+        };
+        let mut tab_entries = Vec::with_capacity(existing_players.len() + 1);
+        tab_entries.push(self_entry);
+        for other in &existing_players {
+            tab_entries.push(other.to_player_list_entry());
+        }
+        let initial_ka_id = server.next_keep_alive_id();
+        let initial_ka_sent_at = Instant::now();
+        buffer_play_join_post_chunks(
+            &mut stream,
+            &mut translator,
+            lang,
+            tab_entries,
+            spawn_loc,
+            initial_ka_id,
+        )?;
+        flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
+
+        (
+            initial_chunks,
+            immediate_count,
+            seen_in_initial_tab,
+            initial_ka_id,
+            initial_ka_sent_at,
+            None,
+        )
     };
-    let mut tab_entries = Vec::with_capacity(existing_players.len() + 1);
-    tab_entries.push(self_entry.clone());
-    for other in &existing_players {
-        tab_entries.push(other.to_player_list_entry());
-    }
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(tab_entries)),
-    )
-    .await?;
-
-    // 12. PlayerPositionAndLook
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::PlayerPositionAndLook {
-            x: spawn_loc.x,
-            y: spawn_loc.y,
-            z: spawn_loc.z,
-            yaw: spawn_loc.yaw,
-            pitch: spawn_loc.pitch,
-            flags: 0,
-        },
-    )
-    .await?;
-
-    // 12b. Initial KeepAlive challenge sent before PlayerListHeaderAndFooter so clients
-    // echo it immediately upon completing login and sample true RTT within 1 round-trip.
-    let initial_ka_id = server.next_keep_alive_id();
-    let initial_ka_sent_at = Instant::now();
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::KeepAlive {
-            keep_alive_id: initial_ka_id,
-        },
-    )
-    .await?;
-
-    // 13. PlayerListHeaderAndFooter
-    write_translated_buffered(
-        &mut stream,
-        &mut translator,
-        &PlayClientbound::PlayerListHeaderAndFooter {
-            header: ChatComponent::from_legacy_str(lang.tr(
-                "§e§lRustMC §f全版本服务器",
-                "§e§la05777MC §fMulti-Version Server",
-            )),
-            footer: ChatComponent::from_legacy_str(lang.tr(
-                "§7支持 Minecraft 1.8.9 - 26.4+ • 祝你游戏愉快！",
-                "§7Minecraft 1.8.9 - 26.4+ • Have Fun!",
-            )),
-        },
-    )
-    .await?;
-    flush_with_timeout(&mut stream, WRITE_TIMEOUT).await?;
 
     // Atomically promote login reservation into live player maps & register anticheat state
     let (mut player_raw, mut outbound_rx) = ConnectedPlayer::new(
@@ -2096,20 +2552,111 @@ async fn handle_login_and_play(
     );
     sync_player_anticheat_perms(&server, profile.uuid);
 
+    #[cfg(test)]
+    {
+        let hook = TEST_BEFORE_PROMOTE_HOOK.lock().clone();
+        if let Some(hook) = hook {
+            hook(&server, profile.uuid);
+        }
+    }
+
     if let Err(reason) = login_reservation.promote(Arc::clone(&player_arc), &profile.name) {
         server.anticheat.on_player_quit(profile.uuid);
-        let _ = write_translated_with_timeout(
-            &mut stream,
-            &mut translator,
-            &PlayClientbound::Disconnect {
-                reason: ChatComponent::from_legacy_str(&reason),
-            },
-            KICK_WRITE_TIMEOUT,
-        )
-        .await;
+        if version.uses_configuration_state() {
+            let _ = write_translated_with_timeout(
+                &mut stream,
+                &mut translator,
+                &PlayClientbound::Disconnect {
+                    reason: ChatComponent::from_legacy_str(&reason),
+                },
+                KICK_WRITE_TIMEOUT,
+            )
+            .await;
+        } else {
+            // `< 1.20.2`: `stream.write_buf` is still completely empty (neither LoginSuccess nor
+            // any Play/Chunk/TabList packet has been buffered), so send ONLY LoginDisconnect.
+            send_login_disconnect(&mut stream, &translator, &reason).await;
+        }
         return Ok(());
     }
+    if let Some(guard) = unauth_guard.take() {
+        guard.release();
+    }
     let mut session_guard = PlayerSessionGuard::new(Arc::clone(&server), Arc::clone(&player_arc));
+
+    // === Post-promote synchronous critical section (ZERO `.await`, ZERO `?` before PlayerJoinEvent) ===
+    let mut initial_buffer_failed = false;
+    if let Some(legacy_join) = legacy_join_payload {
+        // Raise inbound limit for Play on `< 1.20.2` now that Login promotion succeeded.
+        stream.set_max_inbound_packet_size(256 * 1024);
+
+        // Buffer `LoginSuccess` + full Play Join Sequence (1..13) purely in memory into
+        // `stream.write_buf` with ZERO `.await` and ZERO threshold flushes. The single
+        // cancellable flush runs immediately after `PlayerJoinEvent`.
+        let buffer_res: anyhow::Result<()> = (|| {
+            stream.buffer_raw_packet(succ_id, &succ_payload)?;
+            buffer_play_join_pre_chunks(
+                &mut stream,
+                &mut translator,
+                PlayJoinPreChunkContext {
+                    version,
+                    server: &server,
+                    initial_world: &initial_world,
+                    entity_id,
+                    gamemode,
+                    spawn_loc,
+                    spawn_chunk,
+                    health: initial_health,
+                    food: initial_food,
+                    food_saturation: initial_saturation,
+                    inventory_slots: legacy_join.inventory_slots,
+                },
+            )?;
+            for (_cpos, frames) in legacy_join.prepared_chunks {
+                for frame in frames.iter() {
+                    stream.buffer_preframed(frame.as_ref());
+                }
+            }
+            buffer_play_join_post_chunks(
+                &mut stream,
+                &mut translator,
+                lang,
+                legacy_join.tab_entries,
+                spawn_loc,
+                initial_ka_id,
+            )?;
+            Ok(())
+        })();
+        if let Err(err) = buffer_res {
+            tracing::warn!(
+                player = %player_arc.profile.name,
+                version = %version,
+                error = %err,
+                "failed to buffer initial `< 1.20.2` Play join burst"
+            );
+            initial_buffer_failed = true;
+        }
+    }
+
+    if immediate_count < initial_chunks.len() {
+        // V-05: Serialize initial deferred chunk-stream queueing under `chunk_stream_lock`
+        // (lock order: `chunk_stream_lock -> player.world -> chunk_stream_queue`) and verify
+        // the player was neither disconnected, transferred to another world, nor teleported
+        // within `initial_world_name` right after promote().
+        let _stream_guard = player_arc.chunk_stream_lock.lock();
+        let still_in_initial_world = !player_arc.is_disconnecting()
+            && *player_arc.world.read() == initial_world_name
+            && player_arc.teleport_seq.load(Ordering::Acquire) == 0;
+        if still_in_initial_world {
+            server.queue_player_chunk_stream(
+                &player_arc,
+                &initial_world_name,
+                &initial_world,
+                initial_chunks[immediate_count..].to_vec(),
+                true,
+            );
+        }
+    }
 
     // 14. Exchange PlayerListItem (global, deduplicated via `sent_tab_players`) and
     //     chunk-scoped SpawnPlayer + world entities (same world, loaded chunks only!)
@@ -2168,7 +2715,9 @@ async fn handle_login_and_play(
     let mut pending_teleport_dest: Option<(f64, f64, f64, Instant)> =
         Some((spawn_loc.x, spawn_loc.y, spawn_loc.z, Instant::now()));
     let mut initial_disconnect = false;
-    if player_arc.disconnect_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+    if initial_buffer_failed {
+        initial_disconnect = true;
+    } else if player_arc.disconnect_flag.load(Ordering::Acquire) || *shutdown_rx.borrow() {
         let fallback = if *shutdown_rx.borrow() {
             shutdown_disconnect_msg(lang)
         } else {
@@ -2254,6 +2803,7 @@ async fn handle_login_and_play(
     }
 
     // === Play Packet Loop ===
+    let mut pps_limiter = PlayPpsLimiter::new(server.config.network.max_play_packets_per_sec);
     let mut deferred_flush_deadline: Option<tokio::time::Instant> = None;
     loop {
         if initial_disconnect {
@@ -2469,6 +3019,30 @@ async fn handle_login_and_play(
             read_res = stream.read_raw_packet() => {
                 match read_res {
                     Ok((packet_id, payload)) => {
+                        if let Some(limiter) = pps_limiter.as_mut() {
+                            if !limiter.allow(Instant::now()) {
+                                tracing::warn!(
+                                    player = %player_arc.profile.name,
+                                    peer = %peer_addr,
+                                    version = %version,
+                                    max_pps = server.config.network.max_play_packets_per_sec,
+                                    "disconnecting player for exceeding Play PPS limit"
+                                );
+                                let _ = write_translated_with_timeout(
+                                    &mut stream,
+                                    &mut translator,
+                                    &PlayClientbound::Disconnect {
+                                        reason: ChatComponent::from_legacy_str(lang.tr(
+                                            "§c发送数据包过于频繁，已断开连接。",
+                                            "§cDisconnected: sending packets too rapidly.",
+                                        )),
+                                    },
+                                    KICK_WRITE_TIMEOUT,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
                         match translator.decode_play_serverbound(packet_id, &payload) {
                             Ok(maybe_packet) => {
                                 if translator.take_saw_right_click() {
@@ -3011,7 +3585,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut got_pong = false;
-            for _ in 0..20 {
+            for _ in 0..64 {
                 let (pid, ppayload) =
                     tokio::time::timeout(Duration::from_secs(2), stream.read_raw_packet())
                         .await
@@ -3037,7 +3611,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut got_ack = false;
-            for _ in 0..20 {
+            for _ in 0..64 {
                 let (pid, ppayload) =
                     tokio::time::timeout(Duration::from_secs(2), stream.read_raw_packet())
                         .await
@@ -3062,10 +3636,10 @@ mod tests {
 
     #[tokio::test]
     async fn online_mode_1_19_signed_salt_and_bad_token_disconnect() {
-        use crate::auth::SessionVerifier;
+        use crate::auth::{RsaOsRng, SessionVerifier};
         use crate::server::ServerBuilder;
         use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
-        use rsa::{Pkcs1v15Encrypt, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+        use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
         use rustmc_types::ServerConfig;
 
         struct AcceptAllVerifier;
@@ -3107,9 +3681,10 @@ mod tests {
 
         // 1. 1.19 (759) client using ProfilePublicKey + SignedSalt succeeds!
         {
-            let mut rng = rand::rngs::OsRng;
-            let client_priv = RsaPrivateKey::new(&mut rng, 1024).unwrap();
-            let client_pub_der = RsaPublicKey::from(&client_priv)
+            let mut rng = RsaOsRng;
+            let client_priv = PrivateKey::new(&mut rng, 1024).unwrap();
+            let client_pub_der = client_priv
+                .to_public_key()
                 .to_public_key_der()
                 .unwrap()
                 .into_vec();
@@ -3148,11 +3723,9 @@ mod tests {
             let server_pub_der = r.read_byte_array().unwrap();
             let verify_token = r.read_byte_array().unwrap();
 
-            let server_pub = RsaPublicKey::from_public_key_der(&server_pub_der).unwrap();
+            let server_pub = PublicKey::from_public_key_der(&server_pub_der).unwrap();
             let shared_secret = [0x5Au8; 16];
-            let enc_secret = server_pub
-                .encrypt(&mut rng, Pkcs1v15Encrypt, &shared_secret)
-                .unwrap();
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
 
             let salt: i64 = 0x1122_3344_5566_7788;
             let mut signed_msg = Vec::with_capacity(verify_token.len() + 8);
@@ -3295,7 +3868,7 @@ mod tests {
     async fn online_mode_without_provider_fails_closed_with_login_disconnect() {
         use crate::server::ServerBuilder;
         use rsa::pkcs8::DecodePublicKey;
-        use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+        use rsa::PublicKey;
         use rustmc_types::ServerConfig;
 
         let mut cfg = ServerConfig::default();
@@ -3342,14 +3915,10 @@ mod tests {
         );
 
         // Even with a valid RSA-encrypted shared secret + verify token, session verification must fail closed!
-        let server_pub = RsaPublicKey::from_public_key_der(&pub_der).unwrap();
+        let server_pub = PublicKey::from_public_key_der(&pub_der).unwrap();
         let shared_secret = [0x5Au8; 16];
-        let enc_secret = server_pub
-            .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &shared_secret)
-            .unwrap();
-        let enc_token = server_pub
-            .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &verify_token)
-            .unwrap();
+        let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+        let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
 
         let mut resp = rustmc_protocol::PacketWriter::new();
         resp.write_byte_array(&enc_secret);
@@ -3633,7 +4202,7 @@ mod tests {
         use crate::auth::{mojang_server_hash, MojangSessionVerifier};
         use crate::server::ServerBuilder;
         use rsa::pkcs8::DecodePublicKey;
-        use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+        use rsa::PublicKey;
         use rustmc_types::ServerConfig;
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -3730,13 +4299,9 @@ mod tests {
             let hash = mojang_server_hash(&server_id, &shared_secret, &pub_der);
             *expected_hash.lock().unwrap() = Some(hash);
 
-            let server_pub = RsaPublicKey::from_public_key_der(&pub_der).unwrap();
-            let enc_secret = server_pub
-                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &shared_secret)
-                .unwrap();
-            let enc_token = server_pub
-                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &verify_token)
-                .unwrap();
+            let server_pub = PublicKey::from_public_key_der(&pub_der).unwrap();
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
 
             let mut resp = rustmc_protocol::PacketWriter::new();
             resp.write_byte_array(&enc_secret);
@@ -3794,13 +4359,9 @@ mod tests {
             let _should_auth = r.read_bool().unwrap();
 
             let shared_secret = [0x7Du8; 16];
-            let server_pub = RsaPublicKey::from_public_key_der(&pub_der).unwrap();
-            let enc_secret = server_pub
-                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &shared_secret)
-                .unwrap();
-            let enc_token = server_pub
-                .encrypt(&mut rand::rngs::OsRng, Pkcs1v15Encrypt, &verify_token)
-                .unwrap();
+            let server_pub = PublicKey::from_public_key_der(&pub_der).unwrap();
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
 
             let mut resp = rustmc_protocol::PacketWriter::new();
             resp.write_byte_array(&enc_secret);
@@ -3903,7 +4464,7 @@ mod tests {
             resp.write_bytes(&sig);
             stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
 
-            let (disc_id, _disc_payload) =
+            let (disc_id, disc_payload) =
                 tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
                     .await
                     .unwrap()
@@ -3911,6 +4472,15 @@ mod tests {
             assert_eq!(
                 disc_id, 0x00,
                 "online_mode without SessionVerifier must fail closed with LoginDisconnect on 26.4"
+            );
+            let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+            assert!(
+                reason.contains("正版会话验证失败，请重启正版客户端后重试"),
+                "26.4+ verify_session disconnect must use sanitized message, got: {reason}"
+            );
+            assert!(
+                !reason.contains("with_auth_provider") && !reason.contains("online_mode"),
+                "26.4+ disconnect must not leak internal verifier error details: {reason}"
             );
 
             running.shutdown();
@@ -4232,6 +4802,1633 @@ mod tests {
         }
 
         http_thread.join().unwrap();
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn v01_bleichenbacher_padding_oracle_eliminated_token_and_shared_secret() {
+        use crate::auth::{MojangSessionVerifier, SessionVerifier};
+        use crate::server::ServerBuilder;
+        use bytes::BytesMut;
+        use rsa::pkcs8::DecodePublicKey;
+        use rsa::PublicKey;
+        use rustmc_protocol::PacketCodec;
+        use rustmc_types::ServerConfig;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use tokio::io::AsyncReadExt;
+
+        struct RejectingCountingVerifier {
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl SessionVerifier for RejectingCountingVerifier {
+            async fn verify_session(
+                &self,
+                _username: &str,
+                _server_hash: &str,
+                _client_ip: Option<std::net::IpAddr>,
+            ) -> anyhow::Result<GameProfile> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("simulated Mojang HTTP 204")
+            }
+        }
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = true;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .with_auth_provider(Arc::new(RejectingCountingVerifier {
+                calls: Arc::clone(&verify_calls),
+            }))
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+
+        // Helper: handshake + LoginStart (769) -> returns (stream, server_pub, verify_token)
+        async fn start_login_769(
+            addr: SocketAddr,
+            name: &str,
+        ) -> (MinecraftStream<TcpStream>, PublicKey, Vec<u8>) {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 769,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string(name);
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let pub_der = r.read_byte_array().unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+            let _should_auth = r.read_bool().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&pub_der).unwrap();
+            (stream, server_pub, verify_token)
+        }
+
+        // Part 1: EncryptedToken Oracle #1 — bad PKCS#1 padding vs valid-padding wrong-token
+        // vs short malformed ciphertext MUST return byte-identical unencrypted LoginDisconnect.
+        let token_bad_padding_payload = {
+            let (mut stream, server_pub, verify_token) =
+                start_login_769(addr, "TokBadPad").await;
+            let enc_secret = server_pub.pkcs1v15_encrypt(&[0x42u8; 16]).unwrap();
+            let mut bad_enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
+            bad_enc_token[0] &= 0x7F; // guarantee c < n so RSA decryption exercises bad PKCS#1 v1.5 padding
+            bad_enc_token[127] ^= 0xFF;
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_byte_array(&bad_enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            let (id, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(id, 0x00);
+            payload
+        };
+
+        let token_wrong_value_payload = {
+            let (mut stream, server_pub, verify_token) =
+                start_login_769(addr, "TokWrongVal").await;
+            let enc_secret = server_pub.pkcs1v15_encrypt(&[0x42u8; 16]).unwrap();
+            let mut wrong_token = verify_token.clone();
+            wrong_token[0] ^= 0xFF;
+            let enc_wrong_token = server_pub.pkcs1v15_encrypt(&wrong_token).unwrap();
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_byte_array(&enc_wrong_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            let (id, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(id, 0x00);
+            payload
+        };
+
+        let token_short_ct_payload = {
+            let (mut stream, server_pub, _verify_token) =
+                start_login_769(addr, "TokShortCt").await;
+            let enc_secret = server_pub.pkcs1v15_encrypt(&[0x42u8; 16]).unwrap();
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_byte_array(&[0xAAu8; 12]);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            let (id, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(id, 0x00);
+            payload
+        };
+
+        assert_eq!(
+            token_bad_padding_payload, token_wrong_value_payload,
+            "bad PKCS#1 padding and wrong verify_token must emit byte-identical LoginDisconnect"
+        );
+        assert_eq!(
+            token_short_ct_payload, token_wrong_value_payload,
+            "short malformed token ciphertext and wrong verify_token must emit byte-identical LoginDisconnect"
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // Part 2: shared_secret Oracle #2 (RFC 5246 §7.4.7.1 Implicit Rejection) —
+        // bad padding, valid-padding len=15, valid-padding len=32, and valid-padding random 16B
+        // MUST ALL invoke verify_session AND emit encrypted LoginDisconnect of identical wire length!
+        async fn send_secret_ct_read_raw(
+            addr: SocketAddr,
+            name: &str,
+            make_secret_ct: impl FnOnce(&PublicKey) -> Vec<u8>,
+        ) -> Vec<u8> {
+            let (mut stream, server_pub, verify_token) = start_login_769(addr, name).await;
+            let enc_secret = make_secret_ct(&server_pub);
+            let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_byte_array(&enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            let mut tcp = stream.into_inner();
+            let mut wire = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            wire
+        }
+
+        let rand_secret = [0x99u8; 16];
+        let wire_random_16 = send_secret_ct_read_raw(addr, "SecRand16", |pk| {
+            pk.pkcs1v15_encrypt(&rand_secret).unwrap()
+        })
+        .await;
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+        assert!(!wire_random_16.is_empty());
+
+        // Decrypt the random-16-byte response to confirm it is an encrypted 0x00 LoginDisconnect
+        let mut dec_codec = PacketCodec::new();
+        dec_codec.enable_encryption(&rand_secret);
+        let mut dec_buf = BytesMut::from(wire_random_16.as_slice());
+        dec_codec.decrypt_in_place(&mut dec_buf);
+        let (disc_id, disc_payload) = dec_codec
+            .try_decode_frame(&mut dec_buf)
+            .unwrap()
+            .expect("expected complete encrypted LoginDisconnect frame");
+        assert_eq!(disc_id, 0x00);
+        let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+        assert!(
+            reason.contains("正版会话验证失败，请重启正版客户端后重试"),
+            "unexpected auth-failure disconnect reason: {reason}"
+        );
+
+        let wire_len_15 = send_secret_ct_read_raw(addr, "SecLen15", |pk| {
+            pk.pkcs1v15_encrypt(&[0x11u8; 15]).unwrap()
+        })
+        .await;
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            wire_len_15.len(),
+            wire_random_16.len(),
+            "valid-padding 15-byte secret must produce identical encrypted wire length as random 16-byte secret"
+        );
+
+        let wire_len_32 = send_secret_ct_read_raw(addr, "SecLen32", |pk| {
+            pk.pkcs1v15_encrypt(&[0x22u8; 32]).unwrap()
+        })
+        .await;
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            wire_len_32.len(),
+            wire_random_16.len(),
+            "valid-padding 32-byte secret must produce identical encrypted wire length as random 16-byte secret"
+        );
+
+        let wire_bad_pad = send_secret_ct_read_raw(addr, "SecBadPad", |pk| {
+            let mut ct = pk.pkcs1v15_encrypt(&[0x33u8; 16]).unwrap();
+            ct[0] &= 0x7F; // guarantee c < n so RSA decryption exercises bad PKCS#1 v1.5 padding
+            ct[127] ^= 0xFF;
+            ct
+        })
+        .await;
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            wire_bad_pad.len(),
+            wire_random_16.len(),
+            "bad PKCS#1 padding in shared_secret must produce identical encrypted wire length as random 16-byte secret"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+
+        // Part 3: 2-Query Replay Indistinguishability Test against MojangSessionVerifier
+        // (mock HTTP 204): every ciphertext class sent TWICE across independent TCP connections
+        // must produce (a) the exact same wire length across all 5 classes AND (b) byte-for-byte
+        // identical encrypted wire frames (`wire_1 == wire_2`), eliminating the 2-query
+        // Bleichenbacher distinguisher when AES-128-CFB8 has no server nonce.
+        let mock_http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_http.local_addr().unwrap();
+        let captured_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured_paths);
+
+        let http_thread = std::thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut s, _)) = mock_http.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                captured_bg.lock().unwrap().push(path);
+                let resp = "HTTP/1.1 204 No Content\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut mojang_cfg = ServerConfig::default();
+        mojang_cfg.network.bind_address = "127.0.0.1:0".to_string();
+        mojang_cfg.network.online_mode = true;
+        mojang_cfg.network.compression_threshold = -1;
+        mojang_cfg.plugins.enabled = false;
+        let verifier = MojangSessionVerifier::with_endpoint(
+            format!("http://{mock_addr}/session/minecraft/hasJoined"),
+            false,
+        );
+        let running_mojang = ServerBuilder::new(mojang_cfg)
+            .with_auth_provider(Arc::new(verifier))
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let mojang_addr = running_mojang.local_addr();
+        let mojang_server_pub = PublicKey::from_public_key_der(
+            running_mojang
+                .server_inner_for_test()
+                .rsa_keypair
+                .public_key_der(),
+        )
+        .unwrap();
+
+        let replay_cases: [(&str, Vec<u8>); 5] = [
+            (
+                "Replay16",
+                mojang_server_pub.pkcs1v15_encrypt(&[0x99u8; 16]).unwrap(),
+            ),
+            (
+                "Replay15",
+                mojang_server_pub.pkcs1v15_encrypt(&[0x11u8; 15]).unwrap(),
+            ),
+            (
+                "Replay32",
+                mojang_server_pub.pkcs1v15_encrypt(&[0x22u8; 32]).unwrap(),
+            ),
+            (
+                "ReplayBad",
+                {
+                    let mut ct = mojang_server_pub.pkcs1v15_encrypt(&[0x33u8; 16]).unwrap();
+                    ct[0] &= 0x7F; // guarantee c < n so RSA decryption exercises bad PKCS#1 v1.5 padding
+                    ct[127] ^= 0xFF;
+                    ct
+                },
+            ),
+            ("Replay64", vec![0x77u8; 64]),
+        ];
+
+        let mut class_wires: Vec<(&str, Vec<u8>)> = Vec::with_capacity(replay_cases.len());
+        for (label, ct) in &replay_cases {
+            let wire_1 =
+                send_secret_ct_read_raw(mojang_addr, &format!("{label}A"), |_| ct.clone()).await;
+            let wire_2 =
+                send_secret_ct_read_raw(mojang_addr, &format!("{label}B"), |_| ct.clone()).await;
+            assert_eq!(
+                wire_1.len(),
+                wire_random_16.len(),
+                "{label}: encrypted LoginDisconnect wire length must match valid 16B class"
+            );
+            assert_eq!(
+                wire_1, wire_2,
+                "{label}: replaying identical ciphertext across connections must produce byte-identical encrypted wire frames (no 2-query Bleichenbacher distinguisher)"
+            );
+            class_wires.push((*label, wire_1));
+        }
+
+        // Distinct ciphertext classes must derive independent encryption keys (distinct wire bytes).
+        for (i, (label_i, wire_i)) in class_wires.iter().enumerate() {
+            for (label_j, wire_j) in &class_wires[(i + 1)..] {
+                assert_ne!(
+                    wire_i, wire_j,
+                    "distinct ciphertext classes {label_i} and {label_j} must not reuse the same AES key"
+                );
+            }
+        }
+
+        http_thread.join().unwrap();
+        assert_eq!(
+            captured_paths.lock().unwrap().len(),
+            10,
+            "every single query across all 5 ciphertext classes must reach Mojang hasJoined"
+        );
+        assert_eq!(
+            running_mojang.server_inner_for_test().online_player_count(),
+            0
+        );
+
+        running_mojang.shutdown();
+        running_mojang.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn v02_protocol_760_profile_public_key_uuid_binding() {
+        use crate::auth::{
+            base64_encode_mime_76, sha256, MojangSessionVerifier, RsaOsRng, SessionVerifier,
+            SHA1_PKCS1_PREFIX, SHA256_PKCS1_PREFIX,
+        };
+        use crate::server::ServerBuilder;
+        use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
+        use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
+        use rustmc_types::ServerConfig;
+        use sha1::{Digest, Sha1};
+
+        let mut rng = RsaOsRng;
+        let root_priv = PrivateKey::new(&mut rng, 1024).unwrap();
+        let victim_a_priv = PrivateKey::new(&mut rng, 1024).unwrap();
+        let victim_b_priv = PrivateKey::new(&mut rng, 1024).unwrap();
+        let victim_759_priv = PrivateKey::new(&mut rng, 1024).unwrap();
+
+        let victim_a_pub_der = victim_a_priv
+            .to_public_key()
+            .to_public_key_der()
+            .unwrap()
+            .into_vec();
+        let victim_b_pub_der = victim_b_priv
+            .to_public_key()
+            .to_public_key_der()
+            .unwrap()
+            .into_vec();
+        let victim_759_pub_der = victim_759_priv
+            .to_public_key()
+            .to_public_key_der()
+            .unwrap()
+            .into_vec();
+
+        let victim_a_uuid =
+            Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let victim_b_uuid =
+            Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let victim_759_uuid =
+            Uuid::parse_str("99999999-8888-7777-6666-555555555555").unwrap();
+        let no_pk_760_uuid =
+            Uuid::parse_str("77777777-6666-5555-4444-333333333333").unwrap();
+
+        let sha1_scheme = || Pkcs1v15Sign {
+            hash_len: Some(20),
+            prefix: SHA1_PKCS1_PREFIX.to_vec().into_boxed_slice(),
+        };
+        let sha256_scheme = || Pkcs1v15Sign {
+            hash_len: Some(32),
+            prefix: SHA256_PKCS1_PREFIX.to_vec().into_boxed_slice(),
+        };
+
+        let future_ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+            + 3_600_000;
+
+        let sign_v2_cert = |uuid: Uuid, pub_der: &[u8]| -> Vec<u8> {
+            let mut msg = Vec::with_capacity(16 + 8 + pub_der.len());
+            msg.extend_from_slice(uuid.as_bytes());
+            msg.extend_from_slice(&future_ts_ms.to_be_bytes());
+            msg.extend_from_slice(pub_der);
+            root_priv
+                .sign(sha1_scheme(), &Sha1::digest(&msg))
+                .unwrap()
+        };
+        let cert_a_sig = sign_v2_cert(victim_a_uuid, &victim_a_pub_der);
+        let cert_b_sig = sign_v2_cert(victim_b_uuid, &victim_b_pub_der);
+
+        let v1_msg = format!(
+            "{}-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----\n",
+            future_ts_ms,
+            base64_encode_mime_76(&victim_759_pub_der)
+        );
+        let cert_759_sig = root_priv
+            .sign(sha1_scheme(), &Sha1::digest(v1_msg.as_bytes()))
+            .unwrap();
+
+        struct MockProfileVerifier {
+            cert_verifier: MojangSessionVerifier,
+            victim_a_uuid: Uuid,
+            victim_759_uuid: Uuid,
+            no_pk_760_uuid: Uuid,
+        }
+        #[async_trait::async_trait]
+        impl SessionVerifier for MockProfileVerifier {
+            fn verify_profile_public_key(
+                &self,
+                protocol_version: i32,
+                client_uuid: Option<Uuid>,
+                pk: &rustmc_protocol::ProfilePublicKey,
+            ) -> bool {
+                self.cert_verifier
+                    .verify_profile_public_key(protocol_version, client_uuid, pk)
+            }
+
+            async fn verify_session(
+                &self,
+                username: &str,
+                _server_hash: &str,
+                _client_ip: Option<std::net::IpAddr>,
+            ) -> anyhow::Result<GameProfile> {
+                let uuid = match username {
+                    "User759" => self.victim_759_uuid,
+                    "NoPk760" => self.no_pk_760_uuid,
+                    _ => self.victim_a_uuid,
+                };
+                Ok(GameProfile {
+                    uuid,
+                    name: username.to_string(),
+                    properties: Vec::new(),
+                })
+            }
+        }
+
+        let verifier = MockProfileVerifier {
+            cert_verifier: MojangSessionVerifier::new()
+                .with_certificate_keys(vec![root_priv.to_public_key()]),
+            victim_a_uuid,
+            victim_759_uuid,
+            no_pk_760_uuid,
+        };
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = true;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .with_auth_provider(Arc::new(verifier))
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+
+        // Case 1: Protocol 760 SignedSalt with MATCHING client_uuid == verified_profile.uuid -> SUCCEEDS
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 760,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("VictimA");
+            w.write_bool(true);
+            w.write_i64(future_ts_ms);
+            w.write_byte_array(&victim_a_pub_der);
+            w.write_byte_array(&cert_a_sig);
+            w.write_bool(true);
+            w.write_uuid(&victim_a_uuid);
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&r.read_byte_array().unwrap()).unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+
+            let shared_secret = [0x41u8; 16];
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let salt: i64 = 0x0102_0304_0506_0708;
+            let mut signed_msg = Vec::with_capacity(verify_token.len() + 8);
+            signed_msg.extend_from_slice(&verify_token);
+            signed_msg.extend_from_slice(&salt.to_be_bytes());
+            let sig = victim_a_priv
+                .sign(sha256_scheme(), &sha256(&signed_msg))
+                .unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_bool(false); // SignedSalt
+            resp.write_i64(salt);
+            resp.write_byte_array(&sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (pkt_id, _) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                pkt_id, 0x02,
+                "protocol 760 SignedSalt with matching UUID must succeed with LoginSuccess"
+            );
+        }
+
+        // Case 2: Protocol 760 SignedSalt with MISMATCHED client_uuid (VictimB cert, VictimA session) -> REJECTED
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 760,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("SpoofSalt");
+            w.write_bool(true);
+            w.write_i64(future_ts_ms);
+            w.write_byte_array(&victim_b_pub_der);
+            w.write_byte_array(&cert_b_sig);
+            w.write_bool(true);
+            w.write_uuid(&victim_b_uuid);
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&r.read_byte_array().unwrap()).unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+
+            let shared_secret = [0x42u8; 16];
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let salt: i64 = 0x1122_3344_5566_7788;
+            let mut signed_msg = Vec::with_capacity(verify_token.len() + 8);
+            signed_msg.extend_from_slice(&verify_token);
+            signed_msg.extend_from_slice(&salt.to_be_bytes());
+            let sig = victim_b_priv
+                .sign(sha256_scheme(), &sha256(&signed_msg))
+                .unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_bool(false); // SignedSalt
+            resp.write_i64(salt);
+            resp.write_byte_array(&sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (disc_id, disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                disc_id, 0x00,
+                "protocol 760 SignedSalt with mismatched UUID must be rejected with LoginDisconnect"
+            );
+            let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+            assert!(reason.contains("UUID"), "unexpected disconnect reason: {reason}");
+        }
+
+        // Case 3: Protocol 760 EncryptedToken with MISMATCHED client_uuid + Some(profile_public_key) -> REJECTED
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 760,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("SpoofTok");
+            w.write_bool(true);
+            w.write_i64(future_ts_ms);
+            w.write_byte_array(&victim_b_pub_der);
+            w.write_byte_array(&cert_b_sig);
+            w.write_bool(true);
+            w.write_uuid(&victim_b_uuid);
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&r.read_byte_array().unwrap()).unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+
+            let shared_secret = [0x43u8; 16];
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_bool(true); // EncryptedToken
+            resp.write_byte_array(&enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (disc_id, disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                disc_id, 0x00,
+                "protocol 760 EncryptedToken with mismatched UUID + ProfilePublicKey must be rejected"
+            );
+            let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+            assert!(reason.contains("UUID"), "unexpected disconnect reason: {reason}");
+        }
+
+        // Case 4: Protocol 759 SignedSalt (no client_uuid in LoginStart, V1 cert) -> SUCCEEDS
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 759,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("User759");
+            w.write_bool(true);
+            w.write_i64(future_ts_ms);
+            w.write_byte_array(&victim_759_pub_der);
+            w.write_byte_array(&cert_759_sig);
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&r.read_byte_array().unwrap()).unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+
+            let shared_secret = [0x44u8; 16];
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let salt: i64 = 0x5566_7788_1122_3344;
+            let mut signed_msg = Vec::with_capacity(verify_token.len() + 8);
+            signed_msg.extend_from_slice(&verify_token);
+            signed_msg.extend_from_slice(&salt.to_be_bytes());
+            let sig = victim_759_priv
+                .sign(sha256_scheme(), &sha256(&signed_msg))
+                .unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_bool(false); // SignedSalt
+            resp.write_i64(salt);
+            resp.write_byte_array(&sig);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (pkt_id, _) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                pkt_id, 0x02,
+                "protocol 759 SignedSalt without client_uuid must continue to succeed"
+            );
+        }
+
+        // Case 5: Protocol 760 EncryptedToken with client_uuid = None + Some(profile_public_key) -> REJECTED
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 760,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("NoUuid760");
+            w.write_bool(true); // has_sig = true -> Some(pk)
+            w.write_i64(future_ts_ms);
+            w.write_byte_array(&victim_a_pub_der);
+            w.write_byte_array(&cert_a_sig);
+            w.write_bool(false); // has_uuid = false -> client_uuid = None
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&r.read_byte_array().unwrap()).unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+
+            let shared_secret = [0x45u8; 16];
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_bool(true); // EncryptedToken
+            resp.write_byte_array(&enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (disc_id, disc_payload) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                disc_id, 0x00,
+                "protocol 760 with client_uuid=None + Some(profile_public_key) must be rejected"
+            );
+            let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+            assert!(reason.contains("UUID"), "unexpected disconnect reason: {reason}");
+        }
+
+        // Case 6: Protocol 760 with profile_public_key = None (client_uuid = None) -> ACCEPTED
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 760,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("NoPk760");
+            w.write_bool(false); // has_sig = false -> profile_public_key = None
+            w.write_bool(false); // has_uuid = false -> client_uuid = None
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (req_id, req_payload) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(req_id, 0x01);
+            let mut r = PacketReader::new(&req_payload);
+            let _server_id = r.read_string().unwrap();
+            let server_pub = PublicKey::from_public_key_der(&r.read_byte_array().unwrap()).unwrap();
+            let verify_token = r.read_byte_array().unwrap();
+
+            let shared_secret = [0x46u8; 16];
+            let enc_secret = server_pub.pkcs1v15_encrypt(&shared_secret).unwrap();
+            let enc_token = server_pub.pkcs1v15_encrypt(&verify_token).unwrap();
+
+            let mut resp = rustmc_protocol::PacketWriter::new();
+            resp.write_byte_array(&enc_secret);
+            resp.write_bool(true); // EncryptedToken
+            resp.write_byte_array(&enc_token);
+            stream.write_raw_packet(0x01, resp.as_slice()).await.unwrap();
+            stream.enable_encryption(&shared_secret);
+
+            let (pkt_id, _) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                pkt_id, 0x02,
+                "protocol 760 without ProfilePublicKey must be accepted with LoginSuccess"
+            );
+        }
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn v04_play_pps_limiter_and_handshake_timeout() {
+        use crate::server::ServerBuilder;
+        use rustmc_types::ServerConfig;
+        use tokio::io::AsyncReadExt;
+
+        // 1. Unit-test PlayPpsLimiter token bucket math
+        assert!(PlayPpsLimiter::new(0).is_none());
+        let mut limiter = PlayPpsLimiter::new(10).unwrap();
+        let t0 = limiter.last_refill;
+        for _ in 0..20 {
+            assert!(limiter.allow(t0), "burst=20 should allow first 20 packets");
+        }
+        assert!(!limiter.allow(t0), "21st packet at t0 must be rejected");
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(limiter.allow(t1), "100ms at 10 PPS refills 1 token");
+        assert!(!limiter.allow(t1));
+        let t2 = t1 + Duration::from_secs(10);
+        for _ in 0..20 {
+            assert!(limiter.allow(t2), "refill must cap at burst=20");
+        }
+        assert!(!limiter.allow(t2));
+
+        // 2. Real TCP test: V-04.1 handshake_timeout_secs=1 closes stalled connections quickly,
+        //    and V-04.2 max_play_packets_per_sec=20 kicks flooding Play clients cleanly.
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = -1;
+        cfg.network.read_timeout_secs = 30;
+        cfg.network.handshake_timeout_secs = 1;
+        cfg.network.max_play_packets_per_sec = 20;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+
+        // 2a. Stalled Handshake closes in ~1s (well under 30s read_timeout_secs)
+        {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut buf))
+                .await
+                .expect("stalled handshake must time out under handshake_timeout_secs=1")
+                .unwrap();
+            assert_eq!(n, 0, "server must close stalled Handshake TCP connection");
+        }
+
+        // 2b. Stalled Status Request closes in ~1s
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Status,
+                })
+                .await
+                .unwrap();
+            let mut tcp = stream.into_inner();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(3), tcp.read(&mut buf))
+                .await
+                .expect("stalled Status Request must time out under handshake_timeout_secs=1")
+                .unwrap();
+            assert_eq!(n, 0, "server must close stalled Status TCP connection");
+        }
+
+        // 2c. Play-phase PPS flood (> 40 burst at 20 PPS) triggers PlayClientbound::Disconnect
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("FloodBot");
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            // Wait for LoginSuccess (0x02) then Play PlayerListHeaderAndFooter (0x47)
+            let (succ_id, _) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(succ_id, 0x02);
+            loop {
+                let (pid, _) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if pid == 0x47 {
+                    break;
+                }
+            }
+
+            // Flood 80 tiny 1.8.9 `0x03 Player` packets in a single burst (> 40 burst)
+            for _ in 0..80 {
+                stream.buffer_raw_packet(0x03, &[1u8]).unwrap();
+            }
+            let _ = stream.flush_pending_writes().await;
+
+            let mut saw_rate_disconnect = false;
+            for _ in 0..128 {
+                match tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet()).await {
+                    Ok(Ok((0x40, payload))) => {
+                        let reason = PacketReader::new(&payload).read_string().unwrap();
+                        assert!(
+                            reason.contains("发送数据包过于频繁"),
+                            "unexpected rate-limit disconnect reason: {reason}"
+                        );
+                        saw_rate_disconnect = true;
+                        break;
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break,
+                }
+            }
+            assert!(
+                saw_rate_disconnect,
+                "flooding Play client must receive PlayClientbound::Disconnect (0x40)"
+            );
+        }
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn v04_slowloris_login_timeout_and_config_phase_packet_cap() {
+        use crate::server::ServerBuilder;
+        use rustmc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = -1;
+        cfg.network.read_timeout_secs = 30;
+        cfg.network.handshake_timeout_secs = 1;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+
+        // 1. V-04.1 Slowloris Login: sending a minimal 7-byte Handshake(next_state=Login) and
+        //    stalling on LoginStart must time out in handshake_timeout (~1s), NOT read_timeout_secs (30s).
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: String::new(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+
+            let started = Instant::now();
+            let (disc_id, disc_payload) =
+                tokio::time::timeout(Duration::from_secs(4), stream.read_raw_packet())
+                    .await
+                    .expect("stalled LoginStart must time out under handshake_timeout_secs=1, not read_timeout_secs=30")
+                    .unwrap();
+            assert_eq!(disc_id, 0x00, "stalled LoginStart must send LoginDisconnect");
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "LoginStart timeout took too long: {:?}",
+                started.elapsed()
+            );
+            let reason = PacketReader::new(&disc_payload).read_string().unwrap();
+            assert!(
+                reason.contains("登录握手超时"),
+                "unexpected slowloris login timeout reason: {reason}"
+            );
+        }
+
+        // Helper to reach Stage-1 Configuration on 1.21.4 (769)
+        let ver = ProtocolVersion::V1_21_4;
+        async fn enter_stage1_cfg(
+            addr: SocketAddr,
+            name: &str,
+            ver: ProtocolVersion,
+        ) -> MinecraftStream<TcpStream> {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: ver.protocol,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string(name);
+            w.write_uuid(&Uuid::new_v4());
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+            let (succ_id, _) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(succ_id, 0x02);
+            stream
+                .write_raw_packet(LoginAcknowledged::packet_id(), &[])
+                .await
+                .unwrap();
+            loop {
+                let (cid, cpayload) = stream.read_raw_packet().await.unwrap();
+                if matches!(
+                    ConfigClientbound::decode(cid, &cpayload, ver).unwrap(),
+                    ConfigClientbound::ClientboundKnownPacks { .. }
+                ) {
+                    break;
+                }
+            }
+            stream
+        }
+
+        // 2. V-04.1 Config-phase packet cap (Stage 1): flooding > 64 packets disconnects cleanly
+        {
+            let mut stream = enter_stage1_cfg(addr, "CfgFloodS1", ver).await;
+            for i in 0..70 {
+                let (pid, ppayload) = ConfigServerbound::Pong { id: i }.encode(ver);
+                stream.buffer_raw_packet(pid, &ppayload).unwrap();
+            }
+            let _ = stream.flush_pending_writes().await;
+
+            let (cid, cpayload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .expect("config-phase packet flooder must be disconnected promptly")
+                    .unwrap();
+            match ConfigClientbound::decode(cid, &cpayload, ver).unwrap() {
+                ConfigClientbound::Disconnect { reason } => {
+                    let plain = reason.to_plain_text();
+                    assert!(
+                        plain.contains("配置阶段数据包过多"),
+                        "unexpected Stage-1 config flood disconnect reason: {plain}"
+                    );
+                }
+                other => panic!("expected ConfigClientbound::Disconnect, got {other:?}"),
+            }
+        }
+
+        // 3. V-04.1 Config-phase packet cap (combined Stage 1 + Stage 2): 30 + KnownPacks + 40 > 64 disconnects cleanly
+        {
+            let mut stream = enter_stage1_cfg(addr, "CfgFloodS2", ver).await;
+            for i in 0..30 {
+                let (pid, ppayload) = ConfigServerbound::Pong { id: i }.encode(ver);
+                stream.buffer_raw_packet(pid, &ppayload).unwrap();
+            }
+            let (kp_id, kp_payload) =
+                ConfigServerbound::ServerboundKnownPacks { packs: Vec::new() }.encode(ver);
+            stream.buffer_raw_packet(kp_id, &kp_payload).unwrap();
+            stream.flush_pending_writes().await.unwrap();
+
+            // Drain Stage-2 packets until FinishConfiguration
+            loop {
+                let (cid, cpayload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if matches!(
+                    ConfigClientbound::decode(cid, &cpayload, ver).unwrap(),
+                    ConfigClientbound::FinishConfiguration
+                ) {
+                    break;
+                }
+            }
+
+            // Send 40 more Pong packets in Stage 2 (total 31 + 40 = 71 > 64)
+            for i in 0..40 {
+                let (pid, ppayload) = ConfigServerbound::Pong { id: 100 + i }.encode(ver);
+                stream.buffer_raw_packet(pid, &ppayload).unwrap();
+            }
+            let _ = stream.flush_pending_writes().await;
+
+            let (cid, cpayload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .expect("cross-stage config-phase flooder must be disconnected promptly")
+                    .unwrap();
+            match ConfigClientbound::decode(cid, &cpayload, ver).unwrap() {
+                ConfigClientbound::Disconnect { reason } => {
+                    let plain = reason.to_plain_text();
+                    assert!(
+                        plain.contains("配置阶段数据包过多"),
+                        "unexpected Stage-2 config flood disconnect reason: {plain}"
+                    );
+                }
+                other => panic!("expected ConfigClientbound::Disconnect, got {other:?}"),
+            }
+        }
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn status_cumulative_deadline_and_normal_ping_pong() {
+        use crate::server::ServerBuilder;
+        use rustmc_plugin::EventPriority;
+        use rustmc_types::ServerConfig;
+        use std::sync::atomic::AtomicBool;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let server_inner = running.server_inner_for_test();
+
+        let delay_ping_event = Arc::new(AtomicBool::new(false));
+        let ping_event_ran = Arc::new(AtomicBool::new(false));
+        {
+            let delay_flag = Arc::clone(&delay_ping_event);
+            let ran_flag = Arc::clone(&ping_event_ran);
+            running.plugin_events().register::<ServerPingEvent, _>(
+                "test-status-cumulative-deadline",
+                EventPriority::Normal,
+                move |_ev| {
+                    if delay_flag.load(Ordering::Acquire) {
+                        ran_flag.store(true, Ordering::Release);
+                        std::thread::sleep(Duration::from_millis(700));
+                    }
+                },
+            );
+        }
+
+        // 1. Positive regression: normal Status Request -> Response -> Ping -> Pong completes cleanly.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let (client_tcp, accepted) =
+                tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+            let mut client = MinecraftStream::new(client_tcp.unwrap());
+            let (server_tcp, peer) = accepted.unwrap();
+
+            let srv = Arc::clone(&server_inner);
+            let server_task = tokio::spawn(async move {
+                handle_status(
+                    srv,
+                    MinecraftStream::new(server_tcp),
+                    peer,
+                    47,
+                    Duration::from_secs(2),
+                )
+                .await
+            });
+
+            client
+                .write_packet(&StatusServerbound::Request)
+                .await
+                .unwrap();
+            let StatusClientbound::Response { json_response } = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.read_packet::<StatusClientbound>(),
+            )
+            .await
+            .unwrap()
+            .unwrap() else {
+                panic!("expected StatusClientbound::Response");
+            };
+            let parsed = StatusResponse::from_json(&json_response).unwrap();
+            assert_eq!(parsed.version.protocol, 47);
+
+            let ping_payload = 0x0123_4567_89AB_CDEF_i64;
+            client
+                .write_packet(&StatusServerbound::Ping {
+                    payload: ping_payload,
+                })
+                .await
+                .unwrap();
+            let StatusClientbound::Pong { payload } = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.read_packet::<StatusClientbound>(),
+            )
+            .await
+            .unwrap()
+            .unwrap() else {
+                panic!("expected StatusClientbound::Pong");
+            };
+            assert_eq!(payload, ping_payload);
+            server_task.await.unwrap().unwrap();
+        }
+
+        // 2. Zero timeout fails immediately when status_deadline is already reached.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let (client_tcp, accepted) =
+                tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+            let _client_tcp = client_tcp.unwrap();
+            let (server_tcp, peer) = accepted.unwrap();
+            let res = handle_status(
+                Arc::clone(&server_inner),
+                MinecraftStream::new(server_tcp),
+                peer,
+                47,
+                Duration::ZERO,
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "zero status deadline must fail cleanly with timeout"
+            );
+        }
+
+        // 3. Cumulative status_deadline (`2 * handshake_timeout`) enforced across steps:
+        //    Step 1 takes ~150ms (< 400ms per-step cap), ServerPingEvent takes 700ms -> total >= 850ms
+        //    exceeds 800ms cumulative deadline so Step 2 must time out instead of getting a fresh 400ms.
+        {
+            delay_ping_event.store(true, Ordering::Release);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listen_addr = listener.local_addr().unwrap();
+            let (client_tcp, accepted) =
+                tokio::join!(TcpStream::connect(listen_addr), listener.accept());
+            let mut client = MinecraftStream::new(client_tcp.unwrap());
+            let (server_tcp, peer) = accepted.unwrap();
+
+            let srv = Arc::clone(&server_inner);
+            let server_task = tokio::spawn(async move {
+                handle_status(
+                    srv,
+                    MinecraftStream::new(server_tcp),
+                    peer,
+                    47,
+                    Duration::from_millis(400),
+                )
+                .await
+            });
+
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            client
+                .write_packet(&StatusServerbound::Request)
+                .await
+                .unwrap();
+
+            let server_res = tokio::time::timeout(Duration::from_secs(3), server_task)
+                .await
+                .expect("handle_status must complete promptly on cumulative deadline")
+                .unwrap();
+            assert!(
+                ping_event_ran.load(Ordering::Acquire),
+                "Step 1 must succeed and run ServerPingEvent before cumulative deadline triggers at Step 2"
+            );
+            assert!(
+                server_res.is_err(),
+                "handle_status must fail when cumulative status_deadline expires before Step 2"
+            );
+            let read_res = tokio::time::timeout(
+                Duration::from_secs(1),
+                client.read_packet::<StatusClientbound>(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                read_res.is_err(),
+                "expired cumulative status_deadline must close stream without sending StatusResponse"
+            );
+        }
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_1_8_9_promote_ban_sends_only_login_disconnect_and_join_kick_stays_symmetric() {
+        use crate::server::ServerBuilder;
+        use rustmc_plugin::EventPriority;
+        use rustmc_types::{offline_uuid, ServerConfig};
+        use std::sync::atomic::AtomicBool;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = 256;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        cfg.world.view_distance = 3;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+        let handle = running.server_handle();
+
+        let join_events: Arc<parking_lot::Mutex<Vec<Uuid>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let quit_events: Arc<parking_lot::Mutex<Vec<Uuid>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let joins = Arc::clone(&join_events);
+            let kick_handle = Arc::clone(&handle);
+            running.plugin_events().register::<PlayerJoinEvent, _>(
+                "test-legacy-join-lifecycle",
+                EventPriority::Normal,
+                move |ev| {
+                    joins.lock().push(ev.uuid);
+                    if ev.username == "JoinKick189" {
+                        let _ = kick_handle.kick_player(
+                            ev.uuid,
+                            ChatComponent::from_legacy_str("§cKicked in PlayerJoinEvent"),
+                        );
+                    }
+                },
+            );
+            let quits = Arc::clone(&quit_events);
+            running.plugin_events().register::<PlayerQuitEvent, _>(
+                "test-legacy-quit-lifecycle",
+                EventPriority::Normal,
+                move |ev| {
+                    quits.lock().push(ev.uuid);
+                },
+            );
+        }
+
+        // 1. Online witness joins on 1.8.9 so existing_players (TabList) is non-empty.
+        let witness_uuid = offline_uuid("OnlineWitness");
+        let witness_stream = {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("OnlineWitness");
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            loop {
+                let (id, payload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if id == 0x03 {
+                    let threshold = PacketReader::new(&payload).read_varint().unwrap();
+                    stream.set_compression(threshold);
+                } else {
+                    assert_eq!(id, 0x02, "witness must receive LoginSuccess (0x02)");
+                    break;
+                }
+            }
+            let mut saw_join_game = false;
+            loop {
+                let (pid, _) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if pid == 0x01 {
+                    saw_join_game = true;
+                }
+                if pid == 0x47 {
+                    break;
+                }
+            }
+            assert!(saw_join_game, "witness must receive JoinGame (0x01)");
+            assert!(
+                handle.get_player(witness_uuid).is_some(),
+                "witness must be visible in server.players once LoginSuccess/HeaderAndFooter arrives"
+            );
+            stream
+        };
+
+        // 2. `< 1.20.2` (1.8.9) player banned right before `login_reservation.promote(...)`
+        //    must receive ONLY `LoginClientbound::Disconnect (0x00)` (after optional SetCompression)
+        //    and NEVER `LoginSuccess (0x02)` or `JoinGame (0x01)` or any Play/Chunk/TabList packet.
+        {
+            struct HookGuard;
+            impl Drop for HookGuard {
+                fn drop(&mut self) {
+                    *TEST_BEFORE_PROMOTE_HOOK.lock() = None;
+                }
+            }
+
+            let banned_uuid = offline_uuid("PromoteBan189");
+            let hook_fired = Arc::new(AtomicBool::new(false));
+            let hook_fired_clone = Arc::clone(&hook_fired);
+            *TEST_BEFORE_PROMOTE_HOOK.lock() =
+                Some(Arc::new(move |srv: &ServerInner, uuid: Uuid| {
+                    if uuid == banned_uuid {
+                        hook_fired_clone.store(true, Ordering::Release);
+                        srv.ban_player(
+                            Some(uuid),
+                            Some("PromoteBan189"),
+                            "§cBanned at promote!",
+                            "test",
+                        );
+                    }
+                }));
+            let _hook_guard = HookGuard;
+
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("PromoteBan189");
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            let (first_id, first_payload) = loop {
+                let (id, payload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .expect("banned client must receive LoginDisconnect promptly")
+                        .unwrap();
+                if id == 0x03 {
+                    let threshold = PacketReader::new(&payload).read_varint().unwrap();
+                    stream.set_compression(threshold);
+                } else {
+                    break (id, payload);
+                }
+            };
+            assert!(
+                hook_fired.load(Ordering::Acquire),
+                "ban must have been applied right before login_reservation.promote()"
+            );
+            assert_eq!(
+                first_id, 0x00,
+                "1.8.9 client rejected at promote() must receive ONLY LoginDisconnect (0x00), never LoginSuccess (0x02) or JoinGame (0x01)"
+            );
+            let reason = PacketReader::new(&first_payload).read_string().unwrap();
+            assert!(
+                reason.contains("Banned at promote!"),
+                "unexpected promote-ban disconnect reason: {reason}"
+            );
+
+            let trailing = tokio::time::timeout(Duration::from_secs(2), stream.read_raw_packet())
+                .await
+                .expect("server must close TCP immediately after LoginDisconnect");
+            assert!(
+                trailing.is_err(),
+                "no LoginSuccess/JoinGame/ChunkData/TabList packets may follow LoginDisconnect, got {trailing:?}"
+            );
+            assert!(handle.get_player(banned_uuid).is_none());
+            assert!(
+                !join_events.lock().contains(&banned_uuid),
+                "PlayerJoinEvent must not fire for promote-rejected player"
+            );
+            assert!(
+                !quit_events.lock().contains(&banned_uuid),
+                "PlayerQuitEvent must not fire for promote-rejected player"
+            );
+        }
+
+        // 3. `< 1.20.2` (1.8.9) player kicked synchronously inside `PlayerJoinEvent` must receive
+        //    LoginSuccess -> JoinGame -> PlayClientbound::Disconnect cleanly and fire symmetric
+        //    PlayerJoinEvent + PlayerQuitEvent (1 each).
+        {
+            let kicked_uuid = offline_uuid("JoinKick189");
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut w = rustmc_protocol::PacketWriter::new();
+            w.write_string("JoinKick189");
+            stream.write_raw_packet(0x00, w.as_slice()).await.unwrap();
+
+            loop {
+                let (id, payload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if id == 0x03 {
+                    let threshold = PacketReader::new(&payload).read_varint().unwrap();
+                    stream.set_compression(threshold);
+                } else {
+                    assert_eq!(id, 0x02, "JoinKick189 must receive LoginSuccess (0x02)");
+                    break;
+                }
+            }
+
+            let mut saw_join_game = false;
+            let mut saw_play_disconnect = false;
+            for _ in 0..256 {
+                match tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet()).await {
+                    Ok(Ok((0x01, _))) => saw_join_game = true,
+                    Ok(Ok((0x40, payload))) => {
+                        let reason = PacketReader::new(&payload).read_string().unwrap();
+                        assert!(
+                            reason.contains("Kicked in PlayerJoinEvent"),
+                            "unexpected join-kick reason: {reason}"
+                        );
+                        saw_play_disconnect = true;
+                        break;
+                    }
+                    Ok(Ok(_)) => continue,
+                    _ => break,
+                }
+            }
+            assert!(
+                saw_join_game,
+                "JoinKick189 must receive JoinGame before Play Disconnect"
+            );
+            assert!(
+                saw_play_disconnect,
+                "JoinKick189 must receive PlayClientbound::Disconnect (0x40)"
+            );
+
+            for _ in 0..100 {
+                if quit_events.lock().contains(&kicked_uuid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                join_events.lock().iter().filter(|&&u| u == kicked_uuid).count(),
+                1,
+                "PlayerJoinEvent must fire exactly once"
+            );
+            assert_eq!(
+                quit_events.lock().iter().filter(|&&u| u == kicked_uuid).count(),
+                1,
+                "PlayerQuitEvent must fire symmetrically exactly once"
+            );
+        }
+
+        // Keep witness connected across both checks above, then shut down cleanly.
+        assert!(witness_stream.get_ref().peer_addr().is_ok());
+        drop(witness_stream);
         running.shutdown();
         running.wait_stopped().await;
     }

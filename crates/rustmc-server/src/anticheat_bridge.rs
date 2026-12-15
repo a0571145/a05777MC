@@ -300,10 +300,12 @@ pub fn process_violations_with_movement(
                         )
                     };
                     if is_ban {
-                        server.banned_uuids.insert(v.player_uuid, kick_msg.clone());
-                        server
-                            .banned_names
-                            .insert(v.player_name.to_ascii_lowercase(), kick_msg.clone());
+                        server.ban_player(
+                            Some(v.player_uuid),
+                            Some(v.player_name.as_str()),
+                            &kick_msg,
+                            "AntiCheat",
+                        );
                     }
                     player.kick(ChatComponent::from_legacy_str(&kick_msg));
                     break;

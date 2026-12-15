@@ -18,6 +18,16 @@ static SKIN_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Maximum number of skin texture entries retained in RAM and `skins_cache.json`.
 pub const MAX_CACHE_ENTRIES: usize = 10_000;
 
+/// Maximum number of per-player skin override entries retained in RAM and `skins_cache.json`.
+pub const MAX_OVERRIDE_ENTRIES: usize = MAX_CACHE_ENTRIES;
+
+/// Minimum override capacity threshold above which LRU eviction drops a small batch below the cap
+/// to amortize quickselect cost to O(1) per insert under sustained flood attacks.
+const OVERRIDE_BATCH_MIN_CAP: usize = 64;
+
+/// Maximum extra LRU override entries evicted per batch when capacity is exceeded.
+const OVERRIDE_BATCH_MAX_DROP: usize = 256;
+
 /// Coalescing interval for background `rustmc-skins-io` disk flushes.
 const FLUSH_COALESCE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -61,6 +71,11 @@ pub struct SkinStorageFile {
     pub skin_cache: BTreeMap<String, CachedSkinEntry>,
 }
 
+struct OverrideEntry {
+    skin_name: String,
+    touched_seq: AtomicU64,
+}
+
 #[derive(Default)]
 struct FlushControl {
     pending: bool,
@@ -69,7 +84,9 @@ struct FlushControl {
 
 struct SkinStorageInner {
     data_path: RwLock<PathBuf>,
-    overrides: RwLock<HashMap<Uuid, String>>,
+    overrides: RwLock<HashMap<Uuid, OverrideEntry>>,
+    override_seq: AtomicU64,
+    max_override_entries: usize,
     cache: RwLock<HashMap<String, CachedSkinEntry>>,
     cache_ttl_secs: AtomicU64,
     save_lock: Mutex<()>,
@@ -87,11 +104,64 @@ impl SkinStorageInner {
         self.data_path.read().clone()
     }
 
+    fn next_override_seq(&self) -> u64 {
+        self.override_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Computes the post-eviction target size when `overrides.len() > max_override_entries`.
+    ///
+    /// Small caps (`< 64`) evict strictly to `cap` (1-by-1 deterministic LRU), while larger caps
+    /// evict a bounded batch below `cap` so `overrides.len()` never exceeds `cap` at any instant
+    /// while amortizing eviction cost to O(1) per insert.
+    fn override_evict_target(&self) -> usize {
+        let cap = self.max_override_entries;
+        let batch = if cap >= OVERRIDE_BATCH_MIN_CAP {
+            (cap / 20).min(OVERRIDE_BATCH_MAX_DROP)
+        } else {
+            0
+        };
+        cap.saturating_sub(batch).max(1)
+    }
+
+    fn prune_overrides_locked(
+        overrides: &mut HashMap<Uuid, OverrideEntry>,
+        target_len: usize,
+    ) -> usize {
+        let before = overrides.len();
+        if before <= target_len {
+            return 0;
+        }
+        if target_len == 0 {
+            overrides.clear();
+            return before;
+        }
+        let excess = before - target_len;
+        let mut entries: Vec<(u64, Uuid)> = overrides
+            .iter()
+            .map(|(&uuid, entry)| (entry.touched_seq.load(Ordering::Relaxed), uuid))
+            .collect();
+        entries.select_nth_unstable_by_key(excess, |(seq, _)| *seq);
+        for (_, uuid) in entries.into_iter().take(excess) {
+            overrides.remove(&uuid);
+        }
+        before.saturating_sub(overrides.len())
+    }
+
     fn prune_expired(&self) -> usize {
+        let needs_override_prune = self.overrides.read().len() > self.max_override_entries;
+        let overrides_removed = if needs_override_prune {
+            let mut overrides = self.overrides.write();
+            Self::prune_overrides_locked(&mut overrides, self.max_override_entries)
+        } else {
+            0
+        };
         let ttl_secs = self.cache_ttl_secs.load(Ordering::Relaxed);
         let now = unix_now_secs();
-        let mut cache = self.cache.write();
-        Self::prune_cache_locked(&mut cache, now, ttl_secs)
+        let cache_removed = {
+            let mut cache = self.cache.write();
+            Self::prune_cache_locked(&mut cache, now, ttl_secs)
+        };
+        overrides_removed + cache_removed
     }
 
     fn prune_cache_locked(
@@ -123,7 +193,7 @@ impl SkinStorageInner {
         SkinStorageFile {
             player_overrides: overrides
                 .iter()
-                .map(|(&u, name)| (u, name.clone()))
+                .map(|(&u, entry)| (u, entry.skin_name.clone()))
                 .collect(),
             skin_cache: cache
                 .iter()
@@ -253,12 +323,20 @@ impl Drop for SkinStorage {
 }
 
 impl SkinStorage {
-    /// Creates a new [`SkinStorage`] targeting `data_path`.
+    /// Creates a new [`SkinStorage`] targeting `data_path` with [`MAX_OVERRIDE_ENTRIES`] capacity.
     pub fn new(data_path: PathBuf) -> Self {
+        Self::with_max_override_entries(data_path, MAX_OVERRIDE_ENTRIES)
+    }
+
+    /// Creates a new [`SkinStorage`] targeting `data_path` with an explicit `max_override_entries`
+    /// capacity cap (values `< 1` are clamped to `1`).
+    pub fn with_max_override_entries(data_path: PathBuf, max_override_entries: usize) -> Self {
         Self {
             inner: Arc::new(SkinStorageInner {
                 data_path: RwLock::new(data_path),
                 overrides: RwLock::new(HashMap::new()),
+                override_seq: AtomicU64::new(1),
+                max_override_entries: max_override_entries.max(1),
                 cache: RwLock::new(HashMap::new()),
                 cache_ttl_secs: AtomicU64::new(DEFAULT_PRUNE_TTL_SECS),
                 save_lock: Mutex::new(()),
@@ -289,12 +367,30 @@ impl SkinStorage {
         self.inner.data_path()
     }
 
-    /// Returns the custom skin override bound to `uuid`, if any.
+    /// Returns the number of currently retained custom skin overrides.
+    pub fn override_count(&self) -> usize {
+        self.inner.overrides.read().len()
+    }
+
+    /// Returns the configured maximum number of retained custom skin overrides.
+    pub fn max_override_entries(&self) -> usize {
+        self.inner.max_override_entries
+    }
+
+    /// Returns the custom skin override bound to `uuid`, if any, refreshing its LRU recency
+    /// without acquiring a write lock.
     pub fn get_override(&self, uuid: Uuid) -> Option<String> {
-        self.inner.overrides.read().get(&uuid).cloned()
+        let map = self.inner.overrides.read();
+        let entry = map.get(&uuid)?;
+        let seq = self.inner.next_override_seq();
+        entry.touched_seq.fetch_max(seq, Ordering::Relaxed);
+        Some(entry.skin_name.clone())
     }
 
     /// Persists a custom skin binding `uuid -> skin_name` and schedules an async flush.
+    ///
+    /// Enforces `max_override_entries` (default [`MAX_OVERRIDE_ENTRIES`]) via LRU eviction so
+    /// in-memory and on-disk override counts remain strictly bounded.
     pub fn set_override(&self, uuid: Uuid, skin_name: String) {
         let trimmed = skin_name.trim().to_string();
         if trimmed.is_empty() {
@@ -302,10 +398,26 @@ impl SkinStorage {
         }
         {
             let mut map = self.inner.overrides.write();
-            if map.get(&uuid).is_some_and(|existing| existing == &trimmed) {
-                return;
+            let seq = self.inner.next_override_seq();
+            if let Some(existing) = map.get_mut(&uuid) {
+                existing.touched_seq.fetch_max(seq, Ordering::Relaxed);
+                if existing.skin_name == trimmed {
+                    return;
+                }
+                existing.skin_name = trimmed;
+            } else {
+                map.insert(
+                    uuid,
+                    OverrideEntry {
+                        skin_name: trimmed,
+                        touched_seq: AtomicU64::new(seq),
+                    },
+                );
             }
-            map.insert(uuid, trimmed);
+            if map.len() > self.inner.max_override_entries {
+                let target = self.inner.override_evict_target();
+                SkinStorageInner::prune_overrides_locked(&mut map, target);
+            }
         }
         self.inner.mark_dirty_and_schedule();
     }
@@ -367,7 +479,8 @@ impl SkinStorage {
         self.inner.mark_dirty_and_schedule();
     }
 
-    /// Prunes expired cache entries and enforces [`MAX_CACHE_ENTRIES`]. Returns number removed.
+    /// Prunes expired cache entries and enforces [`MAX_CACHE_ENTRIES`] and `max_override_entries`
+    /// (default [`MAX_OVERRIDE_ENTRIES`]). Returns total entries removed.
     pub fn prune_expired(&self) -> usize {
         self.inner.prune_expired()
     }
@@ -397,17 +510,33 @@ impl SkinStorage {
                     });
                 match parsed {
                     Ok(file) => {
-                        {
+                        let raw_overrides_len = file.player_overrides.len();
+                        let pruned_overrides = {
                             let mut ov = self.inner.overrides.write();
                             ov.clear();
                             for (u, name) in file.player_overrides {
                                 let trimmed = name.trim().to_string();
                                 if !trimmed.is_empty() {
-                                    ov.insert(u, trimmed);
+                                    let seq = self.inner.next_override_seq();
+                                    ov.insert(
+                                        u,
+                                        OverrideEntry {
+                                            skin_name: trimmed,
+                                            touched_seq: AtomicU64::new(seq),
+                                        },
+                                    );
                                 }
                             }
-                        }
-                        {
+                            if ov.len() > self.inner.max_override_entries {
+                                SkinStorageInner::prune_overrides_locked(
+                                    &mut ov,
+                                    self.inner.max_override_entries,
+                                );
+                            }
+                            ov.len() < raw_overrides_len
+                        };
+                        let raw_cache_len = file.skin_cache.len();
+                        let pruned_cache = {
                             let mut cache = self.inner.cache.write();
                             cache.clear();
                             for (key, entry) in file.skin_cache {
@@ -419,7 +548,7 @@ impl SkinStorage {
                                     cache.insert(lower, entry);
                                 }
                             }
-                            if cache.len() > MAX_CACHE_ENTRIES {
+                            if !cache.is_empty() {
                                 let ttl_secs = self.inner.cache_ttl_secs.load(Ordering::Relaxed);
                                 SkinStorageInner::prune_cache_locked(
                                     &mut cache,
@@ -427,8 +556,13 @@ impl SkinStorage {
                                     ttl_secs,
                                 );
                             }
-                        }
+                            cache.len() < raw_cache_len
+                        };
                         self.inner.load_failed.store(false, Ordering::Release);
+                        if pruned_overrides || pruned_cache {
+                            self.inner.write_version.fetch_add(1, Ordering::AcqRel);
+                            self.inner.dirty.store(true, Ordering::Release);
+                        }
                     }
                     Err(parse_err) => {
                         self.inner.overrides.write().clear();
@@ -658,5 +792,292 @@ mod tests {
             .expect("cached skin entry must be flushed on drop");
         assert_eq!(cached.value, "DROP_TEST_VAL");
         assert_eq!(cached.signature, "DROP_TEST_SIG");
+    }
+
+    #[test]
+    fn override_cap_evicts_lru_keeps_get_override_touched_and_caps_disk_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_storage = SkinStorage::new(dir.path().join("default_cap.json"));
+        assert_eq!(default_storage.max_override_entries(), MAX_OVERRIDE_ENTRIES);
+        assert_eq!(default_storage.max_override_entries(), MAX_CACHE_ENTRIES);
+
+        let data_path = dir.path().join("override_lru_cap.json");
+        let storage = SkinStorage::with_max_override_entries(data_path.clone(), 8);
+        assert_eq!(storage.max_override_entries(), 8);
+        storage.start_background_flusher();
+
+        let uuids: Vec<Uuid> = (0..12).map(|_| Uuid::new_v4()).collect();
+        for (i, &uuid) in uuids[..8].iter().enumerate() {
+            storage.set_override(uuid, format!("Skin{i}"));
+        }
+        assert_eq!(storage.override_count(), 8);
+
+        // Refresh recency of uuids[0] and uuids[1] via read-only get_override(),
+        // and refresh uuids[2] via an idempotent set_override() with the same value.
+        assert_eq!(storage.get_override(uuids[0]).as_deref(), Some("Skin0"));
+        assert_eq!(storage.get_override(uuids[1]).as_deref(), Some("Skin1"));
+        storage.set_override(uuids[2], "Skin2".to_string());
+
+        // Insert 4 more unique players; override_count() must never exceed cap = 8.
+        for (offset, &uuid) in uuids[8..].iter().enumerate() {
+            let idx = offset + 8;
+            storage.set_override(uuid, format!("Skin{idx}"));
+            assert!(
+                storage.override_count() <= 8,
+                "override_count must never exceed cap"
+            );
+        }
+        assert_eq!(storage.override_count(), 8);
+
+        // Least-recently-used entries (uuids[3..7]) must have been evicted.
+        for &evicted in &uuids[3..7] {
+            assert_eq!(storage.get_override(evicted), None);
+        }
+        // Recently touched (0, 1, 2), surviving (7), and newly inserted (8..12) must remain.
+        for kept_idx in [0usize, 1, 2, 7, 8, 9, 10, 11] {
+            assert_eq!(
+                storage.get_override(uuids[kept_idx]),
+                Some(format!("Skin{kept_idx}"))
+            );
+        }
+
+        let snap = storage.snapshot();
+        assert_eq!(snap.player_overrides.len(), 8);
+
+        storage.stop_and_flush();
+        let raw = std::fs::read_to_string(&data_path).unwrap();
+        let persisted: SkinStorageFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(persisted.player_overrides.len(), 8);
+        for &evicted in &uuids[3..7] {
+            assert!(!persisted.player_overrides.contains_key(&evicted));
+        }
+        for kept_idx in [0usize, 1, 2, 7, 8, 9, 10, 11] {
+            let expected = format!("Skin{kept_idx}");
+            assert_eq!(
+                persisted
+                    .player_overrides
+                    .get(&uuids[kept_idx])
+                    .map(String::as_str),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn override_batch_eviction_hysteresis_bounds_flood_attacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("override_batch_cap.json");
+        let cap = 100usize;
+        let storage = SkinStorage::with_max_override_entries(data_path.clone(), cap);
+        storage.start_background_flusher();
+
+        let uuids: Vec<Uuid> = (0..601).map(|_| Uuid::new_v4()).collect();
+        for (i, &uuid) in uuids[..cap].iter().enumerate() {
+            storage.set_override(uuid, format!("Player{i}"));
+        }
+        assert_eq!(storage.override_count(), cap);
+
+        // Touch the oldest entry via get_override so it becomes the most-recently-used.
+        assert_eq!(storage.get_override(uuids[0]).as_deref(), Some("Player0"));
+
+        // Inserting the (cap + 1)-th entry triggers batch eviction down to cap - (cap / 20) = 95.
+        storage.set_override(uuids[cap], format!("Player{cap}"));
+        assert_eq!(storage.override_count(), 95);
+        assert_eq!(storage.get_override(uuids[0]).as_deref(), Some("Player0"));
+        assert_eq!(
+            storage.get_override(uuids[cap]).as_deref(),
+            Some("Player100")
+        );
+        assert_eq!(storage.get_override(uuids[7]).as_deref(), Some("Player7"));
+        for &evicted in &uuids[1..7] {
+            assert_eq!(storage.get_override(evicted), None);
+        }
+
+        // Simulate a sustained offline-mode flood of 500 additional unique UUIDs.
+        for (offset, &uuid) in uuids[(cap + 1)..].iter().enumerate() {
+            let idx = cap + 1 + offset;
+            storage.set_override(uuid, format!("Flood{idx}"));
+            assert!(
+                storage.override_count() <= cap,
+                "override_count must stay strictly <= cap under flood"
+            );
+        }
+
+        storage.stop_and_flush();
+        let raw = std::fs::read_to_string(&data_path).unwrap();
+        let persisted: SkinStorageFile = serde_json::from_str(&raw).unwrap();
+        assert!(persisted.player_overrides.len() <= cap);
+        assert_eq!(persisted.player_overrides.len(), storage.override_count());
+    }
+
+    #[test]
+    fn loading_oversized_override_json_caps_memory_and_persisted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("oversized_overrides.json");
+
+        let mut oversized = SkinStorageFile::default();
+        for i in 0..25 {
+            oversized
+                .player_overrides
+                .insert(Uuid::new_v4(), format!("LegacySkin{i}"));
+        }
+        oversized.skin_cache.insert(
+            "notch".to_string(),
+            CachedSkinEntry {
+                value: "NOTCH_V".to_string(),
+                signature: "NOTCH_S".to_string(),
+                fetched_at_unix: unix_now_secs(),
+            },
+        );
+        std::fs::write(&data_path, serde_json::to_string_pretty(&oversized).unwrap()).unwrap();
+
+        let storage = SkinStorage::with_max_override_entries(data_path.clone(), 10);
+        storage.load_from_disk();
+        assert_eq!(storage.override_count(), 10);
+        assert_eq!(storage.snapshot().player_overrides.len(), 10);
+        assert_eq!(storage.cached_skin_names(), vec!["notch".to_string()]);
+
+        // Excess entries pruned on load must mark storage dirty so flushing rewrites the capped JSON.
+        assert!(storage.flush_now());
+        let reloaded: SkinStorageFile =
+            serde_json::from_str(&std::fs::read_to_string(&data_path).unwrap()).unwrap();
+        assert_eq!(reloaded.player_overrides.len(), 10);
+        assert!(reloaded.skin_cache.contains_key("notch"));
+
+        // Verify prune_expired() also enforces max_override_entries directly if ever exceeded.
+        {
+            let mut ov = storage.inner.overrides.write();
+            for i in 0..5 {
+                let seq = storage.inner.next_override_seq();
+                ov.insert(
+                    Uuid::new_v4(),
+                    OverrideEntry {
+                        skin_name: format!("Extra{i}"),
+                        touched_seq: AtomicU64::new(seq),
+                    },
+                );
+            }
+        }
+        assert_eq!(storage.override_count(), 15);
+        assert_eq!(storage.prune_expired(), 5);
+        assert_eq!(storage.override_count(), 10);
+
+        // Verify zero cap clamps safely to 1 without panicking.
+        let min_path = dir.path().join("min_cap.json");
+        let min_storage = SkinStorage::with_max_override_entries(min_path, 0);
+        assert_eq!(min_storage.max_override_entries(), 1);
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        min_storage.set_override(u1, "First".to_string());
+        min_storage.set_override(u2, "Second".to_string());
+        assert_eq!(min_storage.override_count(), 1);
+        assert_eq!(min_storage.get_override(u1), None);
+        assert_eq!(min_storage.get_override(u2).as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn loading_expired_or_oversized_skin_cache_marks_dirty_for_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = unix_now_secs();
+
+        // 1. Expired skin_cache entries pruned on load must mark dirty and compact on flush.
+        let expired_path = dir.path().join("expired_cache.json");
+        let mut expired_file = SkinStorageFile::default();
+        expired_file.skin_cache.insert(
+            "stale1".to_string(),
+            CachedSkinEntry {
+                value: "V1".to_string(),
+                signature: "S1".to_string(),
+                fetched_at_unix: now.saturating_sub(3_600),
+            },
+        );
+        expired_file.skin_cache.insert(
+            "stale2".to_string(),
+            CachedSkinEntry {
+                value: "V2".to_string(),
+                signature: "S2".to_string(),
+                fetched_at_unix: now.saturating_sub(7_200),
+            },
+        );
+        expired_file.skin_cache.insert(
+            "fresh".to_string(),
+            CachedSkinEntry {
+                value: "VF".to_string(),
+                signature: "SF".to_string(),
+                fetched_at_unix: now,
+            },
+        );
+        std::fs::write(
+            &expired_path,
+            serde_json::to_string_pretty(&expired_file).unwrap(),
+        )
+        .unwrap();
+
+        let storage = SkinStorage::new(expired_path.clone());
+        storage.set_cache_ttl_secs(60);
+        storage.load_from_disk();
+        assert_eq!(storage.cached_skin_names(), vec!["fresh".to_string()]);
+        assert!(
+            storage.inner.dirty.load(Ordering::Acquire),
+            "pruning expired skin_cache entries on load must mark storage dirty"
+        );
+        assert_eq!(storage.inner.write_version.load(Ordering::Acquire), 1);
+        assert!(storage.flush_now());
+        assert!(!storage.inner.dirty.load(Ordering::Acquire));
+
+        let compacted: SkinStorageFile =
+            serde_json::from_str(&std::fs::read_to_string(&expired_path).unwrap()).unwrap();
+        assert_eq!(compacted.skin_cache.len(), 1);
+        assert!(compacted.skin_cache.contains_key("fresh"));
+
+        // Reloading the compacted clean file must NOT mark storage dirty.
+        let clean = SkinStorage::new(expired_path);
+        clean.set_cache_ttl_secs(60);
+        clean.load_from_disk();
+        assert!(!clean.inner.dirty.load(Ordering::Acquire));
+        assert!(!clean.flush_now());
+
+        // 2. Over-capacity skin_cache entries pruned on load must mark dirty and compact on flush.
+        let over_path = dir.path().join("oversized_cache.json");
+        let mut over_file = SkinStorageFile::default();
+        for i in 0..5 {
+            over_file.skin_cache.insert(
+                format!("old_{i}"),
+                CachedSkinEntry {
+                    value: "OV".to_string(),
+                    signature: "OS".to_string(),
+                    fetched_at_unix: now.saturating_sub(500),
+                },
+            );
+        }
+        for i in 0..MAX_CACHE_ENTRIES {
+            over_file.skin_cache.insert(
+                format!("fresh_{i}"),
+                CachedSkinEntry {
+                    value: "FV".to_string(),
+                    signature: "FS".to_string(),
+                    fetched_at_unix: now,
+                },
+            );
+        }
+        std::fs::write(&over_path, serde_json::to_string(&over_file).unwrap()).unwrap();
+
+        let over = SkinStorage::new(over_path.clone());
+        over.load_from_disk();
+        assert_eq!(over.cached_skin_names().len(), MAX_CACHE_ENTRIES);
+        assert!(
+            over.inner.dirty.load(Ordering::Acquire),
+            "pruning over-capacity skin_cache entries on load must mark storage dirty"
+        );
+        assert_eq!(over.inner.write_version.load(Ordering::Acquire), 1);
+        assert!(over.flush_now());
+
+        let reloaded_over: SkinStorageFile =
+            serde_json::from_str(&std::fs::read_to_string(&over_path).unwrap()).unwrap();
+        assert_eq!(reloaded_over.skin_cache.len(), MAX_CACHE_ENTRIES);
+        for i in 0..5 {
+            assert!(!reloaded_over.skin_cache.contains_key(&format!("old_{i}")));
+        }
+        assert!(reloaded_over.skin_cache.contains_key("fresh_0"));
     }
 }

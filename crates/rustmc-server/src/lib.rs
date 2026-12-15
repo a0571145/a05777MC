@@ -3,10 +3,12 @@
 
 pub mod anticheat_bridge;
 pub mod auth;
+pub mod chunk_pool;
 pub mod combat;
 pub mod commands;
 pub mod entities;
 pub mod network;
+pub mod persistence;
 pub mod play;
 pub mod server;
 

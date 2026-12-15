@@ -12,7 +12,9 @@ use rustmc_types::{
     ServerConfig, ServerLanguage, MC_VERSION_1_8_9, PROTOCOL_VERSION_1_8_9,
 };
 use rustmc_world::block;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
+use uuid::Uuid;
 
 /// Registers all built-in RustMC server commands under plugin id `"rustmc"`.
 pub fn register_builtin_commands(server: &Arc<ServerInner>) {
@@ -91,6 +93,18 @@ pub fn register_with_deps_for_language(
             lang,
         }),
         Arc::new(KickCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
+        Arc::new(BanCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
+        Arc::new(UnbanCommand {
+            server: srv_weak.clone(),
+            lang,
+        }),
+        Arc::new(BanListCommand {
             server: srv_weak.clone(),
             lang,
         }),
@@ -1197,6 +1211,274 @@ impl CommandHandler for KickCommand {
     }
 }
 
+struct BanCommand {
+    server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
+}
+
+impl CommandHandler for BanCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "ban".to_string(),
+            aliases: Vec::new(),
+            description: self
+                .lang
+                .tr(
+                    "永久封禁指定玩家（支持在线/离线名或 UUID）",
+                    "Permanently ban a player by username or UUID",
+                )
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/ban <玩家名|UUID> [原因]", "/ban <player|uuid> [reason]")
+                .to_string(),
+            permission: Some("rustmc.command.ban".to_string()),
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        let Some(raw_target) = ctx.args.first() else {
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c用法：/ban <玩家名|UUID> [原因]",
+                "§cUsage: /ban <player|uuid> [reason]",
+            )));
+            return Ok(());
+        };
+        let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) else {
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c封禁系统当前不可用（服务端实例未挂载）。",
+                "§cBan system is currently unavailable (server instance not attached).",
+            )));
+            return Ok(());
+        };
+
+        let (target_uuid, target_name, online_player) =
+            if let Some(online) = ctx.server.get_player_by_name(raw_target) {
+                let uuid = online.uuid;
+                let username = online.username.clone();
+                (Some(uuid), Some(username), Some(online))
+            } else if let Ok(parsed_uuid) = Uuid::parse_str(raw_target) {
+                let online = ctx.server.get_player(parsed_uuid);
+                let online_name = online.as_ref().map(|p| p.username.clone());
+                (Some(parsed_uuid), online_name, online)
+            } else {
+                let cfg = ctx.server.config();
+                let derived_uuid = (!cfg.network.online_mode && !cfg.bungeecord.enabled)
+                    .then(|| offline_uuid(raw_target));
+                (derived_uuid, Some(raw_target.clone()), None)
+            };
+
+        let reason = if ctx.args.len() > 1 {
+            ctx.args[1..].join(" ")
+        } else {
+            lang.tr(
+                "你已被管理员永久封禁。",
+                "You have been permanently banned by an administrator.",
+            )
+            .to_string()
+        };
+        let source = match &ctx.sender {
+            CommandSender::Console => "Console".to_string(),
+            CommandSender::Player { name, .. } => name.clone(),
+        };
+
+        srv.ban_player(target_uuid, target_name.as_deref(), &reason, &source);
+
+        if let Some(online) = online_player {
+            let kick_msg = if lang.is_en() {
+                format!(
+                    "§cYou have been permanently banned from this server.\n§7Reason: §f{reason}"
+                )
+            } else {
+                format!("§c你已被永久封禁。\n§7原因：§f{reason}")
+            };
+            let _ = ctx
+                .server
+                .kick_player(online.uuid, ChatComponent::from_legacy_str(&kick_msg));
+        }
+
+        let target_label = target_name
+            .or_else(|| target_uuid.map(|u| u.to_string()))
+            .unwrap_or_else(|| raw_target.clone());
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§aPermanently banned {target_label} — Reason: {reason}")
+        } else {
+            format!("§a已永久封禁玩家 {target_label}，原因：{reason}")
+        }));
+        Ok(())
+    }
+
+    fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
+        complete_player_name(ctx, self.server.as_ref(), 0)
+    }
+}
+
+struct UnbanCommand {
+    server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
+}
+
+impl CommandHandler for UnbanCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "unban".to_string(),
+            aliases: vec!["pardon".to_string()],
+            description: self
+                .lang
+                .tr(
+                    "解除指定玩家的封禁状态",
+                    "Unban (pardon) a banned player by username or UUID",
+                )
+                .to_string(),
+            usage: self
+                .lang
+                .tr("/unban <玩家名|UUID>", "/unban <player|uuid>")
+                .to_string(),
+            permission: Some("rustmc.command.unban".to_string()),
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        if ctx.args.len() != 1 {
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c用法：/unban <玩家名|UUID>",
+                "§cUsage: /unban <player|uuid>",
+            )));
+            return Ok(());
+        }
+        let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) else {
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c封禁系统当前不可用（服务端实例未挂载）。",
+                "§cBan system is currently unavailable (server instance not attached).",
+            )));
+            return Ok(());
+        };
+
+        let target = &ctx.args[0];
+        if let Some(entry) = srv.unban_player(target) {
+            let label = match (entry.name.as_deref(), entry.uuid) {
+                (Some(name), Some(uuid)) => format!("{name} ({uuid})"),
+                (Some(name), None) => name.to_string(),
+                (None, Some(uuid)) => uuid.to_string(),
+                (None, None) => target.clone(),
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§aUnbanned player {label}.")
+            } else {
+                format!("§a已解除玩家 {label} 的封禁。")
+            }));
+        } else {
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§ePlayer '{target}' is not currently banned.")
+            } else {
+                format!("§e玩家 '{target}' 当前未被封禁。")
+            }));
+        }
+        Ok(())
+    }
+
+    fn tab_complete(&self, ctx: &CommandContext) -> Vec<String> {
+        if ctx.args.len() > 1 {
+            return Vec::new();
+        }
+        let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) else {
+            return Vec::new();
+        };
+        let prefix = ctx
+            .args
+            .first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut candidates = BTreeSet::new();
+        for entry in srv.list_bans() {
+            if let Some(name) = entry.name {
+                if name.to_ascii_lowercase().starts_with(&prefix) {
+                    candidates.insert(name);
+                }
+            }
+            if let Some(uuid) = entry.uuid {
+                let uuid_str = uuid.to_string();
+                if uuid_str.starts_with(&prefix) {
+                    candidates.insert(uuid_str);
+                }
+            }
+        }
+        candidates.into_iter().collect()
+    }
+}
+
+struct BanListCommand {
+    server: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
+}
+
+impl CommandHandler for BanListCommand {
+    fn spec(&self) -> CommandSpec {
+        CommandSpec {
+            name: "banlist".to_string(),
+            aliases: vec!["bans".to_string()],
+            description: self
+                .lang
+                .tr("查看当前所有已封禁玩家列表", "List all currently banned players")
+                .to_string(),
+            usage: "/banlist".to_string(),
+            permission: Some("rustmc.command.banlist".to_string()),
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        let lang = ctx.server.language();
+        let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) else {
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§c封禁系统当前不可用（服务端实例未挂载）。",
+                "§cBan system is currently unavailable (server instance not attached).",
+            )));
+            return Ok(());
+        };
+
+        let bans = srv.list_bans();
+        if bans.is_empty() {
+            ctx.reply(ChatComponent::from_legacy_str(lang.tr(
+                "§e当前没有被封禁的玩家。",
+                "§eNo banned players.",
+            )));
+            return Ok(());
+        }
+
+        ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+            format!("§6=== Banned Players ({}) ===", bans.len())
+        } else {
+            format!("§6=== 已封禁玩家列表 ({}) ===", bans.len())
+        }));
+        for entry in bans {
+            let target_label = match (entry.name.as_deref(), entry.uuid) {
+                (Some(name), Some(uuid)) => format!("{name} ({uuid})"),
+                (Some(name), None) => name.to_string(),
+                (None, Some(uuid)) => uuid.to_string(),
+                (None, None) => lang.tr("未知", "Unknown").to_string(),
+            };
+            let source = if entry.source.is_empty() {
+                lang.tr("未知", "Unknown")
+            } else {
+                entry.source.as_str()
+            };
+            let reason = if entry.reason.is_empty() {
+                lang.tr("无", "None")
+            } else {
+                entry.reason.as_str()
+            };
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§c- {target_label} §7| Reason: §f{reason} §7| By: §e{source}")
+            } else {
+                format!("§c- {target_label} §7| 原因：§f{reason} §7| 操作者：§e{source}")
+            }));
+        }
+        Ok(())
+    }
+}
+
 struct OpCommand {
     perms: Weak<DefaultPermissionManager>,
     server: Option<Weak<ServerInner>>,
@@ -1236,9 +1518,16 @@ impl CommandHandler for OpCommand {
                 return Ok(());
             }
         };
-        perms.add_op(uuid);
         if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
+            let op_name = ctx
+                .server
+                .get_player(uuid)
+                .map(|p| p.username)
+                .or_else(|| Uuid::parse_str(name).is_err().then(|| name.clone()));
+            srv.add_op_and_persist(uuid, op_name);
             sync_player_anticheat_perms(&srv, uuid);
+        } else {
+            perms.add_op(uuid);
         }
         ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
             format!("§aGranted server operator (OP) status to {name}.")
@@ -1292,9 +1581,11 @@ impl CommandHandler for DeopCommand {
                 return Ok(());
             }
         };
-        perms.remove_op(uuid);
         if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
+            let _ = srv.remove_op_and_persist(uuid);
             sync_player_anticheat_perms(&srv, uuid);
+        } else {
+            perms.remove_op(uuid);
         }
         ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
             format!("§eRevoked server operator (OP) status from {name}.")
@@ -2518,5 +2809,570 @@ mod tests {
             server.get_player_inventory(target_profile.uuid).iter().all(Option::is_none),
             "rejected /give commands must not grant any item"
         );
+    }
+
+    fn has_cjk(s: &str) -> bool {
+        s.chars().any(|c| {
+            ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                || ('\u{3000}'..='\u{303F}').contains(&c)
+                || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+        })
+    }
+
+    fn start_test_server_for_commands(
+        lang: ServerLanguage,
+    ) -> (tempfile::TempDir, crate::server::RunningServer) {
+        let dir = tempfile::tempdir().expect("create temp data dir");
+        let mut cfg = ServerConfig::default_for_language(lang);
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = false;
+        let running = crate::server::ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .with_data_dir(dir.path())
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        (dir, running)
+    }
+
+    #[tokio::test]
+    async fn ban_unban_pardon_banlist_zh_and_tab_complete() {
+        let (_dir, running) = start_test_server_for_commands(ServerLanguage::Zh);
+        let inner = running.server_inner_for_test();
+
+        let mock = Arc::new(MockServerHandle::with_language(ServerLanguage::Zh));
+        let mut mock_cfg = ServerConfig::default_for_language(ServerLanguage::Zh);
+        mock_cfg.network.online_mode = false;
+        mock.set_config(mock_cfg.clone());
+
+        let reg = Arc::new(CommandRegistry::new());
+        register_with_deps_for_language(
+            &reg,
+            Arc::downgrade(&reg),
+            Arc::downgrade(&inner.permissions),
+            Some(Arc::downgrade(&inner.anticheat)),
+            Some(Arc::downgrade(&inner)),
+            ServerLanguage::Zh,
+        );
+
+        let srv_dyn: Arc<dyn ServerHandle> = Arc::clone(&mock) as Arc<dyn ServerHandle>;
+        let perms_dyn: Arc<dyn PermissionProvider> =
+            Arc::clone(&inner.permissions) as Arc<dyn PermissionProvider>;
+        let bungee = BungeeApi::new(Arc::clone(&srv_dyn));
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let griefer = GameProfile::offline("Griefer");
+        let normal = GameProfile::offline("NormalUser");
+        let uuid_target = GameProfile::offline("UuidTarget");
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(101),
+            griefer.uuid,
+            "Griefer",
+            Location::new(0.0, 64.0, 0.0, 0.0, 0.0, true),
+            addr,
+        ));
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(102),
+            normal.uuid,
+            "NormalUser",
+            Location::new(2.0, 64.0, 0.0, 0.0, 0.0, true),
+            addr,
+        ));
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(103),
+            uuid_target.uuid,
+            "UuidTarget",
+            Location::new(4.0, 64.0, 0.0, 0.0, 0.0, true),
+            addr,
+        ));
+
+        let normal_sender = CommandSender::Player {
+            uuid: normal.uuid,
+            name: "NormalUser".to_string(),
+        };
+
+        // Negative tests: non-OP player cannot execute or tab-complete ban commands
+        for cmd in [
+            "/ban Griefer",
+            "/unban Griefer",
+            "/pardon Griefer",
+            "/banlist",
+            "/bans",
+        ] {
+            assert!(
+                matches!(
+                    reg.dispatch(
+                        normal_sender.clone(),
+                        cmd,
+                        Arc::clone(&srv_dyn),
+                        Arc::clone(&perms_dyn),
+                        bungee.clone(),
+                    ),
+                    CommandDispatchResult::NoPermission(_)
+                ),
+                "non-OP must be denied {cmd}"
+            );
+        }
+        assert!(reg
+            .tab_complete(
+                normal_sender.clone(),
+                "/unban ",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            )
+            .is_empty());
+
+        // Empty banlist + missing-arg usage messages in ZH
+        for cmd in ["/banlist", "/ban", "/unban"] {
+            assert_eq!(
+                reg.dispatch(
+                    CommandSender::Console,
+                    cmd,
+                    Arc::clone(&srv_dyn),
+                    Arc::clone(&perms_dyn),
+                    bungee.clone(),
+                ),
+                CommandDispatchResult::Executed
+            );
+        }
+        let init_console: Vec<String> = mock
+            .console_messages()
+            .into_iter()
+            .map(|c| c.to_plain_text())
+            .collect();
+        assert!(init_console
+            .iter()
+            .any(|m| m.contains("当前没有被封禁的玩家")));
+        assert!(init_console.iter().any(|m| m.contains("用法：/ban")));
+        assert!(init_console.iter().any(|m| m.contains("用法：/unban")));
+        mock.clear_recorded();
+
+        // 1. Ban online player by username -> kicks immediately and persists entry
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/ban Griefer Breaking rules",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        let kicks = mock.kicks();
+        assert_eq!(kicks.len(), 1);
+        assert_eq!(kicks[0].0, griefer.uuid);
+        assert!(kicks[0].1.to_plain_text().contains("Breaking rules"));
+
+        // 2. Ban online player by explicit UUID -> kicks immediately and records username + UUID
+        let ban_uuid_cmd = format!("/ban {} UUID ban test", uuid_target.uuid);
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                &ban_uuid_cmd,
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        assert_eq!(mock.kicks().len(), 2);
+        assert_eq!(mock.kicks()[1].0, uuid_target.uuid);
+
+        // 3. Ban offline player by username in offline mode -> derives offline UUID + default ZH reason
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/ban OfflineCheater",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+
+        // 4. Ban offline player by explicit UUID
+        let raw_uuid = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/ban 550e8400-e29b-41d4-a716-446655440000 Raw UUID ban",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+
+        // 5. Ban offline username in online mode -> uuid = None, name = Some(...)
+        let mut online_cfg = mock_cfg.clone();
+        online_cfg.network.online_mode = true;
+        mock.set_config(online_cfg);
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/ban PremiumOffline Online mode ban",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        mock.set_config(mock_cfg);
+
+        let bans = inner.list_bans();
+        assert_eq!(bans.len(), 5);
+        assert!(bans.iter().any(|b| {
+            b.uuid == Some(griefer.uuid)
+                && b.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Griefer"))
+                && b.reason == "Breaking rules"
+                && b.source == "Console"
+        }));
+        assert!(bans.iter().any(|b| {
+            b.uuid == Some(uuid_target.uuid)
+                && b.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("UuidTarget"))
+                && b.reason == "UUID ban test"
+        }));
+        assert!(bans.iter().any(|b| {
+            b.uuid == Some(offline_uuid("OfflineCheater")) && b.reason == "你已被管理员永久封禁。"
+        }));
+        assert!(bans
+            .iter()
+            .any(|b| b.uuid == Some(raw_uuid) && b.name.is_none() && b.reason == "Raw UUID ban"));
+        assert!(bans.iter().any(|b| {
+            b.uuid.is_none()
+                && b.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("PremiumOffline"))
+                && b.reason == "Online mode ban"
+        }));
+
+        // /banlist and alias /bans output in ZH
+        mock.clear_recorded();
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/banlist",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/bans",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        let banlist_msgs: Vec<String> = mock
+            .console_messages()
+            .into_iter()
+            .map(|c| c.to_plain_text())
+            .collect();
+        assert!(banlist_msgs
+            .iter()
+            .any(|m| m.contains("已封禁玩家列表 (5)")));
+        assert!(banlist_msgs
+            .iter()
+            .any(|m| m.contains("Breaking rules") && m.contains("Console")));
+        assert!(banlist_msgs
+            .iter()
+            .any(|m| m.contains("550e8400-e29b-41d4-a716-446655440000")));
+
+        // Tab completion for /unban & /pardon (names + UUIDs, case-insensitive prefix)
+        let all_unban_tabs = reg.tab_complete(
+            CommandSender::Console,
+            "/unban ",
+            Arc::clone(&srv_dyn),
+            Arc::clone(&perms_dyn),
+            bungee.clone(),
+        );
+        assert!(all_unban_tabs
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("Griefer")));
+        assert!(all_unban_tabs
+            .iter()
+            .any(|s| s == "550e8400-e29b-41d4-a716-446655440000"));
+
+        let gri_tabs = reg.tab_complete(
+            CommandSender::Console,
+            "/unban GRI",
+            Arc::clone(&srv_dyn),
+            Arc::clone(&perms_dyn),
+            bungee.clone(),
+        );
+        assert_eq!(gri_tabs.len(), 1);
+        assert!(gri_tabs[0].eq_ignore_ascii_case("Griefer"));
+
+        let uuid_tabs = reg.tab_complete(
+            CommandSender::Console,
+            "/unban 550e8400-e29b",
+            Arc::clone(&srv_dyn),
+            Arc::clone(&perms_dyn),
+            bungee.clone(),
+        );
+        assert_eq!(uuid_tabs, ["550e8400-e29b-41d4-a716-446655440000"]);
+
+        let pardon_tabs = reg.tab_complete(
+            CommandSender::Console,
+            "/pardon off",
+            Arc::clone(&srv_dyn),
+            Arc::clone(&perms_dyn),
+            bungee.clone(),
+        );
+        assert_eq!(pardon_tabs.len(), 1);
+        assert!(pardon_tabs[0].eq_ignore_ascii_case("OfflineCheater"));
+
+        assert!(reg
+            .tab_complete(
+                CommandSender::Console,
+                "/unban Griefer extra",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            )
+            .is_empty());
+
+        // /unban and /pardon alias remove bans and report non-banned targets cleanly
+        mock.clear_recorded();
+        for cmd in [
+            "/unban Griefer",
+            "/unban Griefer",
+            "/pardon 550e8400-e29b-41d4-a716-446655440000",
+            "/pardon OfflineCheater",
+            "/unban PremiumOffline",
+            "/unban UuidTarget",
+        ] {
+            assert_eq!(
+                reg.dispatch(
+                    CommandSender::Console,
+                    cmd,
+                    Arc::clone(&srv_dyn),
+                    Arc::clone(&perms_dyn),
+                    bungee.clone(),
+                ),
+                CommandDispatchResult::Executed,
+                "expected {cmd} to execute"
+            );
+        }
+        assert!(inner.list_bans().is_empty());
+
+        let unban_msgs: Vec<String> = mock
+            .console_messages()
+            .into_iter()
+            .map(|c| c.to_plain_text())
+            .collect();
+        assert!(unban_msgs.iter().any(|m| m.contains("已解除玩家")));
+        assert!(unban_msgs.iter().any(|m| m.contains("当前未被封禁")));
+
+        // Verify /op + /deop persist through ServerInner and OP player ban records player source
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/op NormalUser",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        assert!(inner.permissions.is_op(normal.uuid));
+        assert_eq!(
+            reg.dispatch(
+                normal_sender,
+                "/ban PlayerByOp Abuse",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee.clone(),
+            ),
+            CommandDispatchResult::Executed
+        );
+        assert_eq!(inner.list_bans().len(), 1);
+        assert_eq!(inner.list_bans()[0].source, "NormalUser");
+
+        assert_eq!(
+            reg.dispatch(
+                CommandSender::Console,
+                "/deop NormalUser",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms_dyn),
+                bungee,
+            ),
+            CommandDispatchResult::Executed
+        );
+        assert!(!inner.permissions.is_op(normal.uuid));
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn ban_unban_banlist_english_zero_cjk() {
+        let (_dir, running) = start_test_server_for_commands(ServerLanguage::En);
+        let inner = running.server_inner_for_test();
+
+        // Verify built-in commands registered by ServerBuilder::build() include ban/unban/banlist
+        // with zero CJK in English mode.
+        let builtin_specs = running.plugin_commands().list_commands();
+        for cmd_name in ["ban", "unban", "banlist"] {
+            let spec = builtin_specs
+                .iter()
+                .find(|s| s.name == cmd_name)
+                .unwrap_or_else(|| panic!("missing built-in command '{cmd_name}'"));
+            assert!(
+                !has_cjk(&spec.description),
+                "EN spec description for '{cmd_name}' has CJK: {}",
+                spec.description
+            );
+            assert!(
+                !has_cjk(&spec.usage),
+                "EN spec usage for '{cmd_name}' has CJK: {}",
+                spec.usage
+            );
+        }
+
+        let mock = Arc::new(MockServerHandle::with_language(ServerLanguage::En));
+        let mut mock_cfg = ServerConfig::default_for_language(ServerLanguage::En);
+        mock_cfg.network.online_mode = false;
+        mock.set_config(mock_cfg);
+
+        let reg = Arc::new(CommandRegistry::new());
+        register_with_deps_for_language(
+            &reg,
+            Arc::downgrade(&reg),
+            Arc::downgrade(&inner.permissions),
+            Some(Arc::downgrade(&inner.anticheat)),
+            Some(Arc::downgrade(&inner)),
+            ServerLanguage::En,
+        );
+
+        let srv_dyn: Arc<dyn ServerHandle> = Arc::clone(&mock) as Arc<dyn ServerHandle>;
+        let perms_dyn: Arc<dyn PermissionProvider> =
+            Arc::clone(&inner.permissions) as Arc<dyn PermissionProvider>;
+        let bungee = BungeeApi::new(Arc::clone(&srv_dyn));
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let target = GameProfile::offline("EnglishTarget");
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(201),
+            target.uuid,
+            "EnglishTarget",
+            Location::new(0.0, 64.0, 0.0, 0.0, 0.0, true),
+            addr,
+        ));
+
+        for cmd in [
+            "/help",
+            "/help ban",
+            "/help unban",
+            "/help banlist",
+            "/banlist",
+            "/ban",
+            "/unban",
+            "/ban EnglishTarget",
+            "/banlist",
+            "/bans",
+            "/unban NotBannedPlayer",
+            "/pardon EnglishTarget",
+        ] {
+            assert_eq!(
+                reg.dispatch(
+                    CommandSender::Console,
+                    cmd,
+                    Arc::clone(&srv_dyn),
+                    Arc::clone(&perms_dyn),
+                    bungee.clone(),
+                ),
+                CommandDispatchResult::Executed,
+                "expected EN command '{cmd}' to succeed"
+            );
+        }
+
+        let console_lines: Vec<String> = mock
+            .console_messages()
+            .into_iter()
+            .map(|c| c.to_plain_text())
+            .collect();
+        assert!(console_lines
+            .iter()
+            .any(|m| m.contains("No banned players.")));
+        assert!(console_lines.iter().any(|m| m.contains("Usage: /ban")));
+        assert!(console_lines.iter().any(|m| m.contains("Usage: /unban")));
+        assert!(console_lines
+            .iter()
+            .any(|m| m.contains("Permanently banned EnglishTarget")));
+        assert!(console_lines
+            .iter()
+            .any(|m| m.contains("Banned Players (1)")));
+        assert!(console_lines
+            .iter()
+            .any(|m| m.contains("is not currently banned")));
+        assert!(console_lines.iter().any(|m| m.contains("Unbanned player")));
+
+        for line in &console_lines {
+            assert!(
+                !has_cjk(line),
+                "English command reply contained CJK characters: {line}"
+            );
+        }
+        for (_, kick_msg) in mock.kicks() {
+            let plain = kick_msg.to_plain_text();
+            assert!(
+                !has_cjk(&plain),
+                "English ban kick message contained CJK characters: {plain}"
+            );
+            assert!(plain.contains("permanently banned"));
+        }
+
+        // Verify detached (srv_weak = None) fallback in English produces zero CJK
+        let detached_reg = Arc::new(CommandRegistry::new());
+        let detached_perms = Arc::new(DefaultPermissionManager::new());
+        register_with_deps_for_language(
+            &detached_reg,
+            Arc::downgrade(&detached_reg),
+            Arc::downgrade(&detached_perms),
+            None,
+            None,
+            ServerLanguage::En,
+        );
+        mock.clear_recorded();
+        let detached_perms_dyn: Arc<dyn PermissionProvider> =
+            Arc::clone(&detached_perms) as Arc<dyn PermissionProvider>;
+        for cmd in ["/ban Someone", "/unban Someone", "/banlist"] {
+            assert_eq!(
+                detached_reg.dispatch(
+                    CommandSender::Console,
+                    cmd,
+                    Arc::clone(&srv_dyn),
+                    Arc::clone(&detached_perms_dyn),
+                    bungee.clone(),
+                ),
+                CommandDispatchResult::Executed
+            );
+        }
+        for msg in mock.console_messages() {
+            let plain = msg.to_plain_text();
+            assert!(plain.contains("unavailable"));
+            assert!(
+                !has_cjk(&plain),
+                "English unavailable reply contained CJK: {plain}"
+            );
+        }
+
+        running.shutdown();
+        running.wait_stopped().await;
     }
 }

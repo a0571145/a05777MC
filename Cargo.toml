@@ -40,7 +40,7 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 aes = "0.8"
 cfb8 = "0.8"
 cipher = "0.4"
-rsa = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15", "std", "encoding", "getrandom"] }
 sha1 = "0.10"
 num-bigint = "0.4"
 rand = "0.8"

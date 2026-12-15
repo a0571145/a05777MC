@@ -7,6 +7,21 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Process-local monotonic clock epoch for [`monotonic_ms`].
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Returns a process-monotonic millisecond timestamp (`>= 1`) suitable for chunk idle tracking.
+///
+/// The returned value is strictly non-zero (`elapsed_ms + 1`, saturating at `u64::MAX`) so `0`
+/// can never be confused with an uninitialized timestamp.
+#[inline]
+pub fn monotonic_ms() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    let elapsed = epoch.elapsed().as_millis().min((u64::MAX - 1) as u128) as u64;
+    elapsed + 1
+}
 
 /// Globally monotonic non-zero revision generator so unloading and reloading a chunk from
 /// Anvil never resets its revision back to `1` and collides with stale wire-cache entries.
@@ -289,7 +304,7 @@ pub struct ChunkBlockEntity {
 }
 
 /// A 16x256x16 world chunk column.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Chunk {
     pub pos: ChunkPos,
     pub sections: [Option<Box<ChunkSection>>; NUM_SECTIONS],
@@ -307,6 +322,26 @@ pub struct Chunk {
     /// Globally monotonic non-zero revision counter incremented on chunk creation and every
     /// block, biome, block-entity, and lighting mutation (never `0`).
     pub(crate) revision: u64,
+    /// Process-monotonic millisecond timestamp (`>= 1`) of the most recent chunk access,
+    /// updated with 1-second write throttling on read paths to avoid cache-line contention.
+    pub(crate) last_accessed_ms: AtomicU64,
+}
+
+impl Clone for Chunk {
+    fn clone(&self) -> Self {
+        Self {
+            pos: self.pos,
+            sections: self.sections.clone(),
+            biomes: self.biomes,
+            dirty: self.dirty,
+            inhabited_time: self.inhabited_time,
+            block_entities: self.block_entities.clone(),
+            preserved_entities_nbt: self.preserved_entities_nbt.clone(),
+            unloaded: self.unloaded,
+            revision: self.revision,
+            last_accessed_ms: AtomicU64::new(self.last_accessed_ms.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl PartialEq for Chunk {
@@ -336,7 +371,42 @@ impl Chunk {
             preserved_entities_nbt: None,
             unloaded: false,
             revision: next_chunk_revision(),
+            last_accessed_ms: AtomicU64::new(monotonic_ms()),
         }
+    }
+
+    /// Returns the chunk's last-accessed process-monotonic millisecond timestamp (`>= 1`).
+    #[inline]
+    pub fn last_accessed_ms(&self) -> u64 {
+        self.last_accessed_ms.load(Ordering::Relaxed)
+    }
+
+    /// Refreshes `last_accessed_ms` with a 1-second write throttle so concurrent readers avoid
+    /// cache-line bouncing on hot chunks.
+    #[inline]
+    pub fn touch(&self) {
+        self.touch_at(monotonic_ms());
+    }
+
+    #[inline]
+    fn touch_at(&self, now: u64) {
+        let prev = self.last_accessed_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 1_000 {
+            self.last_accessed_ms.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Monotonically refreshes `last_accessed_ms` to at least the current [`monotonic_ms`]
+    /// timestamp without the 1-second read-path throttle.
+    #[inline]
+    pub fn touch_now(&self) {
+        self.last_accessed_ms
+            .fetch_max(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_accessed_ms_for_test(&self, ms: u64) {
+        self.last_accessed_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Returns the chunk's globally monotonic non-zero mutation revision counter (`>= 1`).
@@ -1512,5 +1582,43 @@ mod tests {
         );
         assert_ne!(rev_after_reload, 0);
         assert_ne!(rev_after_reload, 1);
+    }
+
+    #[test]
+    fn chunk_monotonic_access_timestamp_throttling_and_touch_now() {
+        let t0 = monotonic_ms();
+        assert!(t0 >= 1);
+        let chunk = Chunk::new(ChunkPos::new(1, 2));
+        let initial = chunk.last_accessed_ms();
+        assert!(initial >= t0);
+
+        // Throttled touch skips writes when < 1_000 ms have elapsed.
+        chunk.set_last_accessed_ms_for_test(10_000);
+        chunk.touch_at(10_999);
+        assert_eq!(chunk.last_accessed_ms(), 10_000);
+
+        // Throttled touch updates once >= 1_000 ms have elapsed and never steps backward.
+        chunk.touch_at(11_000);
+        assert_eq!(chunk.last_accessed_ms(), 11_000);
+        chunk.touch_at(5_000);
+        assert_eq!(chunk.last_accessed_ms(), 11_000);
+
+        // Clone preserves last_accessed_ms, and touch_now monotonically refreshes without
+        // throttling or stepping backward if another thread observed a newer timestamp.
+        let cloned = chunk.clone();
+        assert_eq!(cloned.last_accessed_ms(), 11_000);
+        cloned.touch_now();
+        assert!(cloned.last_accessed_ms() >= 11_000);
+        assert!(cloned.last_accessed_ms() >= monotonic_ms().saturating_sub(1_000));
+
+        let fresh = Chunk::new(ChunkPos::new(1, 3));
+        let before_touch_now = monotonic_ms();
+        fresh.set_last_accessed_ms_for_test(before_touch_now.saturating_sub(1));
+        fresh.touch_now();
+        assert!(fresh.last_accessed_ms() >= before_touch_now);
+
+        fresh.set_last_accessed_ms_for_test(u64::MAX);
+        fresh.touch_now();
+        assert_eq!(fresh.last_accessed_ms(), u64::MAX);
     }
 }

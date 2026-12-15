@@ -29,6 +29,10 @@ static KT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Default relative JSON persistence path used by [`KillTitlePlugin::default()`].
 pub const DEFAULT_DATA_PATH: &str = "data/kill_titles.json";
 
+/// Maximum number of persisted player kill records retained in memory and on disk.
+/// Prevents unbounded RAM and `kill_titles.json` growth under offline-mode random-UUID floods.
+pub const MAX_PERSISTED_KILL_ENTRIES: usize = 50_000;
+
 /// Delay (in ticks) after [`BedwarsGameEndEvent`] before resyncing KillTitle tablist teams
 /// (`120` ticks = 6s, AFTER BedWars' 5s Ending celebration completes).
 pub const GAME_END_RESYNC_DELAY_TICKS: u64 = 120;
@@ -243,10 +247,88 @@ impl PendingJoinQueue {
 /// stayed outside an active BedWars match and needs their `kt_*` tablist team restored.
 const RECONNECT_VERIFY_DELAY_TICKS: u64 = 5;
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PersistedKillEntry {
+    kills: u64,
+    touched_seq: u64,
+}
+
+/// Enforces bounded capacity (`<= max_entries`) on `persisted` using veteran- and
+/// online-preserving LRU eviction in `O(N)` expected time via `select_nth_unstable_by_key`.
+///
+/// Lock order invariant: caller holds `persisted` write lock (or owns a local merged map) and
+/// MUST NOT hold any `online_cache` shard guard (`update_lock` / `save_lock` -> `persisted`
+/// -> `online_cache`).
+fn prune_persisted_locked(
+    persisted: &mut HashMap<Uuid, PersistedKillEntry>,
+    online_cache: &DashMap<Uuid, u64>,
+    max_entries: usize,
+    protect_uuid: Option<Uuid>,
+) {
+    if persisted.len() <= max_entries {
+        return;
+    }
+
+    let batch = if max_entries >= 64 {
+        (max_entries / 20).min(256)
+    } else {
+        0
+    };
+    let target = max_entries.saturating_sub(batch);
+    let to_evict = persisted.len().saturating_sub(target);
+    if to_evict == 0 {
+        return;
+    }
+
+    // Snapshot currently online UUIDs once so we avoid O(N) DashMap shard lookups while
+    // constructing eviction keys.
+    let online_uuids: HashSet<Uuid> = if online_cache.is_empty() {
+        HashSet::new()
+    } else {
+        online_cache.iter().map(|entry| *entry.key()).collect()
+    };
+
+    let mut candidates: Vec<(Uuid, (bool, u64, u64))> = persisted
+        .iter()
+        .filter_map(|(&uuid, entry)| {
+            if Some(uuid) == protect_uuid {
+                return None;
+            }
+            Some((
+                uuid,
+                (
+                    online_uuids.contains(&uuid),
+                    entry.kills,
+                    entry.touched_seq,
+                ),
+            ))
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let evict_count = to_evict.min(candidates.len());
+    if evict_count < candidates.len() {
+        let _ = candidates.select_nth_unstable_by_key(evict_count, |&(_, key)| key);
+    }
+    for (uuid, _) in candidates.into_iter().take(evict_count) {
+        persisted.remove(&uuid);
+    }
+}
+
+/// Shared runtime and persistence state for [`KillTitlePlugin`].
+///
+/// Lock order invariant: `update_lock` / `save_lock` -> `persisted` -> `online_cache`
+/// (strict leaf lock; never acquire `persisted`, `update_lock`, or `save_lock` while holding
+/// an `online_cache` shard guard).
 struct KillTitleState {
     data_path: PathBuf,
+    max_persisted_entries: usize,
+    touch_seq: AtomicU64,
     online_cache: DashMap<Uuid, u64>,
-    persisted: RwLock<HashMap<Uuid, u64>>,
+    persisted: RwLock<HashMap<Uuid, PersistedKillEntry>>,
     /// O(N) per-target state: the KillTitle tier currently broadcast to synced lobby viewers
     /// (absent when suppressed in an active BedWars match or not yet broadcast).
     broadcast_tier: DashMap<Uuid, KillTitleTier>,
@@ -276,9 +358,16 @@ struct KillTitleState {
 }
 
 impl KillTitleState {
+    #[cfg(test)]
     fn new(data_path: PathBuf) -> Self {
+        Self::with_max_persisted_entries(data_path, MAX_PERSISTED_KILL_ENTRIES)
+    }
+
+    fn with_max_persisted_entries(data_path: PathBuf, max_persisted_entries: usize) -> Self {
         Self {
             data_path,
+            max_persisted_entries: max_persisted_entries.max(1),
+            touch_seq: AtomicU64::new(0),
             online_cache: DashMap::new(),
             persisted: RwLock::new(HashMap::new()),
             broadcast_tier: DashMap::new(),
@@ -298,6 +387,10 @@ impl KillTitleState {
             flush_cv: Condvar::new(),
             worker: Mutex::new(None),
         }
+    }
+
+    fn next_touch_seq(&self) -> u64 {
+        self.touch_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     fn enqueue_pending_join(&self, uuid: Uuid) {
@@ -446,14 +539,45 @@ impl KillTitleState {
                     });
                 match parsed {
                     Ok(entries) => {
-                        let mut map = self.persisted.write();
-                        map.clear();
-                        for (uuid, kills) in entries {
-                            if kills > 0 {
-                                map.insert(uuid, kills);
+                        let parsed_len = entries.len();
+                        let compacted = {
+                            let mut map = self.persisted.write();
+                            map.clear();
+                            for (uuid, kills) in entries {
+                                if kills > 0 {
+                                    map.insert(
+                                        uuid,
+                                        PersistedKillEntry {
+                                            kills,
+                                            touched_seq: self.next_touch_seq(),
+                                        },
+                                    );
+                                }
                             }
-                        }
+                            let loaded_len = map.len();
+                            prune_persisted_locked(
+                                &mut map,
+                                &self.online_cache,
+                                self.max_persisted_entries,
+                                None,
+                            );
+                            if map.len() < loaded_len {
+                                map.shrink_to(self.max_persisted_entries);
+                                tracing::warn!(
+                                    path = %self.data_path.display(),
+                                    loaded = loaded_len,
+                                    retained = map.len(),
+                                    cap = self.max_persisted_entries,
+                                    "kill_titles.json 条目数超过上限，已按在线与高击杀优先策略裁剪"
+                                );
+                            }
+                            map.len() < parsed_len
+                        };
                         self.load_failed.store(false, Ordering::Release);
+                        if compacted {
+                            self.write_version.fetch_add(1, Ordering::AcqRel);
+                            self.dirty.store(true, Ordering::Release);
+                        }
                     }
                     Err(parse_err) => {
                         self.persisted.write().clear();
@@ -520,17 +644,47 @@ impl KillTitleState {
         }
 
         let snapshot: BTreeMap<Uuid, u64> = {
-            let mut merged = self.persisted.read().clone();
-            for entry in self.online_cache.iter() {
-                if *entry.value() > 0 {
-                    merged.insert(*entry.key(), *entry.value());
+            let mut merged = {
+                let persisted = self.persisted.read();
+                if persisted.len() <= self.max_persisted_entries {
+                    persisted.clone()
                 } else {
-                    merged.remove(entry.key());
+                    drop(persisted);
+                    let mut persisted = self.persisted.write();
+                    prune_persisted_locked(
+                        &mut persisted,
+                        &self.online_cache,
+                        self.max_persisted_entries,
+                        None,
+                    );
+                    persisted.clone()
+                }
+            };
+            for entry in self.online_cache.iter() {
+                let uuid = *entry.key();
+                let kills = *entry.value();
+                if kills > 0 {
+                    merged
+                        .entry(uuid)
+                        .and_modify(|existing| existing.kills = existing.kills.max(kills))
+                        .or_insert_with(|| PersistedKillEntry {
+                            kills,
+                            touched_seq: self.next_touch_seq(),
+                        });
+                } else {
+                    merged.remove(&uuid);
                 }
             }
+            prune_persisted_locked(
+                &mut merged,
+                &self.online_cache,
+                self.max_persisted_entries,
+                None,
+            );
             merged
                 .into_iter()
-                .filter(|(_, kills)| *kills > 0)
+                .filter(|(_, entry)| entry.kills > 0)
+                .map(|(uuid, entry)| (uuid, entry.kills))
                 .collect()
         };
 
@@ -606,7 +760,15 @@ impl KillTitleState {
 
     fn load_player_into_cache(&self, uuid: Uuid) -> u64 {
         let _guard = self.update_lock.lock();
-        let persisted_val = *self.persisted.read().get(&uuid).unwrap_or(&0);
+        let persisted_val = {
+            let mut persisted = self.persisted.write();
+            if let Some(entry) = persisted.get_mut(&uuid) {
+                entry.touched_seq = self.next_touch_seq();
+                entry.kills
+            } else {
+                0
+            }
+        };
         *self.online_cache.entry(uuid).or_insert(persisted_val)
     }
 
@@ -617,7 +779,19 @@ impl KillTitleState {
             if kills == 0 {
                 persisted.remove(&uuid);
             } else {
-                persisted.insert(uuid, kills);
+                persisted.insert(
+                    uuid,
+                    PersistedKillEntry {
+                        kills,
+                        touched_seq: self.next_touch_seq(),
+                    },
+                );
+                prune_persisted_locked(
+                    &mut persisted,
+                    &self.online_cache,
+                    self.max_persisted_entries,
+                    Some(uuid),
+                );
             }
         }
     }
@@ -626,7 +800,10 @@ impl KillTitleState {
         if let Some(entry) = self.online_cache.get(&uuid) {
             return *entry;
         }
-        *self.persisted.read().get(&uuid).unwrap_or(&0)
+        self.persisted
+            .read()
+            .get(&uuid)
+            .map_or(0, |entry| entry.kills)
     }
 
     fn get_tier(&self, uuid: Uuid) -> KillTitleTier {
@@ -644,7 +821,22 @@ impl KillTitleState {
             if self.online_cache.contains_key(&uuid) {
                 self.online_cache.insert(uuid, new_kills);
             }
-            self.persisted.write().insert(uuid, new_kills);
+            {
+                let mut persisted = self.persisted.write();
+                persisted.insert(
+                    uuid,
+                    PersistedKillEntry {
+                        kills: new_kills,
+                        touched_seq: self.next_touch_seq(),
+                    },
+                );
+                prune_persisted_locked(
+                    &mut persisted,
+                    &self.online_cache,
+                    self.max_persisted_entries,
+                    Some(uuid),
+                );
+            }
             (new_kills, old_tier, new_tier)
         };
         // Mark dirty without blocking the main tick/event thread on synchronous disk I/O.
@@ -685,14 +877,31 @@ impl KillTitlePlugin {
 
     /// Creates a [`KillTitlePlugin`] persisting to a custom JSON path.
     pub fn with_data_path(path: impl Into<PathBuf>) -> Self {
+        Self::with_max_persisted_entries(path, MAX_PERSISTED_KILL_ENTRIES)
+    }
+
+    /// Creates a [`KillTitlePlugin`] persisting to a custom JSON path with a custom maximum
+    /// persisted player capacity (clamped to at least `1`).
+    pub fn with_max_persisted_entries(
+        path: impl Into<PathBuf>,
+        max_persisted_entries: usize,
+    ) -> Self {
         Self {
-            state: Arc::new(KillTitleState::new(path.into())),
+            state: Arc::new(KillTitleState::with_max_persisted_entries(
+                path.into(),
+                max_persisted_entries,
+            )),
         }
     }
 
     /// Returns the path of the JSON file backing this plugin's kill counts.
     pub fn data_path(&self) -> &Path {
         &self.state.data_path
+    }
+
+    /// Returns the maximum number of persisted player kill records retained in memory and on disk.
+    pub fn max_persisted_entries(&self) -> usize {
+        self.state.max_persisted_entries
     }
 
     /// Returns the total recorded kills for `uuid`.
@@ -2775,6 +2984,10 @@ mod tests {
 
         let plugin = KillTitlePlugin::with_data_path(&data_path);
         plugin.state.load_from_disk();
+        assert!(
+            plugin.state.dirty.load(Ordering::Acquire),
+            "filtering stale zero-kill entries on load must mark state dirty for compaction"
+        );
         assert!(!plugin.state.persisted.read().contains_key(&stale_zero));
         assert_eq!(plugin.get_kills(killer), 2);
 
@@ -3808,5 +4021,304 @@ mod tests {
         }));
 
         manager.disable_all();
+    }
+
+    #[test]
+    fn persisted_capacity_cap_bounds_memory_and_disk_under_bot_flood() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Default cap equals MAX_PERSISTED_KILL_ENTRIES and zero cap clamps safely to at least 1
+        let default_cap = KillTitlePlugin::with_data_path(dir.path().join("default.json"));
+        assert_eq!(default_cap.max_persisted_entries(), MAX_PERSISTED_KILL_ENTRIES);
+        let clamped = KillTitlePlugin::with_max_persisted_entries(dir.path().join("clamped.json"), 0);
+        assert_eq!(clamped.max_persisted_entries(), 1);
+
+        // Part A: Small exact cap (cap = 8, batch = 0)
+        let data_path = dir.path().join("cap_small.json");
+        let plugin = KillTitlePlugin::with_max_persisted_entries(&data_path, 8);
+        assert_eq!(plugin.max_persisted_entries(), 8);
+
+        let bots: Vec<Uuid> = (0..40).map(|_| Uuid::new_v4()).collect();
+        for &bot in &bots {
+            plugin.state.increment_kill(bot);
+            assert!(
+                plugin.state.persisted.read().len() <= 8,
+                "persisted entry count must never exceed cap during offline bot flood"
+            );
+        }
+
+        assert_eq!(plugin.state.persisted.read().len(), 8);
+        for &evicted in &bots[..32] {
+            assert_eq!(
+                plugin.get_kills(evicted),
+                0,
+                "oldest offline 1-kill bot must be evicted first"
+            );
+        }
+        for &retained in &bots[32..] {
+            assert_eq!(
+                plugin.get_kills(retained),
+                1,
+                "most recent offline 1-kill bots should remain within capacity"
+            );
+        }
+
+        assert!(plugin.flush_now());
+        let on_disk: BTreeMap<Uuid, u64> =
+            serde_json::from_str(&std::fs::read_to_string(&data_path).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 8);
+        for &retained in &bots[32..] {
+            assert_eq!(on_disk.get(&retained), Some(&1));
+        }
+
+        // Part B: Amortized batch eviction (cap = 64 -> batch = 3, target = 61)
+        let batch_path = dir.path().join("cap_batch.json");
+        let batch_plugin = KillTitlePlugin::with_max_persisted_entries(&batch_path, 64);
+        let batch_bots: Vec<Uuid> = (0..110).map(|_| Uuid::new_v4()).collect();
+
+        for &bot in &batch_bots[..64] {
+            batch_plugin.state.increment_kill(bot);
+        }
+        assert_eq!(batch_plugin.state.persisted.read().len(), 64);
+
+        // 65th distinct insert triggers batch eviction down to target = 64 - 3 = 61
+        batch_plugin.state.increment_kill(batch_bots[64]);
+        assert_eq!(batch_plugin.state.persisted.read().len(), 61);
+        assert_eq!(
+            batch_plugin.get_kills(batch_bots[64]),
+            1,
+            "newly credited killer must be protected from immediate eviction"
+        );
+        for &evicted in &batch_bots[..4] {
+            assert_eq!(batch_plugin.get_kills(evicted), 0);
+        }
+
+        // Next 3 inserts grow cleanly back to 64 without re-pruning
+        for (idx, &bot) in batch_bots[65..68].iter().enumerate() {
+            batch_plugin.state.increment_kill(bot);
+            assert_eq!(batch_plugin.state.persisted.read().len(), 62 + idx);
+        }
+
+        // Remaining inserts stay strictly <= 64 in memory and on disk
+        for &bot in &batch_bots[68..] {
+            batch_plugin.state.increment_kill(bot);
+            assert!(batch_plugin.state.persisted.read().len() <= 64);
+        }
+        assert!(batch_plugin.flush_now());
+        let batch_on_disk: BTreeMap<Uuid, u64> =
+            serde_json::from_str(&std::fs::read_to_string(&batch_path).unwrap()).unwrap();
+        assert!(batch_on_disk.len() <= 64);
+    }
+
+    #[test]
+    fn veteran_and_online_players_survive_eviction_ahead_of_offline_bots() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("veterans.json");
+        let plugin = KillTitlePlugin::with_max_persisted_entries(&data_path, 8);
+
+        let god = Uuid::new_v4();
+        let elite = Uuid::new_v4();
+        let warrior = Uuid::new_v4();
+        let online_rookie = Uuid::new_v4();
+        let quitter = Uuid::new_v4();
+
+        // Seed offline veterans FIRST (oldest touched_seq)
+        for _ in 0..2000 {
+            plugin.state.increment_kill(god);
+        }
+        for _ in 0..500 {
+            plugin.state.increment_kill(elite);
+        }
+        for _ in 0..100 {
+            plugin.state.increment_kill(warrior);
+        }
+
+        // Currently online 1-kill player and currently online 2-kill player
+        plugin.state.load_player_into_cache(online_rookie);
+        plugin.state.increment_kill(online_rookie);
+
+        plugin.state.load_player_into_cache(quitter);
+        plugin.state.increment_kill(quitter);
+        plugin.state.increment_kill(quitter);
+
+        // Flood 25 distinct 1-kill bots (first 15 join/kill/quit, next 10 offline kills)
+        let bots: Vec<Uuid> = (0..25).map(|_| Uuid::new_v4()).collect();
+        for &bot in &bots[..15] {
+            plugin.state.load_player_into_cache(bot);
+            plugin.state.increment_kill(bot);
+            plugin.state.drop_player_from_cache(bot);
+            assert!(plugin.state.persisted.read().len() <= 8);
+        }
+        for &bot in &bots[15..] {
+            plugin.state.increment_kill(bot);
+            assert!(plugin.state.persisted.read().len() <= 8);
+        }
+
+        // All 3 offline veterans + both online players survive; only the 3 newest bots remain
+        assert_eq!(plugin.state.persisted.read().len(), 8);
+        assert_eq!(plugin.get_kills(god), 2000);
+        assert_eq!(plugin.get_tier(god), KillTitleTier::God);
+        assert_eq!(plugin.get_kills(elite), 500);
+        assert_eq!(plugin.get_tier(elite), KillTitleTier::Elite);
+        assert_eq!(plugin.get_kills(warrior), 100);
+        assert_eq!(plugin.get_tier(warrior), KillTitleTier::Warrior);
+        assert_eq!(plugin.get_kills(online_rookie), 1);
+        assert!(plugin.state.persisted.read().contains_key(&online_rookie));
+        assert_eq!(plugin.get_kills(quitter), 2);
+        assert!(plugin.state.persisted.read().contains_key(&quitter));
+
+        for &evicted in &bots[..22] {
+            assert_eq!(plugin.get_kills(evicted), 0);
+        }
+        for &retained in &bots[22..] {
+            assert_eq!(plugin.get_kills(retained), 1);
+        }
+
+        // Quitter disconnects (drops from online_cache -> persisted with protect_uuid), then 10
+        // more offline 1-kill bots arrive: quitter (2 kills) and online_rookie (online, 1 kill)
+        // both continue to survive ahead of offline 1-kill bots.
+        plugin.state.drop_player_from_cache(quitter);
+        let extra_bots: Vec<Uuid> = (0..10).map(|_| Uuid::new_v4()).collect();
+        for &bot in &extra_bots {
+            plugin.state.increment_kill(bot);
+            assert!(plugin.state.persisted.read().len() <= 8);
+        }
+
+        assert_eq!(plugin.get_kills(god), 2000);
+        assert_eq!(plugin.get_kills(elite), 500);
+        assert_eq!(plugin.get_kills(warrior), 100);
+        assert_eq!(plugin.get_kills(quitter), 2);
+        assert_eq!(plugin.get_kills(online_rookie), 1);
+        assert!(plugin.state.persisted.read().contains_key(&online_rookie));
+
+        // Verify LRU tie-breaking refresh on join/quit among the 3 surviving offline 1-kill bots:
+        // extra_bots[7] (oldest), extra_bots[8] (middle), extra_bots[9] (newest).
+        let refreshed = extra_bots[7];
+        let oldest_untouched = extra_bots[8];
+        let newest_bot = extra_bots[9];
+        assert_eq!(plugin.state.load_player_into_cache(refreshed), 1);
+        plugin.state.drop_player_from_cache(refreshed);
+
+        let final_bot = Uuid::new_v4();
+        plugin.state.increment_kill(final_bot);
+        assert_eq!(
+            plugin.get_kills(oldest_untouched),
+            0,
+            "oldest untouched offline 1-kill bot should be evicted after refreshed bot rejoined"
+        );
+        assert_eq!(plugin.get_kills(refreshed), 1);
+        assert_eq!(plugin.get_kills(newest_bot), 1);
+        assert_eq!(plugin.get_kills(final_bot), 1);
+
+        // Flush to disk and reload: exact BTreeMap<Uuid, u64> JSON format and bounded entries
+        assert!(plugin.flush_now());
+        let on_disk: BTreeMap<Uuid, u64> =
+            serde_json::from_str(&std::fs::read_to_string(&data_path).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 8);
+        assert_eq!(on_disk.get(&god), Some(&2000));
+        assert_eq!(on_disk.get(&elite), Some(&500));
+        assert_eq!(on_disk.get(&warrior), Some(&100));
+        assert_eq!(on_disk.get(&quitter), Some(&2));
+        assert_eq!(on_disk.get(&online_rookie), Some(&1));
+
+        let reloaded = KillTitlePlugin::with_max_persisted_entries(&data_path, 8);
+        reloaded.state.load_from_disk();
+        assert_eq!(reloaded.get_kills(god), 2000);
+        assert_eq!(reloaded.get_kills(elite), 500);
+        assert_eq!(reloaded.get_kills(warrior), 100);
+        assert_eq!(reloaded.get_kills(quitter), 2);
+        assert_eq!(reloaded.get_kills(online_rookie), 1);
+    }
+
+    #[test]
+    fn oversized_disk_json_is_bounded_on_load_and_save_enforces_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("oversized.json");
+
+        let god = Uuid::new_v4();
+        let elite = Uuid::new_v4();
+        let warrior = Uuid::new_v4();
+        let mid1 = Uuid::new_v4();
+        let mid2 = Uuid::new_v4();
+        let bots: Vec<Uuid> = (0..45).map(|_| Uuid::new_v4()).collect();
+        let zeros: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+
+        let mut seed: BTreeMap<Uuid, u64> = BTreeMap::new();
+        seed.insert(god, 2500);
+        seed.insert(elite, 600);
+        seed.insert(warrior, 150);
+        seed.insert(mid1, 25);
+        seed.insert(mid2, 10);
+        for &bot in &bots {
+            seed.insert(bot, 1);
+        }
+        for &zero in &zeros {
+            seed.insert(zero, 0);
+        }
+        std::fs::write(&data_path, serde_json::to_string_pretty(&seed).unwrap()).unwrap();
+
+        // Loading oversized JSON trims cleanly to cap while preserving highest-kill players
+        // and marks state dirty so the compacted file flushes automatically.
+        let plugin = KillTitlePlugin::with_max_persisted_entries(&data_path, 8);
+        plugin.state.load_from_disk();
+        assert!(!plugin.state.is_load_failed());
+        assert!(
+            plugin.state.dirty.load(Ordering::Acquire),
+            "compacting oversized/zero-polluted kill_titles.json on load must mark state dirty"
+        );
+        assert!(plugin.is_dirty());
+        assert_eq!(plugin.state.persisted.read().len(), 8);
+        assert_eq!(plugin.get_kills(god), 2500);
+        assert_eq!(plugin.get_kills(elite), 600);
+        assert_eq!(plugin.get_kills(warrior), 150);
+        assert_eq!(plugin.get_kills(mid1), 25);
+        assert_eq!(plugin.get_kills(mid2), 10);
+        for &zero in &zeros {
+            assert!(!plugin.state.persisted.read().contains_key(&zero));
+        }
+        assert_eq!(
+            bots.iter().filter(|&&b| plugin.get_kills(b) == 1).count(),
+            3
+        );
+
+        // Defensive check: save_to_disk_locked also enforces the cap on both `persisted` and the
+        // merged online_cache snapshot while protecting currently online players and veterans.
+        {
+            let mut persisted = plugin.state.persisted.write();
+            for _ in 0..20 {
+                persisted.insert(
+                    Uuid::new_v4(),
+                    PersistedKillEntry {
+                        kills: 1,
+                        touched_seq: plugin.state.next_touch_seq(),
+                    },
+                );
+            }
+        }
+        assert_eq!(plugin.state.persisted.read().len(), 28);
+
+        let online_player = Uuid::new_v4();
+        plugin.state.online_cache.insert(online_player, 1);
+        plugin.state.dirty.store(true, Ordering::Release);
+
+        assert!(plugin.flush_now());
+        assert_eq!(plugin.state.persisted.read().len(), 8);
+
+        let on_disk: BTreeMap<Uuid, u64> =
+            serde_json::from_str(&std::fs::read_to_string(&data_path).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 8);
+        assert_eq!(on_disk.get(&god), Some(&2500));
+        assert_eq!(on_disk.get(&elite), Some(&600));
+        assert_eq!(on_disk.get(&warrior), Some(&150));
+        assert_eq!(on_disk.get(&mid1), Some(&25));
+        assert_eq!(on_disk.get(&mid2), Some(&10));
+        assert_eq!(on_disk.get(&online_player), Some(&1));
+
+        // Reloading the already-compacted clean file must NOT mark state dirty.
+        let clean = KillTitlePlugin::with_max_persisted_entries(&data_path, 8);
+        clean.state.load_from_disk();
+        assert!(!clean.state.dirty.load(Ordering::Acquire));
+        assert!(!clean.is_dirty());
+        assert!(!clean.flush_now());
     }
 }

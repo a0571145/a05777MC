@@ -7,13 +7,39 @@ use num_bigint::BigInt;
 use rand::rngs::OsRng;
 use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
 use rsa::traits::PublicKeyParts;
-use rsa::{Pkcs1v15Encrypt, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PrivateKey, PublicKey};
 use rustmc_types::{parse_uuid_flexible, GameProfile, NetworkConfig, ProfileProperty, ServerConfig, ServerLanguage};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use std::io::Read;
 use std::net::IpAddr;
 use std::time::Duration;
+
+/// Adapter bridging `rand 0.8`'s [`OsRng`] to `rsa 0.10`'s [`rsa::rand_core::TryCryptoRng`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RsaOsRng;
+
+impl rsa::rand_core::TryRng for RsaOsRng {
+    type Error = rand::Error;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        rand::RngCore::try_fill_bytes(&mut OsRng, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        rand::RngCore::try_fill_bytes(&mut OsRng, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        rand::RngCore::try_fill_bytes(&mut OsRng, dst)
+    }
+}
+
+impl rsa::rand_core::TryCryptoRng for RsaOsRng {}
 
 /// Default official Mojang session verification (`hasJoined`) endpoint.
 pub const DEFAULT_MOJANG_HAS_JOINED_URL: &str =
@@ -23,7 +49,7 @@ pub const DEFAULT_MOJANG_HAS_JOINED_URL: &str =
 const MAX_HAS_JOINED_RESPONSE_BYTES: u64 = 64 * 1024;
 
 /// RFC 8017 Section 9.2 ASN.1 DER `DigestInfo` prefix for SHA-1 (`1.3.14.3.2.26`).
-const SHA1_PKCS1_PREFIX: &[u8] = &[
+pub(crate) const SHA1_PKCS1_PREFIX: &[u8] = &[
     0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
 ];
 
@@ -36,7 +62,7 @@ const MOJANG_PLAYER_CERTIFICATE_KEYS_B64: &[&str] = &[
 ];
 
 /// RFC 8017 Section 9.2 ASN.1 DER `DigestInfo` prefix for SHA-256 (`2.16.840.1.101.3.4.2.1`).
-const SHA256_PKCS1_PREFIX: &[u8] = &[
+pub(crate) const SHA256_PKCS1_PREFIX: &[u8] = &[
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
 ];
@@ -125,6 +151,38 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Volatile-zeroizes a byte slice so secret key material is cleared from stack/heap memory.
+#[inline]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// RFC 2104 HMAC-SHA256 keyed with a fixed 32-byte key (zeroizes intermediate pads/digests).
+fn hmac_sha256_32(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for &kb in key {
+        inner.push(kb ^ 0x36);
+    }
+    inner.resize(64, 0x36);
+    inner.extend_from_slice(msg);
+    let mut inner_hash = sha256(&inner);
+    zeroize_bytes(&mut inner);
+
+    let mut outer = [0x5cu8; 64 + 32];
+    for (dst, &kb) in outer[..32].iter_mut().zip(key.iter()) {
+        *dst = kb ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_hash);
+    let out = sha256(&outer);
+    zeroize_bytes(&mut inner_hash);
+    zeroize_bytes(&mut outer);
+    out
+}
+
 /// Maximum accepted DER-encoded `SubjectPublicKeyInfo` length for `1.19–1.19.2` `ProfilePublicKey`
 /// RSA public keys (sufficient for 4096-bit keys ~550 bytes, rejecting oversized DoS payloads).
 pub const MAX_PROFILE_RSA_KEY_DER_LEN: usize = 600;
@@ -142,7 +200,7 @@ pub fn verify_pkcs1v15_sha256_der(der_pubkey: &[u8], message: &[u8], signature: 
     {
         return false;
     }
-    let Ok(pub_key) = RsaPublicKey::from_public_key_der(der_pubkey) else {
+    let Ok(pub_key) = PublicKey::from_public_key_der(der_pubkey) else {
         return false;
     };
     let key_bits = pub_key.size().saturating_mul(8);
@@ -172,29 +230,42 @@ pub fn mojang_server_hash(server_id: &str, shared_secret: &[u8], public_key_der:
     BigInt::from_signed_bytes_be(&digest).to_str_radix(16)
 }
 
-/// RSA-1024 keypair used for the Minecraft 1.8.9 `EncryptionRequest` / `EncryptionResponse` handshake.
+/// RSA-1024 keypair used for the Minecraft 1.8.9–26.3 `EncryptionRequest` / `EncryptionResponse` handshake.
 #[derive(Clone)]
 pub struct RsaKeyPair {
-    private_key: RsaPrivateKey,
-    public_key: RsaPublicKey,
+    private_key: PrivateKey,
+    public_key: PublicKey,
     public_key_der: Vec<u8>,
+    /// Per-keypair secret PRF key used for deterministic PKCS#1 v1.5 implicit rejection
+    /// (`HMAC-SHA256(fallback_prf_key, ciphertext)[..16]`). Zeroized on [`Drop`].
+    fallback_prf_key: [u8; 32],
+}
+
+impl Drop for RsaKeyPair {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.fallback_prf_key);
+    }
 }
 
 impl RsaKeyPair {
     /// Generates a fresh 1024-bit RSA keypair and encodes its public key as SubjectPublicKeyInfo DER.
     pub fn generate() -> anyhow::Result<Self> {
-        let mut rng = OsRng;
+        let mut rng = RsaOsRng;
         let private_key =
-            RsaPrivateKey::new(&mut rng, 1024).context("failed to generate RSA-1024 keypair")?;
-        let public_key = RsaPublicKey::from(&private_key);
+            PrivateKey::new(&mut rng, 1024).context("failed to generate RSA-1024 keypair")?;
+        let public_key = private_key.to_public_key();
         let public_key_der = public_key
             .to_public_key_der()
             .map_err(|e| anyhow!("failed to encode RSA public key DER: {e}"))?
             .into_vec();
+        let mut fallback_prf_key = [0u8; 32];
+        rand::RngCore::try_fill_bytes(&mut OsRng, &mut fallback_prf_key)
+            .map_err(|e| anyhow!("failed to generate RSA implicit-rejection PRF key: {e}"))?;
         Ok(Self {
             private_key,
             public_key,
             public_key_der,
+            fallback_prf_key,
         })
     }
 
@@ -203,18 +274,49 @@ impl RsaKeyPair {
         &self.public_key_der
     }
 
-    /// Decrypts a PKCS#1 v1.5 encrypted payload from `EncryptionResponse`.
+    /// Decrypts a PKCS#1 v1.5 encrypted payload from `EncryptionResponse` using `rsa 0.10`'s
+    /// blinded constant-time implementation (`draft-irtf-cfrg-rsa-guidance-10 §7.2` implicit rejection).
+    ///
+    /// Note: Invalid PKCS#1 v1.5 padding returns a deterministic synthetic plaintext rather than
+    /// an error; callers must authenticate the returned bytes without branching on padding state.
     pub fn decrypt_pkcs1(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.private_key
-            .decrypt(Pkcs1v15Encrypt, ciphertext)
+            .pkcs1v15_decrypt(ciphertext)
             .map_err(|e| anyhow!("RSA PKCS#1 v1.5 decryption failed: {e}"))
+    }
+
+    /// Decrypts an RSA-1024 PKCS#1 v1.5 `shared_secret` using deterministic implicit rejection
+    /// (`draft-irtf-cfrg-rsa-guidance-10 §7.2`):
+    ///
+    /// Always returns a 16-byte AES-128-CFB8 key without exposing padding validity or length.
+    /// When decryption fails or yields length != 16, substitutes deterministic
+    /// `HMAC-SHA256(self.fallback_prf_key, ciphertext)[..16]` via branchless constant-time
+    /// byte selection, ensuring identical ciphertexts always yield identical keys across
+    /// connections (eliminating 2-query Bleichenbacher replay distinguishers when AES-CFB8
+    /// has no server nonce).
+    pub fn decrypt_pkcs1_implicit_reject(&self, ciphertext: &[u8]) -> [u8; 16] {
+        let mut fallback = hmac_sha256_32(&self.fallback_prf_key, ciphertext);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&fallback[..16]);
+
+        if let Ok(mut plain) = self.private_key.pkcs1v15_decrypt(ciphertext) {
+            let len_eq = plain.len() == 16;
+            let mask = 0u8.wrapping_sub(u8::from(std::hint::black_box(len_eq)));
+            for (i, (dst, &fb)) in out.iter_mut().zip(fallback[..16].iter()).enumerate() {
+                let p_byte = plain.get(i).copied().unwrap_or(0);
+                *dst = (p_byte & mask) | (fb & !mask);
+            }
+            zeroize_bytes(&mut plain);
+        }
+
+        zeroize_bytes(&mut fallback);
+        out
     }
 
     /// Encrypts a plaintext payload with PKCS#1 v1.5 padding using the public key.
     pub fn encrypt_pkcs1(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let mut rng = OsRng;
         self.public_key
-            .encrypt(&mut rng, Pkcs1v15Encrypt, plaintext)
+            .pkcs1v15_encrypt(plaintext)
             .map_err(|e| anyhow!("RSA PKCS#1 v1.5 encryption failed: {e}"))
     }
 }
@@ -245,6 +347,15 @@ pub trait SessionVerifier: Send + Sync {
     }
 
     /// Verifies a player session given their claimed `username`, Mojang `server_hash`, and IP.
+    ///
+    /// # Security Requirement
+    ///
+    /// Online-mode implementations MUST cryptographically authenticate `server_hash` (e.g., via
+    /// Mojang's `hasJoined` endpoint) before returning `Ok`. Because
+    /// [`RsaKeyPair::decrypt_pkcs1_implicit_reject`] implements deterministic implicit rejection
+    /// without signaling padding or length errors, a verifier that ignores `server_hash` would
+    /// accept sessions encrypted under a synthetic fallback key unknown to the client.
+    /// [`UnconfiguredOnlineSessionVerifier`] fails closed by default.
     async fn verify_session(
         &self,
         username: &str,
@@ -298,8 +409,8 @@ impl SessionVerifier for OfflineSessionVerifier {
     }
 }
 
-/// Verifies an `RSASSA-PKCS1-v1_5` SHA-1 signature against an already-decoded [`RsaPublicKey`].
-fn verify_pkcs1v15_sha1_key(pub_key: &RsaPublicKey, message: &[u8], signature: &[u8]) -> bool {
+/// Verifies an `RSASSA-PKCS1-v1_5` SHA-1 signature against an already-decoded [`PublicKey`].
+fn verify_pkcs1v15_sha1_key(pub_key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
     if signature.is_empty() || signature.len() > 512 {
         return false;
     }
@@ -366,7 +477,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn base64_encode_mime_76(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode_mime_76(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut raw = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut i = 0;
@@ -420,11 +531,11 @@ fn percent_encode_query_value(input: &str) -> String {
     out
 }
 
-fn default_mojang_certificate_keys() -> Vec<RsaPublicKey> {
+fn default_mojang_certificate_keys() -> Vec<PublicKey> {
     MOJANG_PLAYER_CERTIFICATE_KEYS_B64
         .iter()
         .filter_map(|b64| base64_decode(b64).ok())
-        .filter_map(|der| RsaPublicKey::from_public_key_der(&der).ok())
+        .filter_map(|der| PublicKey::from_public_key_der(&der).ok())
         .collect()
 }
 
@@ -455,7 +566,7 @@ pub struct MojangSessionVerifier {
     has_joined_url: String,
     prevent_proxy_connections: bool,
     agent: ureq::Agent,
-    certificate_keys: Vec<RsaPublicKey>,
+    certificate_keys: Vec<PublicKey>,
     language: ServerLanguage,
 }
 
@@ -525,7 +636,7 @@ impl MojangSessionVerifier {
 
     /// Overrides the Yggdrasil root certificate keys used to validate `1.19–1.19.2`
     /// `ProfilePublicKey` signatures (useful for custom Yggdrasil providers and tests).
-    pub fn with_certificate_keys(mut self, keys: Vec<RsaPublicKey>) -> Self {
+    pub fn with_certificate_keys(mut self, keys: Vec<PublicKey>) -> Self {
         self.certificate_keys = keys;
         self
     }
@@ -859,18 +970,104 @@ mod tests {
         // SubjectPublicKeyInfo ASN.1 SEQUENCE tag
         assert_eq!(der[0], 0x30);
 
-        let decoded_pub = RsaPublicKey::from_public_key_der(der).unwrap();
-        let mut rng = OsRng;
+        let decoded_pub = PublicKey::from_public_key_der(der).unwrap();
         let secret = [0x42u8; 16];
-        let ciphertext = decoded_pub
-            .encrypt(&mut rng, Pkcs1v15Encrypt, &secret)
-            .unwrap();
+        let ciphertext = decoded_pub.pkcs1v15_encrypt(&secret).unwrap();
         let decrypted = kp.decrypt_pkcs1(&ciphertext).unwrap();
         assert_eq!(decrypted.as_slice(), &secret);
 
         let token = [0xAA, 0xBB, 0xCC, 0xDD];
         let enc_token = kp.encrypt_pkcs1(&token).unwrap();
         assert_eq!(kp.decrypt_pkcs1(&enc_token).unwrap().as_slice(), &token);
+    }
+
+    #[test]
+    fn decrypt_pkcs1_implicit_reject_constant_time_fallback() {
+        let kp = RsaKeyPair::generate().unwrap();
+        let kp2 = RsaKeyPair::generate().unwrap();
+
+        // 1. Valid 16-byte plaintext decrypts to exact 16-byte secret deterministically
+        let secret = [0x42u8; 16];
+        let ct_valid = kp.encrypt_pkcs1(&secret).unwrap();
+        assert_eq!(kp.decrypt_pkcs1_implicit_reject(&ct_valid), secret);
+        assert_eq!(kp.decrypt_pkcs1_implicit_reject(&ct_valid), secret);
+
+        // 2. Valid PKCS#1 padding with wrong length (15 bytes and 32 bytes) yields deterministic
+        //    per-keypair PRF fallback keys
+        let ct_15 = kp.encrypt_pkcs1(&[0x11u8; 15]).unwrap();
+        let out_15_a = kp.decrypt_pkcs1_implicit_reject(&ct_15);
+        let out_15_b = kp.decrypt_pkcs1_implicit_reject(&ct_15);
+        assert_eq!(out_15_a, out_15_b, "valid-len-15 fallback must be deterministic");
+        assert_ne!(out_15_a, secret);
+
+        let ct_32 = kp.encrypt_pkcs1(&[0x22u8; 32]).unwrap();
+        let out_32_a = kp.decrypt_pkcs1_implicit_reject(&ct_32);
+        let out_32_b = kp.decrypt_pkcs1_implicit_reject(&ct_32);
+        assert_eq!(out_32_a, out_32_b, "valid-len-32 fallback must be deterministic");
+        assert_ne!(out_32_a, secret);
+        assert_ne!(
+            out_32_a, out_15_a,
+            "distinct wrong-length ciphertexts must yield distinct fallback keys"
+        );
+
+        // 3. Invalid ciphertext lengths (empty, 64B, 129B) are deterministic and distinct
+        let out_empty_a = kp.decrypt_pkcs1_implicit_reject(&[]);
+        let out_empty_b = kp.decrypt_pkcs1_implicit_reject(&[]);
+        assert_eq!(out_empty_a, out_empty_b);
+
+        let ct_short = [0x55u8; 64];
+        let out_short_a = kp.decrypt_pkcs1_implicit_reject(&ct_short);
+        let out_short_b = kp.decrypt_pkcs1_implicit_reject(&ct_short);
+        assert_eq!(
+            out_short_a, out_short_b,
+            "short 64B ciphertext fallback must be deterministic"
+        );
+        assert_ne!(out_short_a, out_empty_a);
+        assert_ne!(out_short_a, out_15_a);
+
+        let ct_long = [0x55u8; 129];
+        let out_long_a = kp.decrypt_pkcs1_implicit_reject(&ct_long);
+        let out_long_b = kp.decrypt_pkcs1_implicit_reject(&ct_long);
+        assert_eq!(out_long_a, out_long_b);
+        assert_ne!(out_long_a, out_short_a);
+
+        // 4. Corrupted 128-byte ciphertext (c < n, bad PKCS#1 v1.5 padding) is deterministic
+        //    and never returns the real secret
+        let mut ct_bad = ct_valid.clone();
+        ct_bad[0] &= 0x7F;
+        ct_bad[127] ^= 0xFF;
+        let out_bad_a = kp.decrypt_pkcs1_implicit_reject(&ct_bad);
+        let out_bad_b = kp.decrypt_pkcs1_implicit_reject(&ct_bad);
+        assert_eq!(
+            out_bad_a, out_bad_b,
+            "corrupted 128B ciphertext must be deterministic across calls"
+        );
+        assert_ne!(out_bad_a, secret);
+        assert_ne!(out_bad_a, out_15_a);
+        assert_ne!(out_bad_a, out_32_a);
+        assert_ne!(out_bad_a, out_short_a);
+
+        // 5. Two independent RsaKeyPairs derive distinct outputs for identical bad ciphertexts
+        assert_ne!(
+            kp.decrypt_pkcs1_implicit_reject(&ct_short),
+            kp2.decrypt_pkcs1_implicit_reject(&ct_short),
+            "different RsaKeyPairs must have independent fallback_prf_key"
+        );
+        assert_ne!(
+            kp.decrypt_pkcs1_implicit_reject(&ct_bad),
+            kp2.decrypt_pkcs1_implicit_reject(&ct_bad),
+            "different RsaKeyPairs must derive distinct outputs for corrupted 128B ciphertext"
+        );
+
+        // 6. Verify local hmac_sha256_32 matches rustmc_protocol's RFC 2104 HMAC-SHA256
+        let prf_key = [0xA5u8; 32];
+        assert_eq!(
+            hmac_sha256_32(&prf_key, b"pkcs1-v15-implicit-rejection"),
+            rustmc_protocol::multiversion::session_crypto::hmac_sha256(
+                &prf_key,
+                b"pkcs1-v15-implicit-rejection"
+            ),
+        );
     }
 
     #[tokio::test]
@@ -916,7 +1113,8 @@ mod tests {
         // Test V1 (1.19.0 / 759) and V2 (1.19.1-1.19.2 / 760) ProfilePublicKey signature verification
         let root_kp = RsaKeyPair::generate().unwrap();
         let player_kp = RsaKeyPair::generate().unwrap();
-        let verifier = MojangSessionVerifier::new().with_certificate_keys(vec![root_kp.public_key]);
+        let verifier =
+            MojangSessionVerifier::new().with_certificate_keys(vec![root_kp.public_key.clone()]);
         let timestamp: i64 = 1_800_000_000_000;
         let scheme = || Pkcs1v15Sign {
             hash_len: Some(20),

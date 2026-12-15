@@ -15,13 +15,13 @@ pub mod world;
 
 pub use anvil::{chunk_from_nbt, chunk_to_nbt, AnvilError, AnvilStorage};
 pub use chunk::{
-    section_index, Chunk, ChunkBlockEntity, ChunkSection, NibbleArray, CHUNK_HEIGHT, NIBBLE_BYTES,
-    NUM_SECTIONS, SECTION_SIZE, SECTION_VOLUME,
+    monotonic_ms, section_index, Chunk, ChunkBlockEntity, ChunkSection, NibbleArray, CHUNK_HEIGHT,
+    NIBBLE_BYTES, NUM_SECTIONS, SECTION_SIZE, SECTION_VOLUME,
 };
 pub use entity::{EntityIdAllocator, PlayerInventory, PlayerState, PLAYER_INVENTORY_SLOTS};
 pub use generator::{
-    create_generator, EmptyGenerator, FlatGenerator, TerrainGenerator, VoidGenerator,
-    WorldGenerator, SEA_LEVEL,
+    create_generator, create_generator_with_structures, EmptyGenerator, FlatGenerator,
+    TerrainGenerator, VoidGenerator, WorldGenerator, SEA_LEVEL,
 };
 pub use manager::{ArenaChangeTracker, WorldManager};
 pub use schematic::{Schematic, SchematicError};
@@ -2289,5 +2289,158 @@ mod tests {
         let _ = tracker.rollback(&sample_world);
         assert_eq!(tracker.changed_count(), 0);
         assert_eq!(tracker.player_placed_count(), 0);
+    }
+
+    #[test]
+    fn unload_chunk_if_idle_saves_dirty_protects_unbacked_and_respects_recency() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_world = World::new(
+            "idle_disk",
+            Arc::new(FlatGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+
+        let dirty_block = BlockPos::new(5, 10, 5);
+        let dirty_cpos = dirty_block.chunk_pos();
+        let clean_cpos = ChunkPos::new(3, -2);
+        let diamond = BlockState::new(block::DIAMOND_BLOCK, 0);
+
+        // 1. Dirty chunk on writable disk-backed world:
+        //    recently accessed -> rejected; idle -> saved to Anvil, unloaded, and reloads exact block.
+        let before_access = monotonic_ms();
+        disk_world.set_block(dirty_block, diamond);
+        disk_world.ensure_chunk_loaded(clean_cpos);
+        assert_eq!(disk_world.loaded_chunk_count(), 2);
+
+        let positions = disk_world.loaded_chunk_positions();
+        assert_eq!(positions.len(), 2);
+        assert!(positions.contains(&dirty_cpos));
+        assert!(positions.contains(&clean_cpos));
+
+        // Cutoff strictly before creation timestamp -> neither chunk is idle.
+        let past_cutoff = before_access.saturating_sub(1);
+        assert!(disk_world
+            .loaded_chunk_candidates_for_unload(past_cutoff, false)
+            .is_empty());
+        assert!(!disk_world
+            .unload_chunk_if_idle(dirty_cpos, past_cutoff, false)
+            .unwrap());
+        assert!(!disk_world
+            .unload_chunk_if_idle(clean_cpos, past_cutoff, false)
+            .unwrap());
+        assert_eq!(disk_world.loaded_chunk_count(), 2);
+
+        // Cutoff >= now -> both clean and writable dirty chunks are candidates and unload cleanly.
+        let future_cutoff = monotonic_ms().saturating_add(1);
+        let candidates = disk_world.loaded_chunk_candidates_for_unload(future_cutoff, false);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.contains(&dirty_cpos));
+        assert!(candidates.contains(&clean_cpos));
+
+        assert!(disk_world
+            .unload_chunk_if_idle(clean_cpos, future_cutoff, false)
+            .unwrap());
+        assert_eq!(disk_world.loaded_chunk_count(), 1);
+        assert!(!disk_world.is_chunk_loaded(clean_cpos));
+
+        assert!(disk_world
+            .unload_chunk_if_idle(dirty_cpos, future_cutoff, false)
+            .unwrap());
+        assert_eq!(disk_world.loaded_chunk_count(), 0);
+        assert!(!disk_world.is_chunk_loaded(dirty_cpos));
+
+        // Unloading an already-unloaded chunk returns Ok(false).
+        assert!(!disk_world
+            .unload_chunk_if_idle(dirty_cpos, future_cutoff, false)
+            .unwrap());
+
+        // Reloading from Anvil restores the exact persisted block data.
+        assert_eq!(disk_world.get_block(dirty_block), diamond);
+        assert_eq!(disk_world.loaded_chunk_count(), 1);
+
+        // 2. Read-only world: dirty chunk is PROTECTED when allow_discard_dirty == false,
+        //    while clean chunk unloads cleanly.
+        let ro_world = World::new_readonly(
+            "idle_ro",
+            Arc::new(FlatGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let edited = BlockState::new(block::EMERALD_BLOCK, 0);
+        ro_world.set_block(dirty_block, edited);
+        ro_world.ensure_chunk_loaded(clean_cpos);
+
+        let cutoff = monotonic_ms().saturating_add(1);
+        let ro_candidates = ro_world.loaded_chunk_candidates_for_unload(cutoff, false);
+        assert_eq!(ro_candidates, vec![clean_cpos]);
+
+        assert!(!ro_world
+            .unload_chunk_if_idle(dirty_cpos, cutoff, false)
+            .unwrap());
+        assert!(ro_world.is_chunk_loaded(dirty_cpos));
+        assert_eq!(ro_world.get_block_if_loaded(dirty_block), Some(edited));
+
+        // Clean chunk in read-only world still unloads cleanly.
+        assert!(ro_world
+            .unload_chunk_if_idle(clean_cpos, cutoff, false)
+            .unwrap());
+        assert!(!ro_world.is_chunk_loaded(clean_cpos));
+        assert_eq!(ro_world.loaded_chunk_count(), 1);
+
+        // Explicit allow_discard_dirty = true discards without writing to disk.
+        let cutoff2 = monotonic_ms().saturating_add(1);
+        assert!(ro_world
+            .unload_chunk_if_idle(dirty_cpos, cutoff2, true)
+            .unwrap());
+        assert_eq!(ro_world.loaded_chunk_count(), 0);
+        assert_eq!(ro_world.get_block(dirty_block), diamond);
+
+        // 3. Storage-less world (storage = None): dirty chunk is PROTECTED when allow_discard_dirty == false,
+        //    clean chunk unloads cleanly.
+        let mem_world = World::new(
+            "idle_mem",
+            Arc::new(FlatGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let gold = BlockState::new(block::GOLD_BLOCK, 0);
+        mem_world.set_block(dirty_block, gold);
+        mem_world.ensure_chunk_loaded(clean_cpos);
+
+        let mem_cutoff = monotonic_ms().saturating_add(1);
+        let mem_candidates = mem_world.loaded_chunk_candidates_for_unload(mem_cutoff, false);
+        assert_eq!(mem_candidates, vec![clean_cpos]);
+
+        assert!(!mem_world
+            .unload_chunk_if_idle(dirty_cpos, mem_cutoff, false)
+            .unwrap());
+        assert!(mem_world.is_chunk_loaded(dirty_cpos));
+        assert_eq!(mem_world.get_block_if_loaded(dirty_block), Some(gold));
+
+        assert!(mem_world
+            .unload_chunk_if_idle(clean_cpos, mem_cutoff, false)
+            .unwrap());
+        assert_eq!(mem_world.loaded_chunk_count(), 1);
+
+        // 4. touch_chunk unconditionally refreshes timestamp so a chunk accessed after cutoff aborts unload.
+        let touch_cpos = ChunkPos::new(7, 7);
+        mem_world.ensure_chunk_loaded(touch_cpos);
+        let before_touch = monotonic_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mem_world.touch_chunk(touch_cpos);
+        assert!(!mem_world
+            .unload_chunk_if_idle(touch_cpos, before_touch, false)
+            .unwrap());
+        assert!(mem_world.is_chunk_loaded(touch_cpos));
+
+        let after_touch = monotonic_ms().saturating_add(1);
+        assert!(mem_world
+            .unload_chunk_if_idle(touch_cpos, after_touch, false)
+            .unwrap());
+        assert!(!mem_world.is_chunk_loaded(touch_cpos));
     }
 }

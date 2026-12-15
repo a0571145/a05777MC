@@ -695,7 +695,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
 ) -> anyhow::Result<()> {
-    let cfgs = prepare_test_configs(1)?;
+    let cfgs = prepare_test_configs(15)?;
     let mut srv_cfg = base_server_config(&cfgs.plugins_dir);
     srv_cfg.anticheat = AnticheatConfig::default();
     assert!(srv_cfg.anticheat.enabled);

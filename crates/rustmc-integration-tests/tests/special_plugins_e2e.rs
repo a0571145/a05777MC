@@ -97,7 +97,14 @@ fn prepare_special_env() -> anyhow::Result<SpecialTestEnv> {
     let bwaddons_toml = root.join("bwaddons.toml");
     std::fs::copy(repo.join("config/bwaddons.toml"), &bwaddons_toml)?;
     let owner_toml = root.join("owner_announcer.toml");
-    std::fs::copy(repo.join("config/owner_announcer.toml"), &owner_toml)?;
+    // Hardened default (V-06.1) disables offline username matching unless explicitly opted in;
+    // opt in only in this temp copy (leaving `config/owner_announcer.toml` untouched) because
+    // `base_server_config` runs with `cfg.network.online_mode = false`.
+    let owner_raw = std::fs::read_to_string(repo.join("config/owner_announcer.toml"))?;
+    std::fs::write(
+        &owner_toml,
+        format!("allow_offline_username_match = true\n{owner_raw}"),
+    )?;
     let killtitle_json = data_dir.join("kill_titles.json");
 
     Ok(SpecialTestEnv {

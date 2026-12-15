@@ -36,11 +36,12 @@ pub use loader::{
 };
 pub use permission::{DefaultPermissionManager, PermissionProvider};
 pub use plugin::{
-    Plugin, PluginContext, PluginMetadata, PLUGIN_ABI_FINGERPRINT, PLUGIN_API_VERSION,
+    Plugin, PluginContext, PluginMetadata, PLUGIN_ABI_FINGERPRINT, PLUGIN_ABI_FINGERPRINT_HASH,
+    PLUGIN_API_VERSION,
 };
 pub use scheduler::{TaskId, TaskScheduler};
 pub use server_api::{testing, PlayerSnapshot, ServerHandle};
-pub use services::ServiceRegistry;
+pub use services::{CrossDsoService, ServiceRegistry};
 pub use uuid::Uuid;
 
 use std::cell::RefCell;
@@ -104,11 +105,11 @@ pub(crate) fn untrack_held_counter_in(
 }
 
 #[inline]
-pub(crate) fn with_held_counters<R>(f: impl FnOnce(&mut Vec<(*const AtomicUsize, usize)>) -> R) -> R {
-    HELD_IN_FLIGHT_COUNTERS.with(|cell| {
+pub(crate) fn with_held_counters(f: impl FnOnce(&mut Vec<(*const AtomicUsize, usize)>)) {
+    let _ = HELD_IN_FLIGHT_COUNTERS.try_with(|cell| {
         let mut list = cell.borrow_mut();
-        f(&mut list)
-    })
+        f(&mut list);
+    });
 }
 
 #[inline]
@@ -124,12 +125,14 @@ pub(crate) fn untrack_held_counter(counter: &AtomicUsize) {
 #[inline]
 pub(crate) fn current_thread_held_count(counter: &AtomicUsize) -> usize {
     let ptr = std::ptr::from_ref(counter);
-    HELD_IN_FLIGHT_COUNTERS.with(|cell| {
-        cell.borrow()
-            .iter()
-            .find(|(p, _)| *p == ptr)
-            .map_or(0, |(_, count)| *count)
-    })
+    HELD_IN_FLIGHT_COUNTERS
+        .try_with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|(p, _)| *p == ptr)
+                .map_or(0, |(_, count)| *count)
+        })
+        .unwrap_or(0)
 }
 
 /// Race-free atomic + condvar drain gate shared by host registry backends.
@@ -189,13 +192,94 @@ impl DrainGate {
     }
 }
 
-/// Formats a caught `catch_unwind` panic payload into a readable string for logs and errors.
+/// Drops a caught panic payload inside a nested `catch_unwind` so a custom payload whose
+/// `Drop` implementation panics (e.g., `std::panic::panic_any(DropBomb)`) cannot unwind across
+/// an FFI or `cdylib` DSO boundary. Any secondary panic payload is intentionally leaked.
+#[doc(hidden)]
+pub fn drop_panic_payload_safely(payload: Box<dyn std::any::Any + Send>) {
+    if let Err(second) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
+    {
+        std::mem::forget(second);
+    }
+}
+
+/// Formats a caught `catch_unwind` panic payload into a readable string for logs and errors,
+/// dropping the payload safely so panicking payload destructors cannot escape.
 pub(crate) fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&'static str>() {
+    let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
         (*s).to_owned()
     } else if let Some(s) = payload.downcast_ref::<String>() {
         s.clone()
     } else {
         "non-string panic payload".to_owned()
+    };
+    drop_panic_payload_safely(payload);
+    msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SecondaryDropBomb;
+    impl Drop for SecondaryDropBomb {
+        fn drop(&mut self) {
+            panic!("secondary drop bomb must never be dropped");
+        }
+    }
+
+    struct DropBomb;
+    impl Drop for DropBomb {
+        fn drop(&mut self) {
+            std::panic::panic_any(SecondaryDropBomb);
+        }
+    }
+
+    #[test]
+    fn panic_payload_helpers_contain_drop_bomb_and_format_strings() {
+        assert_eq!(panic_payload_to_string(Box::new("static msg")), "static msg");
+        assert_eq!(
+            panic_payload_to_string(Box::new(String::from("owned msg"))),
+            "owned msg"
+        );
+
+        let err1 = std::panic::catch_unwind::<_, ()>(|| std::panic::panic_any(DropBomb)).unwrap_err();
+        drop_panic_payload_safely(err1);
+
+        let err2 = std::panic::catch_unwind::<_, ()>(|| std::panic::panic_any(DropBomb)).unwrap_err();
+        assert_eq!(panic_payload_to_string(err2), "non-string panic payload");
+    }
+
+    #[test]
+    fn held_counters_are_safe_during_thread_exit_tls_destruction() {
+        struct ExitGuard;
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                let counter = AtomicUsize::new(0);
+                track_held_counter(&counter);
+                assert!(current_thread_held_count(&counter) <= 1);
+                untrack_held_counter(&counter);
+                assert_eq!(current_thread_held_count(&counter), 0);
+            }
+        }
+
+        thread_local! {
+            static EXIT_GUARD: ExitGuard = const { ExitGuard };
+        }
+
+        let handle = std::thread::spawn(|| {
+            // Initialize EXIT_GUARD before HELD_IN_FLIGHT_COUNTERS so LIFO TLS destruction
+            // tears down HELD_IN_FLIGHT_COUNTERS before ExitGuard::drop runs.
+            EXIT_GUARD.with(|_| {});
+            let counter = AtomicUsize::new(0);
+            track_held_counter(&counter);
+            assert_eq!(current_thread_held_count(&counter), 1);
+            untrack_held_counter(&counter);
+            assert_eq!(current_thread_held_count(&counter), 0);
+        });
+        handle
+            .join()
+            .expect("thread exit must not panic on TLS access");
     }
 }

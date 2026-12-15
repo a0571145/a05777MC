@@ -245,7 +245,7 @@ async fn direct_login_and_play_e2e() {
         (h, f)
     } else {
         let (hf, _) = client
-            .recv_until(PACKET_WAIT, true, |pkt| match pkt {
+            .recv_until(PACKET_WAIT, false, |pkt| match pkt {
                 PlayClientbound::PlayerListHeaderAndFooter { header, footer } => {
                     Some((header.to_plain_text(), footer.to_plain_text()))
                 }

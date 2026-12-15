@@ -4,7 +4,7 @@ use crate::models::{
     ArenaId, ArenaState, BedwarsMode, Currency, GeneratorType, KillCause, SpecialItemKind,
     TeamColor, TrapType,
 };
-use rustmc_plugin::Cancellable;
+use rustmc_plugin::{Cancellable, Event};
 use rustmc_types::{ItemStack, Location};
 use uuid::Uuid;
 
@@ -197,4 +197,38 @@ impl_bw_cancellable!(
     BedwarsGeneratorSpawnEvent,
     BedwarsSpecialItemUseEvent,
     BedwarsReconnectEvent,
+);
+
+macro_rules! impl_bw_cross_dso_events {
+    ($($ty:ty => $schema_id:expr),* $(,)?) => {
+        $(
+            // SAFETY: `rustmc-plugin`'s `build.rs` hashes `rustmc-bedwars-api/src`,
+            // `rustmc-plugin/src`, `rustmc-types/src`, and `Cargo.lock` into
+            // `PLUGIN_ABI_FINGERPRINT`, guaranteeing identical layout and semantics across
+            // any two DSOs with matching ABI fingerprints.
+            unsafe impl Event for $ty {
+                const CROSS_DSO_SCHEMA_ID: Option<u128> = Some($schema_id);
+            }
+        )*
+    };
+}
+
+impl_bw_cross_dso_events!(
+    BedwarsPlayerJoinArenaEvent  => 0x524d_4257_0001_4001_9b22_6e41_ad32_0001,
+    BedwarsPlayerLeaveArenaEvent => 0x524d_4257_0001_4002_9b22_6e41_ad32_0002,
+    BedwarsArenaStateChangeEvent => 0x524d_4257_0001_4003_9b22_6e41_ad32_0003,
+    BedwarsGameStartEvent        => 0x524d_4257_0001_4004_9b22_6e41_ad32_0004,
+    BedwarsGameEndEvent          => 0x524d_4257_0001_4005_9b22_6e41_ad32_0005,
+    BedwarsBedBreakEvent         => 0x524d_4257_0001_4006_9b22_6e41_ad32_0006,
+    BedwarsPlayerKillEvent       => 0x524d_4257_0001_4007_9b22_6e41_ad32_0007,
+    BedwarsPlayerRespawnEvent    => 0x524d_4257_0001_4008_9b22_6e41_ad32_0008,
+    BedwarsTeamEliminatedEvent   => 0x524d_4257_0001_4009_9b22_6e41_ad32_0009,
+    BedwarsShopPurchaseEvent     => 0x524d_4257_0001_400a_9b22_6e41_ad32_000a,
+    BedwarsUpgradePurchaseEvent  => 0x524d_4257_0001_400b_9b22_6e41_ad32_000b,
+    BedwarsTrapTriggerEvent      => 0x524d_4257_0001_400c_9b22_6e41_ad32_000c,
+    BedwarsGeneratorSpawnEvent   => 0x524d_4257_0001_400d_9b22_6e41_ad32_000d,
+    BedwarsGeneratorUpgradeEvent => 0x524d_4257_0001_400e_9b22_6e41_ad32_000e,
+    BedwarsSpecialItemUseEvent   => 0x524d_4257_0001_400f_9b22_6e41_ad32_000f,
+    BedwarsArenaResetEvent       => 0x524d_4257_0001_4010_9b22_6e41_ad32_0010,
+    BedwarsReconnectEvent        => 0x524d_4257_0001_4011_9b22_6e41_ad32_0011,
 );

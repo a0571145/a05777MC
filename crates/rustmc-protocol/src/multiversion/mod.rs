@@ -34,11 +34,12 @@ pub use config_phase::{
     LOGIN_ACKNOWLEDGED_PACKET_ID,
 };
 pub use items::{
-    decode_slot, decode_untrusted_slot, encode_slot, reverse_item_id, translate_item_id,
+    decode_slot, decode_slot_with_budget, decode_untrusted_slot, decode_untrusted_slot_with_budget,
+    encode_slot, reverse_item_id, translate_item_id,
 };
 pub use nbt_text::{
     decode_chat_component_nbt, encode_chat_component_nbt, encode_heightmaps_nbt,
-    read_text_component, write_text_component, NbtValue,
+    read_text_component, write_text_component, NbtBudget, NbtValue,
 };
 pub use packet_ids::{
     clientbound_ids_ref, serverbound_ids_ref, ClientboundPacketIds, ServerboundPacketIds,

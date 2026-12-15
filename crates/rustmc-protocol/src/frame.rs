@@ -277,6 +277,32 @@ fn encode_unencrypted_frame_into(
 
 /// Appends `(packet_id, payload)` as an unencrypted, ready-to-send wire frame directly into `dst`
 /// with `VarInt` length prefix and optional zlib compression applied via the thread-local
+/// pooled compressor, enforcing `max_outbound_packet_size` as the maximum uncompressed packet
+/// size (and `min(max_outbound_packet_size, MAX_WIRE_FRAME_SIZE)` as the maximum wire frame size).
+///
+/// Pass `compression_threshold < 0` to disable compression (matching [`PacketCodec::set_compression`]).
+/// Leaves `dst` unmodified on error.
+pub fn try_preframe_packet_into_with_limit(
+    compression_threshold: i32,
+    max_outbound_packet_size: usize,
+    packet_id: i32,
+    payload: &[u8],
+    dst: &mut BytesMut,
+) -> Result<(), ProtocolError> {
+    let threshold = (compression_threshold >= 0).then_some(compression_threshold);
+    let max_outbound = max_outbound_packet_size.min(i32::MAX as usize);
+    let start = dst.len();
+    if let Err(err) =
+        encode_unencrypted_frame_into(threshold, max_outbound, packet_id, payload, dst)
+    {
+        dst.truncate(start);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Appends `(packet_id, payload)` as an unencrypted, ready-to-send wire frame directly into `dst`
+/// with `VarInt` length prefix and optional zlib compression applied via the thread-local
 /// pooled compressor.
 ///
 /// Pass `compression_threshold < 0` to disable compression (matching [`PacketCodec::set_compression`]).
@@ -287,15 +313,35 @@ pub fn try_preframe_packet_into(
     payload: &[u8],
     dst: &mut BytesMut,
 ) -> Result<(), ProtocolError> {
-    let threshold = (compression_threshold >= 0).then_some(compression_threshold);
-    let start = dst.len();
-    if let Err(err) =
-        encode_unencrypted_frame_into(threshold, MAX_PACKET_SIZE, packet_id, payload, dst)
-    {
-        dst.truncate(start);
-        return Err(err);
-    }
-    Ok(())
+    try_preframe_packet_into_with_limit(
+        compression_threshold,
+        MAX_PACKET_SIZE,
+        packet_id,
+        payload,
+        dst,
+    )
+}
+
+/// Encodes `(packet_id, payload)` into an unencrypted, ready-to-send wire frame (`Bytes`)
+/// with `VarInt` length prefix and optional zlib compression applied via the thread-local
+/// pooled compressor, enforcing `max_outbound_packet_size`.
+///
+/// Pass `compression_threshold < 0` to disable compression (matching [`PacketCodec::set_compression`]).
+pub fn try_preframe_packet_with_limit(
+    compression_threshold: i32,
+    max_outbound_packet_size: usize,
+    packet_id: i32,
+    payload: &[u8],
+) -> Result<Bytes, ProtocolError> {
+    let mut dst = BytesMut::new();
+    try_preframe_packet_into_with_limit(
+        compression_threshold,
+        max_outbound_packet_size,
+        packet_id,
+        payload,
+        &mut dst,
+    )?;
+    Ok(dst.freeze())
 }
 
 /// Encodes `(packet_id, payload)` into an unencrypted, ready-to-send wire frame (`Bytes`)
@@ -308,9 +354,7 @@ pub fn try_preframe_packet(
     packet_id: i32,
     payload: &[u8],
 ) -> Result<Bytes, ProtocolError> {
-    let mut dst = BytesMut::new();
-    try_preframe_packet_into(compression_threshold, packet_id, payload, &mut dst)?;
-    Ok(dst.freeze())
+    try_preframe_packet_with_limit(compression_threshold, MAX_PACKET_SIZE, packet_id, payload)
 }
 
 /// Encodes `(packet_id, payload)` into an unencrypted, ready-to-send wire frame (`Bytes`)
@@ -1266,6 +1310,40 @@ mod tests {
             "expected read_buf to shrink to <= {READ_BUF_IDLE_CAP}, got {}",
             client.read_buf.capacity()
         );
+    }
+
+    #[test]
+    fn try_preframe_packet_with_limit_enforces_custom_outbound_cap() {
+        let two_mib = 2 * 1024 * 1024;
+        // 1-byte packet_id (0x3F) + payload = 2 MiB + 1 -> exceeds 2 MiB limit even when compressed.
+        let oversized = vec![b'A'; two_mib];
+        assert!(matches!(
+            try_preframe_packet_with_limit(256, two_mib, 0x3F, &oversized),
+            Err(ProtocolError::PacketTooLarge { size, max })
+                if size == two_mib + 1 && max == two_mib
+        ));
+        // Leaves `dst` unmodified on error.
+        let mut dst = BytesMut::from(&b"keep"[..]);
+        assert!(matches!(
+            try_preframe_packet_into_with_limit(256, two_mib, 0x3F, &oversized, &mut dst),
+            Err(ProtocolError::PacketTooLarge { .. })
+        ));
+        assert_eq!(&dst[..], b"keep");
+
+        // Exactly at limit (1-byte packet_id + (2 MiB - 1) payload == 2 MiB) succeeds compressed.
+        let at_limit = vec![b'A'; two_mib - 1];
+        let framed = try_preframe_packet_with_limit(256, two_mib, 0x3F, &at_limit).unwrap();
+        let mut dec = PacketCodec::new();
+        dec.set_compression(256);
+        let mut buf = BytesMut::from(framed.as_ref());
+        let (got_id, got_payload) = dec.try_decode_frame(&mut buf).unwrap().unwrap();
+        assert_eq!(got_id, 0x3F);
+        assert_eq!(got_payload.len(), at_limit.len());
+        assert!(buf.is_empty());
+
+        // Same oversized payload succeeds under 8 MiB MAX_PACKET_SIZE when compressed.
+        let framed_8m = try_preframe_packet(256, 0x3F, &oversized).unwrap();
+        assert!(!framed_8m.is_empty());
     }
 
     fn futures_noop_waker() -> std::task::Waker {

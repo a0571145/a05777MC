@@ -51,7 +51,7 @@ fn event_priority_ordering_and_stability() {
 
     let register = |prio: EventPriority, tag: &'static str| {
         let trace = Arc::clone(&trace);
-        bus.register::<CustomScoreEvent, _>("test-plugin", prio, move |_| {
+        bus.register_local::<CustomScoreEvent, _>("test-plugin", prio, move |_| {
             trace.lock().push(tag);
         });
     };
@@ -69,7 +69,7 @@ fn event_priority_ordering_and_stability() {
         delta: 10,
         cancelled: false,
     };
-    bus.fire(&mut ev);
+    bus.fire_local(&mut ev);
 
     assert_eq!(
         *trace.lock(),
@@ -106,11 +106,11 @@ fn event_cancellation_custom_types_and_reentrant_fire() {
             delta: 5,
             cancelled: false,
         };
-        bus_nested.fire(&mut custom);
+        bus_nested.fire_local(&mut custom);
     });
 
     let nf = Arc::clone(&nested_fired);
-    bus.register::<CustomScoreEvent, _>("p2", EventPriority::Normal, move |ev| {
+    bus.register_local::<CustomScoreEvent, _>("p2", EventPriority::Normal, move |ev| {
         ev.delta += 3;
         nf.store(true, Ordering::Relaxed);
         assert_eq!(ev.player, "Alex");
@@ -561,7 +561,7 @@ impl Plugin for RecordingPlugin {
 
     fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
         self.log.lock().push(format!("enable:{}", self.id));
-        ctx.register_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
+        ctx.register_local_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
         ctx.schedule_later(10, |_| {});
         Ok(())
     }
@@ -769,20 +769,20 @@ fn service_registry_and_phase2_events() {
 
     let services = ServiceRegistry::new();
     let svc: Arc<dyn GreetingService> = Arc::new(Greeter);
-    services.register(svc);
-    assert!(services.contains::<Arc<dyn GreetingService>>());
+    services.register_local(svc);
+    assert!(services.contains_local::<Arc<dyn GreetingService>>());
     assert_eq!(
         services
-            .get::<Arc<dyn GreetingService>>()
+            .get_local::<Arc<dyn GreetingService>>()
             .unwrap()
             .greet(),
         "hello-service"
     );
 
-    services.register_scoped("temp-plugin", 42_u64);
-    assert_eq!(services.get::<u64>(), Some(42));
+    services.register_local_scoped("temp-plugin", 42_u64);
+    assert_eq!(services.get_local::<u64>(), Some(42));
     assert_eq!(services.unregister_plugin("temp-plugin"), 1);
-    assert_eq!(services.get::<u64>(), None);
+    assert_eq!(services.get_local::<u64>(), None);
 
     let bus = EventBus::new();
     bus.register::<InventoryClickEvent, _>("p", EventPriority::Normal, |ev| {
@@ -953,7 +953,7 @@ fn plugin_manager_cleans_up_failed_on_enable_and_respects_load_order() {
 
         fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
             ctx.register_listener::<rustmc_plugin::PlayerJoinEvent, _>(EventPriority::Normal, |_| {});
-            ctx.services.register_scoped(&ctx.plugin_id, 999u64);
+            ctx.services.register_local_scoped(&ctx.plugin_id, 999u64);
             ctx.schedule_later(1, |_| {});
             anyhow::bail!("simulated enable failure");
         }
@@ -1223,11 +1223,11 @@ fn event_bus_prevents_same_dso_local_struct_type_confusion() {
         align1 = std::mem::align_of::<S>();
 
         let hits = Arc::clone(&s1_hits);
-        bus.register::<S, _>("p1", EventPriority::Normal, move |ev| {
+        bus.register_local::<S, _>("p1", EventPriority::Normal, move |ev| {
             ev.0 = 0xDEAD_BEEF_CAFE_BABE;
             hits.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(bus.listener_count::<S>(), 1);
+        assert_eq!(bus.listener_count_local::<S>(), 1);
     }
 
     {
@@ -1238,24 +1238,24 @@ fn event_bus_prevents_same_dso_local_struct_type_confusion() {
         assert_eq!(std::mem::align_of::<S>(), align1);
 
         // Must NOT match the first `S(u64)` listener!
-        assert_eq!(bus.listener_count::<S>(), 0);
+        assert_eq!(bus.listener_count_local::<S>(), 0);
 
         static SENTINEL: u64 = 12345;
         let mut ev = S(&SENTINEL);
-        bus.fire(&mut ev);
+        bus.fire_local(&mut ev);
         assert_eq!(*ev.0, 12345);
         assert_eq!(s1_hits.load(Ordering::SeqCst), 0);
 
         // Registering a listener for the second `S(&'static u64)` must coexist cleanly.
         let hits = Arc::clone(&s2_hits);
-        bus.register::<S, _>("p2", EventPriority::Normal, move |ev| {
+        bus.register_local::<S, _>("p2", EventPriority::Normal, move |ev| {
             assert_eq!(*ev.0, 12345);
             hits.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(bus.listener_count::<S>(), 1);
+        assert_eq!(bus.listener_count_local::<S>(), 1);
         assert_eq!(bus.total_listeners(), 2);
 
-        bus.fire(&mut ev);
+        bus.fire_local(&mut ev);
         assert_eq!(s1_hits.load(Ordering::SeqCst), 0);
         assert_eq!(s2_hits.load(Ordering::SeqCst), 1);
     }
@@ -1275,9 +1275,12 @@ fn service_registry_prevents_same_dso_local_struct_type_confusion() {
         size1 = std::mem::size_of::<S>();
         align1 = std::mem::align_of::<S>();
 
-        services.register(S(0xDEAD_BEEF_CAFE_BABE));
-        assert!(services.contains::<S>());
-        assert_eq!(services.get::<S>().map(|v| v.0), Some(0xDEAD_BEEF_CAFE_BABE));
+        services.register_local(S(0xDEAD_BEEF_CAFE_BABE));
+        assert!(services.contains_local::<S>());
+        assert_eq!(
+            services.get_local::<S>().map(|v| v.0),
+            Some(0xDEAD_BEEF_CAFE_BABE)
+        );
     }
 
     {
@@ -1289,17 +1292,17 @@ fn service_registry_prevents_same_dso_local_struct_type_confusion() {
         assert_eq!(std::mem::align_of::<S>(), align1);
 
         // Must NOT confuse with the earlier `S(u64)`!
-        assert!(!services.contains::<S>());
-        assert!(services.get::<S>().is_none());
-        assert!(!services.remove::<S>());
+        assert!(!services.contains_local::<S>());
+        assert!(services.get_local::<S>().is_none());
+        assert!(!services.remove_local::<S>());
 
         // Both distinct same-named types must coexist without overwriting each other.
         static VAL: u64 = 777;
-        services.register(S(&VAL));
+        services.register_local(S(&VAL));
         assert_eq!(services.len(), 2);
-        assert!(services.contains::<S>());
-        assert_eq!(*services.get::<S>().unwrap().0, 777);
-        assert!(services.remove::<S>());
+        assert!(services.contains_local::<S>());
+        assert_eq!(*services.get_local::<S>().unwrap().0, 777);
+        assert!(services.remove_local::<S>());
         assert_eq!(services.len(), 1);
     }
 }
@@ -1559,7 +1562,7 @@ fn reentrant_drop_guards_do_not_deadlock_in_scheduler_events_and_commands() {
             bus: Arc::clone(&bus),
             dropped: Arc::clone(&dropped),
         };
-        let lid = bus.register::<CustomScoreEvent, _>("p1", EventPriority::Normal, move |_| {
+        let lid = bus.register_local::<CustomScoreEvent, _>("p1", EventPriority::Normal, move |_| {
             let _keep = &g1;
         });
         assert!(bus.unregister(lid));
@@ -1573,7 +1576,7 @@ fn reentrant_drop_guards_do_not_deadlock_in_scheduler_events_and_commands() {
             bus: Arc::clone(&bus),
             dropped: Arc::clone(&dropped),
         };
-        let self_lid = bus.register::<CustomScoreEvent, _>("p-self", EventPriority::Normal, move |_| {
+        let self_lid = bus.register_local::<CustomScoreEvent, _>("p-self", EventPriority::Normal, move |_| {
             let _keep = &g2;
             if let Some(id) = *id_holder_c.lock() {
                 assert!(bus_self.unregister(id));
@@ -1587,7 +1590,7 @@ fn reentrant_drop_guards_do_not_deadlock_in_scheduler_events_and_commands() {
             delta: 1,
             cancelled: false,
         };
-        bus.fire(&mut ev);
+        bus.fire_local(&mut ev);
         assert_eq!(bus.total_listeners(), 0);
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
     }
@@ -1714,7 +1717,7 @@ fn in_flight_callback_drain_waits_for_other_thread_in_events_commands_and_schedu
 
         let ent = Arc::clone(&entered);
         let fin = Arc::clone(&finished);
-        bus.register::<CustomScoreEvent, _>("slow-ev", EventPriority::Normal, move |_| {
+        bus.register_local::<CustomScoreEvent, _>("slow-ev", EventPriority::Normal, move |_| {
             ent.wait();
             std::thread::sleep(Duration::from_millis(35));
             fin.store(true, Ordering::SeqCst);
@@ -1727,7 +1730,7 @@ fn in_flight_callback_drain_waits_for_other_thread_in_events_commands_and_schedu
                 delta: 1,
                 cancelled: false,
             };
-            bus_t.fire(&mut ev);
+            bus_t.fire_local(&mut ev);
         });
 
         entered.wait();
@@ -1858,12 +1861,12 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
             }
         }
         fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-            ctx.register_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
+            ctx.register_local_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
             // Register an unscoped service on the current thread AND from a spawned thread.
-            ctx.services.register(PluginUnscopedService(111));
+            ctx.services.register_local(PluginUnscopedService(111));
             let services_bg = Arc::clone(&ctx.services);
             std::thread::spawn(move || {
-                services_bg.register(BgThreadUnscopedService(222));
+                services_bg.register_local(BgThreadUnscopedService(222));
             })
             .join()
             .unwrap();
@@ -1876,7 +1879,7 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
         let (_, srv) = test_server();
         let dir = tempfile::tempdir().unwrap();
         let mut pm = PluginManager::new();
-        pm.services().register(HostService(7));
+        pm.services().register_local(HostService(7));
 
         assert!(pm.register_static(Box::new(PanicMetaPlugin)).is_err());
         pm.register_static(Box::new(PanicEnablePlugin)).unwrap();
@@ -1886,9 +1889,12 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
         assert_eq!(pm.events().total_listeners(), 0);
         // Unscoped services created during failed on_enable (same thread & bg thread) are removed,
         // while the pre-existing HostService remains untouched.
-        assert!(!pm.services().contains::<PluginUnscopedService>());
-        assert!(!pm.services().contains::<BgThreadUnscopedService>());
-        assert_eq!(pm.services().get::<HostService>(), Some(HostService(7)));
+        assert!(!pm.services().contains_local::<PluginUnscopedService>());
+        assert!(!pm.services().contains_local::<BgThreadUnscopedService>());
+        assert_eq!(
+            pm.services().get_local::<HostService>(),
+            Some(HostService(7))
+        );
     }
 
     // 2. Reverse destruction order on PluginManager drop + panic-safe on_disable
@@ -1924,7 +1930,7 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
         }
         impl Drop for DropOrderPlugin {
             fn drop(&mut self) {
-                if self.services.contains::<HostService>() {
+                if self.services.contains_local::<HostService>() {
                     self.saw_services_alive_on_drop.store(true, Ordering::SeqCst);
                 }
                 self.drop_log.lock().push(self.id);
@@ -1939,7 +1945,7 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
         let services_ref;
         {
             let mut pm = PluginManager::new();
-            pm.services().register(HostService(99));
+            pm.services().register_local(HostService(99));
             events_ref = Arc::clone(pm.events());
             services_ref = Arc::clone(pm.services());
 
@@ -1956,7 +1962,7 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
             pm.enable_all(dir.path(), srv).unwrap();
             // Register an extra host-level listener to verify full teardown clears all registries.
             pm.events()
-                .register::<CustomScoreEvent, _>("host", EventPriority::Normal, |_| {});
+                .register_local::<CustomScoreEvent, _>("host", EventPriority::Normal, |_| {});
             assert_eq!(pm.events().total_listeners(), 1);
         }
 
@@ -1967,9 +1973,10 @@ fn plugin_manager_catches_panics_cleans_unscoped_services_and_drops_in_reverse_o
         assert!(services_ref.is_empty());
     }
 
-    // 3. Compile-time ABI fingerprint sanity check
+    // 3. Compile-time ABI fingerprint & hash sanity check
     assert!(!rustmc_plugin::PLUGIN_ABI_FINGERPRINT.is_empty());
     assert!(rustmc_plugin::PLUGIN_ABI_FINGERPRINT.split('|').count() >= 4);
+    assert_ne!(rustmc_plugin::PLUGIN_ABI_FINGERPRINT_HASH, 0);
 }
 
 #[test]
@@ -2180,18 +2187,19 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
             }
         }
         fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-            ctx.services.register_scoped(&ctx.plugin_id, BaseScopedService(1));
+            ctx.services
+                .register_local_scoped(&ctx.plugin_id, BaseScopedService(1));
             let services_bg = Arc::clone(&ctx.services);
             std::thread::spawn(move || {
-                services_bg.register(BaseUnscopedService(2));
+                services_bg.register_local(BaseUnscopedService(2));
             })
             .join()
             .unwrap();
             Ok(())
         }
         fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-            if ctx.services.get::<BaseScopedService>() == Some(BaseScopedService(1))
-                && ctx.services.get::<BaseUnscopedService>() == Some(BaseUnscopedService(2))
+            if ctx.services.get_local::<BaseScopedService>() == Some(BaseScopedService(1))
+                && ctx.services.get_local::<BaseUnscopedService>() == Some(BaseUnscopedService(2))
             {
                 self.log.lock().push("base_disable_saw_services");
             }
@@ -2219,8 +2227,8 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
             Ok(())
         }
         fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-            if ctx.services.get::<BaseScopedService>() == Some(BaseScopedService(1))
-                && ctx.services.get::<BaseUnscopedService>() == Some(BaseUnscopedService(2))
+            if ctx.services.get_local::<BaseScopedService>() == Some(BaseScopedService(1))
+                && ctx.services.get_local::<BaseUnscopedService>() == Some(BaseUnscopedService(2))
             {
                 self.log.lock().push("dep_disable_saw_base_services");
             }
@@ -2243,12 +2251,13 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
             }
         }
         fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-            ctx.register_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
+            ctx.register_local_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
             ctx.schedule_later(10, |_| {});
-            ctx.services.register_scoped(&ctx.plugin_id, FailedPartialScoped(3));
+            ctx.services
+                .register_local_scoped(&ctx.plugin_id, FailedPartialScoped(3));
             let services_bg = Arc::clone(&ctx.services);
             std::thread::spawn(move || {
-                services_bg.register(FailedPartialUnscoped(4));
+                services_bg.register_local(FailedPartialUnscoped(4));
             })
             .join()
             .unwrap();
@@ -2262,7 +2271,7 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
         let dir = tempfile::tempdir().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut pm = PluginManager::new();
-        pm.services().register(HostKeepService(42));
+        pm.services().register_local(HostKeepService(42));
         pm.register_static(Box::new(BasePlugin { log: Arc::clone(&log) })).unwrap();
         pm.register_static(Box::new(DepPlugin { log: Arc::clone(&log) })).unwrap();
         pm.register_static(Box::new(FailingEnablePlugin)).unwrap();
@@ -2283,11 +2292,14 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
         // After rollback finishes, ALL partial & rolled-back registrations must be cleaned up!
         assert_eq!(pm.events().total_listeners(), 0);
         assert_eq!(pm.scheduler().pending_count(), 0);
-        assert!(!pm.services().contains::<BaseScopedService>());
-        assert!(!pm.services().contains::<BaseUnscopedService>());
-        assert!(!pm.services().contains::<FailedPartialScoped>());
-        assert!(!pm.services().contains::<FailedPartialUnscoped>());
-        assert_eq!(pm.services().get::<HostKeepService>(), Some(HostKeepService(42)));
+        assert!(!pm.services().contains_local::<BaseScopedService>());
+        assert!(!pm.services().contains_local::<BaseUnscopedService>());
+        assert!(!pm.services().contains_local::<FailedPartialScoped>());
+        assert!(!pm.services().contains_local::<FailedPartialUnscoped>());
+        assert_eq!(
+            pm.services().get_local::<HostKeepService>(),
+            Some(HostKeepService(42))
+        );
     }
 
     // 2. on_load failure in a subsequent wave while `base` is already enabled:
@@ -2307,11 +2319,12 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
                 }
             }
             fn on_load(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-                ctx.register_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
-                ctx.services.register_scoped(&ctx.plugin_id, FailedPartialScoped(9));
+                ctx.register_local_listener::<CustomScoreEvent, _>(EventPriority::Normal, |_| {});
+                ctx.services
+                    .register_local_scoped(&ctx.plugin_id, FailedPartialScoped(9));
                 let services_bg = Arc::clone(&ctx.services);
                 std::thread::spawn(move || {
-                    services_bg.register(FailedPartialUnscoped(10));
+                    services_bg.register_local(FailedPartialUnscoped(10));
                 })
                 .join()
                 .unwrap();
@@ -2326,7 +2339,7 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
         let dir = tempfile::tempdir().unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut pm = PluginManager::new();
-        pm.services().register(HostKeepService(77));
+        pm.services().register_local(HostKeepService(77));
         pm.register_static(Box::new(BasePlugin { log: Arc::clone(&log) })).unwrap();
         pm.enable_all(dir.path(), Arc::clone(&srv)).unwrap();
 
@@ -2340,10 +2353,13 @@ fn plugin_manager_rollback_disables_active_plugins_before_stripping_services() {
             "on_load failure rollback must disable already-active plugins before stripping registrations"
         );
         assert_eq!(pm.events().total_listeners(), 0);
-        assert!(!pm.services().contains::<BaseScopedService>());
-        assert!(!pm.services().contains::<FailedPartialScoped>());
-        assert!(!pm.services().contains::<FailedPartialUnscoped>());
-        assert_eq!(pm.services().get::<HostKeepService>(), Some(HostKeepService(77)));
+        assert!(!pm.services().contains_local::<BaseScopedService>());
+        assert!(!pm.services().contains_local::<FailedPartialScoped>());
+        assert!(!pm.services().contains_local::<FailedPartialUnscoped>());
+        assert_eq!(
+            pm.services().get_local::<HostKeepService>(),
+            Some(HostKeepService(77))
+        );
     }
 }
 

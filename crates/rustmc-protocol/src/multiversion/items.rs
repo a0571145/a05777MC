@@ -5,12 +5,13 @@
 use crate::error::ProtocolError;
 use crate::multiversion::generated;
 use crate::multiversion::nbt_text::{
-    decode_chat_component_nbt, encode_chat_component_nbt_for_version, read_compound_entries,
-    NbtValue,
+    decode_chat_component_nbt_with_budget, encode_chat_component_nbt_for_version,
+    read_compound_entries, read_compound_entries_with_budget, NbtBudget, NbtValue,
 };
 use crate::multiversion::version::ProtocolVersion;
 use crate::varint::{PacketReader, PacketWriter};
 use rustmc_types::{ChatColor, ChatComponent, ItemStack, Slot};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 const MAX_COMPONENT_RECURSION: usize = 16;
@@ -115,13 +116,45 @@ pub fn decode_slot(
     reader: &mut PacketReader<'_>,
     version: ProtocolVersion,
 ) -> Result<Slot, ProtocolError> {
+    let mut budget = NbtBudget::default();
+    decode_slot_with_budget(reader, version, &mut budget)
+}
+
+/// Decodes a [`Slot`] from `reader` in `version`'s wire format back to canonical 1.8.9 [`Slot`],
+/// charging all parsed NBT bytes, tag nodes, chat components, and data components against a
+/// shared packet-wide [`NbtBudget`].
+pub fn decode_slot_with_budget(
+    reader: &mut PacketReader<'_>,
+    version: ProtocolVersion,
+    budget: &mut NbtBudget,
+) -> Result<Slot, ProtocolError> {
     if version.protocol < 107 {
-        return reader.read_slot();
+        let before = reader.remaining();
+        let slot = reader.read_slot()?;
+        if let Some(ref item) = slot {
+            if let Some(ref nbt) = item.nbt_bytes {
+                budget.charge_bytes(nbt.len())?;
+            }
+        } else {
+            let consumed = before.saturating_sub(reader.remaining());
+            if consumed > 6 {
+                budget.charge_bytes(consumed - 5)?;
+            }
+        }
+        return Ok(slot);
     }
     if version.protocol < 393 {
+        let before = reader.remaining();
         let Some(mut item) = reader.read_slot()? else {
+            let consumed = before.saturating_sub(reader.remaining());
+            if consumed > 6 {
+                budget.charge_bytes(consumed - 5)?;
+            }
             return Ok(None);
         };
+        if let Some(ref nbt) = item.nbt_bytes {
+            budget.charge_bytes(nbt.len())?;
+        }
         if item.item_id <= 0 || item.count <= 0 {
             return Ok(None);
         }
@@ -134,7 +167,7 @@ pub fn decode_slot(
             return Ok(None);
         }
         let count = reader.read_i8()?;
-        let nbt_bytes = read_slot_nbt(reader, false)?;
+        let nbt_bytes = read_slot_nbt(reader, false, budget)?;
         let (item_id, damage) = reverse_item_id(raw_id as i32, version);
         if raw_id <= 0 || item_id <= 0 || count <= 0 {
             return Ok(None);
@@ -150,7 +183,7 @@ pub fn decode_slot(
         }
         let raw_id = reader.read_varint()?;
         let count = reader.read_i8()?;
-        let nbt_bytes = read_slot_nbt(reader, version.uses_network_nbt())?;
+        let nbt_bytes = read_slot_nbt(reader, version.uses_network_nbt(), budget)?;
         let (item_id, damage) = reverse_item_id(raw_id, version);
         if raw_id <= 0 || item_id <= 0 || count <= 0 {
             return Ok(None);
@@ -160,7 +193,7 @@ pub fn decode_slot(
         )));
     }
 
-    decode_1_20_5_slot_inner(reader, version, false, 0)
+    decode_1_20_5_slot_inner(reader, version, false, 0, budget)
 }
 
 /// Decodes an untrusted `SetCreativeModeSlot` [`Slot`] for `1.21.5+` (`>= 770`, `DELIMITED_STREAM_CODEC`),
@@ -172,10 +205,24 @@ pub fn decode_untrusted_slot(
     reader: &mut PacketReader<'_>,
     version: ProtocolVersion,
 ) -> Result<Option<ItemStack>, ProtocolError> {
+    let mut budget = NbtBudget::default();
+    decode_untrusted_slot_with_budget(reader, version, &mut budget)
+}
+
+/// Decodes an untrusted `SetCreativeModeSlot` [`Slot`] for `1.21.5+` (`>= 770`, `DELIMITED_STREAM_CODEC`),
+/// charging all parsed NBT bytes, tag nodes, chat components, and delimited data component payloads
+/// against a shared packet-wide [`NbtBudget`].
+///
+/// For versions `< 770`, delegates directly to [`decode_slot_with_budget`].
+pub fn decode_untrusted_slot_with_budget(
+    reader: &mut PacketReader<'_>,
+    version: ProtocolVersion,
+    budget: &mut NbtBudget,
+) -> Result<Option<ItemStack>, ProtocolError> {
     if version.protocol < 770 {
-        return decode_slot(reader, version);
+        return decode_slot_with_budget(reader, version, budget);
     }
-    decode_1_20_5_slot_inner(reader, version, true, 0)
+    decode_1_20_5_slot_inner(reader, version, true, 0, budget)
 }
 
 // ===========================================================================
@@ -1162,6 +1209,7 @@ fn push_unique_component(comps: &mut Vec<(i32, Vec<u8>)>, id: i32, payload: Vec<
 }
 
 const MAX_LORE_LINES: usize = 256;
+const MAX_DECODED_COMPONENT_ENTRIES: usize = 64;
 const MAX_PROFILE_PROPERTIES: usize = 16;
 const MAX_PROFILE_PROP_NAME_LEN: usize = 64;
 const MAX_PROFILE_PROP_VALUE_LEN: usize = 32_767;
@@ -2174,17 +2222,21 @@ fn decode_1_20_5_slot_inner(
     version: ProtocolVersion,
     delimited: bool,
     depth: usize,
+    budget: &mut NbtBudget,
 ) -> Result<Slot, ProtocolError> {
     if depth >= MAX_COMPONENT_RECURSION {
         return Err(ProtocolError::InvalidNbt(
             "slot data component nesting depth exceeded".to_string(),
         ));
     }
+    let before = reader.remaining();
     let count = reader.read_varint()?;
     if count <= 0 {
+        budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
         return Ok(None);
     }
     let raw_id = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     let (item_id, mut damage) = reverse_item_id(raw_id, version);
     let mut decoded_nbt = DecodedComponentNbt::default();
 
@@ -2196,6 +2248,7 @@ fn decode_1_20_5_slot_inner(
         item_id,
         &mut damage,
         &mut decoded_nbt,
+        budget,
     )?;
 
     if raw_id <= 0 || item_id <= 0 || count <= 0 {
@@ -2215,14 +2268,17 @@ fn skip_item_template_26_1(
     reader: &mut PacketReader<'_>,
     version: ProtocolVersion,
     depth: usize,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
     if depth >= MAX_COMPONENT_RECURSION {
         return Err(ProtocolError::InvalidNbt(
             "item template nesting depth exceeded".to_string(),
         ));
     }
+    let before = reader.remaining();
     let _item_id = reader.read_varint()?;
     let _count = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     let mut dummy_damage = 0i16;
     let mut dummy_nbt = DecodedComponentNbt::default();
     read_component_patch(
@@ -2233,6 +2289,7 @@ fn skip_item_template_26_1(
         0,
         &mut dummy_damage,
         &mut dummy_nbt,
+        budget,
     )
 }
 
@@ -2244,11 +2301,13 @@ fn is_fatal_component_error(err: &ProtocolError) -> bool {
                 || msg.contains("budget")
                 || msg.contains("exceeds maximum")
                 || msg.contains("excessive")
+                || msg.contains("duplicate")
         }
         _ => false,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_component_patch(
     reader: &mut PacketReader<'_>,
     version: ProtocolVersion,
@@ -2257,12 +2316,14 @@ fn read_component_patch(
     item_id: i16,
     damage: &mut i16,
     decoded_nbt: &mut DecodedComponentNbt,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
     if depth >= MAX_COMPONENT_RECURSION {
         return Err(ProtocolError::InvalidNbt(
             "data component nesting depth exceeded".to_string(),
         ));
     }
+    let before_counts = reader.remaining();
     let to_add = reader.read_varint()?;
     let to_remove = reader.read_varint()?;
     if to_add < 0 || to_remove < 0 {
@@ -2273,21 +2334,35 @@ fn read_component_patch(
             "excessive data component count".to_string(),
         ));
     }
+    budget.charge_bytes(before_counts.saturating_sub(reader.remaining()))?;
 
+    let mut seen_added_ids: HashSet<i32> = HashSet::with_capacity((to_add as usize).min(64));
     for _ in 0..to_add {
+        budget.charge_nodes(1)?;
+        let before_id = reader.remaining();
         let comp_id = reader.read_varint()?;
+        budget.charge_bytes(before_id.saturating_sub(reader.remaining()))?;
+        if !seen_added_ids.insert(comp_id) {
+            return Err(ProtocolError::InvalidNbt(format!(
+                "duplicate item component id {comp_id} in patch"
+            )));
+        }
         if delimited {
             let byte_len = reader.read_varint()?;
             if byte_len < 0 {
                 return Err(ProtocolError::NegativeLength(byte_len));
             }
-            if byte_len as usize > crate::varint::MAX_SLOT_NBT_BYTES {
+            let byte_len_usize = byte_len as usize;
+            if byte_len_usize > crate::varint::MAX_SLOT_NBT_BYTES
+                || byte_len_usize > budget.bytes_left
+            {
                 return Err(ProtocolError::InvalidNbt(
                     "delimited data component byte budget exceeded".to_string(),
                 ));
             }
-            let payload = reader.read_bytes(byte_len as usize)?;
+            let payload = reader.read_bytes(byte_len_usize)?;
             if let Some(name) = generated::data_component_id_to_name(version.protocol, comp_id) {
+                let bytes_before = budget.bytes_left;
                 let mut sub = PacketReader::new(payload);
                 // Decode known components from the delimited slice; propagate fatal depth/budget/cap
                 // errors to defeat DoS payloads, while tolerating benign schema drift on unknown fields.
@@ -2299,11 +2374,18 @@ fn read_component_patch(
                     item_id,
                     damage,
                     decoded_nbt,
+                    budget,
                 ) {
                     if is_fatal_component_error(&err) {
                         return Err(err);
                     }
                 }
+                let charged = bytes_before.saturating_sub(budget.bytes_left);
+                if byte_len_usize > charged {
+                    budget.charge_bytes(byte_len_usize - charged)?;
+                }
+            } else {
+                budget.charge_bytes(byte_len_usize)?;
             }
         } else {
             let Some(name) = generated::data_component_id_to_name(version.protocol, comp_id) else {
@@ -2320,16 +2402,30 @@ fn read_component_patch(
                 item_id,
                 damage,
                 decoded_nbt,
+                budget,
             )?;
         }
     }
+    let mut seen_removed_ids: HashSet<i32> = HashSet::with_capacity((to_remove as usize).min(64));
     for _ in 0..to_remove {
-        let _comp_id = reader.read_varint()?;
+        budget.charge_nodes(1)?;
+        let before_id = reader.remaining();
+        let comp_id = reader.read_varint()?;
+        budget.charge_bytes(before_id.saturating_sub(reader.remaining()))?;
+        if seen_added_ids.contains(&comp_id) || !seen_removed_ids.insert(comp_id) {
+            return Err(ProtocolError::InvalidNbt(format!(
+                "duplicate item component id {comp_id} in patch"
+            )));
+        }
     }
     Ok(())
 }
 
-fn read_checked_len(reader: &mut PacketReader<'_>) -> Result<usize, ProtocolError> {
+fn read_checked_len(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<usize, ProtocolError> {
+    let before = reader.remaining();
     let len = reader.read_varint()?;
     if len < 0 {
         return Err(ProtocolError::NegativeLength(len));
@@ -2339,9 +2435,58 @@ fn read_checked_len(reader: &mut PacketReader<'_>) -> Result<usize, ProtocolErro
             "data component array length {len} exceeds maximum {MAX_ARRAY_LEN}"
         )));
     }
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     Ok(len as usize)
 }
 
+fn read_str_bounded_budgeted<'a>(
+    reader: &mut PacketReader<'a>,
+    max_chars: usize,
+    budget: &mut NbtBudget,
+) -> Result<&'a str, ProtocolError> {
+    let before = reader.remaining();
+    let byte_len = reader.read_varint()?;
+    if byte_len < 0 {
+        return Err(ProtocolError::NegativeLength(byte_len));
+    }
+    let byte_len = byte_len as usize;
+    let max_bytes = max_chars.saturating_mul(4);
+    if byte_len > max_bytes {
+        return Err(ProtocolError::StringTooLong {
+            len: byte_len,
+            max: max_bytes,
+        });
+    }
+    let raw = reader.read_bytes(byte_len)?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
+    let s = std::str::from_utf8(raw)?;
+    let utf16_len = s.encode_utf16().count();
+    if utf16_len > max_chars {
+        return Err(ProtocolError::StringTooLong {
+            len: utf16_len,
+            max: max_chars,
+        });
+    }
+    Ok(s)
+}
+
+fn read_string_bounded_budgeted(
+    reader: &mut PacketReader<'_>,
+    max_chars: usize,
+    budget: &mut NbtBudget,
+) -> Result<String, ProtocolError> {
+    read_str_bounded_budgeted(reader, max_chars, budget).map(str::to_owned)
+}
+
+fn skip_string_budgeted(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    let _ = read_str_bounded_budgeted(reader, crate::varint::DEFAULT_MAX_STRING_LEN, budget)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_component_by_name(
     reader: &mut PacketReader<'_>,
     name: &str,
@@ -2350,6 +2495,7 @@ fn read_component_by_name(
     item_id: i16,
     damage: &mut i16,
     out: &mut DecodedComponentNbt,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
     if depth >= MAX_COMPONENT_RECURSION {
         return Err(ProtocolError::InvalidNbt(
@@ -2361,12 +2507,16 @@ fn read_component_by_name(
         // ---- Core components converted back into 1.8.9 ItemStack / NBT ----
         "custom_data" => {
             let tag = reader.read_u8()?;
+            budget.charge_bytes(1)?;
             if tag == 0x0A {
-                out.extra_custom_data = read_compound_entries(reader, 0)?;
+                out.extra_custom_data = read_compound_entries_with_budget(reader, 0, budget)?;
                 Ok(())
             } else if tag == 0x08 {
+                budget.charge_nodes(1)?;
                 let len = reader.read_u16()? as usize;
-                let s = crate::varint::decode_modified_utf8(reader.read_bytes(len)?)
+                let raw = reader.read_bytes(len)?;
+                budget.charge_bytes(len.saturating_add(2))?;
+                let s = crate::varint::decode_modified_utf8(raw)
                     .map_err(ProtocolError::InvalidNbt)?;
                 out.extra_custom_data
                     .push(("custom_data_snbt".to_string(), NbtValue::String(s)));
@@ -2395,39 +2545,50 @@ fn read_component_by_name(
             Ok(())
         }
         "custom_name" => {
-            let comp = decode_chat_component_nbt(reader)?;
+            let comp = decode_chat_component_nbt_with_budget(reader, budget)?;
             out.custom_name = Some(chat_component_to_legacy_str(&comp));
             Ok(())
         }
         "item_name" => {
-            let _ = decode_chat_component_nbt(reader)?;
+            let _ = decode_chat_component_nbt_with_budget(reader, budget)?;
             Ok(())
         }
         "lore" => {
-            let count = read_checked_len(reader)?;
-            if count > MAX_LORE_LINES {
+            let count = read_checked_len(reader, budget)?;
+            let existing = out.lore.as_ref().map_or(0, Vec::len);
+            if count > MAX_LORE_LINES || existing.saturating_add(count) > MAX_LORE_LINES {
                 return Err(ProtocolError::InvalidNbt(format!(
                     "lore line count {count} exceeds maximum {MAX_LORE_LINES}"
                 )));
             }
             let mut lines = Vec::with_capacity(count);
             for _ in 0..count {
-                let comp = decode_chat_component_nbt(reader)?;
+                budget.charge_nodes(1)?;
+                let comp = decode_chat_component_nbt_with_budget(reader, budget)?;
                 lines.push(chat_component_to_legacy_str(&comp));
             }
             out.lore = Some(lines);
             Ok(())
         }
         "enchantments" | "stored_enchantments" => {
-            let count = read_checked_len(reader)?;
+            let count = read_checked_len(reader, budget)?;
             let target = if name == "enchantments" {
                 &mut out.enchantments
             } else {
                 &mut out.stored_enchantments
             };
+            let total = target.len().saturating_add(count);
+            if count > MAX_DECODED_COMPONENT_ENTRIES || total > MAX_DECODED_COMPONENT_ENTRIES {
+                return Err(ProtocolError::InvalidNbt(format!(
+                    "{name} count exceeds maximum ({total} > {MAX_DECODED_COMPONENT_ENTRIES})"
+                )));
+            }
             for _ in 0..count {
+                budget.charge_nodes(1)?;
+                let before = reader.remaining();
                 let ench_id = reader.read_varint()?;
                 let level = reader.read_varint()?;
+                budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
                 if let Some(leg_id) = generated::enchantment_wire_to_legacy(proto, ench_id) {
                     target.push((leg_id, level.clamp(0, i16::MAX as i32) as i16));
                 }
@@ -2452,6 +2613,7 @@ fn read_component_by_name(
             Ok(())
         }
         "potion_contents" => {
+            let before_hdr = reader.remaining();
             let potion_id = if reader.read_bool()? {
                 Some(reader.read_varint()?)
             } else {
@@ -2460,14 +2622,23 @@ fn read_component_by_name(
             if reader.read_bool()? {
                 out.custom_potion_color = Some(reader.read_i32()?);
             }
-            let eff_cnt = read_checked_len(reader)?;
+            budget.charge_bytes(before_hdr.saturating_sub(reader.remaining()))?;
+            let eff_cnt = read_checked_len(reader, budget)?;
+            let total_effs = out.custom_potion_effects.len().saturating_add(eff_cnt);
+            if eff_cnt > MAX_DECODED_COMPONENT_ENTRIES
+                || total_effs > MAX_DECODED_COMPONENT_ENTRIES
+            {
+                return Err(ProtocolError::InvalidNbt(format!(
+                    "custom_potion_effects count exceeds maximum ({total_effs} > {MAX_DECODED_COMPONENT_ENTRIES})"
+                )));
+            }
             for _ in 0..eff_cnt {
-                if let Some(eff) = read_potion_effect(reader, proto)? {
+                if let Some(eff) = read_potion_effect(reader, proto, budget)? {
                     out.custom_potion_effects.push(eff);
                 }
             }
             if proto >= 768 && reader.read_bool()? {
-                let _custom_name = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             }
             if item_id == 373 {
                 if let Some(pid) = potion_id {
@@ -2505,12 +2676,15 @@ fn read_component_by_name(
                 let _split_lines = reader.read_bool()?;
             }
             let hide_all = reader.read_bool()?;
-            let hidden_cnt = read_checked_len(reader)?;
+            let hidden_cnt = read_checked_len(reader, budget)?;
             if hide_all {
                 out.hide_flags |= 0x7F;
             }
             for _ in 0..hidden_cnt {
+                budget.charge_nodes(1)?;
+                let before = reader.remaining();
                 let cid = reader.read_varint()?;
+                budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
                 if let Some(cname) = generated::data_component_id_to_name(proto, cid) {
                     match cname {
                         "enchantments" => out.hide_flags |= 0x01,
@@ -2589,7 +2763,7 @@ fn read_component_by_name(
                 if reader.read_bool()? {
                     let _ = reader.read_varint()?;
                 } else {
-                    let _ = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
             } else {
                 let _ = reader.read_varint()?;
@@ -2609,14 +2783,14 @@ fn read_component_by_name(
 
         // ---- Single String (Identifier / TagKey) ----
         "item_model" | "tooltip_style" | "note_block_sound" => {
-            let _ = reader.read_string()?;
+            skip_string_budgeted(reader, budget)?;
             Ok(())
         }
         "damage_resistant" | "provides_banner_patterns" => {
             if proto < 775 {
-                let _ = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             } else {
-                skip_holder_set(reader)?;
+                skip_holder_set(reader, budget)?;
             }
             Ok(())
         }
@@ -2628,13 +2802,13 @@ fn read_component_by_name(
         | "container_loot"
         | "intangible_projectile"
         | "recipes"
-        | "lock" => skip_network_nbt_tag(reader),
+        | "lock" => skip_network_nbt_tag(reader, budget),
 
         "entity_data" | "block_entity_data" => {
             if proto >= 773 {
                 let _ = reader.read_varint()?;
             }
-            skip_network_nbt_tag(reader)
+            skip_network_nbt_tag(reader, budget)
         }
 
         // ---- Custom Model Data ----
@@ -2642,21 +2816,28 @@ fn read_component_by_name(
             if proto < 769 {
                 let _ = reader.read_varint()?;
             } else {
-                let f_cnt = read_checked_len(reader)?;
+                let f_cnt = read_checked_len(reader, budget)?;
                 for _ in 0..f_cnt {
+                    budget.charge_nodes(1)?;
                     let _ = reader.read_f32()?;
+                    budget.charge_bytes(4)?;
                 }
-                let b_cnt = read_checked_len(reader)?;
+                let b_cnt = read_checked_len(reader, budget)?;
                 for _ in 0..b_cnt {
+                    budget.charge_nodes(1)?;
                     let _ = reader.read_bool()?;
+                    budget.charge_bytes(1)?;
                 }
-                let s_cnt = read_checked_len(reader)?;
+                let s_cnt = read_checked_len(reader, budget)?;
                 for _ in 0..s_cnt {
-                    let _ = reader.read_string()?;
+                    budget.charge_nodes(1)?;
+                    skip_string_budgeted(reader, budget)?;
                 }
-                let c_cnt = read_checked_len(reader)?;
+                let c_cnt = read_checked_len(reader, budget)?;
                 for _ in 0..c_cnt {
+                    budget.charge_nodes(1)?;
                     let _ = reader.read_i32()?;
+                    budget.charge_bytes(4)?;
                 }
             }
             Ok(())
@@ -2664,22 +2845,29 @@ fn read_component_by_name(
 
         // ---- Attribute Modifiers ----
         "attribute_modifiers" => {
-            let count = read_checked_len(reader)?;
+            let count = read_checked_len(reader, budget)?;
             for _ in 0..count {
+                budget.charge_nodes(1)?;
+                let before = reader.remaining();
                 let _attr = reader.read_varint()?;
                 if proto < 767 {
                     let _uuid = reader.read_uuid()?;
                 }
-                let _id_or_name = reader.read_string()?;
+                budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
+                skip_string_budgeted(reader, budget)?;
+                let before_tail = reader.remaining();
                 let _amount = reader.read_f64()?;
                 let _operation = reader.read_varint()?;
                 let _slot = reader.read_varint()?;
                 if proto >= 771 {
                     let display_type = reader.read_varint()?;
+                    budget.charge_bytes(before_tail.saturating_sub(reader.remaining()))?;
                     if display_type == 2 {
                         // OverrideText carries a TextComponent NBT tag
-                        skip_network_nbt_tag(reader)?;
+                        skip_network_nbt_tag(reader, budget)?;
                     }
+                } else {
+                    budget.charge_bytes(before_tail.saturating_sub(reader.remaining()))?;
                 }
             }
             if proto < 770 {
@@ -2693,9 +2881,9 @@ fn read_component_by_name(
 
         // ---- Adventure Mode Predicates (can_place_on / can_break) ----
         "can_place_on" | "can_break" => {
-            let count = read_checked_len(reader)?;
+            let count = read_checked_len(reader, budget)?;
             for _ in 0..count {
-                skip_block_predicate(reader, version, depth + 1)?;
+                skip_block_predicate(reader, version, depth + 1, budget)?;
             }
             if proto < 770 {
                 let show_in_tooltip = reader.read_bool()?;
@@ -2714,12 +2902,13 @@ fn read_component_by_name(
             if proto < 768 {
                 let _eat_seconds = reader.read_f32()?;
                 if proto == 767 && reader.read_bool()? {
-                    let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1)?;
+                    let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1, budget)?;
                 }
-                let eff_cnt = read_checked_len(reader)?;
+                let eff_cnt = read_checked_len(reader, budget)?;
                 for _ in 0..eff_cnt {
-                    skip_potion_effect(reader, 0)?;
+                    skip_potion_effect(reader, 0, budget)?;
                     let _prob = reader.read_f32()?;
+                    budget.charge_bytes(4)?;
                 }
             }
             Ok(())
@@ -2727,25 +2916,25 @@ fn read_component_by_name(
         "consumable" => {
             let _secs = reader.read_f32()?;
             let _anim = reader.read_varint()?;
-            skip_sound_event_holder(reader)?;
+            skip_sound_event_holder(reader, budget)?;
             let _has_particles = reader.read_bool()?;
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
-                skip_consume_effect(reader, proto)?;
+                skip_consume_effect(reader, proto, budget)?;
             }
             Ok(())
         }
         "death_protection" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
-                skip_consume_effect(reader, proto)?;
+                skip_consume_effect(reader, proto, budget)?;
             }
             Ok(())
         }
         "use_cooldown" => {
             let _secs = reader.read_f32()?;
             if reader.read_bool()? {
-                let _group = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             }
             Ok(())
         }
@@ -2761,14 +2950,17 @@ fn read_component_by_name(
             Ok(())
         }
         "tool" => {
-            let rule_cnt = read_checked_len(reader)?;
+            let rule_cnt = read_checked_len(reader, budget)?;
             for _ in 0..rule_cnt {
-                skip_holder_set(reader)?;
+                budget.charge_nodes(1)?;
+                skip_holder_set(reader, budget)?;
                 if reader.read_bool()? {
                     let _speed = reader.read_f32()?;
+                    budget.charge_bytes(4)?;
                 }
                 if reader.read_bool()? {
                     let _correct = reader.read_bool()?;
+                    budget.charge_bytes(1)?;
                 }
             }
             let _default_speed = reader.read_f32()?;
@@ -2781,30 +2973,33 @@ fn read_component_by_name(
         "blocks_attacks" => {
             let _block_delay = reader.read_f32()?;
             let _disable_scale = reader.read_f32()?;
-            let red_cnt = read_checked_len(reader)?;
+            let red_cnt = read_checked_len(reader, budget)?;
             for _ in 0..red_cnt {
+                budget.charge_nodes(1)?;
                 let _angle = reader.read_f32()?;
+                budget.charge_bytes(4)?;
                 if reader.read_bool()? {
-                    skip_holder_set(reader)?;
+                    skip_holder_set(reader, budget)?;
                 }
                 let _base = reader.read_f32()?;
                 let _factor = reader.read_f32()?;
+                budget.charge_bytes(8)?;
             }
             let _thresh = reader.read_f32()?;
             let _base = reader.read_f32()?;
             let _factor = reader.read_f32()?;
             if reader.read_bool()? {
                 if proto < 775 {
-                    let _tag = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 } else {
-                    skip_holder_set(reader)?;
+                    skip_holder_set(reader, budget)?;
                 }
             }
             if reader.read_bool()? {
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             if reader.read_bool()? {
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             Ok(())
         }
@@ -2812,16 +3007,17 @@ fn read_component_by_name(
             for _ in 0..6 {
                 let _ = reader.read_f32()?;
             }
+            budget.charge_bytes(24)?;
             Ok(())
         }
         "piercing_weapon" => {
             let _kb = reader.read_bool()?;
             let _dismount = reader.read_bool()?;
             if reader.read_bool()? {
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             if reader.read_bool()? {
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             Ok(())
         }
@@ -2838,10 +3034,10 @@ fn read_component_by_name(
             let _fwd = reader.read_f32()?;
             let _mult = reader.read_f32()?;
             if reader.read_bool()? {
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             if reader.read_bool()? {
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             Ok(())
         }
@@ -2852,15 +3048,15 @@ fn read_component_by_name(
         }
         "equippable" => {
             let _slot = reader.read_varint()?;
-            skip_sound_event_holder(reader)?;
+            skip_sound_event_holder(reader, budget)?;
             if reader.read_bool()? {
-                let _model = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             }
             if reader.read_bool()? {
-                let _overlay = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             }
             if reader.read_bool()? {
-                skip_holder_set(reader)?;
+                skip_holder_set(reader, budget)?;
             }
             let _dispensable = reader.read_bool()?;
             let _swappable = reader.read_bool()?;
@@ -2870,63 +3066,68 @@ fn read_component_by_name(
             }
             if proto >= 771 {
                 let _can_be_sheared = reader.read_bool()?;
-                skip_sound_event_holder(reader)?;
+                skip_sound_event_holder(reader, budget)?;
             }
             Ok(())
         }
-        "repairable" => skip_holder_set(reader),
-        "break_sound" => skip_sound_event_holder(reader),
+        "repairable" => skip_holder_set(reader, budget),
+        "break_sound" => skip_sound_event_holder(reader, budget),
 
         // ---- Suspicious Stew / Books / Fireworks ----
         "suspicious_stew_effects" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
+                budget.charge_nodes(1)?;
+                let before = reader.remaining();
                 let _eff = reader.read_varint()?;
                 let _dur = reader.read_varint()?;
+                budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
             }
             Ok(())
         }
         "writable_book_content" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
-                let _raw = reader.read_string()?;
+                budget.charge_nodes(1)?;
+                skip_string_budgeted(reader, budget)?;
                 if reader.read_bool()? {
-                    let _filtered = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
             }
             Ok(())
         }
         "written_book_content" => {
-            let _title_raw = reader.read_string()?;
+            skip_string_budgeted(reader, budget)?;
             if reader.read_bool()? {
-                let _title_filtered = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             }
-            let _author = reader.read_string()?;
+            skip_string_budgeted(reader, budget)?;
             let _gen = reader.read_varint()?;
-            let pages = read_checked_len(reader)?;
+            let pages = read_checked_len(reader, budget)?;
             for _ in 0..pages {
-                skip_network_nbt_tag(reader)?;
+                budget.charge_nodes(1)?;
+                skip_network_nbt_tag(reader, budget)?;
                 if reader.read_bool()? {
-                    skip_network_nbt_tag(reader)?;
+                    skip_network_nbt_tag(reader, budget)?;
                 }
             }
             let _resolved = reader.read_bool()?;
             Ok(())
         }
-        "firework_explosion" => skip_firework_explosion(reader),
+        "firework_explosion" => skip_firework_explosion(reader, budget),
         "fireworks" => {
             let _flight = reader.read_varint()?;
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
-                skip_firework_explosion(reader)?;
+                skip_firework_explosion(reader, budget)?;
             }
             Ok(())
         }
 
         // ---- Trims / Instruments / Jukebox / Banners / Paintings ----
         "trim" => {
-            skip_trim_material_holder(reader, proto)?;
-            skip_trim_pattern_holder(reader, proto)?;
+            skip_trim_material_holder(reader, proto, budget)?;
+            skip_trim_pattern_holder(reader, proto, budget)?;
             if proto < 770 {
                 let _show_in_tooltip = reader.read_bool()?;
             }
@@ -2935,62 +3136,79 @@ fn read_component_by_name(
         "provides_trim_material" => {
             if proto < 775 {
                 if reader.read_bool()? {
-                    skip_trim_material_holder(reader, proto)?;
+                    skip_trim_material_holder(reader, proto, budget)?;
                 } else {
-                    let _key = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
             } else {
-                skip_trim_material_holder(reader, proto)?;
+                skip_trim_material_holder(reader, proto, budget)?;
             }
             Ok(())
         }
         "instrument" => {
             if (770..775).contains(&proto) {
                 if reader.read_bool()? {
-                    skip_instrument_holder(reader, proto)?;
+                    skip_instrument_holder(reader, proto, budget)?;
                 } else {
-                    let _key = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
             } else {
-                skip_instrument_holder(reader, proto)?;
+                skip_instrument_holder(reader, proto, budget)?;
             }
             Ok(())
         }
         "jukebox_playable" => {
             if proto < 775 {
                 if reader.read_bool()? {
-                    skip_jukebox_song_holder(reader)?;
+                    skip_jukebox_song_holder(reader, budget)?;
                 } else {
-                    let _key = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
                 if proto < 770 {
                     let _show_in_tooltip = reader.read_bool()?;
                 }
             } else {
-                skip_jukebox_song_holder(reader)?;
+                skip_jukebox_song_holder(reader, budget)?;
             }
             Ok(())
         }
         "banner_patterns" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
+            let total_pats = out.banner_patterns.len().saturating_add(cnt);
+            if cnt > MAX_DECODED_COMPONENT_ENTRIES || total_pats > MAX_DECODED_COMPONENT_ENTRIES {
+                return Err(ProtocolError::InvalidNbt(format!(
+                    "banner_patterns count exceeds maximum ({total_pats} > {MAX_DECODED_COMPONENT_ENTRIES})"
+                )));
+            }
             let reg_names = crate::multiversion::config_phase::banner_patterns_for_protocol(proto);
             for _ in 0..cnt {
+                budget.charge_nodes(1)?;
+                let before_id = reader.remaining();
                 let id = reader.read_varint()?;
-                let asset_name: Option<String> = if id == 0 {
-                    let asset = reader.read_string()?;
-                    let _key = reader.read_string()?;
-                    Some(asset)
+                budget.charge_bytes(before_id.saturating_sub(reader.remaining()))?;
+                let legacy_code: Option<&'static str> = if id == 0 {
+                    let asset = read_str_bounded_budgeted(
+                        reader,
+                        crate::varint::DEFAULT_MAX_STRING_LEN,
+                        budget,
+                    )?;
+                    let code = banner_pattern_modern_to_code(asset);
+                    skip_string_budgeted(reader, budget)?;
+                    Some(code)
                 } else if id > 0 {
-                    reg_names.get((id - 1) as usize).map(|s| (*s).to_string())
+                    reg_names
+                        .get((id - 1) as usize)
+                        .copied()
+                        .map(banner_pattern_modern_to_code)
                 } else {
                     None
                 };
+                let before_color = reader.remaining();
                 let color = reader.read_varint()?;
-                if let Some(asset) = asset_name {
-                    let legacy_code = banner_pattern_modern_to_code(&asset);
+                budget.charge_bytes(before_color.saturating_sub(reader.remaining()))?;
+                if let Some(code) = legacy_code {
                     let legacy_color = 15i32.saturating_sub(color.clamp(0, 15));
-                    out.banner_patterns
-                        .push((legacy_code.to_string(), legacy_color));
+                    out.banner_patterns.push((code.to_string(), legacy_color));
                 }
             }
             Ok(())
@@ -3000,12 +3218,12 @@ fn read_component_by_name(
             if id == 0 {
                 let _w = reader.read_varint()?;
                 let _h = reader.read_varint()?;
-                let _asset = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
                 if reader.read_bool()? {
-                    skip_network_nbt_tag(reader)?;
+                    skip_network_nbt_tag(reader, budget)?;
                 }
                 if reader.read_bool()? {
-                    skip_network_nbt_tag(reader)?;
+                    skip_network_nbt_tag(reader, budget)?;
                 }
             }
             Ok(())
@@ -3014,19 +3232,20 @@ fn read_component_by_name(
         // ---- Profile / Lodestone / BlockState / Bees / Nested Containers ----
         "profile" => {
             let (name_opt, uuid_opt, props) = if proto < 773 {
-                read_game_profile(reader)?
+                read_game_profile(reader, budget)?
             } else {
                 let profile = if reader.read_bool()? {
                     let uuid = reader.read_uuid()?;
-                    let name = reader.read_string()?;
-                    let props = read_profile_properties(reader)?;
+                    budget.charge_bytes(16)?;
+                    let name = read_string_bounded_budgeted(reader, 256, budget)?;
+                    let props = read_profile_properties(reader, budget)?;
                     (Some(name), Some(uuid), props)
                 } else {
-                    read_game_profile(reader)?
+                    read_game_profile(reader, budget)?
                 };
                 for _ in 0..3 {
                     if reader.read_bool()? {
-                        let _tex = reader.read_string()?;
+                        skip_string_budgeted(reader, budget)?;
                     }
                 }
                 if reader.read_bool()? {
@@ -3068,98 +3287,117 @@ fn read_component_by_name(
         }
         "lodestone_tracker" => {
             if reader.read_bool()? {
-                let _dim = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
                 let _pos = reader.read_i64()?;
+                budget.charge_bytes(8)?;
             }
             let _tracked = reader.read_bool()?;
             Ok(())
         }
         "block_state" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
-                let _k = reader.read_string()?;
-                let _v = reader.read_string()?;
+                budget.charge_nodes(1)?;
+                skip_string_budgeted(reader, budget)?;
+                skip_string_budgeted(reader, budget)?;
             }
             Ok(())
         }
         "bees" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
+                budget.charge_nodes(1)?;
                 if proto >= 773 {
+                    let before = reader.remaining();
                     let _etype = reader.read_varint()?;
+                    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
                 }
-                skip_network_nbt_tag(reader)?;
+                skip_network_nbt_tag(reader, budget)?;
+                let before_ticks = reader.remaining();
                 let _ticks = reader.read_varint()?;
                 let _min_ticks = reader.read_varint()?;
+                budget.charge_bytes(before_ticks.saturating_sub(reader.remaining()))?;
             }
             Ok(())
         }
         "pot_decorations" => {
             if proto < 777 {
-                let cnt = read_checked_len(reader)?;
+                let cnt = read_checked_len(reader, budget)?;
                 for _ in 0..cnt {
+                    budget.charge_nodes(1)?;
+                    let before = reader.remaining();
                     let _ = reader.read_varint()?;
+                    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
                 }
             } else {
                 for _ in 0..4 {
-                    if reader.read_bool()? {
-                        skip_item_template_26_1(reader, version, depth)?;
+                    let present = reader.read_bool()?;
+                    budget.charge_bytes(1)?;
+                    if present {
+                        budget.charge_nodes(1)?;
+                        skip_item_template_26_1(reader, version, depth, budget)?;
                     }
                 }
             }
             Ok(())
         }
         "container" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
+                budget.charge_nodes(1)?;
                 if proto >= 775 {
-                    if reader.read_bool()? {
-                        skip_item_template_26_1(reader, version, depth)?;
+                    let present = reader.read_bool()?;
+                    budget.charge_bytes(1)?;
+                    if present {
+                        skip_item_template_26_1(reader, version, depth, budget)?;
                     }
                 } else {
-                    let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1)?;
+                    let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1, budget)?;
                 }
             }
             Ok(())
         }
         "charged_projectiles" | "bundle_contents" => {
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
+                budget.charge_nodes(1)?;
                 if proto >= 775 {
-                    skip_item_template_26_1(reader, version, depth)?;
+                    skip_item_template_26_1(reader, version, depth, budget)?;
                 } else {
-                    let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1)?;
+                    let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1, budget)?;
                 }
             }
             Ok(())
         }
         "use_remainder" | "sulfur_cube_content" => {
+            budget.charge_nodes(1)?;
             if proto >= 775 {
-                skip_item_template_26_1(reader, version, depth)
+                skip_item_template_26_1(reader, version, depth, budget)
             } else {
-                let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1)?;
+                let _ = decode_1_20_5_slot_inner(reader, version, false, depth + 1, budget)?;
                 Ok(())
             }
         }
 
         // ---- 26.3+ Components ----
-        "compostable" => skip_resolvable_int(reader),
+        "compostable" => skip_resolvable_int(reader, budget),
         "cooking_fuel" | "brewing_fuel" => {
-            skip_resolvable_int(reader)?;
-            skip_resolvable_float(reader)
+            skip_resolvable_int(reader, budget)?;
+            skip_resolvable_float(reader, budget)
         }
         "mob_visibility" => {
-            skip_holder_set(reader)?;
+            skip_holder_set(reader, budget)?;
             let _vis = reader.read_f32()?;
+            budget.charge_bytes(4)?;
             Ok(())
         }
         "sign_text_front" | "sign_text_back" => {
             for _ in 0..4 {
-                skip_network_nbt_tag(reader)?;
+                skip_network_nbt_tag(reader, budget)?;
             }
             if reader.read_bool()? {
                 for _ in 0..4 {
-                    skip_network_nbt_tag(reader)?;
+                    skip_network_nbt_tag(reader, budget)?;
                 }
             }
             let _color = reader.read_varint()?;
@@ -3177,31 +3415,51 @@ fn read_component_by_name(
 // Data Component Wire-Codec Skipper Helpers
 // ===========================================================================
 
-fn skip_holder_set(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
+fn skip_holder_set(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    let before = reader.remaining();
     let size_plus_one = reader.read_varint()?;
     if size_plus_one < 0 {
         return Err(ProtocolError::NegativeLength(size_plus_one));
     }
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     if size_plus_one == 0 {
-        let _tag = reader.read_string()?;
+        budget.charge_nodes(1)?;
+        skip_string_budgeted(reader, budget)?;
     } else {
         let count = (size_plus_one - 1) as usize;
         if count > MAX_ARRAY_LEN {
-            return Err(ProtocolError::InvalidNbt("HolderSet too large".to_string()));
+            return Err(ProtocolError::InvalidNbt(format!(
+                "HolderSet length exceeds maximum ({count} > {MAX_ARRAY_LEN})"
+            )));
         }
         for _ in 0..count {
+            budget.charge_nodes(1)?;
+            let elem_before = reader.remaining();
             let _ = reader.read_varint()?;
+            budget.charge_bytes(elem_before.saturating_sub(reader.remaining()))?;
         }
     }
     Ok(())
 }
 
-fn skip_sound_event_holder(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
+fn skip_sound_event_holder(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let id = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     if id == 0 {
-        let _ident = reader.read_string()?;
+        skip_string_budgeted(reader, budget)?;
         if reader.read_bool()? {
             let _fixed_range = reader.read_f32()?;
+            budget.charge_bytes(5)?;
+        } else {
+            budget.charge_bytes(1)?;
         }
     }
     Ok(())
@@ -3210,15 +3468,20 @@ fn skip_sound_event_holder(reader: &mut PacketReader<'_>) -> Result<(), Protocol
 fn read_potion_effect(
     reader: &mut PacketReader<'_>,
     protocol: i32,
+    budget: &mut NbtBudget,
 ) -> Result<Option<ParsedPotionEffect>, ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let effect_id = reader.read_varint()?;
     let amplifier = reader.read_varint()?;
     let duration = reader.read_varint()?;
     let ambient = reader.read_bool()?;
     let show_particles = reader.read_bool()?;
     let show_icon = reader.read_bool()?;
-    if reader.read_bool()? {
-        skip_potion_effect_data(reader, 1)?;
+    let has_hidden = reader.read_bool()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
+    if has_hidden {
+        skip_potion_effect_data(reader, 1, budget)?;
     }
     Ok(mob_effect_wire_to_legacy(protocol, effect_id).map(|legacy_id| ParsedPotionEffect {
         legacy_id,
@@ -3230,98 +3493,142 @@ fn read_potion_effect(
     }))
 }
 
-fn skip_potion_effect(reader: &mut PacketReader<'_>, depth: usize) -> Result<(), ProtocolError> {
+fn skip_potion_effect(
+    reader: &mut PacketReader<'_>,
+    depth: usize,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    let before = reader.remaining();
     let _effect_id = reader.read_varint()?;
-    skip_potion_effect_data(reader, depth)
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
+    skip_potion_effect_data(reader, depth, budget)
 }
 
-fn skip_potion_effect_data(reader: &mut PacketReader<'_>, depth: usize) -> Result<(), ProtocolError> {
+fn skip_potion_effect_data(
+    reader: &mut PacketReader<'_>,
+    depth: usize,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
     if depth >= 32 {
         return Err(ProtocolError::InvalidNbt(
             "potion effect nesting depth exceeded".to_string(),
         ));
     }
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let _amplifier = reader.read_varint()?;
     let _duration = reader.read_varint()?;
     let _ambient = reader.read_bool()?;
     let _show_particles = reader.read_bool()?;
     let _show_icon = reader.read_bool()?;
-    if reader.read_bool()? {
-        skip_potion_effect_data(reader, depth + 1)?;
+    let has_hidden = reader.read_bool()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
+    if has_hidden {
+        skip_potion_effect_data(reader, depth + 1, budget)?;
     }
     Ok(())
 }
 
-fn skip_consume_effect(reader: &mut PacketReader<'_>, protocol: i32) -> Result<(), ProtocolError> {
+fn skip_consume_effect(
+    reader: &mut PacketReader<'_>,
+    protocol: i32,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let ty = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     match ty {
         0 => {
             // ApplyStatusEffects
-            let cnt = read_checked_len(reader)?;
+            let cnt = read_checked_len(reader, budget)?;
             for _ in 0..cnt {
-                skip_potion_effect(reader, 0)?;
+                skip_potion_effect(reader, 0, budget)?;
             }
             let _prob = reader.read_f32()?;
+            budget.charge_bytes(4)?;
             Ok(())
         }
-        1 => skip_holder_set(reader), // RemoveEffects
-        2 => Ok(()),                  // ClearAllEffects
+        1 => skip_holder_set(reader, budget), // RemoveEffects
+        2 => Ok(()),                          // ClearAllEffects
         3 => {
             // TeleportRandomly
             let _diameter = reader.read_f32()?;
+            budget.charge_bytes(4)?;
             if protocol >= 777 {
                 let _directional_particles = reader.read_bool()?;
+                budget.charge_bytes(1)?;
             }
             Ok(())
         }
-        4 => skip_sound_event_holder(reader), // PlaySound
+        4 => skip_sound_event_holder(reader, budget), // PlaySound
         other => Err(ProtocolError::InvalidNbt(format!(
             "unknown consume effect type {other}"
         ))),
     }
 }
 
-fn skip_firework_explosion(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
+fn skip_firework_explosion(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before_shape = reader.remaining();
     let _shape = reader.read_varint()?;
-    let colors = read_checked_len(reader)?;
+    budget.charge_bytes(before_shape.saturating_sub(reader.remaining()))?;
+    let colors = read_checked_len(reader, budget)?;
     for _ in 0..colors {
+        budget.charge_nodes(1)?;
         let _ = reader.read_i32()?;
+        budget.charge_bytes(4)?;
     }
-    let fades = read_checked_len(reader)?;
+    let fades = read_checked_len(reader, budget)?;
     for _ in 0..fades {
+        budget.charge_nodes(1)?;
         let _ = reader.read_i32()?;
+        budget.charge_bytes(4)?;
     }
     let _trail = reader.read_bool()?;
     let _twinkle = reader.read_bool()?;
+    budget.charge_bytes(2)?;
     Ok(())
 }
 
 fn skip_trim_material_holder(
     reader: &mut PacketReader<'_>,
     protocol: i32,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let id = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     if id == 0 {
-        let _asset_or_palette = reader.read_string()?;
+        skip_string_budgeted(reader, budget)?;
         if protocol >= 777 {
-            skip_network_nbt_tag(reader)?; // description
+            skip_network_nbt_tag(reader, budget)?; // description
         } else {
+            let before_hdr = reader.remaining();
             if protocol < 770 {
                 let _item = reader.read_varint()?;
             }
             if protocol < 769 {
                 let _item_model_index = reader.read_f32()?;
             }
-            let ov_cnt = read_checked_len(reader)?;
+            budget.charge_bytes(before_hdr.saturating_sub(reader.remaining()))?;
+            let ov_cnt = read_checked_len(reader, budget)?;
             for _ in 0..ov_cnt {
+                budget.charge_nodes(1)?;
                 if protocol < 768 {
+                    let kb = reader.remaining();
                     let _k = reader.read_varint()?;
+                    budget.charge_bytes(kb.saturating_sub(reader.remaining()))?;
                 } else {
-                    let _k = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
-                let _v = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             }
-            skip_network_nbt_tag(reader)?; // description
+            skip_network_nbt_tag(reader, budget)?; // description
         }
     }
     Ok(())
@@ -3330,15 +3637,22 @@ fn skip_trim_material_holder(
 fn skip_trim_pattern_holder(
     reader: &mut PacketReader<'_>,
     protocol: i32,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let id = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     if id == 0 {
-        let _asset = reader.read_string()?;
+        skip_string_budgeted(reader, budget)?;
         if protocol < 770 {
+            let ib = reader.remaining();
             let _item = reader.read_varint()?;
+            budget.charge_bytes(ib.saturating_sub(reader.remaining()))?;
         }
-        skip_network_nbt_tag(reader)?;
+        skip_network_nbt_tag(reader, budget)?;
         let _decal = reader.read_bool()?;
+        budget.charge_bytes(1)?;
     }
     Ok(())
 }
@@ -3346,32 +3660,47 @@ fn skip_trim_pattern_holder(
 fn skip_instrument_holder(
     reader: &mut PacketReader<'_>,
     protocol: i32,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let id = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     if id == 0 {
-        skip_sound_event_holder(reader)?;
+        skip_sound_event_holder(reader, budget)?;
+        let before_fields = reader.remaining();
         if protocol < 768 {
             let _use_dur = reader.read_varint()?;
             let _range = reader.read_f32()?;
+            budget.charge_bytes(before_fields.saturating_sub(reader.remaining()))?;
         } else {
             let _use_dur = reader.read_f32()?;
             let _range = reader.read_f32()?;
             if protocol >= 777 {
                 let _durability_dmg = reader.read_varint()?;
             }
-            skip_network_nbt_tag(reader)?;
+            budget.charge_bytes(before_fields.saturating_sub(reader.remaining()))?;
+            skip_network_nbt_tag(reader, budget)?;
         }
     }
     Ok(())
 }
 
-fn skip_jukebox_song_holder(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
+fn skip_jukebox_song_holder(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
+    budget.charge_nodes(1)?;
+    let before = reader.remaining();
     let id = reader.read_varint()?;
+    budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
     if id == 0 {
-        skip_sound_event_holder(reader)?;
-        skip_network_nbt_tag(reader)?;
+        skip_sound_event_holder(reader, budget)?;
+        skip_network_nbt_tag(reader, budget)?;
+        let before_tail = reader.remaining();
         let _len_secs = reader.read_f32()?;
         let _comp_out = reader.read_varint()?;
+        budget.charge_bytes(before_tail.saturating_sub(reader.remaining()))?;
     }
     Ok(())
 }
@@ -3382,25 +3711,31 @@ type DecodedProfile = (
     Vec<(String, String, Option<String>)>,
 );
 
-fn read_game_profile(reader: &mut PacketReader<'_>) -> Result<DecodedProfile, ProtocolError> {
+fn read_game_profile(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<DecodedProfile, ProtocolError> {
     let name = if reader.read_bool()? {
-        Some(reader.read_string_bounded(256)?)
+        Some(read_string_bounded_budgeted(reader, 256, budget)?)
     } else {
         None
     };
     let uuid = if reader.read_bool()? {
-        Some(reader.read_uuid()?)
+        let u = reader.read_uuid()?;
+        budget.charge_bytes(16)?;
+        Some(u)
     } else {
         None
     };
-    let props = read_profile_properties(reader)?;
+    let props = read_profile_properties(reader, budget)?;
     Ok((name, uuid, props))
 }
 
 fn read_profile_properties(
     reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
 ) -> Result<Vec<(String, String, Option<String>)>, ProtocolError> {
-    let cnt = read_checked_len(reader)?;
+    let cnt = read_checked_len(reader, budget)?;
     if cnt > MAX_PROFILE_PROPERTIES {
         return Err(ProtocolError::InvalidNbt(format!(
             "profile properties count {cnt} exceeds maximum {MAX_PROFILE_PROPERTIES}"
@@ -3408,10 +3743,15 @@ fn read_profile_properties(
     }
     let mut props = Vec::with_capacity(cnt);
     for _ in 0..cnt {
-        let name = reader.read_string_bounded(MAX_PROFILE_PROP_NAME_LEN)?;
-        let value = reader.read_string_bounded(MAX_PROFILE_PROP_VALUE_LEN)?;
+        budget.charge_nodes(1)?;
+        let name = read_string_bounded_budgeted(reader, MAX_PROFILE_PROP_NAME_LEN, budget)?;
+        let value = read_string_bounded_budgeted(reader, MAX_PROFILE_PROP_VALUE_LEN, budget)?;
         let sig = if reader.read_bool()? {
-            Some(reader.read_string_bounded(MAX_PROFILE_PROP_SIG_LEN)?)
+            Some(read_string_bounded_budgeted(
+                reader,
+                MAX_PROFILE_PROP_SIG_LEN,
+                budget,
+            )?)
         } else {
             None
         };
@@ -3424,41 +3764,47 @@ fn skip_block_predicate(
     reader: &mut PacketReader<'_>,
     version: ProtocolVersion,
     depth: usize,
+    budget: &mut NbtBudget,
 ) -> Result<(), ProtocolError> {
     if depth >= MAX_COMPONENT_RECURSION {
         return Err(ProtocolError::InvalidNbt(
             "data component nesting depth exceeded".to_string(),
         ));
     }
+    budget.charge_nodes(1)?;
     if reader.read_bool()? {
-        skip_holder_set(reader)?;
+        skip_holder_set(reader, budget)?;
     }
     if reader.read_bool()? {
-        let prop_cnt = read_checked_len(reader)?;
+        let prop_cnt = read_checked_len(reader, budget)?;
         for _ in 0..prop_cnt {
-            let _name = reader.read_string()?;
+            budget.charge_nodes(1)?;
+            skip_string_budgeted(reader, budget)?;
             if reader.read_bool()? {
-                let _exact = reader.read_string()?;
+                skip_string_budgeted(reader, budget)?;
             } else {
                 if reader.read_bool()? {
-                    let _min = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
                 if reader.read_bool()? {
-                    let _max = reader.read_string()?;
+                    skip_string_budgeted(reader, budget)?;
                 }
             }
         }
     }
     if reader.read_bool()? {
-        skip_network_nbt_tag(reader)?;
+        skip_network_nbt_tag(reader, budget)?;
     }
     if version.protocol >= 770 {
         // DataComponentMatchers: exact StructuredData[] + partial DataComponentPredicate[]
-        let exact_cnt = read_checked_len(reader)?;
+        let exact_cnt = read_checked_len(reader, budget)?;
         let mut dummy_dmg = 0i16;
         let mut dummy_nbt = DecodedComponentNbt::default();
         for _ in 0..exact_cnt {
+            budget.charge_nodes(1)?;
+            let before_cid = reader.remaining();
             let cid = reader.read_varint()?;
+            budget.charge_bytes(before_cid.saturating_sub(reader.remaining()))?;
             let Some(cname) = generated::data_component_id_to_name(version.protocol, cid) else {
                 return Err(ProtocolError::InvalidNbt(format!(
                     "unknown exact predicate component id {cid}"
@@ -3472,46 +3818,63 @@ fn skip_block_predicate(
                 0,
                 &mut dummy_dmg,
                 &mut dummy_nbt,
+                budget,
             )?;
         }
-        let partial_cnt = read_checked_len(reader)?;
+        let partial_cnt = read_checked_len(reader, budget)?;
         for _ in 0..partial_cnt {
+            budget.charge_nodes(1)?;
+            let before = reader.remaining();
             if version.protocol >= 774 {
                 let _is_predicate_type = reader.read_bool()?;
             }
             let _pred_id = reader.read_varint()?;
-            skip_network_nbt_tag(reader)?;
+            budget.charge_bytes(before.saturating_sub(reader.remaining()))?;
+            skip_network_nbt_tag(reader, budget)?;
         }
     }
     Ok(())
 }
 
-fn skip_resolvable_int(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
+fn skip_resolvable_int(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
     if reader.read_bool()? {
         let _ = reader.read_i32()?;
+        budget.charge_bytes(5)?;
     } else {
-        let _ = reader.read_string()?;
+        budget.charge_bytes(1)?;
+        skip_string_budgeted(reader, budget)?;
     }
     Ok(())
 }
 
-fn skip_resolvable_float(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
+fn skip_resolvable_float(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
     if reader.read_bool()? {
         let _ = reader.read_f32()?;
+        budget.charge_bytes(5)?;
     } else {
-        let _ = reader.read_string()?;
+        budget.charge_bytes(1)?;
+        skip_string_budgeted(reader, budget)?;
     }
     Ok(())
 }
 
-fn skip_network_nbt_tag(reader: &mut PacketReader<'_>) -> Result<(), ProtocolError> {
-    let mut budget = crate::multiversion::nbt_text::NbtBudget::default();
+fn skip_network_nbt_tag(
+    reader: &mut PacketReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<(), ProtocolError> {
     let tag_type = reader.read_u8()?;
     budget.charge_bytes(1)?;
     if tag_type == 0 {
+        budget.charge_nodes(1)?;
         return Ok(());
     }
-    skip_nbt_payload_inline_with_budget(reader, tag_type, 0, &mut budget)
+    skip_nbt_payload_inline_with_budget(reader, tag_type, 0, budget)
 }
 
 // ===========================================================================
@@ -3619,6 +3982,7 @@ fn write_legacy_nbt_for_slot(writer: &mut PacketWriter, nbt: Option<&[u8]>, netw
 fn read_slot_nbt(
     reader: &mut PacketReader<'_>,
     network_nbt: bool,
+    budget: &mut NbtBudget,
 ) -> Result<Option<Vec<u8>>, ProtocolError> {
     let tag_type = reader.read_u8()?;
     if tag_type == 0x00 {
@@ -3629,7 +3993,6 @@ fn read_slot_nbt(
             "expected 0x00 or 0x0A for slot NBT, got 0x{tag_type:02X}"
         )));
     }
-    let mut budget = crate::multiversion::nbt_text::NbtBudget::default();
     budget.charge_bytes(1)?;
     let start_slice = reader.as_slice();
     if !network_nbt {
@@ -3638,7 +4001,7 @@ fn read_slot_nbt(
         let name_bytes = reader.read_bytes(name_len)?;
         crate::varint::decode_modified_utf8(name_bytes).map_err(ProtocolError::InvalidNbt)?;
     }
-    skip_nbt_compound_inline(reader, 0, &mut budget)?;
+    skip_nbt_compound_inline(reader, 0, budget)?;
     let consumed = start_slice.len() - reader.as_slice().len();
     let mut out = Vec::with_capacity(consumed + 3);
     out.push(0x0A);
@@ -3802,6 +4165,7 @@ fn skip_nbt_payload_inline_with_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::multiversion::nbt_text::decode_chat_component_nbt;
 
     #[test]
     fn golden_mojang_item_and_data_component_ids() {
@@ -4097,7 +4461,17 @@ mod tests {
                 let mut empty = PacketReader::new(&[]);
                 let mut dmg = 0i16;
                 let mut out = DecodedComponentNbt::default();
-                let res = read_component_by_name(&mut empty, name, ver, 0, 1, &mut dmg, &mut out);
+                let mut budget = NbtBudget::default();
+                let res = read_component_by_name(
+                    &mut empty,
+                    name,
+                    ver,
+                    0,
+                    1,
+                    &mut dmg,
+                    &mut out,
+                    &mut budget,
+                );
                 match res {
                     Ok(()) | Err(ProtocolError::UnexpectedEof) => {}
                     Err(other) => panic!(
@@ -4716,6 +5090,7 @@ mod tests {
         let mut cdr = PacketReader::new(cd.as_slice());
         let mut dmg = 0i16;
         let mut out = DecodedComponentNbt::default();
+        let mut budget = NbtBudget::default();
         read_component_by_name(
             &mut cdr,
             "custom_data",
@@ -4724,6 +5099,7 @@ mod tests {
             1,
             &mut dmg,
             &mut out,
+            &mut budget,
         )
         .unwrap();
         assert!(cdr.is_empty());
@@ -5304,6 +5680,796 @@ mod tests {
             assert!(r.is_empty());
             assert_eq!(dec.item_id, 358);
             assert_eq!(dec.damage, 42, "explicit map NBT must not be overwritten on {ver}");
+        }
+    }
+
+    /// Helper: builds a compact anonymous Network NBT `TAG_Compound` holding a `TAG_List` of
+    /// `empty_compounds` empty compounds (~`empty_compounds + 2` NBT nodes, ~`empty_compounds + 12` bytes).
+    fn build_network_compound_with_empty_list(empty_compounds: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(empty_compounds + 16);
+        out.push(0x0A); // root TAG_Compound
+        out.push(0x09); // TAG_List
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.push(b'p'); // field name "p"
+        out.push(0x0A); // elem_type = TAG_Compound
+        out.extend_from_slice(&(empty_compounds as i32).to_be_bytes());
+        out.resize(out.len() + empty_compounds, 0x00); // empty compound terminators
+        out.push(0x00); // root TAG_End
+        out
+    }
+
+    #[test]
+    fn multi_lore_shares_nbt_budget_across_lines() {
+        for ver in [ProtocolVersion::V1_20_6, ProtocolVersion::V1_21_4] {
+            let lore_id = generated::data_component_name_to_id(ver.protocol, "lore").unwrap();
+            let sword_id = translate_item_id(276, 0, ver);
+
+            // 1. Chat-component budget exhaustion across lore lines:
+            //    Each line has 1 root + 7 extra = 8 chat components (well under 1024 individually),
+            //    but 140 lines (<= MAX_LORE_LINES 256) total 1120 > MAX_CHAT_COMPONENTS (1024).
+            let mut line_comp = ChatComponent::text("L");
+            for _ in 0..7 {
+                line_comp.extra.push(ChatComponent::text("x"));
+            }
+            let line_nbt = encode_chat_component_nbt_for_version(&line_comp, ver);
+
+            // Positive regression: 10 lore lines (80 chat components) decode cleanly.
+            let mut ok_slot = PacketWriter::new();
+            ok_slot.write_varint(1);
+            ok_slot.write_varint(sword_id);
+            ok_slot.write_varint(1); // 1 added component
+            ok_slot.write_varint(0); // 0 removed
+            ok_slot.write_varint(lore_id);
+            ok_slot.write_varint(10);
+            for _ in 0..10 {
+                ok_slot.write_bytes(&line_nbt);
+            }
+            let dec_ok = decode_slot(&mut PacketReader::new(ok_slot.as_slice()), ver)
+                .expect("10-line lore under budget must decode")
+                .expect("expected item");
+            assert_eq!(dec_ok.item_id, 276);
+
+            // Negative attack case: 140 lore lines exceed shared MAX_CHAT_COMPONENTS.
+            let mut bad_chat_slot = PacketWriter::new();
+            bad_chat_slot.write_varint(1);
+            bad_chat_slot.write_varint(sword_id);
+            bad_chat_slot.write_varint(1);
+            bad_chat_slot.write_varint(0);
+            bad_chat_slot.write_varint(lore_id);
+            bad_chat_slot.write_varint(140);
+            for _ in 0..140 {
+                bad_chat_slot.write_bytes(&line_nbt);
+            }
+            let err = decode_slot(&mut PacketReader::new(bad_chat_slot.as_slice()), ver)
+                .expect_err("140 lore lines * 8 chat components must exceed shared NbtBudget");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error on {ver}, got {err:?}"
+            );
+
+            // 2. NBT node budget exhaustion across lore lines:
+            //    Each line is a valid compound with an extra ignored list of 2,000 empty compounds
+            //    (~2,002 nodes << 32,768 individually), but 20 lines total > 40,000 > MAX_NBT_NODES.
+            let padded_line = build_network_compound_with_empty_list(2_000);
+            // Single line passes individually
+            assert!(
+                decode_chat_component_nbt(&mut PacketReader::new(&padded_line)).is_ok(),
+                "single 2k-node lore line must pass individually"
+            );
+
+            let mut bad_nodes_slot = PacketWriter::new();
+            bad_nodes_slot.write_varint(1);
+            bad_nodes_slot.write_varint(sword_id);
+            bad_nodes_slot.write_varint(1);
+            bad_nodes_slot.write_varint(0);
+            bad_nodes_slot.write_varint(lore_id);
+            bad_nodes_slot.write_varint(20);
+            for _ in 0..20 {
+                bad_nodes_slot.write_bytes(&padded_line);
+            }
+            let err = decode_slot(&mut PacketReader::new(bad_nodes_slot.as_slice()), ver)
+                .expect_err("20 lore lines * 2000 NBT nodes must exceed shared MAX_NBT_NODES");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt node budget error on {ver}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delimited_untrusted_slot_propagates_shared_budget_exhaustion_across_components() {
+        for ver in [ProtocolVersion::V1_21_5, ProtocolVersion::V26_4] {
+            let sword_id = translate_item_id(276, 0, ver);
+            let custom_data_id =
+                generated::data_component_name_to_id(ver.protocol, "custom_data").unwrap();
+            let lore_id = generated::data_component_name_to_id(ver.protocol, "lore").unwrap();
+            let book_id =
+                generated::data_component_name_to_id(ver.protocol, "written_book_content").unwrap();
+
+            // 1. Multiple known delimited components whose cumulative nodes exceed MAX_NBT_NODES:
+            //    custom_data (12,000 nodes) + written_book_content (2 pages * 12,000 nodes = 24,000)
+            //    => 36,000+ nodes > 32,768, each component individually well below 32,768.
+            let chunk_12k = build_network_compound_with_empty_list(12_000);
+
+            let mut book_payload = PacketWriter::new();
+            book_payload.write_string("Book");
+            book_payload.write_bool(false);
+            book_payload.write_string("Author");
+            book_payload.write_varint(0);
+            book_payload.write_varint(2); // 2 pages
+            for _ in 0..2 {
+                book_payload.write_bytes(&chunk_12k);
+                book_payload.write_bool(false);
+            }
+            book_payload.write_bool(true);
+
+            let mut w = PacketWriter::new();
+            w.write_varint(1); // count
+            w.write_varint(sword_id);
+            w.write_varint(2); // 2 added components
+            w.write_varint(0); // 0 removed
+            w.write_varint(custom_data_id);
+            w.write_byte_array(&chunk_12k);
+            w.write_varint(book_id);
+            w.write_byte_array(book_payload.as_slice());
+
+            let mut budget = NbtBudget::default();
+            let err = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(w.as_slice()),
+                ver,
+                &mut budget,
+            )
+            .expect_err("fatal budget exhaustion in delimited slot must NOT be swallowed");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error on {ver}, got {err:?}"
+            );
+
+            // 2. Multiple unknown/skipped delimited components exceeding shared 2 MiB byte budget:
+            //    5 unknown components * 500 KiB = 2.5 MiB > MAX_NBT_BYTES (2 MiB).
+            let blob_500k = vec![0x55u8; 500 * 1024];
+            let mut w_unknown = PacketWriter::new();
+            w_unknown.write_varint(1);
+            w_unknown.write_varint(sword_id);
+            w_unknown.write_varint(5);
+            w_unknown.write_varint(0);
+            for i in 0..5 {
+                w_unknown.write_varint(9000 + i);
+                w_unknown.write_byte_array(&blob_500k);
+            }
+            let mut budget2 = NbtBudget::default();
+            let err2 = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(w_unknown.as_slice()),
+                ver,
+                &mut budget2,
+            )
+            .expect_err("cumulative unknown delimited component bytes > 2 MiB must be rejected");
+            assert!(
+                matches!(err2, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected delimited byte budget error on {ver}, got {err2:?}"
+            );
+
+            // 3. Shared budget across multiple sequential decode_untrusted_slot_with_budget calls
+            //    plus benign lore under budget succeeds.
+            let mut small_lore = PacketWriter::new();
+            small_lore.write_varint(1);
+            small_lore.write_bytes(&encode_chat_component_nbt_for_version(
+                &ChatComponent::text("Sharp"),
+                ver,
+            ));
+            let mut w_ok = PacketWriter::new();
+            w_ok.write_varint(1);
+            w_ok.write_varint(sword_id);
+            w_ok.write_varint(2);
+            w_ok.write_varint(0);
+            w_ok.write_varint(lore_id);
+            w_ok.write_byte_array(small_lore.as_slice());
+            w_ok.write_varint(9999); // unknown component under budget
+            w_ok.write_byte_array(&[1, 2, 3, 4]);
+            let mut budget3 = NbtBudget::default();
+            let dec = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(w_ok.as_slice()),
+                ver,
+                &mut budget3,
+            )
+            .expect("valid delimited slot under budget must decode")
+            .expect("expected sword item");
+            assert_eq!(dec.item_id, 276);
+            assert!(budget3.bytes_left < crate::multiversion::nbt_text::MAX_NBT_BYTES);
+            assert!(budget3.nodes_left < crate::multiversion::nbt_text::MAX_NBT_NODES);
+        }
+    }
+
+    /// Helper: encodes a single `1.20.5+` slot with the given `(component_id, payload)` added
+    /// entries and `removed_ids`, in either trusted (`delimited = false`) or `1.21.5+` delimited
+    /// wire format.
+    fn build_1_20_5_slot_wire(
+        ver: ProtocolVersion,
+        legacy_item_id: i16,
+        added: &[(i32, &[u8])],
+        removed: &[i32],
+        delimited: bool,
+    ) -> Vec<u8> {
+        let mut w = PacketWriter::new();
+        w.write_varint(1); // count
+        w.write_varint(translate_item_id(legacy_item_id, 0, ver));
+        w.write_varint(added.len() as i32);
+        w.write_varint(removed.len() as i32);
+        for &(cid, payload) in added {
+            w.write_varint(cid);
+            if delimited {
+                w.write_byte_array(payload);
+            } else {
+                w.write_bytes(payload);
+            }
+        }
+        for &cid in removed {
+            w.write_varint(cid);
+        }
+        w.into_inner()
+    }
+
+    #[test]
+    fn duplicate_component_ids_rejected_in_trusted_and_delimited_slots() {
+        for ver in [
+            ProtocolVersion::V1_20_6,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_4,
+        ] {
+            let ench_id =
+                generated::data_component_name_to_id(ver.protocol, "enchantments").unwrap();
+            let bp_id =
+                generated::data_component_name_to_id(ver.protocol, "banner_patterns").unwrap();
+            let dmg_id = generated::data_component_name_to_id(ver.protocol, "damage").unwrap();
+            let sharp_wire = generated::enchantment_id_for_protocol(ver.protocol, 16).unwrap();
+
+            // 1. Duplicate added `enchantments` component (trusted & delimited)
+            let mut ench_payload = PacketWriter::new();
+            ench_payload.write_varint(1);
+            ench_payload.write_varint(sharp_wire);
+            ench_payload.write_varint(1);
+            if ver.protocol < 770 {
+                ench_payload.write_bool(true);
+            }
+
+            let trusted_dup_ench = build_1_20_5_slot_wire(
+                ver,
+                276,
+                &[
+                    (ench_id, ench_payload.as_slice()),
+                    (ench_id, ench_payload.as_slice()),
+                ],
+                &[],
+                false,
+            );
+            let err = decode_slot(&mut PacketReader::new(&trusted_dup_ench), ver)
+                .expect_err("duplicate enchantments in trusted slot must be rejected");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("duplicate")),
+                "expected duplicate InvalidNbt on {ver}, got {err:?}"
+            );
+
+            // 2. Duplicate added `banner_patterns` & `enchantments` in delimited 1.21.5+ slots
+            let mut bp_payload = PacketWriter::new();
+            bp_payload.write_varint(1);
+            bp_payload.write_varint(0); // inline Holder<BannerPattern>
+            bp_payload.write_string("minecraft:cross");
+            bp_payload.write_string("block.minecraft.banner.cross");
+            bp_payload.write_varint(0);
+
+            if ver.protocol >= 770 {
+                let delim_dup_ench = build_1_20_5_slot_wire(
+                    ver,
+                    276,
+                    &[
+                        (ench_id, ench_payload.as_slice()),
+                        (ench_id, ench_payload.as_slice()),
+                    ],
+                    &[],
+                    true,
+                );
+                let mut budget = NbtBudget::default();
+                let err_delim_e = decode_untrusted_slot_with_budget(
+                    &mut PacketReader::new(&delim_dup_ench),
+                    ver,
+                    &mut budget,
+                )
+                .expect_err("duplicate enchantments in delimited slot must be rejected");
+                assert!(
+                    matches!(err_delim_e, ProtocolError::InvalidNbt(ref m) if m.contains("duplicate")),
+                    "expected delimited duplicate enchantments error on {ver}, got {err_delim_e:?}"
+                );
+
+                let delim_dup_bp = build_1_20_5_slot_wire(
+                    ver,
+                    425,
+                    &[
+                        (bp_id, bp_payload.as_slice()),
+                        (bp_id, bp_payload.as_slice()),
+                    ],
+                    &[],
+                    true,
+                );
+                let mut budget_bp = NbtBudget::default();
+                let err_delim_bp = decode_untrusted_slot_with_budget(
+                    &mut PacketReader::new(&delim_dup_bp),
+                    ver,
+                    &mut budget_bp,
+                )
+                .expect_err("duplicate banner_patterns in delimited slot must be rejected");
+                assert!(
+                    matches!(err_delim_bp, ProtocolError::InvalidNbt(ref m) if m.contains("duplicate")),
+                    "expected delimited duplicate banner_patterns error on {ver}, got {err_delim_bp:?}"
+                );
+            }
+
+            // 3. Duplicate removed component ID and add+remove conflict
+            let dup_removed = build_1_20_5_slot_wire(
+                ver,
+                276,
+                &[],
+                &[dmg_id, dmg_id],
+                ver.protocol >= 770,
+            );
+            let mut budget_rem = NbtBudget::default();
+            let err_rem = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(&dup_removed),
+                ver,
+                &mut budget_rem,
+            )
+            .expect_err("duplicate removed component id must be rejected");
+            assert!(
+                matches!(err_rem, ProtocolError::InvalidNbt(ref m) if m.contains("duplicate")),
+                "expected duplicate removed id error on {ver}, got {err_rem:?}"
+            );
+
+            let mut dmg_payload = PacketWriter::new();
+            dmg_payload.write_varint(5);
+            let add_and_remove = build_1_20_5_slot_wire(
+                ver,
+                276,
+                &[(dmg_id, dmg_payload.as_slice())],
+                &[dmg_id],
+                ver.protocol >= 770,
+            );
+            let mut budget_conflict = NbtBudget::default();
+            let err_conflict = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(&add_and_remove),
+                ver,
+                &mut budget_conflict,
+            )
+            .expect_err("component id present in both added and removed must be rejected");
+            assert!(
+                matches!(err_conflict, ProtocolError::InvalidNbt(ref m) if m.contains("duplicate")),
+                "expected duplicate add/remove conflict error on {ver}, got {err_conflict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn excessive_non_nbt_component_arrays_and_budget_exhaustion_rejected() {
+        for ver in [ProtocolVersion::V1_20_6, ProtocolVersion::V1_21_5] {
+            let delimited = ver.protocol >= 770;
+            let bp_id =
+                generated::data_component_name_to_id(ver.protocol, "banner_patterns").unwrap();
+            let ench_id =
+                generated::data_component_name_to_id(ver.protocol, "enchantments").unwrap();
+            let stored_id =
+                generated::data_component_name_to_id(ver.protocol, "stored_enchantments").unwrap();
+            let pot_id =
+                generated::data_component_name_to_id(ver.protocol, "potion_contents").unwrap();
+
+            // 1. banner_patterns > 64, enchantments > 64, stored_enchantments > 64
+            let mut over_cap = PacketWriter::new();
+            over_cap.write_varint((MAX_DECODED_COMPONENT_ENTRIES + 1) as i32);
+            for (label, cid, item_id) in [
+                ("banner_patterns", bp_id, 425i16),
+                ("enchantments", ench_id, 276),
+                ("stored_enchantments", stored_id, 403),
+            ] {
+                let wire = build_1_20_5_slot_wire(
+                    ver,
+                    item_id,
+                    &[(cid, over_cap.as_slice())],
+                    &[],
+                    delimited,
+                );
+                let mut budget = NbtBudget::default();
+                let err = decode_untrusted_slot_with_budget(
+                    &mut PacketReader::new(&wire),
+                    ver,
+                    &mut budget,
+                )
+                .expect_err("over-cap decoded component entries must be rejected");
+                assert!(
+                    matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("exceeds maximum")),
+                    "expected exceeds maximum error for {label} on {ver}, got {err:?}"
+                );
+            }
+
+            // 2. custom_potion_effects > 64
+            let mut over_pot = PacketWriter::new();
+            over_pot.write_bool(false); // no potion id
+            over_pot.write_bool(false); // no custom color
+            over_pot.write_varint((MAX_DECODED_COMPONENT_ENTRIES + 1) as i32);
+            let pot_wire = build_1_20_5_slot_wire(
+                ver,
+                373,
+                &[(pot_id, over_pot.as_slice())],
+                &[],
+                delimited,
+            );
+            let mut pot_budget = NbtBudget::default();
+            let err_pot = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(&pot_wire),
+                ver,
+                &mut pot_budget,
+            )
+            .expect_err("custom_potion_effects > 64 must be rejected");
+            assert!(
+                matches!(err_pot, ProtocolError::InvalidNbt(ref m) if m.contains("exceeds maximum")),
+                "expected exceeds maximum error for potion_contents on {ver}, got {err_pot:?}"
+            );
+        }
+
+        // 3. Large `attribute_modifiers` exhausting shared NbtBudget (nodes) in delimited 1.21.5+
+        let ver = ProtocolVersion::V1_21_5;
+        let attr_id =
+            generated::data_component_name_to_id(ver.protocol, "attribute_modifiers").unwrap();
+        let mut attr_payload = PacketWriter::new();
+        attr_payload.write_varint(200);
+        for i in 0..200 {
+            attr_payload.write_varint(0); // attribute id
+            attr_payload.write_string(&format!("rustmc:m{i}"));
+            attr_payload.write_f64(1.0);
+            attr_payload.write_varint(0); // operation
+            attr_payload.write_varint(0); // slot group
+        }
+        let attr_wire = build_1_20_5_slot_wire(
+            ver,
+            276,
+            &[(attr_id, attr_payload.as_slice())],
+            &[],
+            true,
+        );
+        let mut tight_budget = NbtBudget::new(2 * 1024 * 1024, 150, 1024);
+        let err_attr = decode_untrusted_slot_with_budget(
+            &mut PacketReader::new(&attr_wire),
+            ver,
+            &mut tight_budget,
+        )
+        .expect_err("attribute_modifiers exceeding shared node budget must be rejected");
+        assert!(
+            matches!(err_attr, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+            "expected budget error for attribute_modifiers, got {err_attr:?}"
+        );
+        // Same payload under default budget decodes cleanly (proving exact wire schema)
+        let mut ok_budget = NbtBudget::default();
+        assert!(decode_untrusted_slot_with_budget(
+            &mut PacketReader::new(&attr_wire),
+            ver,
+            &mut ok_budget
+        )
+        .unwrap()
+        .is_some());
+
+        // 4. `writable_book_content` exhausting shared NbtBudget (byte budget & default node budget)
+        let book_id =
+            generated::data_component_name_to_id(ver.protocol, "writable_book_content").unwrap();
+        let mut book_bytes_payload = PacketWriter::new();
+        let page_200 = "A".repeat(200);
+        book_bytes_payload.write_varint(10);
+        for _ in 0..10 {
+            book_bytes_payload.write_string(&page_200);
+            book_bytes_payload.write_bool(false);
+        }
+        let book_trusted_wire = build_1_20_5_slot_wire(
+            ver,
+            386,
+            &[(book_id, book_bytes_payload.as_slice())],
+            &[],
+            false,
+        );
+        let mut tight_bytes = NbtBudget::new(1024, 32_768, 1024);
+        let err_book_bytes = decode_slot_with_budget(
+            &mut PacketReader::new(&book_trusted_wire),
+            ver,
+            &mut tight_bytes,
+        )
+        .expect_err("writable_book_content strings exceeding byte budget must be rejected");
+        assert!(
+            matches!(err_book_bytes, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+            "expected byte budget error for writable_book_content, got {err_book_bytes:?}"
+        );
+
+        // Default NbtBudget::default() node exhaustion across sequential delimited book slots
+        let mut book_nodes_payload = PacketWriter::new();
+        book_nodes_payload.write_varint(3_500);
+        for _ in 0..3_500 {
+            book_nodes_payload.write_string("p");
+            book_nodes_payload.write_bool(false);
+        }
+        let book_delim_wire = build_1_20_5_slot_wire(
+            ver,
+            386,
+            &[(book_id, book_nodes_payload.as_slice())],
+            &[],
+            true,
+        );
+        let mut shared_default = NbtBudget::default();
+        let mut hit_budget = false;
+        for _ in 0..10 {
+            match decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(&book_delim_wire),
+                ver,
+                &mut shared_default,
+            ) {
+                Ok(_) => {}
+                Err(ProtocolError::InvalidNbt(msg)) if msg.contains("budget") => {
+                    hit_budget = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error on sequential book decode: {other:?}"),
+            }
+        }
+        assert!(
+            hit_budget,
+            "10 x 3500 writable_book_content pages must exhaust default shared NbtBudget"
+        );
+    }
+
+    #[test]
+    fn oversized_holder_set_in_delimited_slot_is_fatal_not_swallowed() {
+        for ver in [ProtocolVersion::V1_21_5, ProtocolVersion::V26_4] {
+            let repairable_id =
+                generated::data_component_name_to_id(ver.protocol, "repairable").unwrap();
+            let tool_id = generated::data_component_name_to_id(ver.protocol, "tool").unwrap();
+
+            // 1. Direct oversized HolderSet in `repairable` (size_plus_one = MAX_ARRAY_LEN + 2 => count = 4097)
+            let mut hs_payload = PacketWriter::new();
+            hs_payload.write_varint((MAX_ARRAY_LEN + 2) as i32);
+            let wire = build_1_20_5_slot_wire(
+                ver,
+                276,
+                &[(repairable_id, hs_payload.as_slice())],
+                &[],
+                true,
+            );
+            let mut budget = NbtBudget::default();
+            let err = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(&wire),
+                ver,
+                &mut budget,
+            )
+            .expect_err("oversized HolderSet in delimited repairable must propagate as fatal");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("HolderSet length exceeds maximum")),
+                "expected fatal HolderSet error on {ver}, got {err:?}"
+            );
+
+            // 2. Oversized HolderSet nested inside `tool` rule in delimited slot
+            let mut tool_payload = PacketWriter::new();
+            tool_payload.write_varint(1); // 1 rule
+            tool_payload.write_varint((MAX_ARRAY_LEN + 2) as i32); // oversized HolderSet
+            let tool_wire = build_1_20_5_slot_wire(
+                ver,
+                278,
+                &[(tool_id, tool_payload.as_slice())],
+                &[],
+                true,
+            );
+            let mut budget2 = NbtBudget::default();
+            let err2 = decode_untrusted_slot_with_budget(
+                &mut PacketReader::new(&tool_wire),
+                ver,
+                &mut budget2,
+            )
+            .expect_err("oversized HolderSet in delimited tool must propagate as fatal");
+            assert!(
+                matches!(err2, ProtocolError::InvalidNbt(ref m) if m.contains("HolderSet length exceeds maximum")),
+                "expected fatal tool HolderSet error on {ver}, got {err2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_items_with_enchantments_banners_potions_and_tool_rules_decode_cleanly() {
+        for ver in [
+            ProtocolVersion::V1_20_6,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_4,
+        ] {
+            let delimited = ver.protocol >= 770;
+
+            // 1. Enchanted tool (diamond pickaxe 278) with enchantments + tool rules (tag + direct HolderSet)
+            let ench_id =
+                generated::data_component_name_to_id(ver.protocol, "enchantments").unwrap();
+            let tool_id = generated::data_component_name_to_id(ver.protocol, "tool").unwrap();
+            let sharp_wire = generated::enchantment_id_for_protocol(ver.protocol, 16).unwrap();
+            let kb_wire = generated::enchantment_id_for_protocol(ver.protocol, 19).unwrap();
+
+            let mut ench_payload = PacketWriter::new();
+            ench_payload.write_varint(2);
+            ench_payload.write_varint(sharp_wire);
+            ench_payload.write_varint(2);
+            ench_payload.write_varint(kb_wire);
+            ench_payload.write_varint(1);
+            if ver.protocol < 770 {
+                ench_payload.write_bool(true);
+            }
+
+            let mut tool_payload = PacketWriter::new();
+            tool_payload.write_varint(2); // 2 rules
+            // Rule 0: tag-based HolderSet (size_plus_one = 0)
+            tool_payload.write_varint(0);
+            tool_payload.write_string("#minecraft:mineable/pickaxe");
+            tool_payload.write_bool(true);
+            tool_payload.write_f32(8.0);
+            tool_payload.write_bool(true);
+            tool_payload.write_bool(true);
+            // Rule 1: direct ID HolderSet (size_plus_one = 3 => 2 block IDs)
+            tool_payload.write_varint(3);
+            tool_payload.write_varint(1);
+            tool_payload.write_varint(4);
+            tool_payload.write_bool(false);
+            tool_payload.write_bool(true);
+            tool_payload.write_bool(false);
+            tool_payload.write_f32(1.0); // default_mining_speed
+            tool_payload.write_varint(1); // damage_per_block
+            if ver.protocol >= 770 {
+                tool_payload.write_bool(true); // can_destroy_blocks_in_creative
+            }
+
+            let tool_wire = build_1_20_5_slot_wire(
+                ver,
+                278,
+                &[
+                    (ench_id, ench_payload.as_slice()),
+                    (tool_id, tool_payload.as_slice()),
+                ],
+                &[],
+                delimited,
+            );
+            let mut r_tool = PacketReader::new(&tool_wire);
+            let mut b_tool = NbtBudget::default();
+            let dec_tool = decode_untrusted_slot_with_budget(&mut r_tool, ver, &mut b_tool)
+                .expect("valid enchanted tool must decode")
+                .expect("expected diamond pickaxe");
+            assert!(r_tool.is_empty(), "trailing bytes on tool {ver}");
+            assert_eq!(dec_tool.item_id, 278);
+            let enchs = dec_tool.enchants();
+            assert!(enchs.contains(&(16, 2)), "missing sharpness II on {ver}: {enchs:?}");
+            assert!(enchs.contains(&(19, 1)), "missing knockback I on {ver}: {enchs:?}");
+            assert!(b_tool.nodes_left < crate::multiversion::nbt_text::MAX_NBT_NODES);
+            assert!(b_tool.bytes_left < crate::multiversion::nbt_text::MAX_NBT_BYTES);
+
+            // 2. Banner (425) with 3 patterns (inline + registry holder)
+            let bp_id =
+                generated::data_component_name_to_id(ver.protocol, "banner_patterns").unwrap();
+            let mut bp_payload = PacketWriter::new();
+            bp_payload.write_varint(3);
+            // Inline cross (modern white 0 -> legacy 15)
+            bp_payload.write_varint(0);
+            bp_payload.write_string("minecraft:cross");
+            bp_payload.write_string("block.minecraft.banner.cross");
+            bp_payload.write_varint(0);
+            // Registry entry #1 (modern red 14 -> legacy 1)
+            bp_payload.write_varint(1);
+            bp_payload.write_varint(14);
+            // Inline skull (modern black 15 -> legacy 0)
+            bp_payload.write_varint(0);
+            bp_payload.write_string("minecraft:skull");
+            bp_payload.write_string("block.minecraft.banner.skull");
+            bp_payload.write_varint(15);
+
+            let bp_wire = build_1_20_5_slot_wire(
+                ver,
+                425,
+                &[(bp_id, bp_payload.as_slice())],
+                &[],
+                delimited,
+            );
+            let mut r_bp = PacketReader::new(&bp_wire);
+            let mut b_bp = NbtBudget::default();
+            let dec_bp = decode_untrusted_slot_with_budget(&mut r_bp, ver, &mut b_bp)
+                .expect("valid banner must decode")
+                .expect("expected banner item");
+            assert!(r_bp.is_empty(), "trailing bytes on banner {ver}");
+            assert_eq!(dec_bp.item_id, 425);
+            let bp_entries = parse_named_root_compound(dec_bp.nbt_bytes.as_deref().unwrap())
+                .expect("banner NBT");
+            let (_, NbtValue::Compound(be)) = bp_entries
+                .iter()
+                .find(|(k, _)| k == "BlockEntityTag")
+                .expect("missing BlockEntityTag")
+            else {
+                panic!("BlockEntityTag not compound");
+            };
+            let (_, NbtValue::List(pats)) = be
+                .iter()
+                .find(|(k, _)| k == "Patterns")
+                .expect("missing Patterns")
+            else {
+                panic!("Patterns not list");
+            };
+            assert_eq!(pats.len(), 3, "expected 3 banner patterns on {ver}");
+
+            // 3. Potion (373) with custom potion effects including a nested hidden_effect
+            let pot_id =
+                generated::data_component_name_to_id(ver.protocol, "potion_contents").unwrap();
+            let swift_id = generated::potion_legacy_damage_to_id(ver.protocol, 8226).unwrap();
+            let mut pot_payload = PacketWriter::new();
+            pot_payload.write_bool(true);
+            pot_payload.write_varint(swift_id);
+            pot_payload.write_bool(true);
+            pot_payload.write_i32(0x112233);
+            pot_payload.write_varint(2); // 2 custom effects
+            // Effect 0: Speed II with nested hidden_effect
+            pot_payload.write_varint(generated::mob_effect_to_wire(ver.protocol, 1));
+            pot_payload.write_varint(1); // amplifier
+            pot_payload.write_varint(600); // duration
+            pot_payload.write_bool(false); // ambient
+            pot_payload.write_bool(true); // show_particles
+            pot_payload.write_bool(true); // show_icon
+            pot_payload.write_bool(true); // has_hidden = true
+            pot_payload.write_varint(0); // hidden amplifier
+            pot_payload.write_varint(200); // hidden duration
+            pot_payload.write_bool(false);
+            pot_payload.write_bool(true);
+            pot_payload.write_bool(true);
+            pot_payload.write_bool(false); // hidden has_hidden = false
+            // Effect 1: Jump Boost III
+            pot_payload.write_varint(generated::mob_effect_to_wire(ver.protocol, 8));
+            pot_payload.write_varint(2);
+            pot_payload.write_varint(400);
+            pot_payload.write_bool(true);
+            pot_payload.write_bool(false);
+            pot_payload.write_bool(true);
+            pot_payload.write_bool(false);
+            if ver.protocol >= 768 {
+                pot_payload.write_bool(true);
+                pot_payload.write_string("speed_mix");
+            }
+
+            let pot_wire = build_1_20_5_slot_wire(
+                ver,
+                373,
+                &[(pot_id, pot_payload.as_slice())],
+                &[],
+                delimited,
+            );
+            let mut r_pot = PacketReader::new(&pot_wire);
+            let mut b_pot = NbtBudget::default();
+            let dec_pot = decode_untrusted_slot_with_budget(&mut r_pot, ver, &mut b_pot)
+                .expect("valid potion with hidden_effect must decode")
+                .expect("expected potion item");
+            assert!(r_pot.is_empty(), "trailing bytes on potion {ver}");
+            assert_eq!(dec_pot.item_id, 373);
+            let pot_entries = parse_named_root_compound(dec_pot.nbt_bytes.as_deref().unwrap())
+                .expect("potion NBT");
+            assert!(
+                pot_entries
+                    .iter()
+                    .any(|(k, v)| k == "CustomPotionColor" && *v == NbtValue::Int(0x112233)),
+                "missing CustomPotionColor on {ver}"
+            );
+            let (_, NbtValue::List(effs)) = pot_entries
+                .iter()
+                .find(|(k, _)| k == "CustomPotionEffects")
+                .expect("missing CustomPotionEffects")
+            else {
+                panic!("CustomPotionEffects not list");
+            };
+            assert_eq!(effs.len(), 2, "expected 2 custom potion effects on {ver}");
+            let parsed: Vec<ParsedPotionEffect> =
+                effs.iter().filter_map(parse_potion_effect_nbt).collect();
+            assert_eq!(
+                parsed
+                    .iter()
+                    .map(|e| (e.legacy_id, e.amplifier, e.duration))
+                    .collect::<Vec<_>>(),
+                vec![(1, 1, 600), (8, 2, 400)]
+            );
         }
     }
 }

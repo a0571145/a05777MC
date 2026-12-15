@@ -1696,9 +1696,13 @@ async fn all_6_dynamic_cdylib_plugins_and_lobby_hub_quickbuy_e2e() -> anyhow::Re
     std::fs::create_dir_all(&plugins_dir)?;
     let owner_cfg_dir = plugins_dir.join("rustmc-owner-announcer");
     std::fs::create_dir_all(&owner_cfg_dir)?;
-    std::fs::copy(
-        repo_root().join("config/owner_announcer.toml"),
+    // Hardened default (V-06.1) disables offline username matching unless explicitly opted in;
+    // opt in only in this temp copy (leaving `config/owner_announcer.toml` untouched) because
+    // `bedwars_server_config` runs with `cfg.network.online_mode = false`.
+    let owner_raw = std::fs::read_to_string(repo_root().join("config/owner_announcer.toml"))?;
+    std::fs::write(
         owner_cfg_dir.join("owner_announcer.toml"),
+        format!("allow_offline_username_match = true\n{owner_raw}"),
     )?;
 
     let stems = [

@@ -11,6 +11,7 @@ use crate::server::{
     ConnectedPlayer, OpenContainer, ServerInner, CONTAINER_CHEST_SLOTS,
 };
 use rand::Rng;
+use rustmc_nbt::{read_named_tag_with_budget, NbtBudget, NbtCompound, NbtTag};
 use rustmc_plugin::{
     BlockBreakEvent, BlockPlaceEvent, Cancellable, CommandDispatchResult, CommandSender,
     DamageCause, EntityDismountEvent, InventoryClickEvent, InventoryCloseEvent, PermissionProvider,
@@ -19,8 +20,8 @@ use rustmc_plugin::{
     PlayerShootBowEvent, PluginMessageEvent, ServerHandle,
 };
 use rustmc_protocol::{
-    decode_mc_brand, steer_flags, ClientStatusAction, EntityActionKind, PlayClientbound,
-    PlayServerbound, ProtocolVersion, UseEntityAction, MC_BRAND_CHANNEL,
+    decode_mc_brand, steer_flags, ChatPosition, ClientStatusAction, EntityActionKind, PacketWriter,
+    PlayClientbound, PlayServerbound, ProtocolVersion, UseEntityAction, MC_BRAND_CHANNEL,
 };
 use rustmc_types::{
     BlockPos, BlockState, ChatComponent, ChunkPos, Direction, GameMode, ItemStack, Location, Slot,
@@ -31,6 +32,213 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_CREATIVE_ITEM_NBT_BYTES: usize = 16 * 1024;
+const MAX_CREATIVE_NBT_NODES: usize = 1_024;
+const MAX_CREATIVE_DISPLAY_NAME_LEN: usize = 128;
+const MAX_CREATIVE_LORE_LINES: usize = 16;
+const MAX_CREATIVE_LORE_LINE_LEN: usize = 128;
+const MAX_CREATIVE_BOOK_PAGES: usize = 50;
+const MAX_CREATIVE_BOOK_PAGES_TOTAL_BYTES: usize = 8 * 1024;
+/// Hard ceiling on a single Creative item's encoded `< 1.17` (`1.15.2` / `578` and `1.16.4/1.16.5`
+/// / `754`) wire slot size so even a 45-slot player inventory (`<= 1.44 MiB < 2 MiB`) or 27-slot
+/// chest (`<= 864 KiB << 2 MiB`) `WindowItems` packet can never exceed the `< 755` 2 MiB cap.
+const MAX_CREATIVE_ENCODED_SLOT_BYTES: usize = 32 * 1024;
+const _: () = assert!(27 * MAX_CREATIVE_ENCODED_SLOT_BYTES < 2 * 1024 * 1024);
+const _: () = assert!(45 * MAX_CREATIVE_ENCODED_SLOT_BYTES < 2 * 1024 * 1024);
+
+#[derive(Debug, Eq, PartialEq)]
+enum CreativeNbtValidation {
+    Invalid,
+    ValidAsIs,
+    Canonicalized(Vec<u8>),
+}
+
+/// Validates untrusted `CreativeInventoryAction` item NBT bytes against strict size, node,
+/// display text, and book-page caps to prevent `< 1.17.1` Book-Ban / JSON-expansion disconnects.
+///
+/// - Whenever the input contained any duplicate compound keys at any depth or a non-empty root
+///   name (`!root_name.is_empty() || canonical.len() != raw_nbt.len()`), returns
+///   [`CreativeNbtValidation::Canonicalized`] with the [`rustmc_nbt::to_bytes`] (`BTreeMap`
+///   deduplicated, `""` root name) representation, permanently eliminating parser differentials
+///   between `rustmc_nbt` and `items.rs::parse_named_root_compound`.
+/// - When `root_name.is_empty()` and `canonical.len() == raw_nbt.len()`, every tag in `raw_nbt`
+///   is an exact byte-length bijection with zero trailing bytes and zero duplicate keys anywhere
+///   in the tree, so returns [`CreativeNbtValidation::ValidAsIs`] preserving original byte order.
+fn validate_and_canonicalize_creative_item_nbt(raw_nbt: &[u8]) -> CreativeNbtValidation {
+    if raw_nbt.is_empty() || raw_nbt.len() > MAX_CREATIVE_ITEM_NBT_BYTES {
+        return CreativeNbtValidation::Invalid;
+    }
+    let mut cursor = std::io::Cursor::new(raw_nbt);
+    let mut budget = NbtBudget::new(MAX_CREATIVE_ITEM_NBT_BYTES, MAX_CREATIVE_NBT_NODES);
+    let Ok((root_name, root)) = read_named_tag_with_budget(&mut cursor, &mut budget) else {
+        return CreativeNbtValidation::Invalid;
+    };
+    if cursor.position() as usize != raw_nbt.len() {
+        return CreativeNbtValidation::Invalid;
+    }
+
+    let mut total_book_pages = 0usize;
+    let mut total_book_page_bytes = 0usize;
+    let mut compounds: Vec<&NbtCompound> = vec![&root];
+    let mut tags: Vec<&NbtTag> = Vec::new();
+    while let Some(compound) = compounds.pop() {
+        if let Some(display_tag) = compound.get("display") {
+            let Some(display) = display_tag.as_compound() else {
+                return CreativeNbtValidation::Invalid;
+            };
+            if let Some(name_tag) = display.get("Name") {
+                let Some(name) = name_tag.as_str() else {
+                    return CreativeNbtValidation::Invalid;
+                };
+                if name.len() > MAX_CREATIVE_DISPLAY_NAME_LEN
+                    || name.as_bytes().iter().any(u8::is_ascii_control)
+                {
+                    return CreativeNbtValidation::Invalid;
+                }
+            }
+            if let Some(lore_tag) = display.get("Lore") {
+                let Some(lore) = lore_tag.as_list() else {
+                    return CreativeNbtValidation::Invalid;
+                };
+                if lore.len() > MAX_CREATIVE_LORE_LINES {
+                    return CreativeNbtValidation::Invalid;
+                }
+                for line_tag in lore {
+                    let Some(line) = line_tag.as_str() else {
+                        return CreativeNbtValidation::Invalid;
+                    };
+                    if line.len() > MAX_CREATIVE_LORE_LINE_LEN
+                        || line.as_bytes().iter().any(u8::is_ascii_control)
+                    {
+                        return CreativeNbtValidation::Invalid;
+                    }
+                }
+            }
+        }
+        if let Some(pages_tag) = compound.get("pages") {
+            let Some(pages) = pages_tag.as_list() else {
+                return CreativeNbtValidation::Invalid;
+            };
+            total_book_pages = total_book_pages.saturating_add(pages.len());
+            if total_book_pages > MAX_CREATIVE_BOOK_PAGES {
+                return CreativeNbtValidation::Invalid;
+            }
+            for page_tag in pages {
+                let Some(page) = page_tag.as_str() else {
+                    return CreativeNbtValidation::Invalid;
+                };
+                total_book_page_bytes = total_book_page_bytes.saturating_add(page.len());
+                if total_book_page_bytes > MAX_CREATIVE_BOOK_PAGES_TOTAL_BYTES {
+                    return CreativeNbtValidation::Invalid;
+                }
+            }
+        }
+        tags.extend(compound.values());
+        while let Some(tag) = tags.pop() {
+            match tag {
+                NbtTag::Compound(child) => compounds.push(child),
+                NbtTag::List(items) => {
+                    for elem in items {
+                        match elem {
+                            NbtTag::Compound(child) => compounds.push(child),
+                            NbtTag::List(_) => tags.push(elem),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Ok(canonical) = rustmc_nbt::to_bytes("", &root) else {
+        return CreativeNbtValidation::Invalid;
+    };
+    if canonical.len() > MAX_CREATIVE_ITEM_NBT_BYTES {
+        return CreativeNbtValidation::Invalid;
+    }
+    if !root_name.is_empty() || canonical.len() != raw_nbt.len() {
+        CreativeNbtValidation::Canonicalized(canonical)
+    } else {
+        CreativeNbtValidation::ValidAsIs
+    }
+}
+
+/// Checks whether encoding `item` for `< 1.17` (`1.15.2` / `578` and `1.16.4/1.16.5` / `754`)
+/// exceeds [`MAX_CREATIVE_ENCODED_SLOT_BYTES`].
+fn encoded_creative_slot_exceeds_cap(item: &ItemStack) -> bool {
+    for version in [ProtocolVersion::V1_15_2, ProtocolVersion::V1_16_4] {
+        let mut w = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(&mut w, &Some(item.clone()), version);
+        if w.as_slice().len() > MAX_CREATIVE_ENCODED_SLOT_BYTES {
+            return true;
+        }
+    }
+    false
+}
+
+/// Sanitizes an untrusted [`ItemStack`] received via `PlayServerbound::CreativeInventoryAction`.
+///
+/// Returns `(sanitized_slot, was_modified)` so callers can immediately resync `SetSlot` back to
+/// the creative sender whenever the item was cleared, count-clamped, canonicalized, or had
+/// offending NBT stripped.
+fn sanitize_creative_item(item: Option<ItemStack>) -> (Slot, bool) {
+    let Some(mut s) = item else {
+        return (None, false);
+    };
+    if s.item_id <= 0 || s.count <= 0 {
+        return (None, true);
+    }
+    let mut was_modified = false;
+    let clamped_count = s.count.clamp(1, 64);
+    if clamped_count != s.count {
+        s.count = clamped_count;
+        was_modified = true;
+    }
+    if let Some((orig_len, validation)) = s
+        .nbt_bytes
+        .as_deref()
+        .map(|raw| (raw.len(), validate_and_canonicalize_creative_item_nbt(raw)))
+    {
+        match validation {
+            CreativeNbtValidation::Invalid => {
+                tracing::debug!(
+                    item_id = s.item_id,
+                    nbt_len = orig_len,
+                    "stripped oversized or invalid CreativeInventoryAction item NBT"
+                );
+                s.nbt_bytes = None;
+                was_modified = true;
+            }
+            CreativeNbtValidation::ValidAsIs => {
+                if encoded_creative_slot_exceeds_cap(&s) {
+                    tracing::debug!(
+                        item_id = s.item_id,
+                        nbt_len = orig_len,
+                        "stripped oversized CreativeInventoryAction item NBT exceeding wire cap"
+                    );
+                    s.nbt_bytes = None;
+                    was_modified = true;
+                }
+            }
+            CreativeNbtValidation::Canonicalized(canon_nbt) => {
+                s.nbt_bytes = Some(canon_nbt);
+                was_modified = true;
+                if encoded_creative_slot_exceeds_cap(&s) {
+                    let nbt_len = s.nbt_bytes.as_ref().map_or(0, Vec::len);
+                    tracing::debug!(
+                        item_id = s.item_id,
+                        nbt_len,
+                        "stripped oversized CreativeInventoryAction item NBT exceeding wire cap"
+                    );
+                    s.nbt_bytes = None;
+                }
+            }
+        }
+    }
+    (Some(s), was_modified)
+}
 
 /// Dispatches an incoming `PlayServerbound` packet for a connected player.
 pub fn handle_play_packet(
@@ -129,23 +337,25 @@ pub fn handle_play_packet(
                 return;
             }
             if (0..=8).contains(&slot) {
+                let new_slot = slot as u8;
                 player.is_digging.store(false, Ordering::Relaxed);
                 let _ = server.clear_active_item_use(player);
-                let item = {
+                let new_item_if_changed = {
                     let mut st = player.state.write();
-                    st.inventory.set_held_slot(slot as u8);
-                    st.inventory.held_item().clone()
+                    let old_slot = st.inventory.held_slot();
+                    if old_slot == new_slot {
+                        None
+                    } else {
+                        let old_item = st.inventory.held_item().clone();
+                        st.inventory.set_held_slot(new_slot);
+                        let new_item = st.inventory.held_item().clone();
+                        (old_item != new_item).then_some(new_item)
+                    }
                 };
-                let world_name = player.world.read().clone();
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityEquipment {
-                        entity_id: player.entity_id,
-                        slot: 0,
-                        item,
-                    },
-                );
+                if let Some(new_item) = new_item_if_changed {
+                    let world_name = player.world.read().clone();
+                    server.record_player_equipment_change(player, &world_name, 0, new_item);
+                }
             }
         }
         PlayServerbound::Animation => {
@@ -186,21 +396,16 @@ pub fn handle_play_packet(
             }
 
             let world_name = player.world.read().clone();
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::Animation {
-                    entity_id: player.entity_id,
-                    animation: 0,
-                },
-            );
+            server.record_player_swing(player, &world_name);
         }
         PlayServerbound::EntityAction { action, .. } => {
             let has_blindness = player
                 .effect_amplifier(15, server.current_tick())
                 .is_some();
-            let (sneaking, sprinting) = {
+            let (sneaking, sprinting, changed) = {
                 let mut st = player.state.write();
+                let old_sneaking = st.sneaking;
+                let old_sprinting = st.sprinting;
                 match action {
                     EntityActionKind::StartSneaking => {
                         st.sneaking = true;
@@ -215,9 +420,9 @@ pub fn handle_play_packet(
                     EntityActionKind::StopSprinting => st.sprinting = false,
                     _ => {}
                 }
-                (st.sneaking, st.sprinting)
+                let changed = (st.sneaking != old_sneaking) || (st.sprinting != old_sprinting);
+                (st.sneaking, st.sprinting, changed)
             };
-            let metadata = player.current_metadata();
             server
                 .anticheat
                 .set_player_sneaking(player.profile.uuid, sneaking);
@@ -225,15 +430,10 @@ pub fn handle_play_packet(
                 .anticheat
                 .set_player_sprinting(player.profile.uuid, sprinting);
 
-            let world_name = player.world.read().clone();
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityMetadata {
-                    entity_id: player.entity_id,
-                    metadata,
-                },
-            );
+            if changed {
+                let world_name = player.world.read().clone();
+                server.record_player_metadata_change(player, &world_name);
+            }
         }
         PlayServerbound::CloseWindow { window_id } => {
             let cur = player.open_window_id.load(Ordering::Acquire);
@@ -422,18 +622,18 @@ pub fn handle_play_packet(
             if player.is_dead.load(Ordering::Acquire) {
                 return;
             }
-            let sanitized_item: Slot = clicked_item.and_then(|mut s| {
-                if s.item_id <= 0 || s.count <= 0 {
-                    None
-                } else {
-                    s.count = s.count.clamp(1, 64);
-                    Some(s)
-                }
-            });
+            if player.state.read().gamemode != GameMode::Creative {
+                return;
+            }
+            let (sanitized_item, was_modified) = sanitize_creative_item(clicked_item);
 
             if slot == -1 {
                 if player.state.read().gamemode == GameMode::Creative {
                     if let Some(item) = sanitized_item {
+                        let world_name = player.world.read().clone();
+                        if !server.can_player_drop_item(player, &world_name) {
+                            return;
+                        }
                         let mut drop_ev = PlayerDropItemEvent {
                             uuid: player.profile.uuid,
                             slot: 0,
@@ -442,7 +642,6 @@ pub fn handle_play_packet(
                         };
                         server.events.fire(&mut drop_ev);
                         if !drop_ev.cancelled && !drop_ev.item.is_empty() {
-                            let world_name = player.world.read().clone();
                             drop_item_from_player(server, player, &world_name, drop_ev.item);
                         }
                     }
@@ -451,6 +650,7 @@ pub fn handle_play_packet(
             }
 
             let mut armor_rejected: Option<(usize, Slot)> = None;
+            let mut applied_creative_slot = false;
             let eq_slot = {
                 let mut st = player.state.write();
                 if st.gamemode == GameMode::Creative && (5..45).contains(&slot) {
@@ -462,15 +662,21 @@ pub fn handle_play_packet(
                         armor_rejected = Some((idx, st.inventory.get_slot(idx).clone()));
                         None
                     } else {
+                        applied_creative_slot = true;
+                        let prev_item = st.inventory.get_slot(idx).clone();
                         st.inventory.set_slot(idx, sanitized_item.clone());
-                        let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
-                        match idx {
-                            8 => Some(1i16),
-                            7 => Some(2i16),
-                            6 => Some(3i16),
-                            5 => Some(4i16),
-                            _ if idx == held_idx => Some(0i16),
-                            _ => None,
+                        if prev_item == sanitized_item {
+                            None
+                        } else {
+                            let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+                            match idx {
+                                8 => Some(1i16),
+                                7 => Some(2i16),
+                                6 => Some(3i16),
+                                5 => Some(4i16),
+                                _ if idx == held_idx => Some(0i16),
+                                _ => None,
+                            }
                         }
                     }
                 } else {
@@ -485,18 +691,17 @@ pub fn handle_play_packet(
                 });
                 return;
             }
+            if applied_creative_slot && was_modified {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot,
+                    item: sanitized_item.clone(),
+                });
+            }
             if let Some(eq) = eq_slot {
                 if eq == 0 || !player.invisible.load(Ordering::Relaxed) {
                     let world_name = player.world.read().clone();
-                    server.broadcast_world_except(
-                        &world_name,
-                        player.profile.uuid,
-                        PlayClientbound::EntityEquipment {
-                            entity_id: player.entity_id,
-                            slot: eq,
-                            item: sanitized_item,
-                        },
-                    );
+                    server.record_player_equipment_change(player, &world_name, eq, sanitized_item);
                 }
             }
         }
@@ -532,24 +737,19 @@ pub fn handle_play_packet(
             ..
         } => {
             let server_cap = server.config.world.view_distance.clamp(2, 16);
-            let (old_vd, new_vd) = {
+            let (old_vd, new_vd, skin_changed) = {
                 let mut st = player.state.write();
                 let old = st.view_distance;
+                let old_skin_parts = st.skin_parts;
                 let vd = (view_distance.max(2) as u8).clamp(2, server_cap);
                 st.view_distance = vd;
                 st.skin_parts = displayed_skin_parts;
-                (old, vd)
+                (old, vd, old_skin_parts != displayed_skin_parts)
             };
-            let metadata = player.current_metadata();
-            let world_name = player.world.read().clone();
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityMetadata {
-                    entity_id: player.entity_id,
-                    metadata,
-                },
-            );
+            if skin_changed {
+                let world_name = player.world.read().clone();
+                server.record_player_metadata_change(player, &world_name);
+            }
             if new_vd != old_vd {
                 let now = Instant::now();
                 let cooldown = Duration::from_millis(500);
@@ -693,15 +893,34 @@ pub fn handle_play_packet(
                 let player_ver = ProtocolVersion {
                     protocol: player.protocol_version,
                 };
-                let mut prepared = Vec::with_capacity(respawn_chunks.len());
-                for cpos in &respawn_chunks {
-                    if let Some(frames) = server.get_or_encode_chunk_wire_frames(
-                        &target_w,
-                        *cpos,
-                        player_ver,
-                        player.compression_threshold,
-                    ) {
-                        prepared.push((*cpos, frames));
+                let budget = server.effective_max_chunks_per_tick().max(1);
+                let mut prepared = Vec::with_capacity(respawn_chunks.len().min(budget));
+                let mut deferred_respawn_chunks = Vec::new();
+                for (idx, &cpos) in respawn_chunks.iter().enumerate() {
+                    let ready_frames = if idx == 0 {
+                        // Always encode/send the spawn chunk synchronously so the player lands
+                        // on solid ground immediately and 1.20.2+ receives a non-empty batch.
+                        server.get_or_encode_chunk_wire_frames(
+                            &target_w,
+                            cpos,
+                            player_ver,
+                            player.compression_threshold,
+                        )
+                    } else if prepared.len() < budget {
+                        server.try_get_cached_chunk_wire_frames(
+                            target_w.name(),
+                            &target_w,
+                            cpos,
+                            player_ver,
+                            player.compression_threshold,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(frames) = ready_frames {
+                        prepared.push((cpos, frames));
+                    } else {
+                        deferred_respawn_chunks.push(cpos);
                     }
                 }
 
@@ -721,6 +940,7 @@ pub fn handle_play_packet(
                                 |cur| Some(cur.saturating_sub(1)),
                             );
                         }
+                        server.clear_player_chunk_stream(player);
                         let client_clears_world = player.protocol_version >= 735;
                         server.clear_viewer_tracking(player, &cur_world, !client_clears_world);
 
@@ -749,6 +969,9 @@ pub fn handle_play_packet(
                                 st.inventory.slots().to_vec(),
                             )
                         };
+                        for &cpos in &old_chunks {
+                            target_w.touch_chunk(cpos);
+                        }
                         server
                             .anticheat
                             .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
@@ -818,6 +1041,18 @@ pub fn handle_play_packet(
                             for cpos in sent_chunks {
                                 st.loaded_chunks.insert(cpos);
                             }
+                        }
+                        if player.disconnect_flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if !deferred_respawn_chunks.is_empty() {
+                            server.queue_player_chunk_stream(
+                                player,
+                                &cur_world,
+                                &target_w,
+                                deferred_respawn_chunks,
+                                true,
+                            );
                         }
 
                         player.send(PlayClientbound::PlayerPositionAndLook {
@@ -979,6 +1214,21 @@ fn handle_chat_or_command(
             "§c聊天消息包含非法字符。",
             "§cIllegal characters in chat.",
         )));
+        return;
+    }
+
+    let exempt_from_chat_limit =
+        message.starts_with('/') && server.permissions.is_op(player.profile.uuid);
+    let chat_allowed =
+        exempt_from_chat_limit || player.chat_bucket.lock().try_consume(Instant::now());
+    if !chat_allowed {
+        player.send(PlayClientbound::ChatMessage {
+            message: ChatComponent::from_legacy_str(lang.tr(
+                "§c发送消息或指令过于频繁，请稍后再试。",
+                "§cYou are sending messages or commands too fast. Please slow down.",
+            )),
+            position: ChatPosition::Chat,
+        });
         return;
     }
 
@@ -1647,31 +1897,10 @@ fn rollback_player_movement(
         pitch: from.pitch,
         flags: 0,
     });
-    player.mark_movement_synced(world_name, from);
-    let (fx, fy, fz) = from.fixed_point_xyz();
-    let yaw_b = from.yaw_byte();
-    let pitch_b = from.pitch_byte();
-    server.broadcast_world_except(
-        world_name,
-        player.profile.uuid,
-        PlayClientbound::EntityTeleport {
-            entity_id: player.entity_id,
-            x: fx,
-            y: fy,
-            z: fz,
-            yaw: yaw_b,
-            pitch: pitch_b,
-            on_ground: from.on_ground,
-        },
-    );
-    server.broadcast_world_except(
-        world_name,
-        player.profile.uuid,
-        PlayClientbound::EntityHeadLook {
-            entity_id: player.entity_id,
-            head_yaw: yaw_b,
-        },
-    );
+    // Coalesce observer `EntityTeleport` + `EntityHeadLook` onto the 20 Hz movement flush loop
+    // instead of spraying unthrottled world broadcasts on every invalid/cancelled movement packet.
+    player.mark_force_teleport_sync();
+    player.movement_dirty.store(true, Ordering::Release);
     server.sync_carried_passenger(player.profile.uuid, world_name, from);
 }
 
@@ -1894,6 +2123,9 @@ pub(crate) fn sync_chunks_around_current_state(
     player: &Arc<ConnectedPlayer>,
 ) {
     let _stream_guard = player.chunk_stream_lock.lock();
+    if player.disconnect_flag.load(Ordering::Acquire) {
+        return;
+    }
     let world_name = player.world.read().clone();
     let Some(world) = server.worlds.get_world(&world_name) else {
         return;
@@ -1910,6 +2142,8 @@ pub(crate) fn sync_chunks_around_current_state(
     let desired_vec = chunks_in_radius(center, radius);
     let desired_set: HashSet<ChunkPos> = desired_vec.iter().copied().collect();
 
+    server.prune_player_chunk_stream(player, &desired_set);
+
     let to_unload: Vec<ChunkPos> = loaded_snapshot
         .iter()
         .filter(|c| !desired_set.contains(c))
@@ -1920,33 +2154,15 @@ pub(crate) fn sync_chunks_around_current_state(
         .filter(|c| !loaded_snapshot.contains(c))
         .collect();
 
-    // Pre-encode new chunks via shared ChunkWireCache BEFORE sending unloads so the client
-    // receives unloads and replacements in one tight burst without per-viewer re-compression.
-    let prepared = if !to_load.is_empty() {
-        let player_ver = ProtocolVersion {
-            protocol: player.protocol_version,
-        };
-        let mut buf = Vec::with_capacity(to_load.len());
-        for cpos in &to_load {
-            if let Some(frames) = server.get_or_encode_chunk_wire_frames(
-                &world,
-                *cpos,
-                player_ver,
-                player.compression_threshold,
-            ) {
-                buf.push((*cpos, frames));
-            }
-        }
-        buf
-    } else {
-        Vec::new()
-    };
-
-    // 1. Despawn tracked entities/players inside out-of-range unloading chunks and emit
-    //    `ChunkData(mask=0)` unloads BEFORE updating `SetCenterChunk` so 1.14+ clients
-    //    (`ClientChunkCache.drop`) still see the unloading coordinates in range and legacy
-    //    1.8.9 clients free `chunkListing` slots before receiving new chunks.
+    // 1. Despawn tracked entities/players inside out-of-range unloading chunks, refresh their
+    //    30s idle chunk GC grace timer via `touch_chunk`, and emit `ChunkData(mask=0)` unloads
+    //    BEFORE updating `SetCenterChunk` so 1.14+ clients (`ClientChunkCache.drop`) still see
+    //    the unloading coordinates in range and legacy 1.8.9 clients free `chunkListing` slots
+    //    before receiving new chunks.
     if !to_unload.is_empty() {
+        for cpos in &to_unload {
+            world.touch_chunk(*cpos);
+        }
         let unload_set: HashSet<ChunkPos> = to_unload.iter().copied().collect();
         server.despawn_entities_in_unloading_chunks(player, &world_name, &unload_set);
 
@@ -1983,26 +2199,67 @@ pub(crate) fn sync_chunks_around_current_state(
             ));
             return;
         }
-    }
-
-    // 2. Load new chunks (updating `SetCenterChunk` for 1.14+ clients) and record only chunks
-    //    whose packets actually enqueued.
-    if !prepared.is_empty() {
-        let sent_chunks = player.send_preframed_chunk_batch(Some(center), prepared);
-        if !sent_chunks.is_empty() {
-            let mut st = player.state.write();
-            for cpos in sent_chunks {
-                st.loaded_chunks.insert(cpos);
-            }
-        }
         if player.disconnect_flag.load(Ordering::Acquire) {
             return;
         }
+    }
+
+    // 2. Non-blocking `max_chunks_per_tick` load: stream up to `budget` chunks that are already
+    //    cached or ready from `ChunkLoadPool` immediately, and enqueue cold/remaining chunks so
+    //    the Tokio worker never blocks on disk I/O or chunk generation.
+    if !to_load.is_empty() {
+        let budget = server.effective_max_chunks_per_tick();
+        let player_ver = ProtocolVersion {
+            protocol: player.protocol_version,
+        };
+        let mut immediate_prepared = Vec::with_capacity(to_load.len().min(budget));
+        let mut deferred_to_load = Vec::new();
+        for cpos in to_load {
+            let ready_frames = if immediate_prepared.len() < budget {
+                server.take_ready_or_cached_chunk(
+                    player,
+                    &world_name,
+                    &world,
+                    cpos,
+                    player_ver,
+                    player.compression_threshold,
+                )
+            } else {
+                None
+            };
+            if let Some(frames) = ready_frames {
+                immediate_prepared.push((cpos, frames));
+            } else {
+                deferred_to_load.push(cpos);
+            }
+        }
+
+        if !immediate_prepared.is_empty() {
+            let sent_chunks = player.send_preframed_chunk_batch(Some(center), immediate_prepared);
+            if !sent_chunks.is_empty() {
+                let mut st = player.state.write();
+                for cpos in sent_chunks {
+                    st.loaded_chunks.insert(cpos);
+                }
+            }
+            if player.disconnect_flag.load(Ordering::Acquire) {
+                return;
+            }
+        } else if player.protocol_version >= 477 {
+            let _ = player.send_preframed_chunk_batch(Some(center), Vec::new());
+            if player.disconnect_flag.load(Ordering::Acquire) {
+                return;
+            }
+        }
+
+        if !deferred_to_load.is_empty() {
+            server.queue_player_chunk_stream(player, &world_name, &world, deferred_to_load, false);
+        }
     } else if !to_unload.is_empty() && player.protocol_version >= 477 {
-        let _ = player.try_send(PlayClientbound::SetCenterChunk {
-            chunk_x: center.x,
-            chunk_z: center.z,
-        });
+        let _ = player.send_preframed_chunk_batch(Some(center), Vec::new());
+        if player.disconnect_flag.load(Ordering::Acquire) {
+            return;
+        }
     }
 
     // 3. Spawn players and world entities located in newly loaded chunks.
@@ -2097,15 +2354,7 @@ fn consume_one_arrow(server: &ServerInner, player: &ConnectedPlayer, world_name:
             item: next.clone(),
         });
         if is_held {
-            server.broadcast_world_except(
-                world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityEquipment {
-                    entity_id: player.entity_id,
-                    slot: 0,
-                    item: next,
-                },
-            );
+            server.record_player_equipment_change(player, world_name, 0, next);
         }
         true
     } else {
@@ -2391,6 +2640,15 @@ fn handle_digging(
             }
         };
         if let Some((active_idx, orig_stack, dropped_stack)) = peeked {
+            if !server.can_player_drop_item(player, &world_name) {
+                let current_slot = player.state.read().inventory.get_slot(active_idx).clone();
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: active_idx as i16,
+                    item: current_slot,
+                });
+                return;
+            }
             let mut drop_ev = PlayerDropItemEvent {
                 uuid: player.profile.uuid,
                 slot: active_idx,
@@ -2435,15 +2693,7 @@ fn handle_digging(
                     slot: active_idx as i16,
                     item: remaining.clone(),
                 });
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityEquipment {
-                        entity_id: player.entity_id,
-                        slot: 0,
-                        item: remaining,
-                    },
-                );
+                server.record_player_equipment_change(player, &world_name, 0, remaining);
                 drop_item_from_player(server, player, &world_name, actual_drop);
             }
         }
@@ -3722,15 +3972,7 @@ fn handle_block_placement(
                 slot: active_idx as i16,
                 item: next_item.clone(),
             });
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityEquipment {
-                    entity_id: player.entity_id,
-                    slot: 0,
-                    item: next_item,
-                },
-            );
+            server.record_player_equipment_change(player, &world_name, 0, next_item);
         }
     }
 }
@@ -4201,39 +4443,43 @@ fn handle_container_click(
         });
         let mut accepted = true;
         if let Some((orig, drop_stack)) = peek_drop {
-            let mut drop_ev = PlayerDropItemEvent {
-                uuid: player.profile.uuid,
-                slot: 0,
-                item: drop_stack,
-                cancelled: false,
-            };
-            server.events.fire(&mut drop_ev);
-            if drop_ev.cancelled {
+            if !server.can_player_drop_item(player, &world_name) {
                 accepted = false;
             } else {
-                let actual_drop = {
-                    let mut cursor = player.cursor_item.lock();
-                    if let Some(mut cur) = cursor.clone() {
-                        if cur.item_id == orig.item_id && cur.damage == orig.damage {
-                            let take = drop_ev.item.count.clamp(0, cur.count);
-                            if take > 0 {
-                                let mut d = drop_ev.item.clone();
-                                d.count = take;
-                                cur.count -= take;
-                                *cursor = if cur.count > 0 { Some(cur) } else { None };
-                                Some(d)
+                let mut drop_ev = PlayerDropItemEvent {
+                    uuid: player.profile.uuid,
+                    slot: 0,
+                    item: drop_stack,
+                    cancelled: false,
+                };
+                server.events.fire(&mut drop_ev);
+                if drop_ev.cancelled {
+                    accepted = false;
+                } else {
+                    let actual_drop = {
+                        let mut cursor = player.cursor_item.lock();
+                        if let Some(mut cur) = cursor.clone() {
+                            if cur.item_id == orig.item_id && cur.damage == orig.damage {
+                                let take = drop_ev.item.count.clamp(0, cur.count);
+                                if take > 0 {
+                                    let mut d = drop_ev.item.clone();
+                                    d.count = take;
+                                    cur.count -= take;
+                                    *cursor = if cur.count > 0 { Some(cur) } else { None };
+                                    Some(d)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
                         } else {
                             None
                         }
-                    } else {
-                        None
+                    };
+                    if let Some(d) = actual_drop {
+                        drop_item_from_player(server, player, &world_name, d);
                     }
-                };
-                if let Some(d) = actual_drop {
-                    drop_item_from_player(server, player, &world_name, d);
                 }
             }
         }
@@ -4282,6 +4528,8 @@ fn handle_container_click(
             return;
         }
         let mut accepted = true;
+        let mut chest_changed = false;
+        let mut held_changed = false;
         if let Some(slot_idx) = valid_slot {
             let peek = {
                 let container = container_arc.lock();
@@ -4310,52 +4558,61 @@ fn handle_container_click(
                 }
             };
             if let Some((ev_slot, orig, dropped)) = peek {
-                let mut drop_ev = PlayerDropItemEvent {
-                    uuid: player.profile.uuid,
-                    slot: ev_slot,
-                    item: dropped,
-                    cancelled: false,
-                };
-                server.events.fire(&mut drop_ev);
-                if drop_ev.cancelled {
+                if !server.can_player_drop_item(player, &world_name) {
                     accepted = false;
                 } else {
-                    let actual_drop = {
-                        let mut container = container_arc.lock();
-                        let mut st = player.state.write();
-                        let current = if slot_idx < CONTAINER_CHEST_SLOTS {
-                            container[slot_idx].clone()
-                        } else {
-                            let inv_idx = slot_idx - CONTAINER_CHEST_SLOTS + 9;
-                            st.inventory.get_slot(inv_idx).clone()
-                        };
-                        if let Some(mut stack) = current {
-                            if stack.item_id == orig.item_id && stack.damage == orig.damage {
-                                let take = drop_ev.item.count.clamp(0, stack.count);
-                                if take > 0 {
-                                    let mut d = drop_ev.item.clone();
-                                    d.count = take;
-                                    stack.count -= take;
-                                    let rem = if stack.count > 0 { Some(stack) } else { None };
-                                    if slot_idx < CONTAINER_CHEST_SLOTS {
-                                        container[slot_idx] = rem;
+                    let mut drop_ev = PlayerDropItemEvent {
+                        uuid: player.profile.uuid,
+                        slot: ev_slot,
+                        item: dropped,
+                        cancelled: false,
+                    };
+                    server.events.fire(&mut drop_ev);
+                    if drop_ev.cancelled {
+                        accepted = false;
+                    } else {
+                        let actual_drop = {
+                            let mut container = container_arc.lock();
+                            let mut st = player.state.write();
+                            let old_held = st.inventory.held_item().clone();
+                            let current = if slot_idx < CONTAINER_CHEST_SLOTS {
+                                container[slot_idx].clone()
+                            } else {
+                                let inv_idx = slot_idx - CONTAINER_CHEST_SLOTS + 9;
+                                st.inventory.get_slot(inv_idx).clone()
+                            };
+                            if let Some(mut stack) = current {
+                                if stack.item_id == orig.item_id && stack.damage == orig.damage {
+                                    let take = drop_ev.item.count.clamp(0, stack.count);
+                                    if take > 0 {
+                                        let mut d = drop_ev.item.clone();
+                                        d.count = take;
+                                        stack.count -= take;
+                                        let rem = if stack.count > 0 { Some(stack) } else { None };
+                                        if slot_idx < CONTAINER_CHEST_SLOTS {
+                                            container[slot_idx] = rem;
+                                            chest_changed = true;
+                                        } else {
+                                            let inv_idx = slot_idx - CONTAINER_CHEST_SLOTS + 9;
+                                            st.inventory.set_slot(inv_idx, rem);
+                                            if *st.inventory.held_item() != old_held {
+                                                held_changed = true;
+                                            }
+                                        }
+                                        Some(d)
                                     } else {
-                                        let inv_idx = slot_idx - CONTAINER_CHEST_SLOTS + 9;
-                                        st.inventory.set_slot(inv_idx, rem);
+                                        None
                                     }
-                                    Some(d)
                                 } else {
                                     None
                                 }
                             } else {
                                 None
                             }
-                        } else {
-                            None
+                        };
+                        if let Some(d) = actual_drop {
+                            drop_item_from_player(server, player, &world_name, d);
                         }
-                    };
-                    if let Some(d) = actual_drop {
-                        drop_item_from_player(server, player, &world_name, d);
                     }
                 }
             }
@@ -4367,16 +4624,16 @@ fn handle_container_click(
                 accepted,
             });
         }
-        let (container_raw, container_slots, inv_slots, cursor_now, held_item) = {
+        let (container_raw, container_slots, inv_slots, cursor_now, held_update) = {
             let container = container_arc.lock();
             let st = player.state.read();
             let cursor = player.cursor_item.lock();
             (
-                container.clone(),
+                chest_changed.then(|| container.clone()),
                 container.to_vec(),
                 st.inventory.slots().to_vec(),
                 cursor.clone(),
-                st.inventory.held_item().clone(),
+                held_changed.then(|| st.inventory.held_item().clone()),
             )
         };
         player.send(PlayClientbound::WindowItems {
@@ -4392,7 +4649,9 @@ fn handle_container_click(
             slot: -1,
             item: cursor_now,
         });
-        if let Some((chest_world, chest_pos)) = world_chest_loc {
+        if let (Some((chest_world, chest_pos)), Some(container_raw)) =
+            (world_chest_loc, container_raw)
+        {
             server.broadcast_chest_viewers(
                 &chest_world,
                 chest_pos,
@@ -4400,19 +4659,13 @@ fn handle_container_click(
                 Some(player.profile.uuid),
             );
         }
-        server.broadcast_world_except(
-            &world_name,
-            player.profile.uuid,
-            PlayClientbound::EntityEquipment {
-                entity_id: player.entity_id,
-                slot: 0,
-                item: held_item,
-            },
-        );
+        if let Some(held_item) = held_update {
+            server.record_player_equipment_change(player, &world_name, 0, held_item);
+        }
         return;
     }
 
-    let Some((container_raw, container_slots, inv_slots, cursor_now, held_item)) = ({
+    let Some((container_raw, container_slots, inv_slots, cursor_now, held_update)) = ({
         let mut container = container_arc.lock();
         let still_open = *player.open_container.lock() == Some(open.clone());
         let still_backed = match &world_chest_loc {
@@ -4435,6 +4688,8 @@ fn handle_container_click(
             let mut st = player.state.write();
             let mut cursor = player.cursor_item.lock();
             *cursor = normalize_slot(cursor.take());
+            let old_container = world_chest_loc.is_some().then(|| container.clone());
+            let old_held = st.inventory.held_item().clone();
 
             if mode == 6 && button == 0 {
                 // Double-click stack gather across container + player inventory (9..45).
@@ -4563,12 +4818,17 @@ fn handle_container_click(
             }
         }
 
+            let chest_changed = old_container
+                .as_ref()
+                .is_some_and(|prev| prev.as_slice() != container.as_slice());
+            let new_held = st.inventory.held_item().clone();
+            let held_update = (new_held != old_held).then_some(new_held);
             Some((
-                container.clone(),
+                chest_changed.then(|| container.clone()),
                 container.to_vec(),
                 st.inventory.slots().to_vec(),
                 cursor.clone(),
-                st.inventory.held_item().clone(),
+                held_update,
             ))
         }
     }) else {
@@ -4596,7 +4856,8 @@ fn handle_container_click(
         slot: -1,
         item: cursor_now,
     });
-    if let Some((chest_world, chest_pos)) = world_chest_loc {
+    if let (Some((chest_world, chest_pos)), Some(container_raw)) = (world_chest_loc, container_raw)
+    {
         server.broadcast_chest_viewers(
             &chest_world,
             chest_pos,
@@ -4604,15 +4865,9 @@ fn handle_container_click(
             Some(player.profile.uuid),
         );
     }
-    server.broadcast_world_except(
-        &world_name,
-        player.profile.uuid,
-        PlayClientbound::EntityEquipment {
-            entity_id: player.entity_id,
-            slot: 0,
-            item: held_item,
-        },
-    );
+    if let Some(held_item) = held_update {
+        server.record_player_equipment_change(player, &world_name, 0, held_item);
+    }
 }
 
 fn is_valid_armor_for_slot(slot_idx: usize, item_id: i16) -> bool {
@@ -4737,39 +4992,43 @@ fn handle_player_inventory_click(
         });
         let mut accepted = true;
         if let Some((orig, drop_stack)) = peek_drop {
-            let mut drop_ev = PlayerDropItemEvent {
-                uuid: player.profile.uuid,
-                slot: 0,
-                item: drop_stack,
-                cancelled: false,
-            };
-            server.events.fire(&mut drop_ev);
-            if drop_ev.cancelled {
+            if !server.can_player_drop_item(player, &world_name) {
                 accepted = false;
             } else {
-                let actual_drop = {
-                    let mut cursor = player.cursor_item.lock();
-                    if let Some(mut cur) = cursor.clone() {
-                        if cur.item_id == orig.item_id && cur.damage == orig.damage {
-                            let take = drop_ev.item.count.clamp(0, cur.count);
-                            if take > 0 {
-                                let mut d = drop_ev.item.clone();
-                                d.count = take;
-                                cur.count -= take;
-                                *cursor = if cur.count > 0 { Some(cur) } else { None };
-                                Some(d)
+                let mut drop_ev = PlayerDropItemEvent {
+                    uuid: player.profile.uuid,
+                    slot: 0,
+                    item: drop_stack,
+                    cancelled: false,
+                };
+                server.events.fire(&mut drop_ev);
+                if drop_ev.cancelled {
+                    accepted = false;
+                } else {
+                    let actual_drop = {
+                        let mut cursor = player.cursor_item.lock();
+                        if let Some(mut cur) = cursor.clone() {
+                            if cur.item_id == orig.item_id && cur.damage == orig.damage {
+                                let take = drop_ev.item.count.clamp(0, cur.count);
+                                if take > 0 {
+                                    let mut d = drop_ev.item.clone();
+                                    d.count = take;
+                                    cur.count -= take;
+                                    *cursor = if cur.count > 0 { Some(cur) } else { None };
+                                    Some(d)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
                         } else {
                             None
                         }
-                    } else {
-                        None
+                    };
+                    if let Some(d) = actual_drop {
+                        drop_item_from_player(server, player, &world_name, d);
                     }
-                };
-                if let Some(d) = actual_drop {
-                    drop_item_from_player(server, player, &world_name, d);
                 }
             }
         }
@@ -4835,65 +5094,69 @@ fn handle_player_inventory_click(
                 }
             };
             if let Some((orig, dropped)) = peek {
-                let mut drop_ev = PlayerDropItemEvent {
-                    uuid: player.profile.uuid,
-                    slot: slot_idx,
-                    item: dropped,
-                    cancelled: false,
-                };
-                server.events.fire(&mut drop_ev);
-                if drop_ev.cancelled {
+                if !server.can_player_drop_item(player, &world_name) {
                     accepted = false;
                 } else {
-                    let actual_drop = {
-                        let mut st = player.state.write();
-                        let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
-                        let prev_equip = [
-                            (0i16, st.inventory.get_slot(held_idx).clone()),
-                            (1i16, st.inventory.get_slot(8).clone()),
-                            (2i16, st.inventory.get_slot(7).clone()),
-                            (3i16, st.inventory.get_slot(6).clone()),
-                            (4i16, st.inventory.get_slot(5).clone()),
-                        ];
-                        let dropped_res = if let Some(mut stack) =
-                            st.inventory.get_slot(slot_idx).clone()
-                        {
-                            if stack.item_id == orig.item_id && stack.damage == orig.damage {
-                                let take = drop_ev.item.count.clamp(0, stack.count);
-                                if take > 0 {
-                                    let mut d = drop_ev.item.clone();
-                                    d.count = take;
-                                    stack.count -= take;
-                                    let rem = if stack.count > 0 { Some(stack) } else { None };
-                                    st.inventory.set_slot(slot_idx, rem);
-                                    Some(d)
+                    let mut drop_ev = PlayerDropItemEvent {
+                        uuid: player.profile.uuid,
+                        slot: slot_idx,
+                        item: dropped,
+                        cancelled: false,
+                    };
+                    server.events.fire(&mut drop_ev);
+                    if drop_ev.cancelled {
+                        accepted = false;
+                    } else {
+                        let actual_drop = {
+                            let mut st = player.state.write();
+                            let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+                            let prev_equip = [
+                                (0i16, st.inventory.get_slot(held_idx).clone()),
+                                (1i16, st.inventory.get_slot(8).clone()),
+                                (2i16, st.inventory.get_slot(7).clone()),
+                                (3i16, st.inventory.get_slot(6).clone()),
+                                (4i16, st.inventory.get_slot(5).clone()),
+                            ];
+                            let dropped_res = if let Some(mut stack) =
+                                st.inventory.get_slot(slot_idx).clone()
+                            {
+                                if stack.item_id == orig.item_id && stack.damage == orig.damage {
+                                    let take = drop_ev.item.count.clamp(0, stack.count);
+                                    if take > 0 {
+                                        let mut d = drop_ev.item.clone();
+                                        d.count = take;
+                                        stack.count -= take;
+                                        let rem = if stack.count > 0 { Some(stack) } else { None };
+                                        st.inventory.set_slot(slot_idx, rem);
+                                        Some(d)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
                             } else {
                                 None
-                            }
-                        } else {
-                            None
+                            };
+                            let new_equip = [
+                                (0i16, st.inventory.get_slot(held_idx).clone()),
+                                (1i16, st.inventory.get_slot(8).clone()),
+                                (2i16, st.inventory.get_slot(7).clone()),
+                                (3i16, st.inventory.get_slot(6).clone()),
+                                (4i16, st.inventory.get_slot(5).clone()),
+                            ];
+                            equip_updates = new_equip
+                                .into_iter()
+                                .zip(prev_equip)
+                                .filter_map(|((slot_id, now), (_, prev))| {
+                                    (now != prev).then_some((slot_id, now))
+                                })
+                                .collect();
+                            dropped_res
                         };
-                        let new_equip = [
-                            (0i16, st.inventory.get_slot(held_idx).clone()),
-                            (1i16, st.inventory.get_slot(8).clone()),
-                            (2i16, st.inventory.get_slot(7).clone()),
-                            (3i16, st.inventory.get_slot(6).clone()),
-                            (4i16, st.inventory.get_slot(5).clone()),
-                        ];
-                        equip_updates = new_equip
-                            .into_iter()
-                            .zip(prev_equip)
-                            .filter_map(|((slot_id, now), (_, prev))| {
-                                (now != prev).then_some((slot_id, now))
-                            })
-                            .collect();
-                        dropped_res
-                    };
-                    if let Some(d) = actual_drop {
-                        drop_item_from_player(server, player, &world_name, d);
+                        if let Some(d) = actual_drop {
+                            drop_item_from_player(server, player, &world_name, d);
+                        }
                     }
                 }
             }
@@ -4922,15 +5185,7 @@ fn handle_player_inventory_click(
                 if eq_slot != 0 && is_invisible {
                     continue;
                 }
-                server.broadcast_world_except(
-                    &world_name,
-                    player.profile.uuid,
-                    PlayClientbound::EntityEquipment {
-                        entity_id: player.entity_id,
-                        slot: eq_slot,
-                        item,
-                    },
-                );
+                server.record_player_equipment_change(player, &world_name, eq_slot, item);
             }
         }
         return;
@@ -5135,15 +5390,1134 @@ fn handle_player_inventory_click(
             if eq_slot != 0 && is_invisible {
                 continue;
             }
-            server.broadcast_world_except(
-                &world_name,
-                player.profile.uuid,
-                PlayClientbound::EntityEquipment {
-                    entity_id: player.entity_id,
-                    slot: eq_slot,
-                    item,
+            server.record_player_equipment_change(player, &world_name, eq_slot, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creative_item_sanitization_preserves_valid_items_and_nbt() {
+        assert_eq!(sanitize_creative_item(None), (None, false));
+
+        let plain = ItemStack::new(276, 1, 0);
+        assert_eq!(
+            sanitize_creative_item(Some(plain.clone())),
+            (Some(plain), false)
+        );
+
+        let mut display = NbtCompound::new();
+        display.insert("Name", "§bExcalibur");
+        display.insert(
+            "Lore",
+            NbtTag::List(vec![
+                NbtTag::String("§7Sharpness V".to_string()),
+                NbtTag::String("§7Unbreaking III".to_string()),
+            ]),
+        );
+        let mut root = NbtCompound::new();
+        root.insert("display", display);
+        root.insert(
+            "pages",
+            NbtTag::List(vec![NbtTag::String("Chapter 1".to_string()); 10]),
+        );
+        let raw = rustmc_nbt::to_bytes("", &root).expect("encode valid creative NBT");
+        let valid_book = ItemStack::new(387, 1, 0).with_nbt(raw);
+        let (sanitized, modified) = sanitize_creative_item(Some(valid_book.clone()));
+        assert!(!modified, "valid creative item NBT must not be modified");
+        assert_eq!(sanitized, Some(valid_book));
+    }
+
+    #[test]
+    fn creative_item_sanitization_blocks_oversized_malformed_and_book_ban_payloads() {
+        // Invalid item_id / non-positive count -> None + modified
+        assert_eq!(
+            sanitize_creative_item(Some(ItemStack::new(0, 1, 0))),
+            (None, true)
+        );
+        assert_eq!(
+            sanitize_creative_item(Some(ItemStack::new(276, 0, 0))),
+            (None, true)
+        );
+        assert_eq!(
+            sanitize_creative_item(Some(ItemStack::new(276, -5, 0))),
+            (None, true)
+        );
+
+        // Count > 64 -> clamped to 64 + modified
+        let (clamped, modified) = sanitize_creative_item(Some(ItemStack::new(1, 127, 0)));
+        assert!(modified);
+        assert_eq!(clamped.as_ref().map(|s| s.count), Some(64));
+
+        // Raw NBT exceeding 16 KiB -> stripped (item preserved)
+        let mut huge = NbtCompound::new();
+        huge.insert("blob", vec![0i8; MAX_CREATIVE_ITEM_NBT_BYTES + 64]);
+        let huge_bytes = rustmc_nbt::to_bytes("", &huge).expect("encode huge NBT");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(huge_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        // Malformed NBT and trailing garbage -> stripped (item preserved)
+        for bad in [vec![0xFF, 0x00], vec![0x0A, 0x00, 0x00, 0x00, 0x99]] {
+            let (out, modified) =
+                sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(bad)));
+            assert!(modified);
+            assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+        }
+
+        // Node count exceeding MAX_CREATIVE_NBT_NODES -> stripped
+        let mut node_bomb = NbtCompound::new();
+        node_bomb.insert(
+            "many",
+            NbtTag::List(vec![NbtTag::Byte(1); MAX_CREATIVE_NBT_NODES + 10]),
+        );
+        let bomb_bytes = rustmc_nbt::to_bytes("", &node_bomb).expect("encode node bomb");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(bomb_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        // Oversized display.Name -> stripped
+        let mut disp_name = NbtCompound::new();
+        disp_name.insert("Name", "§a".repeat(MAX_CREATIVE_DISPLAY_NAME_LEN));
+        let mut root_name = NbtCompound::new();
+        root_name.insert("display", disp_name);
+        let name_bytes = rustmc_nbt::to_bytes("", &root_name).expect("encode long name");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(name_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        // Too many lore lines and overly long lore line -> stripped
+        let mut disp_many_lore = NbtCompound::new();
+        disp_many_lore.insert(
+            "Lore",
+            NbtTag::List(vec![
+                NbtTag::String("ok".to_string());
+                MAX_CREATIVE_LORE_LINES + 1
+            ]),
+        );
+        let mut root_many_lore = NbtCompound::new();
+        root_many_lore.insert("display", disp_many_lore);
+        let many_lore_bytes =
+            rustmc_nbt::to_bytes("", &root_many_lore).expect("encode many lore lines");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(many_lore_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        let mut disp_long_lore = NbtCompound::new();
+        disp_long_lore.insert(
+            "Lore",
+            NbtTag::List(vec![NbtTag::String(
+                "x".repeat(MAX_CREATIVE_LORE_LINE_LEN + 1),
+            )]),
+        );
+        let mut root_long_lore = NbtCompound::new();
+        root_long_lore.insert("display", disp_long_lore);
+        let long_lore_bytes =
+            rustmc_nbt::to_bytes("", &root_long_lore).expect("encode long lore line");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(long_lore_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        // Book-ban payload: > 50 pages -> stripped
+        let mut many_pages = NbtCompound::new();
+        many_pages.insert(
+            "pages",
+            NbtTag::List(vec![
+                NbtTag::String("p".to_string());
+                MAX_CREATIVE_BOOK_PAGES + 1
+            ]),
+        );
+        let many_pages_bytes =
+            rustmc_nbt::to_bytes("", &many_pages).expect("encode too many pages");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(387, 1, 0).with_nbt(many_pages_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(387, 1, 0)));
+
+        // Book-ban payload: total pages bytes > 8 KiB -> stripped
+        let mut big_pages = NbtCompound::new();
+        big_pages.insert(
+            "pages",
+            NbtTag::List(vec![NbtTag::String("§a".repeat(600)); 8]),
+        );
+        let big_pages_bytes =
+            rustmc_nbt::to_bytes("", &big_pages).expect("encode oversized book pages");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(387, 1, 0).with_nbt(big_pages_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(387, 1, 0)));
+
+        // Nested book-ban payload inside BlockEntityTag.Items[*].tag -> stripped
+        let mut item_entry = NbtCompound::new();
+        item_entry.insert("tag", big_pages);
+        let mut bet = NbtCompound::new();
+        bet.insert("Items", NbtTag::List(vec![NbtTag::Compound(item_entry)]));
+        let mut chest_root = NbtCompound::new();
+        chest_root.insert("BlockEntityTag", bet);
+        let chest_bytes =
+            rustmc_nbt::to_bytes("", &chest_root).expect("encode nested chest book ban");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(54, 1, 0).with_nbt(chest_bytes)));
+        assert!(modified);
+        assert_eq!(out, Some(ItemStack::new(54, 1, 0)));
+    }
+
+    #[test]
+    fn creative_item_sanitization_blocks_1_14_to_1_16_5_book_ban_and_enforces_32k_wire_cap() {
+        // 1. Exact V-04.3 [CRITICAL-1] 1.14-1.16.5 WindowItems Book-Ban payload:
+        //    32 dense `§0\x01` lore lines + 22 KiB TAG_ByteArray -> stripped.
+        let mut attack_display = NbtCompound::new();
+        attack_display.insert(
+            "Lore",
+            NbtTag::List(vec![NbtTag::String("§0\x01".repeat(64)); 32]),
+        );
+        let mut attack_root = NbtCompound::new();
+        attack_root.insert("display", attack_display);
+        attack_root.insert("blob", vec![0i8; 22 * 1024]);
+        let attack_bytes =
+            rustmc_nbt::to_bytes("", &attack_root).expect("encode 1.14-1.16.5 book-ban payload");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(attack_bytes)));
+        assert!(modified, "1.14-1.16.5 book-ban payload must be stripped");
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        // 2. Wire-size cap proof: even with raw NBT <= 16 KiB, <= 16 lore lines of <= 128 B,
+        //    and ZERO control chars, dense `§5"` color-code JSON expansion + 10 KiB blob exceeds
+        //    32 KiB on 1.16.4/1.16.5 (Protocol 754) and MUST be stripped by the post-encode gate.
+        let dense_line = "§5\"".repeat(32);
+        assert_eq!(dense_line.len(), MAX_CREATIVE_LORE_LINE_LEN);
+        let mut wire_disp = NbtCompound::new();
+        wire_disp.insert("Name", dense_line.clone());
+        wire_disp.insert(
+            "Lore",
+            NbtTag::List(vec![NbtTag::String(dense_line); MAX_CREATIVE_LORE_LINES]),
+        );
+        let mut wire_root = NbtCompound::new();
+        wire_root.insert("display", wire_disp);
+        wire_root.insert("blob", vec![0i8; 10 * 1024]);
+        let wire_bytes = rustmc_nbt::to_bytes("", &wire_root).expect("encode wire-cap test NBT");
+        assert!(
+            wire_bytes.len() <= MAX_CREATIVE_ITEM_NBT_BYTES,
+            "raw NBT ({}) must fit within 16 KiB to exercise the 32 KiB post-encode gate",
+            wire_bytes.len()
+        );
+        assert_eq!(
+            validate_and_canonicalize_creative_item_nbt(&wire_bytes),
+            CreativeNbtValidation::ValidAsIs,
+            "structural NBT check must pass before the 32 KiB encoded-slot gate triggers"
+        );
+        let candidate = ItemStack::new(276, 1, 0).with_nbt(wire_bytes);
+        let mut raw_writer = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut raw_writer,
+            &Some(candidate.clone()),
+            ProtocolVersion::V1_16_4,
+        );
+        assert!(
+            raw_writer.as_slice().len() > MAX_CREATIVE_ENCODED_SLOT_BYTES,
+            "expected encoded 1.16.4/1.16.5 slot ({}) to exceed 32 KiB",
+            raw_writer.as_slice().len()
+        );
+        let (out, modified) = sanitize_creative_item(Some(candidate));
+        assert!(
+            modified,
+            "item whose 1.16.4/1.16.5 wire encoding exceeds 32 KiB must have NBT stripped"
+        );
+        assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+        // 3. Positive regression + mathematical guarantee: valid Creative item is preserved and
+        //    encodes <= 32 KiB on Protocol 754 so even a 45-slot inventory stays < 2 MiB.
+        let mut ok_disp = NbtCompound::new();
+        ok_disp.insert("Name", "§6§lLegendary Blade");
+        ok_disp.insert(
+            "Lore",
+            NbtTag::List(vec![
+                NbtTag::String("§7Forged for §bRustMC §7Creative".to_string());
+                MAX_CREATIVE_LORE_LINES
+            ]),
+        );
+        let mut ok_root = NbtCompound::new();
+        ok_root.insert("display", ok_disp);
+        let ok_bytes = rustmc_nbt::to_bytes("", &ok_root).expect("encode valid creative NBT");
+        let valid_item = ItemStack::new(276, 1, 0).with_nbt(ok_bytes);
+        let (sanitized, modified) = sanitize_creative_item(Some(valid_item.clone()));
+        assert!(!modified, "valid creative item within caps must be preserved");
+        assert_eq!(sanitized, Some(valid_item));
+
+        let mut ok_writer = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut ok_writer,
+            &sanitized,
+            ProtocolVersion::V1_16_4,
+        );
+        let encoded_len = ok_writer.as_slice().len();
+        assert!(encoded_len <= MAX_CREATIVE_ENCODED_SLOT_BYTES);
+        assert!(45 * encoded_len < 2 * 1024 * 1024);
+        assert!(27 * encoded_len < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn creative_item_sanitization_closes_duplicate_key_and_1_15_2_vs_1_16_4_book_ban_differentials(
+    ) {
+        fn write_raw_nbt_str(out: &mut Vec<u8>, s: &str) {
+            let bytes = s.as_bytes();
+            out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+
+        // 1. Duplicate "display" compound key differential:
+        //    1st "display" carries oversized/control-char Name + 20 dense Lore lines;
+        //    2nd "display" is empty `{}`. `rustmc_nbt` overwrites with the 2nd key, whereas
+        //    `items.rs::parse_named_root_compound` preserves all duplicates if not canonicalized.
+        let mut dup_nbt = Vec::with_capacity(8 * 1024);
+        dup_nbt.push(0x0A); // root TAG_Compound ""
+        write_raw_nbt_str(&mut dup_nbt, "");
+        // First (malicious) "display"
+        dup_nbt.push(0x0A);
+        write_raw_nbt_str(&mut dup_nbt, "display");
+        dup_nbt.push(0x08); // TAG_String "Name"
+        write_raw_nbt_str(&mut dup_nbt, "Name");
+        let malicious_line = "§0\x01".repeat(64);
+        write_raw_nbt_str(&mut dup_nbt, &malicious_line);
+        dup_nbt.push(0x09); // TAG_List "Lore"
+        write_raw_nbt_str(&mut dup_nbt, "Lore");
+        dup_nbt.push(0x08); // elem TAG_String
+        dup_nbt.extend_from_slice(&20i32.to_be_bytes());
+        for _ in 0..20 {
+            write_raw_nbt_str(&mut dup_nbt, &malicious_line);
+        }
+        dup_nbt.push(0x00); // end 1st "display"
+        // Second (benign empty) "display"
+        dup_nbt.push(0x0A);
+        write_raw_nbt_str(&mut dup_nbt, "display");
+        dup_nbt.push(0x00); // end 2nd "display"
+        dup_nbt.push(0x00); // end root
+
+        assert!(
+            dup_nbt.len() <= MAX_CREATIVE_ITEM_NBT_BYTES,
+            "duplicate-key test NBT ({}) must fit within 16 KiB",
+            dup_nbt.len()
+        );
+        let raw_dup_item = ItemStack::new(276, 1, 0).with_nbt(dup_nbt);
+        let mut unsanitized_w = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut unsanitized_w,
+            &Some(raw_dup_item.clone()),
+            ProtocolVersion::V1_15_2,
+        );
+        assert!(
+            unsanitized_w.as_slice().len() > MAX_CREATIVE_ENCODED_SLOT_BYTES,
+            "unsanitized duplicate-key payload should expand > 32 KiB on V1_15_2 (got {})",
+            unsanitized_w.as_slice().len()
+        );
+
+        let (sanitized_dup, modified) = sanitize_creative_item(Some(raw_dup_item));
+        assert!(
+            modified,
+            "duplicate-key creative NBT must be canonicalized and flagged modified"
+        );
+        let clean_item = sanitized_dup.expect("canonicalized item must remain present");
+        let clean_nbt = clean_item
+            .nbt_bytes
+            .as_deref()
+            .expect("canonicalized benign empty display compound should be preserved");
+        assert!(
+            clean_nbt.len() < 32,
+            "hidden first display compound must be completely stripped (got {} bytes)",
+            clean_nbt.len()
+        );
+        for ver in [ProtocolVersion::V1_15_2, ProtocolVersion::V1_16_4] {
+            let mut w = PacketWriter::new();
+            rustmc_protocol::multiversion::items::encode_slot(
+                &mut w,
+                &Some(clean_item.clone()),
+                ver,
+            );
+            assert!(
+                w.as_slice().len() < 64,
+                "canonicalized slot must never leak hidden duplicate display into encode_slot for {ver:?} (got {})",
+                w.as_slice().len()
+            );
+        }
+
+        // 2. V1_15_2 (578) vs V1_16_4 (754) `show_item` + `#rrggbb` hex color differential:
+        //    Invalid-ID `show_item` hoverEvent is dropped on 754 while preserved on 578, and
+        //    `#ff55ff` downgrades to longer `"light_purple"` on 578. Craft a payload whose
+        //    754 wire slot is <= 32 KiB while its 578 wire slot exceeds 32 KiB.
+        let dense_line = "§5\"".repeat(32);
+        let hover_line = r##"{"text":"","color":"#ff55ff","hoverEvent":{"action":"show_item","value":{"id":"BAD!","tag":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"##;
+        assert!(hover_line.len() <= MAX_CREATIVE_LORE_LINE_LEN);
+        assert!(!hover_line.as_bytes().iter().any(u8::is_ascii_control));
+
+        let mut lore_lines = Vec::with_capacity(MAX_CREATIVE_LORE_LINES);
+        for _ in 0..13 {
+            lore_lines.push(NbtTag::String(dense_line.clone()));
+        }
+        for _ in 0..3 {
+            lore_lines.push(NbtTag::String(hover_line.to_string()));
+        }
+        let mut diff_disp = NbtCompound::new();
+        diff_disp.insert("Name", hover_line);
+        diff_disp.insert("Lore", NbtTag::List(lore_lines));
+        let mut diff_root = NbtCompound::new();
+        diff_root.insert("display", diff_disp);
+
+        let base_bytes = rustmc_nbt::to_bytes("", &diff_root).expect("encode base diff NBT");
+        let base_item = ItemStack::new(276, 1, 0).with_nbt(base_bytes);
+        let mut base_754_w = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut base_754_w,
+            &Some(base_item.clone()),
+            ProtocolVersion::V1_16_4,
+        );
+        let mut base_578_w = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut base_578_w,
+            &Some(base_item),
+            ProtocolVersion::V1_15_2,
+        );
+        let len_754_base = base_754_w.as_slice().len();
+        let len_578_base = base_578_w.as_slice().len();
+        assert!(
+            len_578_base > len_754_base + 300,
+            "expected V1_15_2 ({len_578_base}) to expand >300B larger than V1_16_4 ({len_754_base})"
+        );
+
+        let blob_len = MAX_CREATIVE_ENCODED_SLOT_BYTES - len_754_base - 150;
+        diff_root.insert("blob", vec![0i8; blob_len]);
+        let diff_bytes = rustmc_nbt::to_bytes("", &diff_root).expect("encode full diff NBT");
+        assert!(
+            diff_bytes.len() <= MAX_CREATIVE_ITEM_NBT_BYTES,
+            "diff payload raw NBT ({}) must fit within 16 KiB",
+            diff_bytes.len()
+        );
+        assert_eq!(
+            validate_and_canonicalize_creative_item_nbt(&diff_bytes),
+            CreativeNbtValidation::ValidAsIs
+        );
+
+        let diff_candidate = ItemStack::new(276, 1, 0).with_nbt(diff_bytes);
+        let mut cand_754_w = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut cand_754_w,
+            &Some(diff_candidate.clone()),
+            ProtocolVersion::V1_16_4,
+        );
+        let mut cand_578_w = PacketWriter::new();
+        rustmc_protocol::multiversion::items::encode_slot(
+            &mut cand_578_w,
+            &Some(diff_candidate.clone()),
+            ProtocolVersion::V1_15_2,
+        );
+        assert!(
+            cand_754_w.as_slice().len() <= MAX_CREATIVE_ENCODED_SLOT_BYTES,
+            "candidate must fit <= 32 KiB on V1_16_4 (got {}) to exercise V1_15_2 gate",
+            cand_754_w.as_slice().len()
+        );
+        assert!(
+            cand_578_w.as_slice().len() > MAX_CREATIVE_ENCODED_SLOT_BYTES,
+            "candidate must exceed 32 KiB on V1_15_2 (got {})",
+            cand_578_w.as_slice().len()
+        );
+
+        let (sanitized_diff, diff_modified) = sanitize_creative_item(Some(diff_candidate));
+        assert!(
+            diff_modified,
+            "payload exceeding 32 KiB on V1_15_2 must have NBT stripped even when <= 32 KiB on V1_16_4"
+        );
+        assert_eq!(sanitized_diff, Some(ItemStack::new(276, 1, 0)));
+        for ver in [ProtocolVersion::V1_15_2, ProtocolVersion::V1_16_4] {
+            let mut w = PacketWriter::new();
+            rustmc_protocol::multiversion::items::encode_slot(&mut w, &sanitized_diff, ver);
+            assert!(
+                45 * w.as_slice().len() < 2 * 1024 * 1024,
+                "45 sanitized slots must stay strictly < 2 MiB on {ver:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn creative_item_sanitization_strips_ascii_control_chars_in_display_name_and_lore() {
+        for ctrl in ['\x00', '\x01', '\n', '\x1f', '\x7f'] {
+            let mut disp_name = NbtCompound::new();
+            disp_name.insert("Name", format!("§aSword{ctrl}X"));
+            let mut root_name = NbtCompound::new();
+            root_name.insert("display", disp_name);
+            let bytes = rustmc_nbt::to_bytes("", &root_name).expect("encode ctrl name");
+            let (out, modified) =
+                sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(bytes)));
+            assert!(modified, "control char {ctrl:?} in display.Name must be stripped");
+            assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+
+            let mut disp_lore = NbtCompound::new();
+            disp_lore.insert(
+                "Lore",
+                NbtTag::List(vec![NbtTag::String(format!("§0{ctrl}lore"))]),
+            );
+            let mut root_lore = NbtCompound::new();
+            root_lore.insert("display", disp_lore);
+            let bytes = rustmc_nbt::to_bytes("", &root_lore).expect("encode ctrl lore");
+            let (out, modified) =
+                sanitize_creative_item(Some(ItemStack::new(276, 1, 0).with_nbt(bytes)));
+            assert!(modified, "control char {ctrl:?} in display.Lore must be stripped");
+            assert_eq!(out, Some(ItemStack::new(276, 1, 0)));
+        }
+
+        // Nested control char inside BlockEntityTag.Items[*].tag.display.Lore -> stripped.
+        let mut nested_disp = NbtCompound::new();
+        nested_disp.insert(
+            "Lore",
+            NbtTag::List(vec![NbtTag::String("§0\x01nested".to_string())]),
+        );
+        let mut nested_tag = NbtCompound::new();
+        nested_tag.insert("display", nested_disp);
+        let mut item_entry = NbtCompound::new();
+        item_entry.insert("tag", nested_tag);
+        let mut bet = NbtCompound::new();
+        bet.insert("Items", NbtTag::List(vec![NbtTag::Compound(item_entry)]));
+        let mut chest_root = NbtCompound::new();
+        chest_root.insert("BlockEntityTag", bet);
+        let chest_bytes = rustmc_nbt::to_bytes("", &chest_root).expect("encode nested ctrl lore");
+        let (out, modified) =
+            sanitize_creative_item(Some(ItemStack::new(54, 1, 0).with_nbt(chest_bytes)));
+        assert!(modified, "nested control char in display.Lore must be stripped");
+        assert_eq!(out, Some(ItemStack::new(54, 1, 0)));
+
+        // Positive regression: written book pages MAY contain '\n', and clean UTF-8 display text is kept.
+        let mut book_disp = NbtCompound::new();
+        book_disp.insert("Name", "§e圣剑 Excalibur");
+        book_disp.insert(
+            "Lore",
+            NbtTag::List(vec![NbtTag::String("§7Clean lore line".to_string())]),
+        );
+        let mut book_root = NbtCompound::new();
+        book_root.insert("display", book_disp);
+        book_root.insert(
+            "pages",
+            NbtTag::List(vec![NbtTag::String("Line 1\nLine 2".to_string())]),
+        );
+        let book_bytes = rustmc_nbt::to_bytes("", &book_root).expect("encode clean book");
+        let clean_book = ItemStack::new(387, 1, 0).with_nbt(book_bytes);
+        let (sanitized, modified) = sanitize_creative_item(Some(clean_book.clone()));
+        assert!(!modified, "clean display text and book page newlines must be preserved");
+        assert_eq!(sanitized, Some(clean_book));
+    }
+
+    fn drain_test_receiver(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::server::OutboundPacket>,
+    ) -> Vec<PlayClientbound> {
+        use crate::server::OutboundPacket;
+        use bytes::BytesMut;
+        use rustmc_protocol::{PacketCodec, PacketDecode, PacketReader};
+
+        let mut out = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            match pkt {
+                OutboundPacket::Play(play) => out.push(*play),
+                OutboundPacket::PreFramed(frame) | OutboundPacket::PreFramedLowPriority(frame) => {
+                    let mut codec = PacketCodec::new();
+                    let mut buf = BytesMut::from(&frame[..]);
+                    while let Ok(Some((pkt_id, payload))) = codec.try_decode_frame(&mut buf) {
+                        let mut reader = PacketReader::new(&payload);
+                        if let Ok(decoded) = PlayClientbound::decode(pkt_id, &mut reader) {
+                            out.push(decoded);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn insert_handler_test_player(
+        inner: &Arc<ServerInner>,
+        name: &str,
+        loc: Location,
+        gamemode: GameMode,
+    ) -> (
+        Arc<ConnectedPlayer>,
+        tokio::sync::mpsc::Receiver<crate::server::OutboundPacket>,
+    ) {
+        use rustmc_types::GameProfile;
+        use rustmc_world::PlayerState;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let profile = GameProfile::offline(name);
+        let eid = inner.entity_ids.allocate();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let mut state = PlayerState::new(eid, profile.clone(), loc, gamemode, addr);
+        for cpos in chunks_in_radius(loc.chunk_pos(), state.view_distance as i32) {
+            state.loaded_chunks.insert(cpos);
+        }
+        let default_world = inner.default_world_name.clone();
+        let (player, rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            47,
+            "1.8.9".to_string(),
+            default_world.clone(),
+            state,
+        );
+        player.sent_tab_players.lock().insert(profile.uuid);
+        let arc = Arc::new(player);
+        let my_chunk = loc.chunk_pos();
+        for other in inner.all_players() {
+            arc.sent_tab_players.lock().insert(other.profile.uuid);
+            other.sent_tab_players.lock().insert(profile.uuid);
+            if *other.world.read() == default_world {
+                let other_chunk = other.state.read().location.chunk_pos();
+                if arc.state.read().loaded_chunks.contains(&other_chunk) {
+                    ServerInner::track_player_link(&arc, &other);
+                }
+                if other.state.read().loaded_chunks.contains(&my_chunk) {
+                    ServerInner::track_player_link(&other, &arc);
+                }
+            }
+        }
+        inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+        (arc, rx)
+    }
+
+    #[tokio::test]
+    async fn held_item_change_ping_pong_between_empty_or_identical_slots_emits_no_equipment_broadcast(
+    ) {
+        use crate::server::ServerBuilder;
+        use rustmc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+
+        let loc = Location::new(0.0, 4.0, 0.0, 0.0, 0.0, true);
+        let (actor, _actor_rx) =
+            insert_handler_test_player(&inner, "SlotSpammer", loc, GameMode::Survival);
+        let (_viewer, mut viewer_rx) =
+            insert_handler_test_player(&inner, "SlotViewer", loc, GameMode::Survival);
+        let _ = drain_test_receiver(&mut viewer_rx);
+
+        // Ping-ponging between two empty hotbar slots (0 <-> 1) must emit ZERO EntityEquipment packets.
+        for round in 1i16..=20 {
+            let slot = round % 2;
+            handle_play_packet(&inner, &actor, PlayServerbound::HeldItemChange { slot });
+        }
+        assert_eq!(actor.state.read().inventory.held_slot(), 0);
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let eq_packets: Vec<PlayClientbound> = drain_test_receiver(&mut viewer_rx)
+            .into_iter()
+            .filter(|pkt| matches!(pkt, PlayClientbound::EntityEquipment { .. }))
+            .collect();
+        assert!(
+            eq_packets.is_empty(),
+            "ping-ponging between empty hotbar slots must emit zero EntityEquipment broadcasts, got {eq_packets:?}"
+        );
+
+        // Switching to a slot with a DIFFERENT item MUST emit EntityEquipment(slot=0, Some(sword)).
+        let sword = ItemStack::new(276, 1, 0);
+        {
+            let mut st = actor.state.write();
+            st.inventory.set_slot(HOTBAR_START + 2, Some(sword.clone()));
+            st.inventory.set_slot(HOTBAR_START + 3, Some(sword.clone()));
+        }
+        handle_play_packet(&inner, &actor, PlayServerbound::HeldItemChange { slot: 2 });
+        let mut saw_sword = false;
+        for _ in 0..10 {
+            for pkt in drain_test_receiver(&mut viewer_rx) {
+                if matches!(
+                    pkt,
+                    PlayClientbound::EntityEquipment {
+                        entity_id,
+                        slot: 0,
+                        item: Some(ref it),
+                    } if entity_id == actor.entity_id && *it == sword
+                ) {
+                    saw_sword = true;
+                }
+            }
+            if saw_sword {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_sword,
+            "switching from empty slot to sword slot must emit EntityEquipment(slot=0)"
+        );
+
+        // Switching between two slots holding IDENTICAL items (slot 2 -> slot 3) must emit ZERO EntityEquipment.
+        let _ = drain_test_receiver(&mut viewer_rx);
+        handle_play_packet(&inner, &actor, PlayServerbound::HeldItemChange { slot: 3 });
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let dup_eq_packets: Vec<PlayClientbound> = drain_test_receiver(&mut viewer_rx)
+            .into_iter()
+            .filter(|pkt| matches!(pkt, PlayClientbound::EntityEquipment { .. }))
+            .collect();
+        assert!(
+            dup_eq_packets.is_empty(),
+            "switching between two identical held items must emit zero EntityEquipment broadcasts, got {dup_eq_packets:?}"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn world_chest_noop_click_and_creative_drop_flood_are_throttled() {
+        use crate::server::ServerBuilder;
+        use rustmc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (actor, _actor_rx) =
+            insert_handler_test_player(&inner, "ChestActor", loc, GameMode::Creative);
+        let (viewer, mut viewer_rx) =
+            insert_handler_test_player(&inner, "ChestViewer", loc, GameMode::Survival);
+
+        let world_name = inner.default_world_name.clone();
+        let chest_pos = BlockPos::new(1, 4, 0);
+        inner
+            .default_world()
+            .set_block(chest_pos, BlockState::new(block::CHEST, 0));
+        let _chest_arc = inner.chest_container_arc(&world_name, chest_pos);
+        let actor_wid = 2u8;
+        let viewer_wid = 3u8;
+        inner.set_player_open_container(
+            &actor,
+            Some(OpenContainer::WorldChest {
+                window_id: actor_wid,
+                world: world_name.clone(),
+                pos: chest_pos,
+            }),
+        );
+        inner.set_player_open_container(
+            &viewer,
+            Some(OpenContainer::WorldChest {
+                window_id: viewer_wid,
+                world: world_name,
+                pos: chest_pos,
+            }),
+        );
+        let _ = drain_test_receiver(&mut viewer_rx);
+
+        // 1. No-op ClickWindow on an empty WorldChest slot with an empty cursor must emit ZERO
+        //    WindowItems broadcasts to co-viewers and ZERO EntityEquipment broadcasts.
+        for action_number in 1i16..=10 {
+            handle_play_packet(
+                &inner,
+                &actor,
+                PlayServerbound::ClickWindow {
+                    window_id: actor_wid,
+                    slot: 0,
+                    button: 0,
+                    action_number,
+                    mode: 0,
+                    clicked_item: None,
                 },
             );
         }
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let noop_broadcasts: Vec<PlayClientbound> = drain_test_receiver(&mut viewer_rx)
+            .into_iter()
+            .filter(|pkt| {
+                matches!(
+                    pkt,
+                    PlayClientbound::WindowItems { window_id, .. } if *window_id == viewer_wid
+                ) || matches!(pkt, PlayClientbound::EntityEquipment { .. })
+            })
+            .collect();
+        assert!(
+            noop_broadcasts.is_empty(),
+            "no-op WorldChest clicks must not broadcast WindowItems or EntityEquipment, got {noop_broadcasts:?}"
+        );
+
+        // 2. Positive regression: mutating a chest slot (depositing cursor item) DOES broadcast WindowItems.
+        let diamond = ItemStack::new(264, 1, 0);
+        *actor.cursor_item.lock() = Some(diamond.clone());
+        handle_play_packet(
+            &inner,
+            &actor,
+            PlayServerbound::ClickWindow {
+                window_id: actor_wid,
+                slot: 0,
+                button: 0,
+                action_number: 11,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        let saw_chest_update = drain_test_receiver(&mut viewer_rx).into_iter().any(|pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::WindowItems {
+                    window_id,
+                    ref slots,
+                } if window_id == viewer_wid
+                    && slots.first().is_some_and(|s| s.as_ref() == Some(&diamond))
+            )
+        });
+        assert!(
+            saw_chest_update,
+            "mutating a shared WorldChest slot must broadcast WindowItems to co-viewers"
+        );
+
+        // 3. CreativeInventoryAction(slot == -1) flood is rate-limited by drop_bucket (capacity 16).
+        assert!(inner.dropped_items.is_empty());
+        for _ in 0..25 {
+            handle_play_packet(
+                &inner,
+                &actor,
+                PlayServerbound::CreativeInventoryAction {
+                    slot: -1,
+                    clicked_item: Some(ItemStack::new(276, 1, 0)),
+                },
+            );
+        }
+        let spawned = inner.dropped_items.len();
+        assert!(
+            (1..=17).contains(&spawned),
+            "Creative slot=-1 drop flood must be throttled (expected 1..=17 drops, got {spawned})"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn v04_wave4_unified_drop_rate_limit_entity_cap_op_chat_and_rollback_coalescing() {
+        use crate::server::{ServerBuilder, MAX_DROPPED_ITEMS_PER_WORLD};
+        use rustmc_types::{ServerConfig, ServerLanguage};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut cfg = ServerConfig::default_for_language(ServerLanguage::En);
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let world_name = inner.default_world_name.clone();
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (dropper, mut dropper_rx) =
+            insert_handler_test_player(&inner, "SurvDropper", loc, GameMode::Survival);
+        let (observer, mut observer_rx) =
+            insert_handler_test_player(&inner, "AuditWatcher", loc, GameMode::Survival);
+        let _ = drain_test_receiver(&mut dropper_rx);
+        let _ = drain_test_receiver(&mut observer_rx);
+
+        // 1. [Major 2B] Survival PlayerDigging(status=4) drop flood is capped by drop_bucket (16)
+        //    and NEVER deletes Survival items when denied (conserves all 64 diamonds + sends SetSlot).
+        dropper
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(264, 64, 0)));
+        for _ in 0..30 {
+            handle_play_packet(
+                &inner,
+                &dropper,
+                PlayServerbound::PlayerDigging {
+                    status: 4,
+                    location: BlockPos::new(0, 0, 0),
+                    face: 0,
+                },
+            );
+        }
+        let spawned_entities = inner.dropped_items.len();
+        let dropped_diamonds: usize = inner
+            .dropped_items
+            .iter()
+            .filter(|e| e.value().item.item_id == 264)
+            .map(|e| e.value().item.count as usize)
+            .sum();
+        let remaining_diamonds = dropper
+            .state
+            .read()
+            .inventory
+            .get_slot(HOTBAR_START)
+            .as_ref()
+            .map_or(0, |s| s.count as usize);
+        assert!(
+            (1..=17).contains(&spawned_entities),
+            "Survival Q-drop flood must be throttled to <= 17 drops, got {spawned_entities}"
+        );
+        assert_eq!(
+            dropped_diamonds + remaining_diamonds,
+            64,
+            "rate-limited Survival drops must preserve all 64 diamonds without item loss"
+        );
+        assert!(
+            remaining_diamonds >= 47,
+            "expected at least 47 diamonds preserved in slot 36, got {remaining_diamonds}"
+        );
+        let dropper_resyncs = drain_test_receiver(&mut dropper_rx);
+        assert!(
+            dropper_resyncs.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot,
+                    item: Some(ref it),
+                } if *slot == HOTBAR_START as i16 && it.item_id == 264
+            )),
+            "rate-limited PlayerDigging drop must resync held slot via SetSlot"
+        );
+
+        // 2. [Major 2B] With drop_bucket exhausted, ClickWindow mode=4 and slot=-999 are ALSO
+        //    denied without deleting Survival inventory or cursor items.
+        *dropper.cursor_item.lock() = Some(ItemStack::new(388, 10, 0));
+        handle_play_packet(
+            &inner,
+            &dropper,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: -999,
+                button: 0,
+                action_number: 101,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(
+            dropper.cursor_item.lock().as_ref().map(|s| (s.item_id, s.count)),
+            Some((388, 10)),
+            "rate-limited ClickWindow slot=-999 drop must preserve cursor items"
+        );
+        *dropper.cursor_item.lock() = None;
+        handle_play_packet(
+            &inner,
+            &dropper,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: HOTBAR_START as i16,
+                button: 0,
+                action_number: 102,
+                mode: 4,
+                clicked_item: None,
+            },
+        );
+        let after_mode4_diamonds = dropper
+            .state
+            .read()
+            .inventory
+            .get_slot(HOTBAR_START)
+            .as_ref()
+            .map_or(0, |s| s.count as usize);
+        assert_eq!(
+            after_mode4_diamonds, remaining_diamonds,
+            "rate-limited ClickWindow mode=4 drop must preserve inventory slot items"
+        );
+        let click_pkts = drain_test_receiver(&mut dropper_rx);
+        let rejected_101 = click_pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::ConfirmTransaction {
+                    action_number: 101,
+                    accepted: false,
+                    ..
+                }
+            )
+        });
+        let rejected_102 = click_pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::ConfirmTransaction {
+                    action_number: 102,
+                    accepted: false,
+                    ..
+                }
+            )
+        });
+        assert!(rejected_101, "rate-limited slot=-999 must send ConfirmTransaction(accepted=false)");
+        assert!(rejected_102, "rate-limited mode=4 must send ConfirmTransaction(accepted=false)");
+
+        // 3. [Major 2B] Per-world dropped-item entity cap blocks even a fresh player with full
+        //    drop_bucket while preserving their Survival item.
+        for cap_idx in 0..MAX_DROPPED_ITEMS_PER_WORLD {
+            let far_loc = Location::new(200.0 + (cap_idx as f64) * 3.0, 4.0, 200.0, 0.0, 0.0, true);
+            inner.spawn_dropped_item_with_delay(
+                &world_name,
+                far_loc,
+                ItemStack::new(1, 1, 0),
+                200,
+                (0.0, 0.0, 0.0),
+            );
+        }
+        observer
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(266, 5, 0)));
+        handle_play_packet(
+            &inner,
+            &observer,
+            PlayServerbound::PlayerDigging {
+                status: 4,
+                location: BlockPos::new(0, 0, 0),
+                face: 0,
+            },
+        );
+        assert_eq!(
+            observer
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|s| (s.item_id, s.count)),
+            Some((266, 5)),
+            "world dropped-item cap must reject PlayerDigging drop and preserve Survival gold"
+        );
+
+        // 4. [Minor 2E] OP public chat is still rate-limited by chat_bucket while OP `/commands`
+        //    remain exempt (and non-OP `/commands` remain rate-limited).
+        let (op_player, mut op_rx) =
+            insert_handler_test_player(&inner, "OpChatter", loc, GameMode::Survival);
+        inner.permissions.add_op(op_player.profile.uuid);
+        let cmd_count = Arc::new(AtomicUsize::new(0));
+        let cmd_count_cb = Arc::clone(&cmd_count);
+        inner.events.register::<PlayerCommandPreprocessEvent, _>(
+            "op_cmd_exempt_spy",
+            rustmc_plugin::EventPriority::Normal,
+            move |ev| {
+                cmd_count_cb.fetch_add(1, Ordering::SeqCst);
+                ev.set_cancelled(true);
+            },
+        );
+        let _ = drain_test_receiver(&mut observer_rx);
+        let _ = drain_test_receiver(&mut op_rx);
+
+        for i in 0..15 {
+            handle_play_packet(
+                &inner,
+                &op_player,
+                PlayServerbound::ChatMessage {
+                    message: format!("op_public_msg_{i:02}"),
+                },
+            );
+        }
+        let obs_chat_count = drain_test_receiver(&mut observer_rx)
+            .into_iter()
+            .filter(|pkt| {
+                matches!(
+                    pkt,
+                    PlayClientbound::ChatMessage { message, .. }
+                        if message.to_plain_text().contains("op_public_msg_")
+                )
+            })
+            .count();
+        let op_warnings: Vec<String> = drain_test_receiver(&mut op_rx)
+            .into_iter()
+            .filter_map(|pkt| match pkt {
+                PlayClientbound::ChatMessage { message, .. } => {
+                    let t = message.to_plain_text();
+                    t.contains("too fast").then_some(t)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            (10..=11).contains(&obs_chat_count),
+            "OP public chat must be rate-limited to burst ~10, got {obs_chat_count}"
+        );
+        assert!(
+            op_warnings.len() >= 4,
+            "OP exceeding public chat burst must receive rate-limit warnings, got {:?}",
+            op_warnings
+        );
+        for w in &op_warnings {
+            assert!(w.is_ascii(), "English rate-limit warning must contain zero CJK: {w}");
+        }
+
+        // Immediately with chat_bucket exhausted, OP `/commands` must STILL be exempt!
+        for i in 0..15 {
+            handle_play_packet(
+                &inner,
+                &op_player,
+                PlayServerbound::ChatMessage {
+                    message: format!("/op_admin_cmd_{i}"),
+                },
+            );
+        }
+        assert_eq!(
+            cmd_count.load(Ordering::SeqCst),
+            15,
+            "OP /commands must remain exempt from chat_bucket even when public chat bucket is empty"
+        );
+
+        // 5. [Minor 2D] rollback_player_movement sends immediate PlayerPositionAndLook to actor
+        //    while coalescing observer EntityTeleport + EntityHeadLook at 20 Hz.
+        let _ = drain_test_receiver(&mut dropper_rx);
+        let _ = drain_test_receiver(&mut observer_rx);
+        for _ in 0..20 {
+            rollback_player_movement(&inner, &dropper, &world_name, loc);
+        }
+        let self_setbacks = drain_test_receiver(&mut dropper_rx)
+            .into_iter()
+            .filter(|pkt| matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }))
+            .count();
+        assert_eq!(
+            self_setbacks, 20,
+            "rolled-back player must still receive immediate PlayerPositionAndLook setbacks"
+        );
+        let immediate_obs_tp = drain_test_receiver(&mut observer_rx)
+            .into_iter()
+            .filter(|pkt| {
+                matches!(
+                    pkt,
+                    PlayClientbound::EntityTeleport { entity_id, .. }
+                        if *entity_id == dropper.entity_id
+                )
+            })
+            .count();
+        assert!(
+            immediate_obs_tp <= 2,
+            "20 rapid movement rollbacks must NOT emit 20 unthrottled observer EntityTeleports (got {immediate_obs_tp})"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let post_tick_obs_tp = drain_test_receiver(&mut observer_rx)
+            .into_iter()
+            .filter(|pkt| {
+                matches!(
+                    pkt,
+                    PlayClientbound::EntityTeleport { entity_id, .. }
+                        if *entity_id == dropper.entity_id
+                )
+            })
+            .count();
+        assert!(
+            immediate_obs_tp + post_tick_obs_tp >= 1,
+            "observers must still receive a coalesced 20 Hz EntityTeleport after rollback"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
     }
 }

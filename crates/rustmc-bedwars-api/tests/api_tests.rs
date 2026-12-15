@@ -294,3 +294,97 @@ fn all_17_bedwars_events_fire_and_cancel() {
     };
     assert_eq!(rates.emerald_ticks, Some(200));
 }
+
+#[test]
+fn bedwars_api_cross_dso_service_and_17_event_schema_ids_are_valid_and_unique() {
+    use rustmc_bedwars_api::{
+        ArenaSnapshot, BedwarsApi, CosmeticHook, CustomTrapHandler, LeaderboardEntry,
+        LeaderboardMetric, PartyHook, PlaceholderProvider, ScoreboardProvider,
+        ShopCategoryProvider, ShopItemDef, SpecialItemHandler, StatsStorageBackend,
+        TeamUpgradeHandler,
+    };
+    use rustmc_plugin::{CrossDsoService, Event, ServiceRegistry};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    // 1. Verify all 17 BedWars event types have unique non-zero CROSS_DSO_SCHEMA_IDs.
+    let event_ids: Vec<Option<u128>> = vec![
+        BedwarsPlayerJoinArenaEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsPlayerLeaveArenaEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsArenaStateChangeEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsGameStartEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsGameEndEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsBedBreakEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsPlayerKillEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsPlayerRespawnEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsTeamEliminatedEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsShopPurchaseEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsUpgradePurchaseEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsTrapTriggerEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsGeneratorSpawnEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsGeneratorUpgradeEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsSpecialItemUseEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsArenaResetEvent::CROSS_DSO_SCHEMA_ID,
+        BedwarsReconnectEvent::CROSS_DSO_SCHEMA_ID,
+    ];
+    assert_eq!(event_ids.len(), 17);
+    let mut seen = HashSet::new();
+    for maybe_id in event_ids {
+        let id = maybe_id.expect("BedWars event must define CROSS_DSO_SCHEMA_ID");
+        assert_ne!(id, 0);
+        assert!(seen.insert(id), "duplicate BedWars event schema id: {id:#x}");
+    }
+
+    // 2. Verify `Arc<dyn BedwarsApi>` implements `CrossDsoService` and works with `ServiceRegistry`.
+    let api_schema = <Arc<dyn BedwarsApi> as CrossDsoService>::SCHEMA_ID;
+    assert_ne!(api_schema, 0);
+    assert!(seen.insert(api_schema));
+
+    struct StubBedwarsApi;
+    impl BedwarsApi for StubBedwarsApi {
+        fn join_arena(&self, _: Uuid, _: &str) -> anyhow::Result<()> { Ok(()) }
+        fn join_mode(&self, _: Uuid, _: BedwarsMode) -> anyhow::Result<String> { Ok("a".into()) }
+        fn quick_join(&self, _: Uuid) -> anyhow::Result<String> { Ok("a".into()) }
+        fn leave_arena(&self, _: Uuid) -> anyhow::Result<()> { Ok(()) }
+        fn rejoin_arena(&self, _: Uuid) -> anyhow::Result<String> { Ok("a".into()) }
+        fn spectate_arena(&self, _: Uuid, _: &str) -> anyhow::Result<()> { Ok(()) }
+        fn force_start(&self, _: &str) -> anyhow::Result<()> { Ok(()) }
+        fn force_stop(&self, _: &str) -> anyhow::Result<()> { Ok(()) }
+        fn arenas(&self) -> Vec<ArenaSnapshot> { Vec::new() }
+        fn get_arena(&self, _: &str) -> Option<ArenaSnapshot> { None }
+        fn online_in_mode(&self, _: BedwarsMode) -> usize { 0 }
+        fn total_playing(&self) -> usize { 42 }
+        fn player_arena(&self, _: Uuid) -> Option<String> { None }
+        fn player_team(&self, _: Uuid) -> Option<TeamColor> { None }
+        fn get_stats(&self, _: Uuid) -> Option<BedwarsPlayerStats> { None }
+        fn top_leaderboard(&self, _: LeaderboardMetric, _: usize) -> Vec<LeaderboardEntry> {
+            Vec::new()
+        }
+        fn open_item_shop(&self, _: Uuid) -> anyhow::Result<()> { Ok(()) }
+        fn open_upgrades_shop(&self, _: Uuid) -> anyhow::Result<()> { Ok(()) }
+        fn open_quick_buy_editor(&self, _: Uuid) -> anyhow::Result<()> { Ok(()) }
+        fn register_shop_item(&self, _: ShopItemDef) {}
+        fn register_shop_category(&self, _: Arc<dyn ShopCategoryProvider>) {}
+        fn register_team_upgrade(&self, _: Arc<dyn TeamUpgradeHandler>) {}
+        fn register_trap_handler(&self, _: Arc<dyn CustomTrapHandler>) {}
+        fn register_special_item_handler(&self, _: Arc<dyn SpecialItemHandler>) {}
+        fn register_cosmetic_hook(&self, _: Arc<dyn CosmeticHook>) {}
+        fn register_scoreboard_provider(&self, _: Arc<dyn ScoreboardProvider>) {}
+        fn register_placeholder_provider(&self, _: Arc<dyn PlaceholderProvider>) {}
+        fn set_party_hook(&self, _: Arc<dyn PartyHook>) {}
+        fn set_stats_storage(&self, _: Arc<dyn StatsStorageBackend>) {}
+        fn register_arena(&self, _: ArenaConfig) -> anyhow::Result<()> { Ok(()) }
+        fn reload_arenas(&self) -> anyhow::Result<usize> { Ok(0) }
+    }
+
+    let services = ServiceRegistry::new();
+    let api: Arc<dyn BedwarsApi> = Arc::new(StubBedwarsApi);
+    services.register_scoped("bedwars", api);
+    assert!(services.contains::<Arc<dyn BedwarsApi>>());
+    assert_eq!(
+        services.get::<Arc<dyn BedwarsApi>>().unwrap().total_playing(),
+        42
+    );
+    assert!(services.remove::<Arc<dyn BedwarsApi>>());
+    assert!(!services.contains::<Arc<dyn BedwarsApi>>());
+}

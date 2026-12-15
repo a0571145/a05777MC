@@ -25,7 +25,7 @@ pub const PLUGIN_API_VERSION_SYMBOL: &[u8] = b"rustmc_plugin_api_version\0";
 /// Exported C symbol returning the plugin's compiled [`PLUGIN_ABI_FINGERPRINT`] as a [`PluginAbiSlice`].
 pub const PLUGIN_ABI_FINGERPRINT_SYMBOL: &[u8] = b"rustmc_plugin_abi_fingerprint\0";
 
-/// Exported C symbol instantiating a double-boxed `Box<Box<dyn Plugin>>` as `*mut c_void`.
+/// Exported C symbol instantiating a double-boxed dynamic plugin bridge handle as `*mut c_void`.
 pub const PLUGIN_CREATE_SYMBOL: &[u8] = b"rustmc_create_plugin\0";
 
 /// Exported C symbol destroying the double-boxed plugin pointer created by [`PLUGIN_CREATE_SYMBOL`].
@@ -63,9 +63,62 @@ fn pin_library(library: libloading::Library) {
         .push(library);
 }
 
-/// Internal panic-catching trampoline generated inside [`declare_plugin!`] so panics in a
-/// dynamic (`cdylib`) plugin's [`Plugin`] methods are caught *inside* the `cdylib` before
-/// unwinding across the dynamic library boundary.
+/// Internal borrowed-field sink passed across the dynamic (`cdylib`) plugin boundary so
+/// [`PluginMetadata`] is allocated in the host's heap while the plugin's own [`PluginMetadata`]
+/// is dropped inside the plugin DSO.
+#[doc(hidden)]
+pub trait PluginMetadataSink {
+    fn set_fields(
+        &mut self,
+        id: &str,
+        name: &str,
+        version: &str,
+        description: &str,
+        api_version: u32,
+    );
+    fn push_author(&mut self, author: &str);
+    fn push_dependency(&mut self, dependency: &str);
+}
+
+/// Internal FFI-isolated bridge trait implemented by [`DynamicPluginTrampoline`] inside
+/// [`declare_plugin!`].
+///
+/// Every method catches panics inside the plugin DSO and streams metadata/error strings to
+/// host callbacks as borrowed `&str` slices so plugin-allocated [`PluginMetadata`] and
+/// [`anyhow::Error`] values are always dropped inside the plugin DSO's allocator.
+#[doc(hidden)]
+pub trait DynamicPluginBridge: Send + Sync {
+    fn metadata_erased(
+        &self,
+        sink: &mut dyn PluginMetadataSink,
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool;
+
+    fn on_load_erased(
+        &self,
+        ctx: &PluginContext,
+        on_err: &mut dyn FnMut(&str),
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool;
+
+    fn on_enable_erased(
+        &self,
+        ctx: &PluginContext,
+        on_err: &mut dyn FnMut(&str),
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool;
+
+    fn on_disable_erased(
+        &self,
+        ctx: &PluginContext,
+        on_err: &mut dyn FnMut(&str),
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool;
+}
+
+/// Internal panic-catching, allocator-isolating trampoline generated inside [`declare_plugin!`]
+/// so panics and owned return values (`PluginMetadata`, `anyhow::Error`) never cross the
+/// dynamic (`cdylib`) boundary directly.
 #[doc(hidden)]
 pub struct DynamicPluginTrampoline<P: Plugin> {
     inner: P,
@@ -78,62 +131,220 @@ impl<P: Plugin> DynamicPluginTrampoline<P> {
     }
 }
 
-impl<P: Plugin> Plugin for DynamicPluginTrampoline<P> {
-    fn metadata(&self) -> PluginMetadata {
-        match catch_unwind(AssertUnwindSafe(|| self.inner.metadata())) {
+impl<P: Plugin> DynamicPluginBridge for DynamicPluginTrampoline<P> {
+    fn metadata_erased(
+        &self,
+        sink: &mut dyn PluginMetadataSink,
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool {
+        let meta = match catch_unwind(AssertUnwindSafe(|| self.inner.metadata())) {
             Ok(meta) => meta,
             Err(payload) => {
                 let msg = crate::panic_payload_to_string(payload);
-                tracing::error!(panic = %msg, "dynamic plugin panicked in metadata()");
-                PluginMetadata {
-                    id: String::new(),
-                    name: String::new(),
-                    version: String::new(),
-                    authors: Vec::new(),
-                    description: format!("plugin panicked in metadata(): {msg}"),
-                    dependencies: Vec::new(),
-                    api_version: 0,
-                }
+                on_panic(&msg);
+                return false;
+            }
+        };
+        sink.set_fields(
+            &meta.id,
+            &meta.name,
+            &meta.version,
+            &meta.description,
+            meta.api_version,
+        );
+        for author in &meta.authors {
+            sink.push_author(author);
+        }
+        for dep in &meta.dependencies {
+            sink.push_dependency(dep);
+        }
+        // Explicitly drop plugin-allocated `PluginMetadata` inside the plugin DSO.
+        drop(meta);
+        true
+    }
+
+    fn on_load_erased(
+        &self,
+        ctx: &PluginContext,
+        on_err: &mut dyn FnMut(&str),
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool {
+        let result = catch_unwind(AssertUnwindSafe(|| match self.inner.on_load(ctx) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(format!("{err:#}")),
+        }));
+        match result {
+            Ok(Ok(())) => true,
+            Ok(Err(msg)) => {
+                on_err(&msg);
+                false
+            }
+            Err(payload) => {
+                let msg = crate::panic_payload_to_string(payload);
+                on_panic(&msg);
+                false
             }
         }
     }
 
-    fn on_load(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-        match catch_unwind(AssertUnwindSafe(|| self.inner.on_load(ctx))) {
-            Ok(res) => res,
-            Err(payload) => Err(anyhow!(
-                "plugin panicked in on_load: {}",
-                crate::panic_payload_to_string(payload)
-            )),
+    fn on_enable_erased(
+        &self,
+        ctx: &PluginContext,
+        on_err: &mut dyn FnMut(&str),
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool {
+        let result = catch_unwind(AssertUnwindSafe(|| match self.inner.on_enable(ctx) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(format!("{err:#}")),
+        }));
+        match result {
+            Ok(Ok(())) => true,
+            Ok(Err(msg)) => {
+                on_err(&msg);
+                false
+            }
+            Err(payload) => {
+                let msg = crate::panic_payload_to_string(payload);
+                on_panic(&msg);
+                false
+            }
         }
     }
 
-    fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-        match catch_unwind(AssertUnwindSafe(|| self.inner.on_enable(ctx))) {
-            Ok(res) => res,
-            Err(payload) => Err(anyhow!(
-                "plugin panicked in on_enable: {}",
-                crate::panic_payload_to_string(payload)
-            )),
+    fn on_disable_erased(
+        &self,
+        ctx: &PluginContext,
+        on_err: &mut dyn FnMut(&str),
+        on_panic: &mut dyn FnMut(&str),
+    ) -> bool {
+        let result = catch_unwind(AssertUnwindSafe(|| match self.inner.on_disable(ctx) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(format!("{err:#}")),
+        }));
+        match result {
+            Ok(Ok(())) => true,
+            Ok(Err(msg)) => {
+                on_err(&msg);
+                false
+            }
+            Err(payload) => {
+                let msg = crate::panic_payload_to_string(payload);
+                on_panic(&msg);
+                false
+            }
+        }
+    }
+}
+
+fn call_dynamic_metadata(bridge: &dyn DynamicPluginBridge) -> anyhow::Result<PluginMetadata> {
+    struct HostMetadataBuilder {
+        populated: bool,
+        metadata: PluginMetadata,
+    }
+    impl PluginMetadataSink for HostMetadataBuilder {
+        fn set_fields(
+            &mut self,
+            id: &str,
+            name: &str,
+            version: &str,
+            description: &str,
+            api_version: u32,
+        ) {
+            self.populated = true;
+            self.metadata.id = id.to_owned();
+            self.metadata.name = name.to_owned();
+            self.metadata.version = version.to_owned();
+            self.metadata.description = description.to_owned();
+            self.metadata.api_version = api_version;
+        }
+
+        fn push_author(&mut self, author: &str) {
+            self.metadata.authors.push(author.to_owned());
+        }
+
+        fn push_dependency(&mut self, dependency: &str) {
+            self.metadata.dependencies.push(dependency.to_owned());
         }
     }
 
-    fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-        match catch_unwind(AssertUnwindSafe(|| self.inner.on_disable(ctx))) {
-            Ok(res) => res,
-            Err(payload) => Err(anyhow!(
-                "plugin panicked in on_disable: {}",
+    let mut builder = HostMetadataBuilder {
+        populated: false,
+        metadata: PluginMetadata {
+            id: String::new(),
+            name: String::new(),
+            version: String::new(),
+            authors: Vec::new(),
+            description: String::new(),
+            dependencies: Vec::new(),
+            api_version: 0,
+        },
+    };
+    let mut panic_msg: Option<String> = None;
+    let ok = match catch_unwind(AssertUnwindSafe(|| {
+        bridge.metadata_erased(&mut builder, &mut |msg| panic_msg = Some(msg.to_owned()))
+    })) {
+        Ok(ok) => ok,
+        Err(payload) => {
+            bail!(
+                "dynamic plugin panicked in metadata(): {}",
                 crate::panic_payload_to_string(payload)
-            )),
+            );
         }
+    };
+    if ok && builder.populated {
+        Ok(builder.metadata)
+    } else if let Some(msg) = panic_msg {
+        bail!("dynamic plugin panicked in metadata(): {msg}");
+    } else {
+        bail!("dynamic plugin failed to populate metadata()");
+    }
+}
+
+fn call_dynamic_lifecycle(
+    hook_name: &str,
+    invoke: impl FnOnce(&mut dyn FnMut(&str), &mut dyn FnMut(&str)) -> bool,
+) -> anyhow::Result<()> {
+    let mut err_msg: Option<String> = None;
+    let mut panic_msg: Option<String> = None;
+    let ok = match catch_unwind(AssertUnwindSafe(|| {
+        invoke(
+            &mut |msg| err_msg = Some(msg.to_owned()),
+            &mut |msg| panic_msg = Some(msg.to_owned()),
+        )
+    })) {
+        Ok(ok) => ok,
+        Err(payload) => {
+            bail!(
+                "dynamic plugin panicked in {hook_name}: {}",
+                crate::panic_payload_to_string(payload)
+            );
+        }
+    };
+    if ok {
+        Ok(())
+    } else if let Some(msg) = panic_msg {
+        bail!("dynamic plugin panicked in {hook_name}: {msg}");
+    } else {
+        bail!(
+            "{}",
+            err_msg.unwrap_or_else(|| format!("dynamic plugin failed in {hook_name}"))
+        );
     }
 }
 
 /// Exports the C ABI entry points required for dynamic (`cdylib`) plugin loading.
 ///
 /// The plugin type must implement [`Plugin`] and [`Default`]. All FFI entry points and plugin
-/// lifecycle methods are wrapped with `catch_unwind` so panics never unwind across `extern "C"`
-/// or DSO boundaries.
+/// lifecycle methods are wrapped with `catch_unwind` and borrowed-slice callbacks so panics never
+/// unwind across `extern "C"` or DSO boundaries and plugin-allocated [`PluginMetadata`] /
+/// [`anyhow::Error`] values are always dropped inside the plugin DSO.
+///
+/// # Shared Allocator Requirement
+/// Both the host server binary and every dynamically loaded `cdylib` plugin MUST use the default
+/// shared system allocator (`std::alloc::System`) with a dynamically linked C runtime (never
+/// `crt-static` or incompatible custom `#[global_allocator]` instances) so heap-owning types
+/// passed across [`crate::ServerHandle`], [`crate::EventBus`], and [`crate::ServiceRegistry`]
+/// share a single process heap.
 #[macro_export]
 macro_rules! declare_plugin {
     ($plugin_type:ty) => {
@@ -155,14 +366,18 @@ macro_rules! declare_plugin {
         pub extern "C" fn rustmc_create_plugin() -> *mut ::std::ffi::c_void {
             match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 let inner = <$plugin_type as ::std::default::Default>::default();
-                let plugin: ::std::boxed::Box<dyn $crate::Plugin> =
+                let plugin: ::std::boxed::Box<dyn $crate::loader::DynamicPluginBridge> =
                     ::std::boxed::Box::new($crate::loader::DynamicPluginTrampoline::new(inner));
-                let boxed: ::std::boxed::Box<::std::boxed::Box<dyn $crate::Plugin>> =
-                    ::std::boxed::Box::new(plugin);
+                let boxed: ::std::boxed::Box<
+                    ::std::boxed::Box<dyn $crate::loader::DynamicPluginBridge>,
+                > = ::std::boxed::Box::new(plugin);
                 ::std::boxed::Box::into_raw(boxed) as *mut ::std::ffi::c_void
             })) {
                 ::std::result::Result::Ok(ptr) => ptr,
-                ::std::result::Result::Err(_) => ::std::ptr::null_mut(),
+                ::std::result::Result::Err(payload) => {
+                    $crate::drop_panic_payload_safely(payload);
+                    ::std::ptr::null_mut()
+                }
             }
         }
 
@@ -170,11 +385,15 @@ macro_rules! declare_plugin {
         #[no_mangle]
         pub extern "C" fn rustmc_destroy_plugin(ptr: *mut ::std::ffi::c_void) {
             if !ptr.is_null() {
-                let _ = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| unsafe {
-                    let _ = ::std::boxed::Box::from_raw(
-                        ptr as *mut ::std::boxed::Box<dyn $crate::Plugin>,
-                    );
-                }));
+                if let ::std::result::Result::Err(payload) =
+                    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| unsafe {
+                        let _ = ::std::boxed::Box::from_raw(
+                            ptr as *mut ::std::boxed::Box<dyn $crate::loader::DynamicPluginBridge>,
+                        );
+                    }))
+                {
+                    $crate::drop_panic_payload_safely(payload);
+                }
             }
         }
     };
@@ -191,25 +410,107 @@ enum PluginInstance {
     Retired,
 }
 
-// SAFETY: `Plugin` requires `Send + Sync`, and `libloading::Library` is `Send + Sync`.
+// SAFETY: `Plugin` / `DynamicPluginBridge` require `Send + Sync`, and `libloading::Library` is `Send + Sync`.
 unsafe impl Send for PluginInstance {}
-// SAFETY: `Plugin` requires `Send + Sync`, and `libloading::Library` is `Send + Sync`.
+// SAFETY: `Plugin` / `DynamicPluginBridge` require `Send + Sync`, and `libloading::Library` is `Send + Sync`.
 unsafe impl Sync for PluginInstance {}
 
 impl PluginInstance {
-    fn as_plugin(&self) -> Option<&dyn Plugin> {
+    fn as_dynamic_bridge(&self) -> Option<&dyn DynamicPluginBridge> {
         match self {
-            Self::Static(plugin) => Some(plugin.as_ref()),
-            Self::Dynamic { raw, .. } => {
-                if raw.is_null() {
-                    None
-                } else {
-                    // SAFETY: `raw` is a valid non-null `*mut Box<dyn Plugin>` created by
-                    // `rustmc_create_plugin` and alive while `library` is loaded.
-                    Some(unsafe { &**(*raw as *const Box<dyn Plugin>) })
-                }
+            Self::Dynamic { raw, .. } if !raw.is_null() => {
+                // SAFETY: `raw` is a valid non-null `*mut Box<dyn DynamicPluginBridge>` created by
+                // `rustmc_create_plugin` and alive while `library` is loaded.
+                Some(unsafe { &**(*raw as *const Box<dyn DynamicPluginBridge>) })
             }
-            Self::Retired => None,
+            _ => None,
+        }
+    }
+
+    fn metadata(&self) -> anyhow::Result<PluginMetadata> {
+        match self {
+            Self::Static(plugin) => match catch_unwind(AssertUnwindSafe(|| plugin.metadata())) {
+                Ok(meta) => Ok(meta),
+                Err(payload) => bail!(
+                    "static plugin panicked in metadata(): {}",
+                    crate::panic_payload_to_string(payload)
+                ),
+            },
+            Self::Dynamic { .. } => {
+                let bridge = self
+                    .as_dynamic_bridge()
+                    .ok_or_else(|| anyhow!("dynamic plugin instance is null"))?;
+                call_dynamic_metadata(bridge)
+            }
+            Self::Retired => bail!("plugin instance is retired"),
+        }
+    }
+
+    fn on_load(&self, ctx: &PluginContext) -> anyhow::Result<()> {
+        match self {
+            Self::Static(plugin) => match catch_unwind(AssertUnwindSafe(|| plugin.on_load(ctx))) {
+                Ok(res) => res,
+                Err(payload) => Err(anyhow!(
+                    "plugin '{}' panicked in on_load: {}",
+                    ctx.plugin_id,
+                    crate::panic_payload_to_string(payload)
+                )),
+            },
+            Self::Dynamic { .. } => {
+                let Some(bridge) = self.as_dynamic_bridge() else {
+                    return Ok(());
+                };
+                call_dynamic_lifecycle("on_load", |on_err, on_panic| {
+                    bridge.on_load_erased(ctx, on_err, on_panic)
+                })
+            }
+            Self::Retired => Ok(()),
+        }
+    }
+
+    fn on_enable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
+        match self {
+            Self::Static(plugin) => match catch_unwind(AssertUnwindSafe(|| plugin.on_enable(ctx)))
+            {
+                Ok(res) => res,
+                Err(payload) => Err(anyhow!(
+                    "plugin '{}' panicked in on_enable: {}",
+                    ctx.plugin_id,
+                    crate::panic_payload_to_string(payload)
+                )),
+            },
+            Self::Dynamic { .. } => {
+                let Some(bridge) = self.as_dynamic_bridge() else {
+                    return Ok(());
+                };
+                call_dynamic_lifecycle("on_enable", |on_err, on_panic| {
+                    bridge.on_enable_erased(ctx, on_err, on_panic)
+                })
+            }
+            Self::Retired => Ok(()),
+        }
+    }
+
+    fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
+        match self {
+            Self::Static(plugin) => match catch_unwind(AssertUnwindSafe(|| plugin.on_disable(ctx)))
+            {
+                Ok(res) => res,
+                Err(payload) => Err(anyhow!(
+                    "plugin '{}' panicked in on_disable: {}",
+                    ctx.plugin_id,
+                    crate::panic_payload_to_string(payload)
+                )),
+            },
+            Self::Dynamic { .. } => {
+                let Some(bridge) = self.as_dynamic_bridge() else {
+                    return Ok(());
+                };
+                call_dynamic_lifecycle("on_disable", |on_err, on_panic| {
+                    bridge.on_disable_erased(ctx, on_err, on_panic)
+                })
+            }
+            Self::Retired => Ok(()),
         }
     }
 
@@ -266,7 +567,9 @@ impl Drop for PluginInstance {
             if !ptr.is_null() {
                 // SAFETY: `destroy` is the `rustmc_destroy_plugin` symbol from `library`,
                 // invoked while `library` is still loaded before pinning `library`.
-                let _ = catch_unwind(AssertUnwindSafe(|| unsafe { destroy(ptr) }));
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| unsafe { destroy(ptr) })) {
+                    crate::drop_panic_payload_safely(payload);
+                }
             }
             if let Some(lib) = library.take() {
                 pin_library(lib);
@@ -430,9 +733,25 @@ impl PluginManager {
 
     /// Dynamically loads a compiled `cdylib` plugin file (`.so` / `.dylib` / `.dll`).
     ///
-    /// Verifies both [`PLUGIN_API_VERSION`] and [`PLUGIN_ABI_FINGERPRINT`] before instantiating
-    /// the plugin and guarantees `rustmc_destroy_plugin` runs before library retirement.
+    /// Refuses loading if the host binary was compiled with static CRT (`crt-static`), verifies
+    /// both [`PLUGIN_API_VERSION`] and [`PLUGIN_ABI_FINGERPRINT`] before instantiating the
+    /// plugin, transfers [`PluginMetadata`] via borrowed-slice host callbacks (avoiding cross-DSO
+    /// frees), and guarantees `rustmc_destroy_plugin` runs before library retirement.
+    ///
+    /// # Shared Allocator Requirement
+    /// Both the host binary and all `cdylib` plugins must use the shared process system allocator
+    /// (`std::alloc::System` with a dynamically linked CRT; `crt-static` and mismatched custom
+    /// global allocators are unsupported).
     pub fn load_dynamic_file(&mut self, path: &Path) -> anyhow::Result<PluginMetadata> {
+        if cfg!(target_feature = "crt-static") {
+            bail!(
+                "refusing to load dynamic plugin '{}': host binary was compiled with static CRT \
+                 (`crt-static`), which breaks the shared process-heap allocator contract required \
+                 for `cdylib` plugins",
+                path.display()
+            );
+        }
+
         // SAFETY: Loading a dynamic library executes its OS loader initializers; caller
         // provides a plugin shared library compiled against RustMC's plugin ABI.
         let library = unsafe { libloading::Library::new(path) }
@@ -547,20 +866,9 @@ impl PluginManager {
             library: Some(library),
         };
 
-        let plugin_ref = instance
-            .as_plugin()
-            .ok_or_else(|| anyhow!("plugin '{}' instance missing right after creation", path.display()))?;
-        let metadata = match catch_unwind(AssertUnwindSafe(|| plugin_ref.metadata())) {
-            Ok(meta) => meta,
-            Err(payload) => bail!(
-                "plugin '{}' panicked in metadata(): {}",
-                path.display(),
-                crate::panic_payload_to_string(payload)
-            ),
-        };
-        if metadata.id.is_empty() && metadata.api_version == 0 && !metadata.description.is_empty() {
-            bail!("plugin '{}' failed: {}", path.display(), metadata.description);
-        }
+        let metadata = instance
+            .metadata()
+            .with_context(|| format!("plugin '{}' failed in metadata()", path.display()))?;
         self.validate_new_plugin(&metadata)?;
         self.plugins.push(ManagedPlugin {
             metadata: metadata.clone(),
@@ -676,18 +984,9 @@ impl PluginManager {
                 .find(|p| &p.metadata.id == id)
                 .expect("plugin resolved from self.plugins");
             let ctx = &contexts[id];
-            let Some(p) = plugin.instance.as_plugin() else {
-                continue;
-            };
             let load_result = {
                 let _scope = LifecyclePluginScope::enter(id);
-                match catch_unwind(AssertUnwindSafe(|| p.on_load(ctx))) {
-                    Ok(res) => res,
-                    Err(payload) => Err(anyhow!(
-                        "plugin '{id}' panicked in on_load: {}",
-                        crate::panic_payload_to_string(payload)
-                    )),
-                }
+                plugin.instance.on_load(ctx)
             };
             if let Err(err) = load_result {
                 self.disable_all();
@@ -711,18 +1010,9 @@ impl PluginManager {
             let ctx = contexts
                 .remove(id)
                 .expect("context prepared for every plugin");
-            let Some(p) = plugin.instance.as_plugin() else {
-                continue;
-            };
             let enable_result = {
                 let _scope = LifecyclePluginScope::enter(id);
-                match catch_unwind(AssertUnwindSafe(|| p.on_enable(&ctx))) {
-                    Ok(res) => res,
-                    Err(payload) => Err(anyhow!(
-                        "plugin '{id}' panicked in on_enable: {}",
-                        crate::panic_payload_to_string(payload)
-                    )),
-                }
+                plugin.instance.on_enable(&ctx)
             };
             if let Err(err) = enable_result {
                 self.disable_all();
@@ -747,24 +1037,12 @@ impl PluginManager {
         while let Some(id) = self.enable_order.pop() {
             if let Some(ctx) = self.active_contexts.remove(&id) {
                 if let Some(plugin) = self.plugins.iter().find(|p| p.metadata.id == id) {
-                    if let Some(p) = plugin.instance.as_plugin() {
-                        match catch_unwind(AssertUnwindSafe(|| p.on_disable(&ctx))) {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                tracing::error!(
-                                    plugin_id = %id,
-                                    error = %err,
-                                    "plugin failed during on_disable"
-                                );
-                            }
-                            Err(payload) => {
-                                tracing::error!(
-                                    plugin_id = %id,
-                                    panic = %crate::panic_payload_to_string(payload),
-                                    "plugin panicked during on_disable"
-                                );
-                            }
-                        }
+                    if let Err(err) = plugin.instance.on_disable(&ctx) {
+                        tracing::error!(
+                            plugin_id = %id,
+                            error = %err,
+                            "plugin failed during on_disable"
+                        );
                     }
                 }
             }
@@ -840,7 +1118,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn dynamic_plugin_trampoline_catches_panics_in_all_lifecycle_methods() {
+    fn dynamic_plugin_trampoline_catches_panics_and_errors_via_callback_boundary() {
         struct AllPanicPlugin;
         impl Plugin for AllPanicPlugin {
             fn metadata(&self) -> PluginMetadata {
@@ -857,12 +1135,6 @@ mod tests {
             }
         }
 
-        let trampoline = DynamicPluginTrampoline::new(AllPanicPlugin);
-        let meta = trampoline.metadata();
-        assert!(meta.id.is_empty());
-        assert_eq!(meta.api_version, 0);
-        assert!(meta.description.contains("meta boom"));
-
         let server: Arc<dyn ServerHandle> = Arc::new(MockServerHandle::new());
         let ctx = PluginContext {
             plugin_id: "p".to_string(),
@@ -876,29 +1148,199 @@ mod tests {
             services: Arc::new(ServiceRegistry::new()),
         };
 
-        assert!(trampoline
-            .on_load(&ctx)
-            .unwrap_err()
-            .to_string()
-            .contains("load boom"));
-        assert!(trampoline
-            .on_enable(&ctx)
-            .unwrap_err()
-            .to_string()
-            .contains("enable boom"));
-        assert!(trampoline
-            .on_disable(&ctx)
-            .unwrap_err()
-            .to_string()
-            .contains("disable boom"));
+        // 1. Panics in metadata/on_load/on_enable/on_disable return clean host-allocated errors
+        //    without any empty-id sentinel ambiguity.
+        let panic_trampoline = DynamicPluginTrampoline::new(AllPanicPlugin);
+        let meta_err = call_dynamic_metadata(&panic_trampoline).unwrap_err();
+        assert!(
+            meta_err.to_string().contains("meta boom"),
+            "unexpected metadata panic error: {meta_err}"
+        );
+        assert!(call_dynamic_lifecycle("on_load", |on_err, on_panic| {
+            panic_trampoline.on_load_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("load boom"));
+        assert!(call_dynamic_lifecycle("on_enable", |on_err, on_panic| {
+            panic_trampoline.on_enable_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("enable boom"));
+        assert!(call_dynamic_lifecycle("on_disable", |on_err, on_panic| {
+            panic_trampoline.on_disable_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("disable boom"));
+
+        // 2. A plugin that legitimately returns empty id + api_version 0 + non-empty description
+        //    is NOT misidentified as a metadata panic; `validate_new_plugin` rejects it cleanly.
+        struct EmptyIdPlugin;
+        impl Plugin for EmptyIdPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata {
+                    id: String::new(),
+                    name: "Empty".to_string(),
+                    version: "0.0.1".to_string(),
+                    authors: vec!["Alice".to_string()],
+                    description: "legitimate non-panic empty id".to_string(),
+                    dependencies: vec![],
+                    api_version: 0,
+                }
+            }
+            fn on_enable(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let empty_trampoline = DynamicPluginTrampoline::new(EmptyIdPlugin);
+        let empty_meta = call_dynamic_metadata(&empty_trampoline)
+            .expect("empty-id non-panicking metadata must not be confused with a panic");
+        assert!(empty_meta.id.is_empty());
+        assert_eq!(empty_meta.api_version, 0);
+        assert_eq!(empty_meta.description, "legitimate non-panic empty id");
+        let pm = PluginManager::new();
+        let val_err = pm.validate_new_plugin(&empty_meta).unwrap_err();
+        assert!(val_err.to_string().contains("id must not be empty"));
+
+        // 3. Normal metadata cloning + anyhow::Error chain transfer via borrowed callbacks.
+        struct NormalAndErrPlugin;
+        impl Plugin for NormalAndErrPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                PluginMetadata {
+                    id: "sample-dyn".to_string(),
+                    name: "Sample Dynamic".to_string(),
+                    version: "2.1.0".to_string(),
+                    authors: vec!["Alice".to_string(), "Bob".to_string()],
+                    description: "Callback-cloned metadata".to_string(),
+                    dependencies: vec!["core-dep".to_string()],
+                    api_version: PLUGIN_API_VERSION,
+                }
+            }
+            fn on_load(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn on_enable(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                Err(anyhow!("root cause")).context("outer enable failure")
+            }
+            fn on_disable(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                bail!("clean disable failure")
+            }
+        }
+        let ok_trampoline = DynamicPluginTrampoline::new(NormalAndErrPlugin);
+        let cloned_meta = call_dynamic_metadata(&ok_trampoline).unwrap();
+        assert_eq!(cloned_meta.id, "sample-dyn");
+        assert_eq!(cloned_meta.name, "Sample Dynamic");
+        assert_eq!(cloned_meta.version, "2.1.0");
+        assert_eq!(cloned_meta.authors, vec!["Alice", "Bob"]);
+        assert_eq!(cloned_meta.description, "Callback-cloned metadata");
+        assert_eq!(cloned_meta.dependencies, vec!["core-dep"]);
+        assert_eq!(cloned_meta.api_version, PLUGIN_API_VERSION);
+
+        assert!(call_dynamic_lifecycle("on_load", |on_err, on_panic| {
+            ok_trampoline.on_load_erased(&ctx, on_err, on_panic)
+        })
+        .is_ok());
+
+        let enable_err = call_dynamic_lifecycle("on_enable", |on_err, on_panic| {
+            ok_trampoline.on_enable_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(enable_err.contains("outer enable failure"), "{enable_err}");
+        assert!(enable_err.contains("root cause"), "{enable_err}");
+
+        let disable_err = call_dynamic_lifecycle("on_disable", |on_err, on_panic| {
+            ok_trampoline.on_disable_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(disable_err.contains("clean disable failure"), "{disable_err}");
+    }
+
+    struct SecondaryDropBomb;
+    impl Drop for SecondaryDropBomb {
+        fn drop(&mut self) {
+            panic!("secondary drop bomb must never be dropped");
+        }
+    }
+
+    struct DropBomb;
+    impl Drop for DropBomb {
+        fn drop(&mut self) {
+            std::panic::panic_any(SecondaryDropBomb);
+        }
+    }
+
+    #[test]
+    fn dynamic_plugin_trampoline_contains_drop_bomb() {
+        struct DropBombPlugin;
+        impl Plugin for DropBombPlugin {
+            fn metadata(&self) -> PluginMetadata {
+                std::panic::panic_any(DropBomb)
+            }
+            fn on_load(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                std::panic::panic_any(DropBomb)
+            }
+            fn on_enable(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                std::panic::panic_any(DropBomb)
+            }
+            fn on_disable(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+                std::panic::panic_any(DropBomb)
+            }
+        }
+
+        let server: Arc<dyn ServerHandle> = Arc::new(MockServerHandle::new());
+        let ctx = PluginContext {
+            plugin_id: "bomb".to_string(),
+            data_dir: PathBuf::from("."),
+            server: Arc::clone(&server),
+            events: Arc::new(EventBus::new()),
+            commands: Arc::new(CommandRegistry::new()),
+            scheduler: Arc::new(TaskScheduler::new()),
+            permissions: Arc::new(DefaultPermissionManager::new()),
+            bungee: BungeeApi::new(server),
+            services: Arc::new(ServiceRegistry::new()),
+        };
+
+        let trampoline = DynamicPluginTrampoline::new(DropBombPlugin);
+        let meta_err = call_dynamic_metadata(&trampoline).unwrap_err();
+        assert!(
+            meta_err.to_string().contains("non-string panic payload"),
+            "unexpected metadata error: {meta_err}"
+        );
+        assert!(call_dynamic_lifecycle("on_load", |on_err, on_panic| {
+            trampoline.on_load_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("non-string panic payload"));
+        assert!(call_dynamic_lifecycle("on_enable", |on_err, on_panic| {
+            trampoline.on_enable_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("non-string panic payload"));
+        assert!(call_dynamic_lifecycle("on_disable", |on_err, on_panic| {
+            trampoline.on_disable_erased(&ctx, on_err, on_panic)
+        })
+        .unwrap_err()
+        .to_string()
+        .contains("non-string panic payload"));
     }
 
     static PANIC_IN_DEFAULT: AtomicBool = AtomicBool::new(false);
     static PANIC_IN_DROP: AtomicBool = AtomicBool::new(false);
+    static DROP_BOMB_IN_DEFAULT: AtomicBool = AtomicBool::new(false);
+    static DROP_BOMB_IN_DROP: AtomicBool = AtomicBool::new(false);
 
     struct ConfigurablePanicPlugin;
     impl Default for ConfigurablePanicPlugin {
         fn default() -> Self {
+            if DROP_BOMB_IN_DEFAULT.load(Ordering::SeqCst) {
+                std::panic::panic_any(DropBomb);
+            }
             if PANIC_IN_DEFAULT.load(Ordering::SeqCst) {
                 panic!("default constructor boom");
             }
@@ -907,6 +1349,9 @@ mod tests {
     }
     impl Drop for ConfigurablePanicPlugin {
         fn drop(&mut self) {
+            if DROP_BOMB_IN_DROP.load(Ordering::SeqCst) {
+                std::panic::panic_any(DropBomb);
+            }
             if PANIC_IN_DROP.load(Ordering::SeqCst) {
                 panic!("drop boom");
             }
@@ -955,6 +1400,19 @@ mod tests {
         assert!(!raw.is_null());
         exported::rustmc_destroy_plugin(raw);
         PANIC_IN_DROP.store(false, Ordering::SeqCst);
+
+        // DropBomb in Default::default() returns null without unwinding across extern "C".
+        DROP_BOMB_IN_DEFAULT.store(true, Ordering::SeqCst);
+        let bomb_null = exported::rustmc_create_plugin();
+        assert!(bomb_null.is_null());
+        DROP_BOMB_IN_DEFAULT.store(false, Ordering::SeqCst);
+
+        // Normal create + DropBomb in Drop does not unwind across extern "C".
+        DROP_BOMB_IN_DROP.store(true, Ordering::SeqCst);
+        let raw_bomb = exported::rustmc_create_plugin();
+        assert!(!raw_bomb.is_null());
+        exported::rustmc_destroy_plugin(raw_bomb);
+        DROP_BOMB_IN_DROP.store(false, Ordering::SeqCst);
     }
 
     #[test]

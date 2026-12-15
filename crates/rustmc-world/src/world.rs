@@ -108,8 +108,9 @@ impl World {
     /// or `None` if the chunk is not currently loaded in memory.
     pub fn get_chunk_revision(&self, cpos: ChunkPos) -> Option<u64> {
         let chunk_lock = self.chunks.get(&cpos).map(|entry| Arc::clone(entry.value()))?;
-        let rev = chunk_lock.read().revision();
-        Some(rev)
+        let guard = chunk_lock.read();
+        guard.touch();
+        Some(guard.revision())
     }
 
     /// Samples all blocks in the axis-aligned box `[min_x..min_x+dx) x [min_y..min_y+dy) x [min_z..min_z+dz)`
@@ -181,6 +182,7 @@ impl World {
                 };
 
                 let guard = chunk_lock.read();
+                guard.touch();
                 let lx_lo = (x_lo - chunk_min_x) as usize;
                 let lx_len = ix_hi - ix_lo + 1;
 
@@ -230,6 +232,7 @@ impl World {
         }
         let (lx, _, lz) = pos.local_coords();
         let guard = chunk_lock.read();
+        guard.touch();
         Some(guard.get_block(lx, pos.y as usize, lz))
     }
 
@@ -249,6 +252,7 @@ impl World {
         let ly = y & 0x0F;
         let idx = crate::chunk::section_index(lx, ly, lz);
         let guard = chunk_lock.read();
+        guard.touch();
         match &guard.sections[sy] {
             Some(sec) => (sec.sky_light.get(idx), sec.block_light.get(idx)),
             None => (15, 0),
@@ -284,7 +288,8 @@ impl World {
     /// Returns an error without overwriting or caching a synthetic replacement chunk if Anvil
     /// storage fails to read an existing chunk.
     pub fn try_ensure_chunk_loaded(&self, pos: ChunkPos) -> Result<(), AnvilError> {
-        let _ = self.get_or_load_chunk(pos)?;
+        let chunk_lock = self.get_or_load_chunk(pos)?;
+        chunk_lock.read().touch();
         Ok(())
     }
 
@@ -355,6 +360,7 @@ impl World {
         match self.get_or_load_chunk_if_present(pos) {
             Ok(Some(chunk_lock)) => {
                 let guard = chunk_lock.read();
+                guard.touch();
                 guard.encode_1_8_9_chunk_data(true, sky_light)
             }
             Ok(None) => empty_void_chunk_payload_1_8_9(sky_light),
@@ -385,6 +391,7 @@ impl World {
         };
         let (lx, _, lz) = pos.local_coords();
         let guard = chunk_lock.read();
+        guard.touch();
         guard.get_block(lx, pos.y as usize, lz)
     }
 
@@ -400,6 +407,7 @@ impl World {
                 drop(guard);
                 continue;
             }
+            guard.touch();
             return Ok(f(&mut guard));
         }
     }
@@ -605,6 +613,7 @@ impl World {
             return Vec::new();
         };
         let guard = chunk_lock.read();
+        guard.touch();
         guard.block_entities.clone()
     }
 
@@ -618,6 +627,7 @@ impl World {
             return None;
         };
         let guard = chunk_lock.read();
+        guard.touch();
         guard
             .block_entities
             .iter()
@@ -651,7 +661,47 @@ impl World {
                 drop(guard);
                 continue;
             }
+            guard.touch();
             return guard.remove_block_entity(pos);
+        }
+    }
+
+    /// Returns all chunk positions currently loaded in memory.
+    pub fn loaded_chunk_positions(&self) -> Vec<ChunkPos> {
+        self.chunks.iter().map(|entry| *entry.key()).collect()
+    }
+
+    /// Returns loaded chunk positions whose `last_accessed_ms <= max_last_accessed_ms` and that
+    /// are eligible for unloading under `allow_discard_dirty`.
+    ///
+    /// Uses non-blocking `try_read()` on each chunk so contended writers are skipped rather than
+    /// stalled.
+    pub fn loaded_chunk_candidates_for_unload(
+        &self,
+        max_last_accessed_ms: u64,
+        allow_discard_dirty: bool,
+    ) -> Vec<ChunkPos> {
+        let cannot_persist = self.is_read_only() || self.storage.is_none();
+        let mut candidates = Vec::new();
+        for entry in self.chunks.iter() {
+            let Some(guard) = entry.value().try_read() else {
+                continue;
+            };
+            if guard.last_accessed_ms() > max_last_accessed_ms {
+                continue;
+            }
+            if guard.dirty && !allow_discard_dirty && cannot_persist {
+                continue;
+            }
+            candidates.push(*entry.key());
+        }
+        candidates
+    }
+
+    /// Unconditionally refreshes `last_accessed_ms` on the chunk at `pos` if currently loaded.
+    pub fn touch_chunk(&self, pos: ChunkPos) {
+        if let Some(chunk_lock) = self.chunks.get(&pos).map(|entry| Arc::clone(entry.value())) {
+            chunk_lock.read().touch_now();
         }
     }
 
@@ -660,14 +710,37 @@ impl World {
     /// Returns `Ok(true)` if the chunk was loaded and removed, or `Ok(false)` if not loaded
     /// or dirtied concurrently while saving.
     pub fn unload_chunk(&self, pos: ChunkPos) -> Result<bool, AnvilError> {
+        self.unload_chunk_if_idle(pos, u64::MAX, true)
+    }
+
+    /// Atomically unloads the chunk at `pos` if and only if its `last_accessed_ms <= max_last_accessed_ms`
+    /// and it can be unloaded safely without losing in-memory edits.
+    ///
+    /// - On writable Anvil-backed worlds, dirty chunks are saved to disk before removal.
+    /// - On read-only or storage-less worlds, dirty chunks are preserved (`Ok(false)`) unless
+    ///   `allow_discard_dirty` is `true`.
+    /// - Re-verifies both `!dirty` and `last_accessed_ms <= max_last_accessed_ms` atomically
+    ///   inside `DashMap::remove_if` to eliminate TOCTOU races with concurrent readers/writers.
+    pub fn unload_chunk_if_idle(
+        &self,
+        pos: ChunkPos,
+        max_last_accessed_ms: u64,
+        allow_discard_dirty: bool,
+    ) -> Result<bool, AnvilError> {
         let _load_guard = self.load_lock(pos).lock();
         let Some(chunk_lock) = self.chunks.get(&pos).map(|entry| Arc::clone(entry.value())) else {
             return Ok(false);
         };
         {
             let mut chunk = chunk_lock.write();
+            if chunk.last_accessed_ms() > max_last_accessed_ms {
+                return Ok(false);
+            }
             if chunk.dirty {
                 if self.is_read_only() || self.storage.is_none() {
+                    if !allow_discard_dirty {
+                        return Ok(false);
+                    }
                     chunk.dirty = false;
                 } else if let Some(storage) = &self.storage {
                     storage.save_chunk(&chunk)?;
@@ -677,17 +750,16 @@ impl World {
         }
         let removed = self
             .chunks
-            .remove_if(&pos, |_, lock| {
-                if !Arc::ptr_eq(lock, &chunk_lock) {
+            .remove_if(&pos, |_, existing| {
+                if !Arc::ptr_eq(existing, &chunk_lock) {
                     return false;
                 }
-                let mut guard = lock.write();
-                if guard.dirty {
-                    false
-                } else {
-                    guard.unloaded = true;
-                    true
+                let mut guard = existing.write();
+                if guard.dirty || guard.last_accessed_ms() > max_last_accessed_ms {
+                    return false;
                 }
+                guard.unloaded = true;
+                true
             })
             .is_some();
         Ok(removed)

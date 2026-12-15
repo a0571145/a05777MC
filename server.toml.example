@@ -35,6 +35,15 @@ compression_threshold = 256
 # 空闲连接读取超时时间（秒），超时无响应将断开连接。
 read_timeout_secs = 30
 
+# 握手与服务器列表 Ping（Handshaking / Status）阶段读超时时间（秒），防止慢连接占满半开池。
+handshake_timeout_secs = 5
+
+# 单 IP 允许同时保持的未认证（登录前）TCP 连接上限（0 表示不限制；可信 BungeeCord 代理豁免）。
+max_unauthenticated_conns_per_ip = 8
+
+# Play 阶段单连接入站包速率上限（每秒包数，突发容量为 2 倍；0 表示禁用限流）。
+max_play_packets_per_sec = 300
+
 [bungeecord]
 # 是否启用 BungeeCord / Waterfall 握手 IP 与皮肤属性转发。
 # 启用时需将 `network.online_mode` 设为 `false`，由代理端完成正版验证。
@@ -98,6 +107,9 @@ directory = "plugins"
 
 # 可选：指定优先按顺序加载的插件名称列表，其余插件随后加载。
 load_order = []
+
+# 是否启用内置示例插件 ExamplePlugin（生产环境默认关闭，也可通过 `--with-example-plugin` 开启）。
+example_plugin = false
 
 [performance]
 # 服务器目标 Tick 速率（每秒 Tick 数，20 TPS = 每 Tick 50ms）。

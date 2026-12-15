@@ -51,9 +51,17 @@ struct Cli {
     #[arg(long)]
     plugins_dir: Option<String>,
 
+    /// 服务器持久化数据目录（存放 ops.json 与 banned-players.json）
+    #[arg(long, default_value = "data")]
+    data_dir: PathBuf,
+
     /// 日志输出等级过滤（error、warn、info、debug、trace）
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// 启用内置 ExamplePlugin 示例插件（生产环境默认关闭）
+    #[arg(long)]
+    with_example_plugin: bool,
 
     /// 不自动注册内置 ExamplePlugin 示例插件
     #[arg(long)]
@@ -193,8 +201,15 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(async_main(cli, config))
 }
 
+fn should_enable_example_plugin(cli: &Cli, config: &ServerConfig) -> bool {
+    !cli.no_example_plugin
+        && config.plugins.enabled
+        && (cli.with_example_plugin || config.plugins.example_plugin)
+}
+
 async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
     let enable_lobby = !cli.no_lobby && config.plugins.enabled && cli.lobby_config.is_file();
+    let enable_example_plugin = should_enable_example_plugin(&cli, &config);
     if enable_lobby && config.world.lobby_world.is_none() {
         let bw_lobby_dir = Path::new(&config.world.maps_dir).join("bw_lobby");
         if bw_lobby_dir.is_dir() || Path::new("maps/bw_lobby").is_dir() {
@@ -203,7 +218,9 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
     }
 
     let lang = config.language;
-    let mut builder = ServerBuilder::new(config.clone()).with_config_path(cli.config.clone());
+    let mut builder = ServerBuilder::new(config.clone())
+        .with_config_path(cli.config.clone())
+        .with_data_dir(cli.data_dir.clone());
     if config.network.online_mode && config.bungeecord.enabled {
         tracing::warn!(
             "{}",
@@ -232,7 +249,7 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
         builder = builder
             .with_fallback_plugin(Box::new(LobbyPlugin::with_config_path(cli.lobby_config.clone())));
     }
-    if !cli.no_example_plugin && config.plugins.enabled {
+    if enable_example_plugin {
         builder = builder.with_fallback_plugin(Box::new(ExamplePlugin::default()));
     }
     let enable_bedwars = !cli.no_bedwars && config.plugins.enabled && cli.bedwars_config.is_file();
@@ -382,5 +399,57 @@ async fn wait_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_plugin_disabled_by_default_and_respects_flags_and_config() {
+        let mut cfg = ServerConfig::default();
+        let default_cli = Cli::try_parse_from(["rustmc-server"]).expect("parse default cli");
+        assert!(!default_cli.with_example_plugin);
+        assert!(!default_cli.no_example_plugin);
+        assert!(
+            !should_enable_example_plugin(&default_cli, &cfg),
+            "ExamplePlugin must be disabled by default in production"
+        );
+
+        let with_flag_cli = Cli::try_parse_from(["rustmc-server", "--with-example-plugin"])
+            .expect("parse --with-example-plugin");
+        assert!(should_enable_example_plugin(&with_flag_cli, &cfg));
+
+        cfg.plugins.enabled = false;
+        assert!(
+            !should_enable_example_plugin(&with_flag_cli, &cfg),
+            "plugins.enabled = false must keep ExamplePlugin disabled"
+        );
+
+        cfg.plugins.enabled = true;
+        cfg.plugins.example_plugin = true;
+        assert!(should_enable_example_plugin(&default_cli, &cfg));
+
+        let no_flag_cli = Cli::try_parse_from([
+            "rustmc-server",
+            "--with-example-plugin",
+            "--no-example-plugin",
+        ])
+        .expect("parse --no-example-plugin override");
+        assert!(
+            !should_enable_example_plugin(&no_flag_cli, &cfg),
+            "--no-example-plugin must override both --with-example-plugin and config.plugins.example_plugin"
+        );
+    }
+
+    #[test]
+    fn cli_data_dir_defaults_to_data_and_accepts_override() {
+        let default_cli = Cli::try_parse_from(["rustmc-server"]).expect("parse default cli");
+        assert_eq!(default_cli.data_dir, PathBuf::from("data"));
+
+        let custom_cli = Cli::try_parse_from(["rustmc-server", "--data-dir", "custom_data"])
+            .expect("parse --data-dir");
+        assert_eq!(custom_cli.data_dir, PathBuf::from("custom_data"));
     }
 }

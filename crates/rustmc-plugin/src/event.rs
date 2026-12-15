@@ -29,11 +29,24 @@ pub enum EventPriority {
     Monitor = 5,
 }
 
-/// Marker trait implemented automatically for any `'static + Send + Sync` event type,
-/// allowing plugins to define and fire custom event types on [`EventBus`].
-pub trait Event: Any + Send + Sync + 'static {}
-
-impl<T: Any + Send + Sync + 'static> Event for T {}
+/// Marker trait for typed events dispatched through [`EventBus`].
+///
+/// Built-in server events in `rustmc-plugin` and BedWars events in `rustmc-bedwars-api` opt into
+/// cross-`cdylib` dispatch by assigning a globally unique 128-bit [`Self::CROSS_DSO_SCHEMA_ID`].
+/// For custom same-DSO-only events, use [`EventBus::register_local`] / [`EventBus::fire_local`]
+/// without writing any `unsafe` code.
+///
+/// # Safety
+/// When [`Self::CROSS_DSO_SCHEMA_ID`] is `Some(id)`, implementors guarantee that every DSO
+/// compiling `Self` with the same `id` and [`crate::PLUGIN_ABI_FINGERPRINT`] has an identical
+/// Rust memory layout and semantics, and that `id` is globally unique to this exact event type.
+/// When [`Self::CROSS_DSO_SCHEMA_ID`] is `None`, the event is strictly restricted to same-DSO
+/// dispatch.
+pub unsafe trait Event: Any + Send + Sync + 'static {
+    /// Optional globally unique 128-bit schema identifier enabling cross-`cdylib` dispatch.
+    /// Defaults to `None` (same-DSO-only).
+    const CROSS_DSO_SCHEMA_ID: Option<u128> = None;
+}
 
 /// Trait for events whose default server action can be cancelled by a listener.
 pub trait Cancellable {
@@ -400,6 +413,48 @@ impl_cancellable!(
     AnticheatPunishEvent,
 );
 
+macro_rules! impl_builtin_cross_dso_events {
+    ($($ty:ty => $schema_id:expr),* $(,)?) => {
+        $(
+            // SAFETY: `rustmc-plugin`'s `build.rs` hashes `rustmc-plugin/src`, `rustmc-types/src`,
+            // `rustmc-bedwars-api/src`, and `Cargo.lock` into `PLUGIN_ABI_FINGERPRINT`, ensuring
+            // identical layout and semantics across any two DSOs with matching ABI fingerprints.
+            unsafe impl Event for $ty {
+                const CROSS_DSO_SCHEMA_ID: Option<u128> = Some($schema_id);
+            }
+        )*
+    };
+}
+
+impl_builtin_cross_dso_events!(
+    ServerPingEvent              => 0x524d_4345_0001_4001_8a11_7f30_9c21_0001,
+    PlayerPreLoginEvent          => 0x524d_4345_0001_4002_8a11_7f30_9c21_0002,
+    PlayerJoinEvent              => 0x524d_4345_0001_4003_8a11_7f30_9c21_0003,
+    PlayerQuitEvent              => 0x524d_4345_0001_4004_8a11_7f30_9c21_0004,
+    PlayerChatEvent              => 0x524d_4345_0001_4005_8a11_7f30_9c21_0005,
+    PlayerCommandPreprocessEvent => 0x524d_4345_0001_4006_8a11_7f30_9c21_0006,
+    PlayerMoveEvent              => 0x524d_4345_0001_4007_8a11_7f30_9c21_0007,
+    BlockBreakEvent              => 0x524d_4345_0001_4008_8a11_7f30_9c21_0008,
+    BlockPlaceEvent              => 0x524d_4345_0001_4009_8a11_7f30_9c21_0009,
+    PluginMessageEvent           => 0x524d_4345_0001_400a_8a11_7f30_9c21_000a,
+    ServerTickEvent              => 0x524d_4345_0001_400b_8a11_7f30_9c21_000b,
+    PlayerInteractEntityEvent    => 0x524d_4345_0001_400c_8a11_7f30_9c21_000c,
+    PlayerInteractEvent          => 0x524d_4345_0001_400d_8a11_7f30_9c21_000d,
+    InventoryClickEvent          => 0x524d_4345_0001_400e_8a11_7f30_9c21_000e,
+    InventoryCloseEvent          => 0x524d_4345_0001_400f_8a11_7f30_9c21_000f,
+    PlayerDamageEvent            => 0x524d_4345_0001_4010_8a11_7f30_9c21_0010,
+    PlayerDeathEvent             => 0x524d_4345_0001_4011_8a11_7f30_9c21_0011,
+    PlayerRespawnEvent           => 0x524d_4345_0001_4012_8a11_7f30_9c21_0012,
+    PlayerWorldChangeEvent       => 0x524d_4345_0001_4013_8a11_7f30_9c21_0013,
+    PlayerPickupItemEvent        => 0x524d_4345_0001_4014_8a11_7f30_9c21_0014,
+    PlayerDropItemEvent          => 0x524d_4345_0001_4015_8a11_7f30_9c21_0015,
+    PlayerItemConsumeEvent       => 0x524d_4345_0001_4016_8a11_7f30_9c21_0016,
+    PlayerShootBowEvent          => 0x524d_4345_0001_4017_8a11_7f30_9c21_0017,
+    EntityDismountEvent          => 0x524d_4345_0001_4018_8a11_7f30_9c21_0018,
+    AnticheatViolationEvent      => 0x524d_4345_0001_4019_8a11_7f30_9c21_0019,
+    AnticheatPunishEvent         => 0x524d_4345_0001_401a_8a11_7f30_9c21_001a,
+);
+
 /// Opaque handle identifying a registered event listener.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct ListenerId(pub u64);
@@ -407,26 +462,41 @@ pub struct ListenerId(pub u64);
 /// Layout and identity descriptor for an event type `E`.
 ///
 /// Bucketing uses owned `type_name` strings so cross-`cdylib` events find one another, while
-/// same-DSO comparisons additionally require exact [`TypeId`] equality to prevent safe-Rust
-/// type confusion between distinct local structs with identical names, sizes, and alignments.
+/// same-DSO comparisons require exact `(dso_id, TypeId)` equality and cross-DSO comparisons
+/// require an explicit [`Event::CROSS_DSO_SCHEMA_ID`], identical `(size, align)`, identical
+/// [`crate::PLUGIN_ABI_FINGERPRINT_HASH`], and zero bucket schema ambiguity.
 #[derive(Copy, Clone, Debug)]
 struct EventTypeKey {
     size: usize,
     align: usize,
     dso_id: usize,
     type_id: TypeId,
-    abi_fingerprint: &'static str,
+    abi_fingerprint_hash: u128,
+    cross_dso_schema_id: Option<u128>,
 }
 
 impl EventTypeKey {
     #[inline]
-    fn of<E: 'static>() -> Self {
+    fn of_event<E: Event>() -> Self {
         Self {
             size: std::mem::size_of::<E>(),
             align: std::mem::align_of::<E>(),
             dso_id: crate::current_dso_id(),
             type_id: TypeId::of::<E>(),
-            abi_fingerprint: crate::PLUGIN_ABI_FINGERPRINT,
+            abi_fingerprint_hash: crate::PLUGIN_ABI_FINGERPRINT_HASH,
+            cross_dso_schema_id: E::CROSS_DSO_SCHEMA_ID,
+        }
+    }
+
+    #[inline]
+    fn of_local<E: 'static>() -> Self {
+        Self {
+            size: std::mem::size_of::<E>(),
+            align: std::mem::align_of::<E>(),
+            dso_id: crate::current_dso_id(),
+            type_id: TypeId::of::<E>(),
+            abi_fingerprint_hash: crate::PLUGIN_ABI_FINGERPRINT_HASH,
+            cross_dso_schema_id: None,
         }
     }
 
@@ -438,29 +508,55 @@ impl EventTypeKey {
         if self.dso_id == other.dso_id {
             self.type_id == other.type_id
         } else {
-            !bucket_ambiguous && self.abi_fingerprint == other.abi_fingerprint
+            !bucket_ambiguous
+                && self.cross_dso_schema_id.is_some()
+                && self.cross_dso_schema_id == other.cross_dso_schema_id
+                && self.abi_fingerprint_hash == other.abi_fingerprint_hash
         }
     }
 }
 
-fn listener_bucket_has_same_dso_ambiguity(
+fn listener_bucket_has_cross_dso_schema_ambiguity(
     entries: &[ListenerEntry],
-    size: usize,
-    align: usize,
+    key: &EventTypeKey,
 ) -> bool {
+    let Some(schema_id) = key.cross_dso_schema_id else {
+        return true;
+    };
     let mut seen: Vec<(usize, TypeId)> = Vec::new();
     for entry in entries {
-        if entry.key.size == size && entry.key.align == align {
-            if seen
-                .iter()
-                .any(|(dso, tid)| *dso == entry.key.dso_id && *tid != entry.key.type_id)
-            {
-                return true;
-            }
+        if entry.key.cross_dso_schema_id != Some(schema_id) {
+            continue;
+        }
+        if entry.key.size != key.size || entry.key.align != key.align {
+            return true;
+        }
+        if seen
+            .iter()
+            .any(|(dso, tid)| *dso == entry.key.dso_id && *tid != entry.key.type_id)
+        {
+            return true;
+        }
+        if !seen.contains(&(entry.key.dso_id, entry.key.type_id)) {
             seen.push((entry.key.dso_id, entry.key.type_id));
         }
     }
     false
+}
+
+fn bucket_has_caller_schema_conflict(
+    listeners: &[PreparedListenerMeta],
+    key: &EventTypeKey,
+) -> bool {
+    let Some(schema_id) = key.cross_dso_schema_id else {
+        return false;
+    };
+    listeners.iter().any(|l| {
+        l.key.cross_dso_schema_id == Some(schema_id)
+            && ((l.key.dso_id == key.dso_id && l.key.type_id != key.type_id)
+                || l.key.size != key.size
+                || l.key.align != key.align)
+    })
 }
 
 type EventCallErasedFn = unsafe fn(*const (), *mut (), &mut dyn FnMut(&str)) -> bool;
@@ -481,8 +577,13 @@ unsafe impl Send for ErasedCallback {}
 unsafe impl Sync for ErasedCallback {}
 
 impl ErasedCallback {
-    fn new<E: Event, F: Fn(&mut E) + Send + Sync + 'static>(handler: F) -> Self {
-        unsafe fn call_erased<E: Event, F: Fn(&mut E) + Send + Sync + 'static>(
+    fn new<E: Any + Send + Sync + 'static, F: Fn(&mut E) + Send + Sync + 'static>(
+        handler: F,
+    ) -> Self {
+        unsafe fn call_erased<
+            E: Any + Send + Sync + 'static,
+            F: Fn(&mut E) + Send + Sync + 'static,
+        >(
             data: *const (),
             event_ptr: *mut (),
             on_panic: &mut dyn FnMut(&str),
@@ -619,10 +720,9 @@ impl PreparedSnapshot {
             if Some((entry.key.dso_id, entry.key.type_id)) != first_key {
                 all_same_key = false;
             }
-            let ambiguous = listener_bucket_has_same_dso_ambiguity(
+            let ambiguous = listener_bucket_has_cross_dso_schema_ambiguity(
                 all_entries_for_ambiguity,
-                entry.key.size,
-                entry.key.align,
+                &entry.key,
             );
             listeners.push(PreparedListenerMeta {
                 key: entry.key,
@@ -768,7 +868,7 @@ struct PreparedBucketGuard<'a> {
     backend: &'a HostEventBusBackend,
     bucket: Arc<PreparedBucket>,
     callbacks: Option<Arc<[Arc<ErasedCallback>]>>,
-    filter_key: Option<EventTypeKey>,
+    filter_key: Option<(EventTypeKey, bool)>,
     matched_count: usize,
     tls_tracked: bool,
 }
@@ -807,9 +907,9 @@ impl Drop for PreparedBucketGuard<'_> {
                     });
                 }
             }
-            Some(key) => {
+            Some((key, caller_conflict)) => {
                 for l in &self.bucket.listeners {
-                    if l.key.matches(&key, l.cross_dso_ambiguous) {
+                    if l.key.matches(&key, l.cross_dso_ambiguous || caller_conflict) {
                         l.in_flight.fetch_sub(1, Ordering::AcqRel);
                         l.plugin_in_flight.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -820,7 +920,7 @@ impl Drop for PreparedBucketGuard<'_> {
                 if self.tls_tracked {
                     crate::with_held_counters(|list| {
                         for l in &self.bucket.listeners {
-                            if l.key.matches(&key, l.cross_dso_ambiguous) {
+                            if l.key.matches(&key, l.cross_dso_ambiguous || caller_conflict) {
                                 crate::untrack_held_counter_in(list, &l.in_flight, 1);
                                 crate::untrack_held_counter_in(list, &l.plugin_in_flight, 1);
                             }
@@ -987,7 +1087,7 @@ impl EventBusBackend for HostEventBusBackend {
     }
 
     unsafe fn fire(&self, event_name: &str, key: EventTypeKey, event_ptr: *mut ()) {
-        let (snapshot, is_uniform_match, matched_count) = {
+        let (snapshot, is_uniform_match, caller_conflict, matched_count) = {
             let state = self.state.read();
             let snapshot_ref = if key.dso_id == self.host_dso_id {
                 if let Some(fast) = state.fast_by_type_id.get(&key.type_id) {
@@ -1011,6 +1111,11 @@ impl EventBusBackend for HostEventBusBackend {
             }
 
             let is_uniform = bucket.uniform_key == Some((key.dso_id, key.type_id));
+            let caller_conflict = if is_uniform {
+                false
+            } else {
+                bucket_has_caller_schema_conflict(&bucket.listeners, &key)
+            };
             let matched = if is_uniform {
                 let count = bucket.listeners.len();
                 for l in &bucket.listeners {
@@ -1024,7 +1129,7 @@ impl EventBusBackend for HostEventBusBackend {
             } else {
                 let mut count = 0usize;
                 for l in &bucket.listeners {
-                    if l.key.matches(&key, l.cross_dso_ambiguous) {
+                    if l.key.matches(&key, l.cross_dso_ambiguous || caller_conflict) {
                         l.in_flight.fetch_add(1, Ordering::AcqRel);
                         l.plugin_in_flight.fetch_add(1, Ordering::AcqRel);
                         count += 1;
@@ -1037,14 +1142,18 @@ impl EventBusBackend for HostEventBusBackend {
                 count
             };
 
-            (snapshot_ref.clone(), is_uniform, matched)
+            (snapshot_ref.clone(), is_uniform, caller_conflict, matched)
         };
 
         let mut guard = PreparedBucketGuard {
             backend: self,
             bucket: snapshot.bucket,
             callbacks: Some(snapshot.callbacks),
-            filter_key: if is_uniform_match { None } else { Some(key) },
+            filter_key: if is_uniform_match {
+                None
+            } else {
+                Some((key, caller_conflict))
+            },
             matched_count,
             tls_tracked: false,
         };
@@ -1059,7 +1168,7 @@ impl EventBusBackend for HostEventBusBackend {
                 }
             } else {
                 for l in &guard.bucket.listeners {
-                    if l.key.matches(&key, l.cross_dso_ambiguous) {
+                    if l.key.matches(&key, l.cross_dso_ambiguous || caller_conflict) {
                         crate::track_held_counter_in(list, &l.in_flight, 1);
                         crate::track_held_counter_in(list, &l.plugin_in_flight, 1);
                     }
@@ -1089,9 +1198,13 @@ impl EventBusBackend for HostEventBusBackend {
             }
         } else {
             for (meta, cb) in guard.bucket.listeners.iter().zip(callbacks.iter()) {
-                if meta.key.matches(&key, meta.cross_dso_ambiguous) {
-                    // SAFETY: `meta.key.matches(&key, meta.cross_dso_ambiguous)` verified type
-                    // compatibility and caller guarantees `event_ptr` points to a valid `&mut E`.
+                if meta
+                    .key
+                    .matches(&key, meta.cross_dso_ambiguous || caller_conflict)
+                {
+                    // SAFETY: `meta.key.matches(&key, ...)` verified exact same-DSO `TypeId` or
+                    // matching cross-DSO schema ID + layout + ABI fingerprint without ambiguity,
+                    // and caller guarantees `event_ptr` points to a valid `&mut E`.
                     unsafe {
                         cb.invoke(event_ptr, &mut |msg| {
                             tracing::error!(
@@ -1120,10 +1233,12 @@ impl EventBusBackend for HostEventBusBackend {
             if snap.bucket.uniform_key == Some((key.dso_id, key.type_id)) {
                 snap.bucket.listeners.len()
             } else {
+                let caller_conflict =
+                    bucket_has_caller_schema_conflict(&snap.bucket.listeners, &key);
                 snap.bucket
                     .listeners
                     .iter()
-                    .filter(|l| l.key.matches(&key, l.cross_dso_ambiguous))
+                    .filter(|l| l.key.matches(&key, l.cross_dso_ambiguous || caller_conflict))
                     .count()
             }
         })
@@ -1135,7 +1250,7 @@ impl EventBusBackend for HostEventBusBackend {
     }
 }
 
-/// Thread-safe event bus supporting prioritized listeners, custom event types, and `cdylib` plugins.
+/// Thread-safe event bus supporting prioritized listeners, custom local events, and `cdylib` plugins.
 ///
 /// Internally delegates all locking, storage, and in-flight callback draining through a host-owned
 /// trait-object backend so dynamically loaded `cdylib` plugins never touch a separate
@@ -1172,7 +1287,29 @@ impl EventBus {
         F: Fn(&mut E) + Send + Sync + 'static,
     {
         let plugin_id = plugin_id.into();
-        let key = EventTypeKey::of::<E>();
+        let key = EventTypeKey::of_event::<E>();
+        let callback = ErasedCallback::new::<E, F>(handler);
+        self.backend
+            .register(&plugin_id, type_name::<E>(), key, priority, callback)
+    }
+
+    /// Registers a same-DSO-only listener for an arbitrary custom event type `E` without requiring
+    /// `unsafe impl Event`.
+    ///
+    /// Listeners registered via `register_local` are strictly keyed by `(dso_id, TypeId)` and
+    /// never match events fired from other `cdylib` DSOs.
+    pub fn register_local<E, F>(
+        &self,
+        plugin_id: impl Into<String>,
+        priority: EventPriority,
+        handler: F,
+    ) -> ListenerId
+    where
+        E: Any + Send + Sync + 'static,
+        F: Fn(&mut E) + Send + Sync + 'static,
+    {
+        let plugin_id = plugin_id.into();
+        let key = EventTypeKey::of_local::<E>();
         let callback = ErasedCallback::new::<E, F>(handler);
         self.backend
             .register(&plugin_id, type_name::<E>(), key, priority, callback)
@@ -1204,7 +1341,20 @@ impl EventBus {
     /// Snapshots the matching callbacks before releasing the lock so listeners may safely
     /// register, unregister, or fire nested events without deadlocking.
     pub fn fire<E: Event>(&self, event: &mut E) {
-        let key = EventTypeKey::of::<E>();
+        let key = EventTypeKey::of_event::<E>();
+        let ptr: *mut () = (event as *mut E).cast::<()>();
+        // SAFETY: `ptr` points to a valid, exclusively borrowed `E` matching `(type_name::<E>(), key)`
+        // for the full duration of `self.backend.fire(...)`.
+        unsafe {
+            self.backend.fire(type_name::<E>(), key, ptr);
+        }
+    }
+
+    /// Dispatches a same-DSO-only custom event `event` to matching listeners in the calling DSO.
+    ///
+    /// Events fired via `fire_local` never dispatch to listeners registered in other DSOs.
+    pub fn fire_local<E: Any + Send + Sync + 'static>(&self, event: &mut E) {
+        let key = EventTypeKey::of_local::<E>();
         let ptr: *mut () = (event as *mut E).cast::<()>();
         // SAFETY: `ptr` points to a valid, exclusively borrowed `E` matching `(type_name::<E>(), key)`
         // for the full duration of `self.backend.fire(...)`.
@@ -1215,7 +1365,13 @@ impl EventBus {
 
     /// Returns the number of registered listeners for event type `E`.
     pub fn listener_count<E: Event>(&self) -> usize {
-        let key = EventTypeKey::of::<E>();
+        let key = EventTypeKey::of_event::<E>();
+        self.backend.listener_count(type_name::<E>(), key)
+    }
+
+    /// Returns the number of registered same-DSO listeners for custom event type `E`.
+    pub fn listener_count_local<E: Any + Send + Sync + 'static>(&self) -> usize {
+        let key = EventTypeKey::of_local::<E>();
         self.backend.listener_count(type_name::<E>(), key)
     }
 
@@ -1308,5 +1464,288 @@ mod tests {
         assert!(!full_shot.is_cancelled());
         assert_eq!(full_shot.bow.item_id, 261);
         assert!((full_shot.force - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn all_26_builtin_events_have_unique_nonzero_cross_dso_schema_ids() {
+        let ids: Vec<Option<u128>> = vec![
+            ServerPingEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerPreLoginEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerJoinEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerQuitEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerChatEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerCommandPreprocessEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerMoveEvent::CROSS_DSO_SCHEMA_ID,
+            BlockBreakEvent::CROSS_DSO_SCHEMA_ID,
+            BlockPlaceEvent::CROSS_DSO_SCHEMA_ID,
+            PluginMessageEvent::CROSS_DSO_SCHEMA_ID,
+            ServerTickEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerInteractEntityEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerInteractEvent::CROSS_DSO_SCHEMA_ID,
+            InventoryClickEvent::CROSS_DSO_SCHEMA_ID,
+            InventoryCloseEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerDamageEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerDeathEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerRespawnEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerWorldChangeEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerPickupItemEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerDropItemEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerItemConsumeEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerShootBowEvent::CROSS_DSO_SCHEMA_ID,
+            EntityDismountEvent::CROSS_DSO_SCHEMA_ID,
+            AnticheatViolationEvent::CROSS_DSO_SCHEMA_ID,
+            AnticheatPunishEvent::CROSS_DSO_SCHEMA_ID,
+        ];
+        assert_eq!(ids.len(), 26);
+        let mut unique = std::collections::HashSet::new();
+        for maybe_id in ids {
+            let id = maybe_id.expect("built-in event must define CROSS_DSO_SCHEMA_ID");
+            assert_ne!(id, 0);
+            assert!(unique.insert(id), "duplicate CROSS_DSO_SCHEMA_ID: {id:#x}");
+        }
+    }
+
+    #[test]
+    fn event_bus_forbids_cross_dso_dispatch_without_matching_schema_id_and_allows_valid_schema() {
+        struct EvA(u64);
+        struct EvB(u64);
+
+        let fp = crate::PLUGIN_ABI_FINGERPRINT_HASH;
+        let dso_a = crate::current_dso_id().wrapping_add(0x100);
+        let dso_b = crate::current_dso_id().wrapping_add(0x200);
+        let schema1 = Some(0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444_u128);
+        let schema2 = Some(0xEEEE_FFFF_0000_1111_5555_6666_7777_8888_u128);
+
+        let backend = HostEventBusBackend::new();
+
+        // 1. Listener registered with `cross_dso_schema_id: None` MUST NOT receive events from another DSO.
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let lh = Arc::clone(&local_hits);
+        let key_local_a = EventTypeKey {
+            size: std::mem::size_of::<EvA>(),
+            align: std::mem::align_of::<EvA>(),
+            dso_id: dso_a,
+            type_id: TypeId::of::<EvA>(),
+            abi_fingerprint_hash: fp,
+            cross_dso_schema_id: None,
+        };
+        backend.register(
+            "plugin-a",
+            "shared::CollidingEvent",
+            key_local_a,
+            EventPriority::Normal,
+            ErasedCallback::new::<EvA, _>(move |ev| {
+                ev.0 = 0xDEAD_BEEF;
+                lh.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let key_local_b = EventTypeKey {
+            dso_id: dso_b,
+            type_id: TypeId::of::<EvB>(),
+            ..key_local_a
+        };
+        assert_eq!(backend.listener_count("shared::CollidingEvent", key_local_b), 0);
+        let mut ev_b = EvB(7);
+        unsafe {
+            backend.fire(
+                "shared::CollidingEvent",
+                key_local_b,
+                std::ptr::from_mut(&mut ev_b).cast::<()>(),
+            );
+        }
+        assert_eq!(ev_b.0, 7);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+
+        // Same-DSO exact TypeId still fires on the local listener.
+        let mut ev_a = EvA(1);
+        unsafe {
+            backend.fire(
+                "shared::CollidingEvent",
+                key_local_a,
+                std::ptr::from_mut(&mut ev_a).cast::<()>(),
+            );
+        }
+        assert_eq!(ev_a.0, 0xDEAD_BEEF);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Listener with `schema1` MUST NOT receive cross-DSO events with `None`, `schema2`,
+        //    wrong ABI fingerprint hash, or wrong size, while matching `schema1` dispatches safely.
+        let schema1_hits = Arc::new(AtomicUsize::new(0));
+        let sh = Arc::clone(&schema1_hits);
+        let key_s1_a = EventTypeKey {
+            cross_dso_schema_id: schema1,
+            ..key_local_a
+        };
+        let lid_s1_a = backend.register(
+            "plugin-a",
+            "shared::SchemaEvent",
+            key_s1_a,
+            EventPriority::Low,
+            ErasedCallback::new::<EvA, _>(move |ev| {
+                ev.0 += 10;
+                sh.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let key_s2_b = EventTypeKey {
+            cross_dso_schema_id: schema2,
+            ..key_local_b
+        };
+        let key_s1_b_wrong_fp = EventTypeKey {
+            abi_fingerprint_hash: fp ^ 0xFF,
+            cross_dso_schema_id: schema1,
+            ..key_local_b
+        };
+        let key_s1_b_wrong_size = EventTypeKey {
+            size: std::mem::size_of::<EvA>() * 2,
+            cross_dso_schema_id: schema1,
+            ..key_local_b
+        };
+        let key_s1_b_ok = EventTypeKey {
+            cross_dso_schema_id: schema1,
+            ..key_local_b
+        };
+
+        assert_eq!(backend.listener_count("shared::SchemaEvent", key_local_b), 0);
+        assert_eq!(backend.listener_count("shared::SchemaEvent", key_s2_b), 0);
+        assert_eq!(
+            backend.listener_count("shared::SchemaEvent", key_s1_b_wrong_fp),
+            0
+        );
+        assert_eq!(
+            backend.listener_count("shared::SchemaEvent", key_s1_b_wrong_size),
+            0
+        );
+        assert_eq!(backend.listener_count("shared::SchemaEvent", key_s1_b_ok), 1);
+
+        let mut payload = EvA(5);
+        for bad_key in [key_local_b, key_s2_b, key_s1_b_wrong_fp, key_s1_b_wrong_size] {
+            unsafe {
+                backend.fire(
+                    "shared::SchemaEvent",
+                    bad_key,
+                    std::ptr::from_mut(&mut payload).cast::<()>(),
+                );
+            }
+        }
+        assert_eq!(payload.0, 5);
+        assert_eq!(schema1_hits.load(Ordering::SeqCst), 0);
+
+        // Matching schema + layout + ABI fingerprint dispatches cleanly cross-DSO.
+        unsafe {
+            backend.fire(
+                "shared::SchemaEvent",
+                key_s1_b_ok,
+                std::ptr::from_mut(&mut payload).cast::<()>(),
+            );
+        }
+        assert_eq!(payload.0, 15);
+        assert_eq!(schema1_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Bucket ambiguity: if another distinct TypeId in `dso_a` claims the same `schema1`,
+        //    cross-DSO dispatch is refused!
+        let key_s1_a_conflict = EventTypeKey {
+            type_id: TypeId::of::<EvB>(),
+            ..key_s1_a
+        };
+        // First test caller-side conflict (caller in dso_a with different TypeId firing against dso_b listener).
+        let dso_b_hits = Arc::new(AtomicUsize::new(0));
+        let bh = Arc::clone(&dso_b_hits);
+        let lid_s1_b = backend.register(
+            "plugin-b",
+            "shared::SchemaEvent",
+            key_s1_b_ok,
+            EventPriority::High,
+            ErasedCallback::new::<EvA, _>(move |ev| {
+                ev.0 += 100;
+                bh.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        // Firing from dso_a with conflicting TypeId must NOT dispatch to dso_b!
+        assert_eq!(
+            backend.listener_count("shared::SchemaEvent", key_s1_a_conflict),
+            0
+        );
+        unsafe {
+            backend.fire(
+                "shared::SchemaEvent",
+                key_s1_a_conflict,
+                std::ptr::from_mut(&mut payload).cast::<()>(),
+            );
+        }
+        assert_eq!(payload.0, 15);
+        assert_eq!(dso_b_hits.load(Ordering::SeqCst), 0);
+
+        // Registering conflicting TypeId in dso_a poisons cross-DSO matching for dso_b too.
+        let lid_conflict = backend.register(
+            "plugin-a",
+            "shared::SchemaEvent",
+            key_s1_a_conflict,
+            EventPriority::Normal,
+            ErasedCallback::new::<EvA, _>(|_| {}),
+        );
+        // Firing from dso_b only matches its own exact same-DSO listener (lid_s1_b), NOT dso_a!
+        assert_eq!(backend.listener_count("shared::SchemaEvent", key_s1_b_ok), 1);
+        let prev_a_hits = schema1_hits.load(Ordering::SeqCst);
+        unsafe {
+            backend.fire(
+                "shared::SchemaEvent",
+                key_s1_b_ok,
+                std::ptr::from_mut(&mut payload).cast::<()>(),
+            );
+        }
+        assert_eq!(schema1_hits.load(Ordering::SeqCst), prev_a_hits);
+        assert_eq!(dso_b_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(payload.0, 115);
+
+        assert!(backend.unregister(lid_conflict));
+        assert!(backend.unregister(lid_s1_b));
+        assert!(backend.unregister(lid_s1_a));
+    }
+
+    #[test]
+    fn erased_callback_contains_drop_bomb_in_call_and_drop() {
+        struct SecondaryDropBomb;
+        impl Drop for SecondaryDropBomb {
+            fn drop(&mut self) {
+                panic!("secondary drop bomb must never be dropped");
+            }
+        }
+
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(SecondaryDropBomb);
+            }
+        }
+
+        struct DropBombClosure(bool);
+        impl Drop for DropBombClosure {
+            fn drop(&mut self) {
+                std::panic::panic_any(DropBomb);
+            }
+        }
+
+        let guard = DropBombClosure(true);
+        let cb = ErasedCallback::new::<ServerTickEvent, _>(move |_ev| {
+            let g = &guard;
+            if g.0 {
+                std::panic::panic_any(DropBomb);
+            }
+        });
+
+        let mut ev = ServerTickEvent { tick: 1 };
+        let mut panic_msg = None;
+        let ok = unsafe {
+            cb.invoke(std::ptr::from_mut(&mut ev).cast::<()>(), &mut |m| {
+                panic_msg = Some(m.to_owned());
+            })
+        };
+        assert!(!ok);
+        assert_eq!(panic_msg.as_deref(), Some("non-string panic payload"));
+
+        // Dropping ErasedCallback runs DropBombClosure::drop inside drop_erased without unwinding.
+        drop(cb);
     }
 }

@@ -17,7 +17,7 @@ use uuid::Uuid;
 pub const DEFAULT_CONFIG_PATH: &str = "config/owner_announcer.toml";
 
 fn default_allow_offline_username_match() -> bool {
-    true
+    false
 }
 
 /// Configuration mapping player UUIDs and lowercase usernames to broadcast lines on join.
@@ -32,9 +32,9 @@ pub struct OwnerAnnouncerConfig {
     /// Whether username-based fallback matching is permitted when the server runs with
     /// `online_mode = false`.
     ///
-    /// Defaults to `false` on [`OwnerAnnouncerConfig::default()`], and defaults to `true` when
-    /// deserialized from a TOML file that omits this field for backward compatibility with
-    /// existing username-keyed `owner_announcer.toml` files.
+    /// Defaults to `false` for security (both on [`OwnerAnnouncerConfig::default()`] and when
+    /// omitted in TOML): in offline mode only `announcements_by_uuid` matches unless explicitly
+    /// opted in via `allow_offline_username_match = true`.
     #[serde(default = "default_allow_offline_username_match")]
     pub allow_offline_username_match: bool,
 }
@@ -79,7 +79,7 @@ impl OwnerAnnouncerConfig {
         Self {
             announcements_by_uuid: HashMap::new(),
             announcements,
-            allow_offline_username_match: true,
+            allow_offline_username_match: false,
         }
     }
 
@@ -137,7 +137,7 @@ impl OwnerAnnouncerConfig {
     /// Resolves broadcast lines for `(uuid, username)`:
     /// 1. Matches `announcements_by_uuid` first (authoritative in both online and offline mode).
     /// 2. Falls back to username matching only when `online_mode` is `true` OR
-    ///    `self.allow_offline_username_match` is `true`.
+    ///    `self.allow_offline_username_match` is explicitly set to `true` (defaults to `false`).
     pub fn lookup_player(
         &self,
         uuid: Uuid,
@@ -466,6 +466,10 @@ mod tests {
     fn real_workspace_config_parses_to_sample_default() {
         let workspace_toml = include_str!("../../../config/owner_announcer.toml");
         let parsed = OwnerAnnouncerConfig::from_toml_str(workspace_toml).unwrap();
+        assert!(
+            !parsed.allow_offline_username_match,
+            "omitting allow_offline_username_match in TOML must default to false"
+        );
         assert_eq!(parsed, OwnerAnnouncerConfig::sample_default());
     }
 
@@ -642,6 +646,205 @@ admin = ["lowercase-key"]
         for res in results {
             assert_eq!(res, vec!["lowercase-key".to_string()]);
         }
+    }
+
+    #[test]
+    fn offline_mode_default_config_blocks_username_spoofing() {
+        let workspace_toml = include_str!("../../../config/owner_announcer.toml");
+        let cfg = OwnerAnnouncerConfig::from_toml_str(workspace_toml).unwrap();
+        assert!(
+            !cfg.allow_offline_username_match,
+            "workspace config omitting allow_offline_username_match must default to false"
+        );
+
+        // Under online_mode = false without explicit opt-in, username lookups must not match.
+        for spoofed in ["a05777", "A05777", "kk9x", "KK9X"] {
+            assert!(
+                cfg.lookup_player(Uuid::new_v4(), spoofed, false).is_none(),
+                "offline lookup_player must return None for {spoofed} without opt-in"
+            );
+        }
+
+        // End-to-end plugin test on an offline-mode server using the workspace config file.
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut srv_cfg = ServerConfig::default();
+        srv_cfg.network.online_mode = false;
+        server.set_config(srv_cfg);
+
+        let warn_count = Arc::new(AtomicUsize::new(0));
+        let sub = WarnCounterSubscriber {
+            warn_count: Arc::clone(&warn_count),
+        };
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(OwnerAnnouncerPlugin::with_config_path(
+                workspace_owner_toml_path(),
+            )))
+            .unwrap();
+        tracing::subscriber::with_default(sub, || {
+            manager
+                .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+                .unwrap();
+        });
+        assert_eq!(
+            warn_count.load(Ordering::Relaxed),
+            0,
+            "default allow_offline_username_match = false should not emit offline-spoofing warning"
+        );
+
+        for spoofed in ["a05777", "kk9x"] {
+            let mut ev = PlayerJoinEvent {
+                uuid: Uuid::new_v4(),
+                username: spoofed.to_string(),
+                join_message: Some(ChatComponent::text(format!("{spoofed} joined"))),
+            };
+            manager.events().fire(&mut ev);
+            assert!(
+                ev.join_message.is_some(),
+                "offline mode without opt-in must NOT suppress join_message for {spoofed}"
+            );
+            assert!(
+                server.broadcasts().is_empty(),
+                "offline mode without opt-in must NOT broadcast owner banner for {spoofed}"
+            );
+        }
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn offline_mode_uuid_match_succeeds_without_username_opt_in() {
+        let owner_uuid = Uuid::new_v4();
+        let other_uuid = Uuid::new_v4();
+        let toml_src = format!(
+            r#"
+[announcements_by_uuid]
+"{owner_uuid}" = ["§6UUID 认证服主进服！"]
+
+[announcements]
+a05777 = ["§c不应在离线模式按用户名触发"]
+"#
+        );
+        let cfg = OwnerAnnouncerConfig::from_toml_str(&toml_src).unwrap();
+        assert!(!cfg.allow_offline_username_match);
+        assert_eq!(
+            cfg.lookup_player(owner_uuid, "AnyOfflineName", false),
+            Some(&["§6UUID 认证服主进服！".to_string()][..])
+        );
+        assert!(cfg.lookup_player(other_uuid, "a05777", false).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut srv_cfg = ServerConfig::default();
+        srv_cfg.network.online_mode = false;
+        server.set_config(srv_cfg);
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(OwnerAnnouncerPlugin::with_config(cfg)))
+            .unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let mut spoofed_ev = PlayerJoinEvent {
+            uuid: other_uuid,
+            username: "a05777".to_string(),
+            join_message: Some(ChatComponent::text("a05777 joined")),
+        };
+        manager.events().fire(&mut spoofed_ev);
+        assert!(spoofed_ev.join_message.is_some());
+        assert!(server.broadcasts().is_empty());
+
+        let mut uuid_ev = PlayerJoinEvent {
+            uuid: owner_uuid,
+            username: "DifferentName".to_string(),
+            join_message: Some(ChatComponent::text("DifferentName joined")),
+        };
+        manager.events().fire(&mut uuid_ev);
+        assert!(uuid_ev.join_message.is_none());
+        assert_eq!(server.broadcasts().len(), 1);
+        assert_eq!(server.broadcasts()[0].to_plain_text(), "UUID 认证服主进服！");
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn offline_mode_explicit_opt_in_matches_usernames_and_logs_warning() {
+        let workspace_toml = include_str!("../../../config/owner_announcer.toml");
+        let opt_in_toml = format!("allow_offline_username_match = true\n{workspace_toml}");
+        let cfg = OwnerAnnouncerConfig::from_toml_str(&opt_in_toml).unwrap();
+        assert!(cfg.allow_offline_username_match);
+        assert!(cfg.lookup_player(Uuid::new_v4(), "a05777", false).is_some());
+        assert!(cfg.lookup_player(Uuid::new_v4(), "kk9x", false).is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut srv_cfg = ServerConfig::default();
+        srv_cfg.network.online_mode = false;
+        server.set_config(srv_cfg);
+
+        let warn_count = Arc::new(AtomicUsize::new(0));
+        let sub = WarnCounterSubscriber {
+            warn_count: Arc::clone(&warn_count),
+        };
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(OwnerAnnouncerPlugin::with_config(cfg)))
+            .unwrap();
+        tracing::subscriber::with_default(sub, || {
+            manager
+                .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+                .unwrap();
+        });
+        assert!(
+            warn_count.load(Ordering::Relaxed) >= 1,
+            "explicit allow_offline_username_match = true in offline mode must log startup warning"
+        );
+
+        assert_owner_join_behavior(&mut manager, &server);
+        manager.disable_all();
+    }
+
+    #[test]
+    fn online_mode_username_matching_works_with_default_config() {
+        let workspace_toml = include_str!("../../../config/owner_announcer.toml");
+        let cfg = OwnerAnnouncerConfig::from_toml_str(workspace_toml).unwrap();
+        assert!(!cfg.allow_offline_username_match);
+        assert!(cfg.lookup_player(Uuid::new_v4(), "a05777", true).is_some());
+        assert!(cfg.lookup_player(Uuid::new_v4(), "kk9x", true).is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut srv_cfg = ServerConfig::default();
+        srv_cfg.network.online_mode = true;
+        server.set_config(srv_cfg);
+
+        let warn_count = Arc::new(AtomicUsize::new(0));
+        let sub = WarnCounterSubscriber {
+            warn_count: Arc::clone(&warn_count),
+        };
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(OwnerAnnouncerPlugin::with_config(cfg)))
+            .unwrap();
+        tracing::subscriber::with_default(sub, || {
+            manager
+                .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+                .unwrap();
+        });
+        assert_eq!(
+            warn_count.load(Ordering::Relaxed),
+            0,
+            "online_mode = true must not emit offline-spoofing warning"
+        );
+
+        assert_owner_join_behavior(&mut manager, &server);
+        manager.disable_all();
     }
 
     #[test]

@@ -822,6 +822,18 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
 
     // 5. RedLegacy hits BlueFuture near the void edge -> BlueFuture falls below void_y
     //    -> Red gets credited Final Kill -> Red wins -> Stats persisted -> Arena Rollback!
+    // Wait for BlueFuture's 1-second rejoin respawn countdown (Spectator -> Survival) to complete
+    // so BedWars does not respawn BlueFuture back to team spawn after we teleport them over_void.
+    for _ in 0..40 {
+        if handle
+            .get_player(blue_uuid)
+            .is_some_and(|s| s.gamemode == rustmc_types::GameMode::Survival)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = p_blue2.collect_for(Duration::from_millis(100), true).await?;
     let start_void_y = lh_cfg.void_y + 2.0;
     let over_void = Location::new(
         blue_cfg.spawn.x,

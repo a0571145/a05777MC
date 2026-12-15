@@ -11,7 +11,9 @@ pub use config::{
     is_valid_mc_username, SkinsConfig, DEFAULT_CONFIG_PATH, DEFAULT_DATA_PATH, PERM_SKINS_ADMIN,
 };
 pub use provider::{MojangSkinProvider, SkinProvider, SkinTexture, MAX_SKIN_HTTP_BODY_BYTES};
-pub use storage::{CachedSkinEntry, SkinStorage, SkinStorageFile, MAX_CACHE_ENTRIES};
+pub use storage::{
+    CachedSkinEntry, SkinStorage, SkinStorageFile, MAX_CACHE_ENTRIES, MAX_OVERRIDE_ENTRIES,
+};
 pub use worker::{FetchWaiter, SkinFetchWorker, SubmitStatus};
 
 use crate::command::SkinCommand;

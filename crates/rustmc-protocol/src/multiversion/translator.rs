@@ -17,9 +17,10 @@ use crate::multiversion::config_phase::{
 };
 use crate::multiversion::generated;
 use crate::multiversion::items::{
-    chat_component_to_legacy_str, decode_slot, decode_untrusted_slot, encode_slot,
+    chat_component_to_legacy_str, decode_slot_with_budget, decode_untrusted_slot_with_budget,
+    encode_slot,
 };
-use crate::multiversion::nbt_text::{write_text_component, NbtValue};
+use crate::multiversion::nbt_text::{write_text_component, NbtBudget, NbtValue};
 use crate::multiversion::packet_ids::{ClientboundPacketIds, ServerboundPacketIds, NO_PACKET_ID};
 use crate::multiversion::version::ProtocolVersion;
 use crate::packets::{
@@ -277,6 +278,19 @@ pub fn encode_play_clientbound_raw_stateless(
     })
 }
 
+/// Maximum uncompressed outbound packet size allowed for `version`.
+///
+/// Vanilla `< 1.17.1` (`< 755`, including `1.8.9`) enforces a 2 MiB decompressed packet limit in
+/// `NettyCompressionDecoder`; `1.17.1+` raises it to 8 MiB ([`crate::frame::MAX_PACKET_SIZE`]).
+#[inline]
+const fn max_outbound_packet_size(version: ProtocolVersion) -> usize {
+    if version.protocol < 755 {
+        2 * 1024 * 1024
+    } else {
+        crate::frame::MAX_PACKET_SIZE
+    }
+}
+
 /// Encodes AND pre-frames one or more stateless broadcast [`PlayClientbound`] packets sequentially
 /// into a single unencrypted wire buffer `out` for `(version, compression_threshold)` so all
 /// viewers on that protocol/threshold can send all concatenated frames via ONE
@@ -295,6 +309,7 @@ pub fn preframe_stateless_packets_into(
             return None;
         }
     }
+    let max_outbound = max_outbound_packet_size(version);
     let start_len = out.len();
     TLS_STATELESS_TRANSLATOR.with(|cell| {
         let mut translator = cell.borrow_mut();
@@ -311,8 +326,9 @@ pub fn preframe_stateless_packets_into(
                 return None;
             };
             for (packet_id, payload) in raw_frames {
-                if crate::frame::try_preframe_packet_into(
+                if crate::frame::try_preframe_packet_into_with_limit(
                     compression_threshold,
+                    max_outbound,
                     packet_id,
                     &payload,
                     out,
@@ -353,10 +369,16 @@ pub fn preframe_stateless_broadcast(
     pkt: &PlayClientbound,
 ) -> Option<Vec<Bytes>> {
     let raw_frames = encode_play_clientbound_raw_stateless(version, pkt)?;
+    let max_outbound = max_outbound_packet_size(version);
     let mut framed = Vec::with_capacity(raw_frames.len());
     for (packet_id, payload) in raw_frames {
-        let frame =
-            crate::frame::try_preframe_packet(compression_threshold, packet_id, &payload).ok()?;
+        let frame = crate::frame::try_preframe_packet_with_limit(
+            compression_threshold,
+            max_outbound,
+            packet_id,
+            &payload,
+        )
+        .ok()?;
         framed.push(frame);
     }
     Some(framed)
@@ -3964,6 +3986,7 @@ impl VersionTranslator {
         }
 
         if packet_id == ids.click_window {
+            let mut nbt_budget = NbtBudget::default();
             let window_id = if ver.protocol >= 768 {
                 let raw_id = r.read_varint()?;
                 u8::try_from(raw_id).map_err(|_| ProtocolError::InvalidEnumValue {
@@ -4006,14 +4029,14 @@ impl VersionTranslator {
                     if ver.protocol >= 770 {
                         let _item = decode_hashed_stack(&mut r, ver)?;
                     } else {
-                        let _item = decode_slot(&mut r, ver)?;
+                        let _item = decode_slot_with_budget(&mut r, ver, &mut nbt_budget)?;
                     }
                 }
             }
             let wire_item = if ver.protocol >= 770 {
                 decode_hashed_stack(&mut r, ver)?
             } else {
-                decode_slot(&mut r, ver)?
+                decode_slot_with_budget(&mut r, ver, &mut nbt_budget)?
             };
             // On 1.9+ (>= 107), brewing stands have a 5th blaze-powder fuel slot at index 4.
             // Ignore clicks on slot 4 cleanly and shift wire slots >= 5 back down by 1.
@@ -4072,10 +4095,11 @@ impl VersionTranslator {
 
         if packet_id == ids.creative_inventory_action {
             let slot = r.read_i16()?;
+            let mut nbt_budget = NbtBudget::default();
             let clicked_item = if ver.protocol >= 770 {
-                decode_untrusted_slot(&mut r, ver)?
+                decode_untrusted_slot_with_budget(&mut r, ver, &mut nbt_budget)?
             } else {
-                decode_slot(&mut r, ver)?
+                decode_slot_with_budget(&mut r, ver, &mut nbt_budget)?
             };
             return Ok(Some(PlayServerbound::CreativeInventoryAction {
                 slot,
@@ -6424,6 +6448,7 @@ pub const fn canonical_modern_block_name(state: rustmc_types::BlockState) -> &'s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::multiversion::items::decode_slot;
     use crate::multiversion::nbt_text::read_text_component;
     use rustmc_types::{offline_uuid, BlockState, Difficulty, Dimension, GameMode, ItemStack};
 
@@ -12506,5 +12531,293 @@ mod tests {
         assert!(tr264.decode_v26_4_options_applied(0x05, &[]).is_ok());
         assert!(tr264.decode_v26_4_options_applied(0x05, &[0x00]).is_err());
         assert!(tr264.decode_v26_4_options_applied(0x03, &[]).is_err());
+    }
+
+    fn build_compact_compound_nbt(network_nbt: bool, empty_compounds: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(empty_compounds + 16);
+        out.push(0x0A); // root TAG_Compound
+        if !network_nbt {
+            out.extend_from_slice(&0u16.to_be_bytes()); // root name ""
+        }
+        out.push(0x09); // TAG_List
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.push(b'p');
+        out.push(0x0A); // elem_type = TAG_Compound
+        out.extend_from_slice(&(empty_compounds as i32).to_be_bytes());
+        out.resize(out.len() + empty_compounds, 0x00);
+        out.push(0x00); // root TAG_End
+        out
+    }
+
+    fn write_click_window_header(w: &mut PacketWriter, ver: ProtocolVersion, changed_count: i32) {
+        if ver.protocol >= 768 {
+            w.write_varint(0); // window_id
+        } else {
+            w.write_u8(0); // window_id
+        }
+        if ver.protocol >= 756 {
+            w.write_varint(1); // state_id
+        }
+        w.write_i16(36); // slot
+        w.write_i8(0); // button
+        w.write_varint(0); // mode = 0 (pickup)
+        w.write_varint(changed_count);
+    }
+
+    #[test]
+    fn click_window_1_20_5_shares_nbt_budget_across_changed_slots_and_carried_item() {
+        for ver in [ProtocolVersion::V1_20_6, ProtocolVersion::V1_21_4] {
+            let mut tr = VersionTranslator::new(ver);
+            let click_id = ver.serverbound_ids().click_window;
+            let sword_id = crate::multiversion::items::translate_item_id(276, 0, ver);
+            let custom_data_id =
+                generated::data_component_name_to_id(ver.protocol, "custom_data").unwrap();
+            let book_id =
+                generated::data_component_name_to_id(ver.protocol, "written_book_content").unwrap();
+
+            // Each slot has 2,000 empty compounds (~2,003 nodes, well under MAX_NBT_NODES = 32,768).
+            let custom_nbt = build_compact_compound_nbt(true, 2_000);
+            let write_heavy_custom_slot = |w: &mut PacketWriter| {
+                w.write_varint(1); // count
+                w.write_varint(sword_id);
+                w.write_varint(1); // 1 added component
+                w.write_varint(0); // 0 removed
+                w.write_varint(custom_data_id);
+                w.write_bytes(&custom_nbt);
+            };
+
+            // 1. Positive regression: 1 changed slot with 2,000 nodes decodes cleanly.
+            let mut ok_pkt = PacketWriter::new();
+            write_click_window_header(&mut ok_pkt, ver, 1);
+            ok_pkt.write_i16(36);
+            write_heavy_custom_slot(&mut ok_pkt);
+            ok_pkt.write_varint(0); // empty carried item
+            let ok_res = tr
+                .decode_play_serverbound(click_id, ok_pkt.as_slice())
+                .expect("single 2k-node changed slot must succeed");
+            assert!(matches!(ok_res, Some(PlayServerbound::ClickWindow { .. })));
+
+            // 2. Attack: 18 changed slots * ~2,003 nodes = ~36,054 > 32,768 -> rejected!
+            let mut bad_pkt = PacketWriter::new();
+            write_click_window_header(&mut bad_pkt, ver, 18);
+            for idx in 0..18i16 {
+                bad_pkt.write_i16(idx);
+                write_heavy_custom_slot(&mut bad_pkt);
+            }
+            bad_pkt.write_varint(0); // empty carried item
+            let err = tr
+                .decode_play_serverbound(click_id, bad_pkt.as_slice())
+                .expect_err("18 changed slots exceeding cumulative MAX_NBT_NODES must be rejected");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error on {ver}, got {err:?}"
+            );
+
+            // 3. Budget continuity into trailing `wire_item` (carried item):
+            //    16 changed slots * 2,003 = 32,048 (under 32,768) + carried item 2,003 = 34,051 > 32,768.
+            let mut carried_overflow = PacketWriter::new();
+            write_click_window_header(&mut carried_overflow, ver, 16);
+            for idx in 0..16i16 {
+                carried_overflow.write_i16(idx);
+                write_heavy_custom_slot(&mut carried_overflow);
+            }
+            write_heavy_custom_slot(&mut carried_overflow); // trailing carried item tips budget over
+            let err_carried = tr
+                .decode_play_serverbound(click_id, carried_overflow.as_slice())
+                .expect_err("trailing carried item must share budget with changed_slots");
+            assert!(
+                matches!(err_carried, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error on trailing wire_item ({ver}), got {err_carried:?}"
+            );
+
+            // 4. `written_book_content` pages across multiple changed slots share budget via skip_network_nbt_tag.
+            let mut book_pkt = PacketWriter::new();
+            write_click_window_header(&mut book_pkt, ver, 18);
+            for idx in 0..18i16 {
+                book_pkt.write_i16(idx);
+                book_pkt.write_varint(1);
+                book_pkt.write_varint(sword_id);
+                book_pkt.write_varint(1);
+                book_pkt.write_varint(0);
+                book_pkt.write_varint(book_id);
+                book_pkt.write_string("T");
+                book_pkt.write_bool(false);
+                book_pkt.write_string("A");
+                book_pkt.write_varint(0);
+                book_pkt.write_varint(1); // 1 page
+                book_pkt.write_bytes(&custom_nbt);
+                book_pkt.write_bool(false);
+                book_pkt.write_bool(true);
+            }
+            book_pkt.write_varint(0);
+            let err_book = tr
+                .decode_play_serverbound(click_id, book_pkt.as_slice())
+                .expect_err("18 written_book_content changed slots must exceed shared NbtBudget");
+            assert!(
+                matches!(err_book, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error for written_book_content ({ver}), got {err_book:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn click_window_1_17_to_1_20_4_shares_read_slot_nbt_budget_across_slots() {
+        for ver in [ProtocolVersion::V1_17, ProtocolVersion::V1_20_4] {
+            let mut tr = VersionTranslator::new(ver);
+            let click_id = ver.serverbound_ids().click_window;
+            let sword_id = crate::multiversion::items::translate_item_id(276, 0, ver);
+            let slot_nbt = build_compact_compound_nbt(ver.uses_network_nbt(), 2_000);
+
+            let write_legacy_slot = |w: &mut PacketWriter| {
+                w.write_bool(true);
+                w.write_varint(sword_id);
+                w.write_i8(1);
+                w.write_bytes(&slot_nbt);
+            };
+
+            // Positive regression: 1 changed slot decodes cleanly.
+            let mut ok_pkt = PacketWriter::new();
+            write_click_window_header(&mut ok_pkt, ver, 1);
+            ok_pkt.write_i16(36);
+            write_legacy_slot(&mut ok_pkt);
+            ok_pkt.write_bool(false); // empty carried item
+            let ok_res = tr
+                .decode_play_serverbound(click_id, ok_pkt.as_slice())
+                .expect("single 2k-node 1.17-1.20.4 changed slot must succeed");
+            assert!(matches!(ok_res, Some(PlayServerbound::ClickWindow { .. })));
+
+            // Negative attack: 18 changed slots * ~2,002 nodes = ~36,036 > MAX_NBT_NODES (32,768).
+            let mut bad_pkt = PacketWriter::new();
+            write_click_window_header(&mut bad_pkt, ver, 18);
+            for idx in 0..18i16 {
+                bad_pkt.write_i16(idx);
+                write_legacy_slot(&mut bad_pkt);
+            }
+            bad_pkt.write_bool(false);
+            let err = tr
+                .decode_play_serverbound(click_id, bad_pkt.as_slice())
+                .expect_err("cumulative 1.17-1.20.4 ClickWindow slot NBT must exceed NbtBudget");
+            assert!(
+                matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error on {ver}, got {err:?}"
+            );
+
+            // Budget continuity into trailing carried item (`16` changed + `1` carried > `32,768`).
+            let mut carried_pkt = PacketWriter::new();
+            write_click_window_header(&mut carried_pkt, ver, 16);
+            for idx in 0..16i16 {
+                carried_pkt.write_i16(idx);
+                write_legacy_slot(&mut carried_pkt);
+            }
+            write_legacy_slot(&mut carried_pkt);
+            let err_carried = tr
+                .decode_play_serverbound(click_id, carried_pkt.as_slice())
+                .expect_err("trailing carried item must share read_slot_nbt budget on 1.17-1.20.4");
+            assert!(
+                matches!(err_carried, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+                "expected InvalidNbt budget error on carried slot ({ver}), got {err_carried:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn creative_inventory_action_1_21_5_enforces_shared_budget_across_delimited_components() {
+        let ver = ProtocolVersion::V1_21_5;
+        let mut tr = VersionTranslator::new(ver);
+        let creative_id = ver.serverbound_ids().creative_inventory_action;
+        let sword_id = crate::multiversion::items::translate_item_id(276, 0, ver);
+        let custom_data_id =
+            generated::data_component_name_to_id(ver.protocol, "custom_data").unwrap();
+        let book_id =
+            generated::data_component_name_to_id(ver.protocol, "written_book_content").unwrap();
+
+        let chunk_12k = build_compact_compound_nbt(true, 12_000);
+        let mut book_payload = PacketWriter::new();
+        book_payload.write_string("T");
+        book_payload.write_bool(false);
+        book_payload.write_string("A");
+        book_payload.write_varint(0);
+        book_payload.write_varint(2);
+        for _ in 0..2 {
+            book_payload.write_bytes(&chunk_12k);
+            book_payload.write_bool(false);
+        }
+        book_payload.write_bool(true);
+
+        let mut pkt = PacketWriter::new();
+        pkt.write_i16(36);
+        pkt.write_varint(1); // count
+        pkt.write_varint(sword_id);
+        pkt.write_varint(2); // 2 delimited added components
+        pkt.write_varint(0); // 0 removed
+        pkt.write_varint(custom_data_id);
+        pkt.write_byte_array(&chunk_12k);
+        pkt.write_varint(book_id);
+        pkt.write_byte_array(book_payload.as_slice());
+
+        let err = tr
+            .decode_play_serverbound(creative_id, pkt.as_slice())
+            .expect_err("CreativeInventoryAction delimited budget exhaustion must not be swallowed");
+        assert!(
+            matches!(err, ProtocolError::InvalidNbt(ref m) if m.contains("budget")),
+            "expected InvalidNbt budget error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn preframe_stateless_enforces_2_mib_limit_below_protocol_755_and_reexports_ct_eq() {
+        // Compressible payload whose uncompressed frame exceeds 2 MiB (2,097,152) but stays well
+        // below 8 MiB (MAX_PACKET_SIZE) and compresses to ~2 KiB (< MAX_WIRE_FRAME_SIZE).
+        let over_2m = PlayClientbound::PluginMessage {
+            channel: "MC|Brand".to_string(),
+            data: vec![b'A'; 2 * 1024 * 1024 + 64],
+        };
+
+        for legacy_ver in [ProtocolVersion::V1_8_9, ProtocolVersion::V1_16_4] {
+            assert!(
+                preframe_stateless_broadcast(legacy_ver, 256, &over_2m).is_none(),
+                "preframe_stateless_broadcast must reject > 2 MiB payloads for {legacy_ver} (< 755)"
+            );
+            let mut out = BytesMut::from(&b"sentinel"[..]);
+            assert!(
+                preframe_stateless_packets_into(legacy_ver, 256, &[&over_2m], &mut out).is_none(),
+                "preframe_stateless_packets_into must reject > 2 MiB payloads for {legacy_ver} (< 755)"
+            );
+            assert_eq!(
+                &out[..],
+                b"sentinel",
+                "failed preframe_stateless_packets_into must leave output buffer unmodified"
+            );
+        }
+
+        // >= 755 (1.17+ / 1.21.4 protocol 769) allows compressed packets up to MAX_PACKET_SIZE (8 MiB).
+        for modern_ver in [ProtocolVersion::V1_17, ProtocolVersion::V1_21_4] {
+            let frames = preframe_stateless_broadcast(modern_ver, 256, &over_2m)
+                .unwrap_or_else(|| panic!("2 MiB + 64 compressed packet must succeed for {modern_ver}"));
+            assert_eq!(frames.len(), 1);
+            assert!(!frames[0].is_empty());
+
+            let mut out = BytesMut::new();
+            assert!(
+                preframe_stateless_packets_into(modern_ver, 256, &[&over_2m], &mut out).is_some(),
+                "preframe_stateless_packets_into must accept 2 MiB + 64 compressed packet for {modern_ver}"
+            );
+            assert!(!out.is_empty());
+        }
+
+        // Even on protocol 769, packets exceeding MAX_PACKET_SIZE (8 MiB) must still be rejected.
+        let over_8m = PlayClientbound::PluginMessage {
+            channel: "MC|Brand".to_string(),
+            data: vec![b'A'; crate::frame::MAX_PACKET_SIZE + 64],
+        };
+        assert!(
+            preframe_stateless_broadcast(ProtocolVersion::V1_21_4, 256, &over_8m).is_none(),
+            "protocol 769 must still reject payloads exceeding MAX_PACKET_SIZE (8 MiB)"
+        );
+
+        // Verify root crate `ct_eq` re-export matches `multiversion::ct_eq`.
+        assert!(crate::ct_eq(b"verify-token", b"verify-token"));
+        assert!(!crate::ct_eq(b"verify-token", b"verify-tokeN"));
+        assert!(crate::multiversion::ct_eq(b"abc", b"abc"));
     }
 }

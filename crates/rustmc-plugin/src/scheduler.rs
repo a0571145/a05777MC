@@ -707,3 +707,66 @@ impl TaskScheduler {
         self.backend.pending_count()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_api::testing::MockServerHandle;
+
+    #[test]
+    fn erased_oneshot_and_timer_contain_drop_bomb_in_call_and_drop() {
+        struct SecondaryDropBomb;
+        impl Drop for SecondaryDropBomb {
+            fn drop(&mut self) {
+                panic!("secondary drop bomb must never be dropped");
+            }
+        }
+
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(SecondaryDropBomb);
+            }
+        }
+
+        struct DropBombClosure(bool);
+        impl Drop for DropBombClosure {
+            fn drop(&mut self) {
+                std::panic::panic_any(DropBomb);
+            }
+        }
+
+        let server = MockServerHandle::new();
+
+        // ErasedOneShot::call_erased contains DropBomb.
+        let oneshot_call = ErasedOneShot::new(|_server| {
+            std::panic::panic_any(DropBomb);
+        });
+        let mut oneshot_panic = None;
+        assert!(!oneshot_call.invoke(&server, &mut |m| oneshot_panic = Some(m.to_owned())));
+        assert_eq!(oneshot_panic.as_deref(), Some("non-string panic payload"));
+
+        // ErasedOneShot::drop_erased contains DropBomb when dropped without invoking.
+        let guard_oneshot = DropBombClosure(true);
+        let oneshot_drop = ErasedOneShot::new(move |_server| {
+            let g = &guard_oneshot;
+            if g.0 {
+                std::panic::panic_any(DropBomb);
+            }
+        });
+        drop(oneshot_drop);
+
+        // ErasedTimer::call_erased and drop_erased both contain DropBomb.
+        let guard_timer = DropBombClosure(true);
+        let mut timer = ErasedTimer::new(move |_server| {
+            let g = &guard_timer;
+            if g.0 {
+                std::panic::panic_any(DropBomb);
+            }
+        });
+        let mut timer_panic = None;
+        assert!(!timer.invoke(&server, &mut |m| timer_panic = Some(m.to_owned())));
+        assert_eq!(timer_panic.as_deref(), Some("non-string panic payload"));
+        drop(timer);
+    }
+}

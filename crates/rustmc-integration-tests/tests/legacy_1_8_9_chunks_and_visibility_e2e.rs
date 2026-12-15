@@ -34,6 +34,9 @@ fn base_189_config(view_distance: u8) -> ServerConfig {
     cfg.world.lobby_world = None;
     cfg.plugins.enabled = false;
     cfg.anticheat.enabled = false;
+    // These visibility tests assert immediate full-radius chunk delivery (up to 441 chunks
+    // at vd=10) within fixed 150-430ms drains; `max_chunks_per_tick` pacing is tested separately.
+    cfg.performance.max_chunks_per_tick = 0;
     cfg
 }
 

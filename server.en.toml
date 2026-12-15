@@ -37,6 +37,15 @@ compression_threshold = 256
 # Idle connection read timeout in seconds before disconnecting unresponsive clients.
 read_timeout_secs = 30
 
+# Read timeout in seconds for Handshaking / Status (SLP) stages to prevent slow-connection exhaustion.
+handshake_timeout_secs = 5
+
+# Maximum concurrent unauthenticated (pre-Play) TCP connections per IP (0 = unlimited; trusted BungeeCord proxies exempt).
+max_unauthenticated_conns_per_ip = 8
+
+# Maximum sustained inbound Play packets per second per connection (burst = 2x; 0 = disabled).
+max_play_packets_per_sec = 300
+
 [bungeecord]
 # Enable BungeeCord / Waterfall handshake IP, UUID, and skin-property forwarding.
 # Requires `network.online_mode = false` since authentication is handled by the proxy.
@@ -100,6 +109,9 @@ directory = "plugins"
 
 # Optional priority load order for plugins; remaining plugins are loaded afterward.
 load_order = []
+
+# Load the built-in ExamplePlugin (disabled by default in production; can also be enabled via `--with-example-plugin`).
+example_plugin = false
 
 [performance]
 # Target server tick rate (20 TPS = 50ms per tick).

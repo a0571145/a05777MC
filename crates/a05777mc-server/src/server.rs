@@ -133,6 +133,7 @@ pub(crate) struct SyncedMoveState {
 /// Cache key for pre-translated, pre-compressed chunk wire frames shared across viewers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ChunkWireCacheKey {
+    pub world_id: u64,
     pub world_name: String,
     pub pos: ChunkPos,
     pub protocol: i32,
@@ -151,8 +152,9 @@ type WorldPlayerMap = Arc<RwLock<HashMap<Uuid, Arc<ConnectedPlayer>>>>;
 /// Per-protocol pre-framed broadcast cache entry `((protocol, compression_threshold), frames)`.
 type ProtoPreframeCacheEntry = ((i32, i32), Option<Vec<Arc<Bytes>>>);
 
-/// Bounded concurrent cache of pre-framed chunk packets keyed by `(world, pos, protocol, threshold)`
-/// and validated against `World::get_chunk_revision(pos)` (`0` = unloaded pure empty-void chunk).
+/// Bounded concurrent cache of pre-framed chunk packets keyed by
+/// `(world_id, world_name, pos, protocol, threshold)` and validated against
+/// `World::get_chunk_revision(pos)` (`0` = unloaded pure empty-void chunk).
 pub struct ChunkWireCache {
     entries: DashMap<ChunkWireCacheKey, CachedChunkEntry>,
     max_entries: usize,
@@ -343,6 +345,37 @@ pub(crate) struct ChunkStreamQueue {
     pub(crate) ready: HashMap<ChunkPos, Arc<[Arc<Bytes>]>>,
 }
 
+/// RAII reservation keeping [`ConnectedPlayer::pending_outbound_teleports`] non-zero while a
+/// teleport, world transfer, or setback updates `st.location` and streams chunks prior to calling
+/// [`ConnectedPlayer::send`] with `PlayerPositionAndLook`.
+///
+/// Because [`ConnectedPlayer::try_send`] performs its own `fetch_add(1)` before enqueueing
+/// `PlayerPositionAndLook`, enqueueing while this guard is alive and dropping it afterwards keeps
+/// the counter strictly `>= 1` across the entire handoff with no dip to `0` and no double-count
+/// (even on early return, full/closed channel, or panic).
+pub(crate) struct OutboundTeleportGuard<'a> {
+    player: &'a ConnectedPlayer,
+}
+
+impl<'a> OutboundTeleportGuard<'a> {
+    #[inline]
+    pub(crate) fn new(player: &'a ConnectedPlayer) -> Self {
+        player
+            .pending_outbound_teleports
+            .fetch_add(1, Ordering::AcqRel);
+        Self { player }
+    }
+}
+
+impl Drop for OutboundTeleportGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.player
+            .pending_outbound_teleports
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Returns `true` if `packet` is a critical state-synchronization packet whose loss on an
 /// overflowed outbound queue requires immediately disconnecting the stalled client.
 #[inline]
@@ -360,6 +393,16 @@ fn is_critical_play_packet(packet: &PlayClientbound) -> bool {
             | PlayClientbound::WindowItems { .. }
             | PlayClientbound::SetSlot { .. }
             | PlayClientbound::UpdateHealth { .. }
+            | PlayClientbound::BlockChange { .. }
+            | PlayClientbound::MultiBlockChange { .. }
+            | PlayClientbound::EntityVelocity { .. }
+            | PlayClientbound::Explosion { .. }
+            | PlayClientbound::EntityEffect { .. }
+            | PlayClientbound::RemoveEntityEffect { .. }
+            | PlayClientbound::ChangeGameState { .. }
+            | PlayClientbound::PlayerAbilities(_)
+            | PlayClientbound::KeepAlive { .. }
+            | PlayClientbound::UpdateViewDistance { .. }
     )
 }
 
@@ -2059,7 +2102,9 @@ impl ServerInner {
                     if guard.generation == job_gen && guard.world_name == world_name_owned {
                         guard.in_flight.remove(&cpos);
                         if let Some(frames) = frames_opt {
-                            if !frames.is_empty() && guard.pending_set.contains(&cpos) {
+                            if frames.is_empty() {
+                                guard.pending_set.remove(&cpos);
+                            } else if guard.pending_set.contains(&cpos) {
                                 guard.ready.insert(cpos, frames);
                             }
                         } else {
@@ -5092,22 +5137,18 @@ impl ServerInner {
             // Reset default vitals, effects, and visibility BEFORE firing `PlayerRespawnEvent`
             // so any health/effects/invisibility applied by respawn listeners are preserved,
             // while keeping `is_dead` and `death_in_progress` set until relocation finishes.
-            let was_sneaking = {
+            {
                 let mut st = player.state.write();
                 st.health = 20.0;
                 st.food = 20;
                 st.food_saturation = 5.0;
                 st.sprinting = false;
-                st.sneaking
-            };
+            }
             if player.invisible.load(Ordering::Relaxed) {
                 self.set_invisible(uuid, false);
             }
             self.clear_potion_effects(uuid);
             self.anticheat.on_player_respawn(uuid);
-            if was_sneaking {
-                self.anticheat.set_player_sneaking(uuid, true);
-            }
 
             let world_after_death = player.world.read().clone();
             let default_spawn = self
@@ -5220,7 +5261,7 @@ impl ServerInner {
             };
             if let Some(frames) = ready_frames {
                 prepared.push((cpos, frames));
-            } else if !allow_sync_all && idx > 0 {
+            } else if !allow_sync_all {
                 deferred.push(cpos);
             }
         }
@@ -5274,24 +5315,26 @@ impl ServerInner {
         //    and deferring cold misses + outer chunks) BEFORE mutating world/location/anticheat
         //    state so slow chunk generation cannot race with incoming old-world movement packets,
         //    drain teleport grace, or open a ghost-player window in `old_world`.
-        let view_distance = player.state.read().view_distance;
+        let pre_view_distance = player.state.read().view_distance;
         let dest_chunk = location.chunk_pos();
         let player_ver = ProtocolVersion {
             protocol: player.protocol_version,
         };
-        let (prepared_chunks, deferred_chunks) = self.prepare_immediate_chunks_for_transition(
-            &target_world,
-            dest_chunk,
-            view_distance,
-            player_ver,
-            player.compression_threshold,
-        );
+        let (mut prepared_chunks, mut deferred_chunks) = self
+            .prepare_immediate_chunks_for_transition(
+                &target_world,
+                dest_chunk,
+                pre_view_distance,
+                player_ver,
+                player.compression_threshold,
+            );
 
         // 2. Serialize the entire world/chunk transition under `player.chunk_stream_lock` so
         //    concurrent movement / ClientSettings / teleport streams can never unload newly
         //    loaded destination chunks or interleave old-world chunks on top of `world_name`.
         {
             let _stream_guard = player.chunk_stream_lock.lock();
+            let mut tp_guard: Option<OutboundTeleportGuard<'_>> = None;
             // Atomically verify under `world_index_lock` that `player` is still online with the
             // same entity_id and `world_name` is still registered (preventing ghost-player leaks
             // and `unload_world` TOCTOU races), then switch `player.world`, `player.state`, and
@@ -5307,6 +5350,7 @@ impl ServerInner {
                 if !still_online || !target_still_loaded {
                     None
                 } else {
+                    tp_guard = Some(OutboundTeleportGuard::new(&player));
                     self.anticheat
                         .on_player_teleport(uuid, world_name, location);
                     self.anticheat.exempt_player_ticks(uuid, 25);
@@ -5372,11 +5416,22 @@ impl ServerInner {
 
             player.mark_movement_synced(world_name, location);
             self.clear_player_chunk_stream(&player);
-            if player.chunk_resync_due.lock().take().is_some() {
+            let cleared_resync_due = player.chunk_resync_due.lock().take().is_some();
+            if cleared_resync_due {
                 let _ = self.pending_chunk_resync_count.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |cur| Some(cur.saturating_sub(1)),
+                );
+            }
+            let live_view_distance = player.state.read().view_distance;
+            if live_view_distance != pre_view_distance {
+                (prepared_chunks, deferred_chunks) = self.prepare_immediate_chunks_for_transition(
+                    &target_world,
+                    dest_chunk,
+                    live_view_distance,
+                    player_ver,
+                    player.compression_threshold,
                 );
             }
 
@@ -5520,6 +5575,16 @@ impl ServerInner {
                 }
             }
 
+            // If a view-distance change occurred during pre-build (or a deferred resync was just
+            // absorbed above), resize the `1.14+` client's `ClientChunkCache` before streaming.
+            if (cleared_resync_due || live_view_distance != pre_view_distance)
+                && player.protocol_version >= 477
+            {
+                player.send(PlayClientbound::UpdateViewDistance {
+                    view_distance: i32::from(live_view_distance.clamp(2, 16)),
+                });
+            }
+
             // Stream immediate destination chunks and record ONLY chunks that were actually enqueued,
             // then queue outer chunks for incremental tick-budgeted delivery.
             let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared_chunks);
@@ -5550,6 +5615,7 @@ impl ServerInner {
                 pitch: location.pitch,
                 flags: 0,
             });
+            drop(tp_guard);
 
             // Spawn new-world players and world entities located in the mover's freshly loaded chunks.
             self.sync_viewer_tracking(&player);
@@ -6097,22 +6163,29 @@ impl ServerHandle for ServerInner {
         let world_name = player.world.read().clone();
         player.reset_fall();
         *player.last_vy.lock() = 0.0;
+        let tp_guard = OutboundTeleportGuard::new(&player);
         // Arm anticheat teleport BEFORE mutating `st.location` or streaming chunks so concurrent
         // `Player`/`PlayerLook` packets cannot feed `old_loc -> location` into `Fly`/`Speed`.
         self.anticheat
             .on_player_teleport(uuid, &world_name, location);
-        let old_chunk = {
+        let (old_chunk, tp_seq) = {
             let mut st = player.state.write();
             let old_chunk = st.location.chunk_pos();
             st.location = location;
-            player.teleport_seq.fetch_add(1, Ordering::Release);
-            old_chunk
+            let tp_seq = player
+                .teleport_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            (old_chunk, tp_seq)
         };
         // Immediately sync movement anchor before streaming chunks so a concurrent tick flush
         // cannot emit stale pre-teleport coordinates while chunks are loading.
         player.mark_movement_synced(&world_name, location);
         if old_chunk != location.chunk_pos() {
-            crate::play::handler::sync_chunks_around_current_state(self, &player);
+            crate::play::handler::sync_chunks_around_current_state_ext(self, &player, true, true);
+        }
+        if player.teleport_seq.load(Ordering::Acquire) != tp_seq {
+            return Ok(());
         }
         // Refresh teleport grace right before sending PlayerPositionAndLook so chunk loading
         // duration does not drain the grace window.
@@ -6148,6 +6221,9 @@ impl ServerHandle for ServerInner {
             }
         }
 
+        if player.teleport_seq.load(Ordering::Acquire) != tp_seq {
+            return Ok(());
+        }
         player.send(PlayClientbound::PlayerPositionAndLook {
             x: location.x,
             y: location.y,
@@ -6156,6 +6232,7 @@ impl ServerHandle for ServerInner {
             pitch: location.pitch,
             flags: 0,
         });
+        drop(tp_guard);
         player.mark_movement_synced(&world_name, location);
 
         // Update viewer tracking BEFORE broadcasting EntityTeleport so viewers who just gained
@@ -7391,6 +7468,14 @@ impl ServerHandle for ServerInner {
             if effect_id == 22 {
                 *player.absorption.lock() = 4.0 * (f32::from(clamped_amp) + 1.0);
             }
+            // Register positive movement/mining buffs in anticheat BEFORE sending `EntityEffect`
+            // to eliminate the 1-packet race; keep debuffs after `send` so their activation delay
+            // never starts before the packet is queued.
+            let is_positive_buff = matches!(effect_id, 1 | 3 | 8 | 25 | 28 | 29 | 30);
+            if is_positive_buff {
+                self.anticheat
+                    .apply_potion_effect(uuid, effect_id, clamped_amp, duration_ticks);
+            }
             player.send(PlayClientbound::EntityEffect {
                 entity_id: player.entity_id,
                 effect_id,
@@ -7398,8 +7483,10 @@ impl ServerHandle for ServerInner {
                 duration: duration_ticks,
                 hide_particles: false,
             });
-            self.anticheat
-                .apply_potion_effect(uuid, effect_id, clamped_amp, duration_ticks);
+            if !is_positive_buff {
+                self.anticheat
+                    .apply_potion_effect(uuid, effect_id, clamped_amp, duration_ticks);
+            }
         } else {
             player.active_effects.lock().remove(&effect_id);
             player.effect_states.lock().remove(&effect_id);
@@ -7474,6 +7561,11 @@ impl ServerHandle for ServerInner {
         if effect_id == 22 {
             *player.absorption.lock() = 4.0 * (f32::from(clamped_amp) + 1.0);
         }
+        let is_positive_buff = matches!(effect_id, 1 | 3 | 8 | 25 | 28 | 29 | 30);
+        if is_positive_buff {
+            self.anticheat
+                .apply_potion_effect(uuid, effect_id, clamped_amp, duration_ticks);
+        }
         player.send(PlayClientbound::EntityEffect {
             entity_id: player.entity_id,
             effect_id,
@@ -7489,8 +7581,10 @@ impl ServerHandle for ServerInner {
                 metadata: player.current_metadata(),
             },
         );
-        self.anticheat
-            .apply_potion_effect(uuid, effect_id, clamped_amp, duration_ticks);
+        if !is_positive_buff {
+            self.anticheat
+                .apply_potion_effect(uuid, effect_id, clamped_amp, duration_ticks);
+        }
         true
     }
 
@@ -11095,7 +11189,8 @@ fn tick_dropped_items_with_snapshot(
                 expired_world = Some(entry.world.clone());
             } else {
                 // Re-check ground support beneath resting items every 10 ticks using non-blocking
-                // `get_block_if_loaded` so resting items never trigger Anvil disk I/O.
+                // `get_block_if_loaded_or_empty` so resting items never trigger Anvil disk I/O
+                // while still falling into known empty-void chunks.
                 if entry.on_ground && recheck_resting_ground {
                     if let Some(world) = server.worlds.get_world(&entry.world) {
                         let below_y = (entry.location.y - 0.2).floor() as i32;
@@ -11104,7 +11199,7 @@ fn tick_dropped_items_with_snapshot(
                             below_y,
                             entry.location.z.floor() as i32,
                         );
-                        if let Some(below_state) = world.get_block_if_loaded(below_pos) {
+                        if let Some(below_state) = world.get_block_if_loaded_or_empty(below_pos) {
                             if !a05777mc_world::block::is_solid(below_state.block_id()) {
                                 entry.on_ground = false;
                             }
@@ -11148,7 +11243,7 @@ fn tick_dropped_items_with_snapshot(
                             let below_pos =
                                 BlockPos::new(nx.floor() as i32, below_y, nz.floor() as i32);
                             if (0..256).contains(&below_y) {
-                                match world.get_block_if_loaded(below_pos) {
+                                match world.get_block_if_loaded_or_empty(below_pos) {
                                     None => {
                                         // Pause gravity in unloaded chunks so items do not fall into the void.
                                         in_unloaded_chunk = true;
@@ -11773,6 +11868,7 @@ fn try_get_cached_chunk_wire_frames_in(
 ) -> Option<Arc<[Arc<Bytes>]>> {
     let norm_threshold = if threshold < 0 { -1 } else { threshold };
     let key = ChunkWireCacheKey {
+        world_id: world.id(),
         world_name: world_name.to_string(),
         pos: cpos,
         protocol: version.protocol,
@@ -11817,6 +11913,7 @@ fn encode_chunk_wire_frames_impl(
 ) -> Option<Arc<[Arc<Bytes>]>> {
     let norm_threshold = if threshold < 0 { -1 } else { threshold };
     let key = ChunkWireCacheKey {
+        world_id: world.id(),
         world_name: world_name.to_string(),
         pos: cpos,
         protocol: version.protocol,
@@ -11833,21 +11930,30 @@ fn encode_chunk_wire_frames_impl(
         // cannot have newly-saved disk chunks behind an unloaded coordinate (read-only or
         // pure in-memory worlds). For writable disk-backed worlds, probe disk FIRST so a
         // chunk saved to Anvil and later unloaded is never masked by a stale `rev == 0` entry.
-        let can_use_preprobe_void_cache = world.is_read_only() || !world.has_storage();
+        let can_use_preprobe_void_cache =
+            (world.is_read_only() || !world.has_storage()) && world.is_chunk_known_empty(cpos);
         if can_use_preprobe_void_cache {
             if let Some(hit) = chunk_wire_cache.get(&key, 0) {
                 return Some(hit);
             }
         }
         // Probe disk/generator without allocating a 12.5 KiB 1.8.9 section-0 buffer:
-        // for `EmptyGenerator` chunks absent on disk, `get_block` leaves `cpos` unloaded.
-        let _ = world.get_block(BlockPos::new(
-            cpos.x.saturating_mul(16),
-            0,
-            cpos.z.saturating_mul(16),
-        ));
+        // for `EmptyGenerator` chunks absent on disk, `probe_chunk_for_wire` leaves `cpos` unloaded.
+        let probe_ok = match world.probe_chunk_for_wire(cpos) {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::error!(
+                    world = %world_name,
+                    chunk_x = cpos.x,
+                    chunk_z = cpos.z,
+                    error = %err,
+                    "Anvil 区块探测失败，跳过空虚空缓存"
+                );
+                false
+            }
+        };
         if world.get_chunk_revision(cpos).is_none() {
-            if !can_use_preprobe_void_cache {
+            if probe_ok && !can_use_preprobe_void_cache {
                 if let Some(hit) = chunk_wire_cache.get(&key, 0) {
                     return Some(hit);
                 }
@@ -11886,7 +11992,9 @@ fn encode_chunk_wire_frames_impl(
                 framed.push(Arc::new(bytes));
             }
             let shared: Arc<[Arc<Bytes>]> = Arc::from(framed);
-            chunk_wire_cache.insert(key, 0, Arc::clone(&shared));
+            if probe_ok {
+                chunk_wire_cache.insert(key, 0, Arc::clone(&shared));
+            }
             return Some(shared);
         }
     }
@@ -12255,6 +12363,12 @@ fn flush_due_chunk_resyncs_with_snapshot(
         };
         if is_due {
             *player.last_client_settings_stream.lock() = Some(now);
+            if player.protocol_version >= 477 {
+                let new_vd = player.state.read().view_distance.clamp(2, 16);
+                player.send(PlayClientbound::UpdateViewDistance {
+                    view_distance: i32::from(new_vd),
+                });
+            }
             crate::play::handler::sync_chunks_around_current_state(server, player);
         }
     }

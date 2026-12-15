@@ -2443,4 +2443,156 @@ mod tests {
             .unwrap());
         assert!(!mem_world.is_chunk_loaded(touch_cpos));
     }
+
+    #[test]
+    fn known_empty_void_chunks_world_id_and_probe_for_wire() {
+        let flat_world = World::new(
+            "flat_id",
+            Arc::new(FlatGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let mem_void = World::new(
+            "mem_void",
+            Arc::new(EmptyGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        assert!(flat_world.id() >= 1);
+        assert!(mem_void.id() > flat_world.id());
+        assert!(!flat_world.is_empty_void());
+        assert!(mem_void.is_empty_void());
+
+        // 1. Pure EmptyGenerator without storage: every unloaded chunk is known-empty (AIR)
+        //    without allocating it, until `set_block` promotes it into `chunks`.
+        let cpos = ChunkPos::new(4, -3);
+        let bpos = BlockPos::new(cpos.x * 16 + 2, 64, cpos.z * 16 + 5);
+        assert!(!mem_void.is_chunk_loaded(cpos));
+        assert!(mem_void.is_chunk_known_empty(cpos));
+        assert!(mem_void.is_chunk_loaded_or_empty(cpos));
+        assert_eq!(mem_void.get_block_if_loaded(bpos), None);
+        assert_eq!(mem_void.get_block_if_loaded_or_empty(bpos), Some(BlockState::AIR));
+        assert_eq!(mem_void.loaded_chunk_count(), 0);
+        assert!(!flat_world.is_chunk_known_empty(cpos));
+        assert_eq!(flat_world.get_block_if_loaded_or_empty(bpos), None);
+
+        let stone = BlockState::new(block::STONE, 0);
+        mem_void.set_block(bpos, stone);
+        assert!(mem_void.is_chunk_loaded(cpos));
+        assert!(!mem_void.is_chunk_known_empty(cpos));
+        assert!(mem_void.is_chunk_loaded_or_empty(cpos));
+        assert_eq!(mem_void.get_block_if_loaded_or_empty(bpos), Some(stone));
+        assert_eq!(
+            mem_void.get_block_if_loaded_or_empty(BlockPos::new(bpos.x, 300, bpos.z)),
+            Some(BlockState::AIR)
+        );
+
+        // 2. Disk-backed EmptyGenerator with AnvilStorage: unprobed chunks return false/None,
+        //    probing distinguishes missing (Ok(false) -> known-empty) from existing (Ok(true))
+        //    and never caches corrupt reads (Err) as empty.
+        let dir = tempfile::tempdir().unwrap();
+        let existing_pos = BlockPos::new(3, 65, 7);
+        let existing_cpos = existing_pos.chunk_pos();
+        let missing_pos = BlockPos::new(32 + 1, 64, -16 + 2);
+        let missing_cpos = missing_pos.chunk_pos();
+        let diamond = BlockState::new(block::DIAMOND_BLOCK, 0);
+        {
+            let seed = World::new(
+                "seed_void",
+                Arc::new(EmptyGenerator::new()),
+                Some(AnvilStorage::new(dir.path())),
+                Difficulty::Normal,
+                Dimension::Overworld,
+            );
+            seed.set_block(existing_pos, diamond);
+            assert_eq!(seed.save_all_dirty().unwrap(), 1);
+        }
+
+        // Write a corrupt chunk header in region r.1.0.mca slot (0, 0) -> ChunkPos(32, 0).
+        let corrupt_cpos = ChunkPos::new(32, 0);
+        let raw_storage = AnvilStorage::new(dir.path());
+        std::fs::create_dir_all(raw_storage.region_dir()).unwrap();
+        let mut raw = vec![0u8; 4096 * 3];
+        raw[0..4].copy_from_slice(&((2u32 << 8) | 1u32).to_be_bytes());
+        raw[8192..8196].copy_from_slice(&4096u32.to_be_bytes());
+        raw[8196] = 2;
+        std::fs::write(raw_storage.region_dir().join("r.1.0.mca"), &raw).unwrap();
+
+        let disk_void = World::new_readonly(
+            "disk_void",
+            Arc::new(EmptyGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        assert!(disk_void.id() > mem_void.id());
+
+        // Before probing, neither missing nor existing chunks are reported known-empty.
+        assert!(!disk_void.is_chunk_known_empty(missing_cpos));
+        assert!(!disk_void.is_chunk_loaded_or_empty(missing_cpos));
+        assert_eq!(disk_void.get_block_if_loaded_or_empty(missing_pos), None);
+        assert!(!disk_void.is_chunk_known_empty(existing_cpos));
+        assert!(!disk_void.is_chunk_loaded_or_empty(existing_cpos));
+        assert_eq!(disk_void.get_block_if_loaded_or_empty(existing_pos), None);
+
+        // Probing missing chunk marks it known-empty without loading it into `chunks`.
+        assert!(!disk_void.probe_chunk_for_wire(missing_cpos).unwrap());
+        assert!(!disk_void.is_chunk_loaded(missing_cpos));
+        assert!(disk_void.is_chunk_known_empty(missing_cpos));
+        assert!(disk_void.is_chunk_loaded_or_empty(missing_cpos));
+        assert_eq!(
+            disk_void.get_block_if_loaded_or_empty(missing_pos),
+            Some(BlockState::AIR)
+        );
+        assert_eq!(disk_void.loaded_chunk_count(), 0);
+
+        // Probing existing chunk loads it and returns its real block.
+        assert!(disk_void.probe_chunk_for_wire(existing_cpos).unwrap());
+        assert!(disk_void.is_chunk_loaded(existing_cpos));
+        assert!(!disk_void.is_chunk_known_empty(existing_cpos));
+        assert_eq!(
+            disk_void.get_block_if_loaded_or_empty(existing_pos),
+            Some(diamond)
+        );
+
+        // Probing a corrupt chunk returns Err without poisoning `known_empty_chunks`.
+        assert!(matches!(
+            disk_void.probe_chunk_for_wire(corrupt_cpos),
+            Err(AnvilError::CorruptRegion(_))
+        ));
+        assert!(!disk_void.is_chunk_loaded(corrupt_cpos));
+        assert!(!disk_void.is_chunk_known_empty(corrupt_cpos));
+        assert_eq!(
+            disk_void.get_block_if_loaded_or_empty(BlockPos::new(32 * 16, 64, 0)),
+            None
+        );
+
+        // Editing a previously known-empty chunk promotes it; unloading does not re-mark it empty.
+        let wool = BlockState::new(block::WOOL, 14);
+        disk_void.set_block(missing_pos, wool);
+        assert!(disk_void.is_chunk_loaded(missing_cpos));
+        assert!(!disk_void.is_chunk_known_empty(missing_cpos));
+        assert_eq!(disk_void.get_block_if_loaded_or_empty(missing_pos), Some(wool));
+        assert!(disk_void.unload_chunk(missing_cpos).unwrap());
+        assert!(!disk_void.is_chunk_loaded(missing_cpos));
+        assert!(!disk_void.is_chunk_known_empty(missing_cpos));
+
+        // Also verify writable disk-backed worlds still re-probe after unloading.
+        let rw_void = World::new(
+            "rw_void",
+            Arc::new(EmptyGenerator::new()),
+            Some(AnvilStorage::new(dir.path())),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        assert!(!rw_void.probe_chunk_for_wire(missing_cpos).unwrap());
+        assert!(rw_void.is_chunk_known_empty(missing_cpos));
+        rw_void.set_block(missing_pos, wool);
+        assert!(rw_void.unload_chunk(missing_cpos).unwrap());
+        assert!(!rw_void.is_chunk_known_empty(missing_cpos));
+        assert!(rw_void.probe_chunk_for_wire(missing_cpos).unwrap());
+        assert_eq!(rw_void.get_block_if_loaded_or_empty(missing_pos), Some(wool));
+    }
 }

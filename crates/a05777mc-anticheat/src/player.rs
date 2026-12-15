@@ -93,10 +93,15 @@ pub struct PlayerCheckData {
     pub last_safe_ground: Location,
     pub digging_start_ms: Option<u64>,
     pub digging_target: Option<BlockPos>,
+    pub digging_block_id: Option<u16>,
     pub dig_start_client_tick: Option<u64>,
+    pub haste_at_dig_start: u8,
     pub mining_fatigue_at_dig_start: u8,
+    pub dig_saw_airborne: bool,
+    pub dig_saw_water: bool,
     pub dig_start_bed_los_clear: bool,
     pub dig_start_bed_pos: Option<BlockPos>,
+    pub dig_start_bed_flagged: bool,
     pub blocks_broken_this_tick: u32,
     pub last_dig_tick: u64,
     pub blocks_broken_this_client_tick: u32,
@@ -104,6 +109,8 @@ pub struct PlayerCheckData {
     pub last_dig_finish_ms: u64,
     pub recent_dig_finishes_ms: VecDeque<u64>,
     pub last_cancelled_dig: Option<(BlockPos, u64)>,
+    pub last_cancelled_dig_finish: Option<(BlockPos, u64)>,
+    pub last_ignored_dig_start: Option<(BlockPos, u64)>,
     pub click_timestamps_ms: VecDeque<u64>,
     pub click_history: VecDeque<(u64, u64)>,
     pub move_tick_timestamps_ms: VecDeque<u64>,
@@ -160,6 +167,9 @@ pub struct PlayerCheckData {
     pub slow_falling_ticks: u32,
     pub mining_fatigue_active_after_ms: u64,
     pub slowness_active_after_ms: u64,
+    pub pending_speed_downgrade: Option<(u8, u32)>,
+    pub pending_jump_downgrade: Option<(u8, u32)>,
+    pub pending_haste_downgrade: Option<(u8, u32)>,
     pub kb_grace_ticks: u32,
     pub kb_horiz_allowance: f64,
     pub kb_vy_allowance: f64,
@@ -200,7 +210,10 @@ pub struct PlayerCheckData {
     pub reach_buffer: f64,
     pub killaura_buffer: f64,
     pub killaura_fov_buffer: f64,
+    pub killaura_wall_buffer: f64,
+    pub killaura_multi_buffer: f64,
     pub autoclicker_buffer: f64,
+    pub last_autoclicker_vl_ms: u64,
     pub fastbreak_buffer: f64,
     pub scaffold_angle_buffer: f64,
     pub pending_scaffold_place: Option<PendingScaffoldPlace>,
@@ -250,10 +263,15 @@ impl PlayerCheckData {
             last_safe_ground: location,
             digging_start_ms: None,
             digging_target: None,
+            digging_block_id: None,
             dig_start_client_tick: None,
+            haste_at_dig_start: 0,
             mining_fatigue_at_dig_start: 0,
+            dig_saw_airborne: false,
+            dig_saw_water: false,
             dig_start_bed_los_clear: false,
             dig_start_bed_pos: None,
+            dig_start_bed_flagged: false,
             blocks_broken_this_tick: 0,
             last_dig_tick: 0,
             blocks_broken_this_client_tick: 0,
@@ -261,6 +279,8 @@ impl PlayerCheckData {
             last_dig_finish_ms: 0,
             recent_dig_finishes_ms: VecDeque::with_capacity(16),
             last_cancelled_dig: None,
+            last_cancelled_dig_finish: None,
+            last_ignored_dig_start: None,
             click_timestamps_ms: VecDeque::with_capacity(MAX_CLICK_HISTORY),
             click_history: VecDeque::with_capacity(MAX_CLICK_HISTORY),
             move_tick_timestamps_ms: VecDeque::with_capacity(22),
@@ -315,6 +335,9 @@ impl PlayerCheckData {
             slow_falling_ticks: 0,
             mining_fatigue_active_after_ms: 0,
             slowness_active_after_ms: 0,
+            pending_speed_downgrade: None,
+            pending_jump_downgrade: None,
+            pending_haste_downgrade: None,
             kb_grace_ticks: 0,
             kb_horiz_allowance: 0.0,
             kb_vy_allowance: 0.0,
@@ -353,7 +376,10 @@ impl PlayerCheckData {
             reach_buffer: 0.0,
             killaura_buffer: 0.0,
             killaura_fov_buffer: 0.0,
+            killaura_wall_buffer: 0.0,
+            killaura_multi_buffer: 0.0,
             autoclicker_buffer: 0.0,
+            last_autoclicker_vl_ms: 0,
             fastbreak_buffer: 0.0,
             scaffold_angle_buffer: 0.0,
             pending_scaffold_place: None,
@@ -510,21 +536,31 @@ impl PlayerCheckData {
     pub fn reset_on_teleport(&mut self, world: &str, location: Location) {
         if self.world.as_ref() != world {
             self.world = Arc::<str>::from(world);
+            // Clear lag-compensation history on cross-world transitions so attacks from the old
+            // world cannot match stale AABBs; same-world teleports/setbacks retain 1-RTT samples
+            // (aabbs_in_window filters by world and skips interpolation when dist_sq > 64.0).
+            self.position_history.clear();
         }
         self.prev_location = Some(location);
         self.location = location;
         self.velocity = (0.0, 0.0, 0.0);
-        self.position_history.clear();
         self.air_ticks = 0;
         self.ground_ticks = 0;
         self.last_safe_ground = location;
         self.digging_start_ms = None;
         self.digging_target = None;
+        self.digging_block_id = None;
         self.dig_start_client_tick = None;
+        self.haste_at_dig_start = 0;
         self.mining_fatigue_at_dig_start = 0;
+        self.dig_saw_airborne = false;
+        self.dig_saw_water = false;
         self.dig_start_bed_los_clear = false;
         self.dig_start_bed_pos = None;
+        self.dig_start_bed_flagged = false;
         self.last_cancelled_dig = None;
+        self.last_cancelled_dig_finish = None;
+        self.last_ignored_dig_start = None;
         self.recent_dig_finishes_ms.clear();
         self.movement_exempt_ticks = self.movement_exempt_ticks.max(10);
         self.pending_teleport = Some(location);
@@ -534,7 +570,7 @@ impl PlayerCheckData {
         self.speed_buffer = 0.0;
         self.nofall_buffer = 0.0;
         self.phase_buffer = 0.0;
-        self.timer_balance_ms = 0.0;
+        self.timer_balance_ms = self.timer_balance_ms.min(-150.0);
         self.timer_pause_credit_ms = 0.0;
         self.timer_pause_credit_expires_ms = 0;
         self.last_was_dup_posrot = false;
@@ -552,6 +588,7 @@ impl PlayerCheckData {
         self.pending_attack_fov = None;
         self.pre_setback_kinematics = None;
         self.move_tick_timestamps_ms.clear();
+        self.click_history.clear();
         self.pending_knockbacks.clear();
         self.kb_grace_ticks = 0;
         self.kb_horiz_allowance = 0.0;

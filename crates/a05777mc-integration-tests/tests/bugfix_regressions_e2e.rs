@@ -15,7 +15,7 @@ use a05777mc_protocol::multiversion::ProtocolVersion;
 use a05777mc_protocol::{EntityActionKind, PlayClientbound, TeamMode, UseEntityAction};
 use a05777mc_server::ServerBuilder;
 use a05777mc_types::{
-    offline_uuid, AnticheatConfig, BlockPos, BlockState, ChatColor, Direction,
+    offline_uuid, AnticheatConfig, BlockPos, BlockState, ChatColor, ChunkPos, Direction,
     ItemStack, Location, MultiVersionConfig, ServerConfig,
 };
 use std::collections::HashMap;
@@ -1628,5 +1628,313 @@ fn all_139_arena_configs_bounds_min_le_void_y() -> anyhow::Result<()> {
             cfg.void_y
         );
     }
+    Ok(())
+}
+
+/// Real-TCP regression for the `v0.0.4`/`v0.0.5` empty-void chunk split-brain on read-only
+/// `EmptyGenerator` BedWars arenas (`maps/arenas/amber_bastion`, where chunk `(-4, 0)` exists in
+/// `.mca` and adjacent chunk `(-3, 0)` is an absent empty-void hole):
+/// 1. Streaming marks `(-3, 0)` as `known_empty` without allocating a `Chunk` in memory.
+/// 2. Dropped items spawned over untouched `(-3, 0)` fall normally under gravity (not frozen).
+/// 3. Jumping on the island edge with AABB straddling `(-4, 0) | (-3, 0)` produces 0 AC flags
+///    and 0 setbacks (previously instant `Fly` kick).
+/// 4. Bridging wool blocks across the chunk border (`-48, 64, 0` and `-47, 64, 0`) succeeds,
+///    materializes `(-3, 0)`, persists on server, and triggers 0 `Fly`/`Scaffold`/`Phase` flags.
+/// 5. Changing view distance on a `1.21.4` client in the arena emits `UpdateViewDistance`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn amber_bastion_empty_void_chunk_bridging_jump_and_dropped_item_e2e() -> anyhow::Result<()> {
+    let mut cfg = ServerConfig::default();
+    cfg.network.bind_address = "127.0.0.1:0".to_string();
+    cfg.network.online_mode = false;
+    cfg.world.level_type = "empty".to_string();
+    cfg.world.view_distance = 4;
+    cfg.world.lobby_world = None;
+    cfg.plugins.enabled = false;
+    cfg.anticheat = AnticheatConfig::default();
+    cfg.multiversion = MultiVersionConfig {
+        enabled: true,
+        min_protocol: 47,
+        max_protocol: 778,
+        allow_future_protocols: false,
+        legacy_pvp_1_8: true,
+    };
+
+    let server = ServerBuilder::new(cfg)
+        .without_disk_persistence()
+        .without_dynamic_plugins()
+        .build()?
+        .start()?;
+    let addr = server.local_addr();
+    let handle = server.server_handle();
+
+    let arena_name = "arena_amber_bastion_void_e2e";
+    let arena_dir = repo_root().join("maps/arenas/amber_bastion");
+    handle.load_world_readonly(arena_name, &arena_dir, "empty")?;
+    let arena_world = server
+        .world_manager()
+        .get_world(arena_name)
+        .expect("amber_bastion world registered");
+
+    let void_chunk = ChunkPos::new(-3, 0);
+    // Prepare a clean 2-block ledge right up to the border x=-49 inside `.mca`-present chunk (-4, 0).
+    for x in [-50, -49] {
+        arena_world.set_block(BlockPos::new(x, 64, 0), BlockState::new(1, 0));
+        for y in 65..=67 {
+            arena_world.set_block(BlockPos::new(x, y, 0), BlockState::AIR);
+        }
+    }
+    assert!(
+        arena_world.is_chunk_loaded(ChunkPos::new(-4, 0)),
+        "island chunk (-4, 0) must be loaded"
+    );
+    assert!(
+        !arena_world.is_chunk_loaded(void_chunk),
+        "empty-void hole chunk (-3, 0) must start unloaded"
+    );
+    assert!(
+        !arena_world.is_chunk_known_empty(void_chunk),
+        "unprobed disk-backed void chunk (-3, 0) must not be marked known_empty before streaming"
+    );
+
+    let violations: Arc<Mutex<Vec<(Uuid, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let viols = Arc::clone(&violations);
+        server.plugin_events().register::<AnticheatViolationEvent, _>(
+            "void-e2e-audit",
+            EventPriority::Monitor,
+            move |ev| {
+                viols
+                    .lock()
+                    .unwrap()
+                    .push((ev.uuid, ev.check_name.clone(), ev.detail.clone()));
+            },
+        );
+    }
+
+    // 1.8.9 non-OP client (100% live production anticheat)
+    let mut p18 = MockMcClient::connect_and_login_version(addr, ProtocolVersion::V1_8_9, "VoidBridge18")
+        .await?;
+    let u18 = p18.uuid().expect("1.8.9 uuid");
+    let _ = p18
+        .recv_until(Duration::from_secs(5), true, |pkt| {
+            matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }).then_some(())
+        })
+        .await?;
+    let _ = p18.collect_for(Duration::from_millis(120), true).await?;
+
+    let spawn_loc = Location::new(-49.5, 65.0, 0.5, 90.0, 83.0, true);
+    assert!(handle.transfer_player_world(u18, arena_name, spawn_loc));
+    let mut saw_void_chunk_packet = false;
+    let tp_pkts = wait_pos_xyz(&mut p18, spawn_loc).await?;
+    for pkt in tp_pkts {
+        if let PlayClientbound::ChunkData {
+            chunk_x,
+            chunk_z,
+            primary_bit_mask,
+            ..
+        } = pkt
+        {
+            if chunk_x == void_chunk.x && chunk_z == void_chunk.z && primary_bit_mask != 0 {
+                saw_void_chunk_packet = true;
+            }
+        }
+    }
+    p18.send_position_and_look(
+        spawn_loc.x,
+        spawn_loc.y,
+        spawn_loc.z,
+        spawn_loc.yaw,
+        spawn_loc.pitch,
+        true,
+    )
+    .await?;
+
+    // Wait until streaming has sent (-3, 0) and marked it known_empty without allocating a Chunk.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && (!saw_void_chunk_packet || !arena_world.is_chunk_known_empty(void_chunk)) {
+        for pkt in p18.collect_for(Duration::from_millis(80), true).await? {
+            if let PlayClientbound::ChunkData {
+                chunk_x,
+                chunk_z,
+                primary_bit_mask,
+                ..
+            } = pkt
+            {
+                if chunk_x == void_chunk.x && chunk_z == void_chunk.z && primary_bit_mask != 0 {
+                    saw_void_chunk_packet = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_void_chunk_packet,
+        "1.8.9 client must receive a non-empty-mask ChunkData for empty-void hole (-3, 0)"
+    );
+    assert!(
+        arena_world.is_chunk_known_empty(void_chunk),
+        "streamed empty-void hole (-3, 0) must be recorded in known_empty_chunks"
+    );
+    assert!(
+        !arena_world.is_chunk_loaded(void_chunk),
+        "streamed empty-void hole (-3, 0) must remain unallocated in memory until modified"
+    );
+
+    // Subtest A: Dropped item over untouched empty-void chunk (-3, 0) falls under gravity.
+    let item_eid = handle.spawn_dropped_item(
+        arena_name,
+        Location::new(-40.5, 65.0, 8.5, 0.0, 0.0, false),
+        ItemStack::new(265, 1, 0),
+    );
+    let mut item_fell = false;
+    let item_pkts = p18.collect_for(Duration::from_millis(600), true).await?;
+    for pkt in item_pkts {
+        if let PlayClientbound::EntityTeleport { entity_id, y, .. } = pkt {
+            if entity_id == item_eid && (f64::from(y) / 32.0) < 64.0 {
+                item_fell = true;
+            }
+        }
+    }
+    assert!(
+        item_fell,
+        "dropped item spawned over empty-void chunk (-3, 0) must fall instead of freezing mid-air"
+    );
+    assert!(
+        !arena_world.is_chunk_loaded(void_chunk),
+        "ticking a dropped item over (-3, 0) must not allocate an empty chunk"
+    );
+
+    // Subtest B: Walk to chunk border (-48.1) so +-0.3 AABB straddles (-4, 0) | (-3, 0) and jump.
+    let mut x = -49.5_f64;
+    for _ in 0..7 {
+        x += 0.20;
+        p18.send_position_and_look(x, 65.0, 0.5, 90.0, 83.0, true)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    let mut y = 65.0_f64;
+    let mut vy = 0.42_f64;
+    for _ in 0..11 {
+        y += vy;
+        vy = (vy - 0.08) * 0.9800000190734863_f64;
+        p18.send_position_and_look(x, y, 0.5, 90.0, 83.0, false)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    p18.send_position_and_look(x, 65.0, 0.5, 90.0, 83.0, true)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(52)).await;
+
+    let mut setbacks = 0usize;
+    for pkt in p18.collect_for(Duration::from_millis(120), true).await? {
+        if matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }) {
+            setbacks += 1;
+        }
+    }
+    assert_eq!(setbacks, 0, "jumping at empty-void chunk border must not trigger setback");
+
+    // Subtest C: Sneak-bridge wool blocks (-48, 64, 0) and (-47, 64, 0) into empty-void chunk (-3, 0).
+    let eid18 = handle.get_player(u18).expect("player online").entity_id;
+    assert!(handle.set_player_slot(u18, 36, Some(ItemStack::new(35, 64, 0))));
+    p18.send_held_item_change(0).await?;
+    p18.send_entity_action(eid18, EntityActionKind::StartSneaking, 0)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(52)).await;
+
+    for _ in 0..5 {
+        x += 0.06; // -48.10 -> -47.80 (AABB [-48.10, -47.50] supported by stone at x=-49)
+        p18.send_position_and_look(x, 65.0, 0.5, 90.0, 83.0, true)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    p18.place_block_at(BlockPos::new(-49, 64, 0), Direction::East.to_u8() as i8, 35, 0)
+        .await?;
+    let (_, pkts_b1) = p18
+        .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+            PlayClientbound::BlockChange {
+                location,
+                block_state,
+            } if *location == BlockPos::new(-48, 64, 0) && block_state.block_id() == 35 => Some(()),
+            _ => None,
+        })
+        .await?;
+    setbacks += pkts_b1
+        .iter()
+        .filter(|p| matches!(p, PlayClientbound::PlayerPositionAndLook { .. }))
+        .count();
+    assert!(
+        arena_world.is_chunk_loaded(void_chunk),
+        "placing wool at (-48, 64, 0) must materialize empty-void chunk (-3, 0)"
+    );
+    assert_eq!(arena_world.get_block(BlockPos::new(-48, 64, 0)).block_id(), 35);
+
+    for _ in 0..17 {
+        x += 0.058; // -47.80 -> -46.814 (supported by newly placed wool at x=-48)
+        p18.send_position_and_look(x, 65.0, 0.5, 90.0, 83.0, true)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    p18.place_block_at(BlockPos::new(-48, 64, 0), Direction::East.to_u8() as i8, 35, 0)
+        .await?;
+    let (_, pkts_b2) = p18
+        .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+            PlayClientbound::BlockChange {
+                location,
+                block_state,
+            } if *location == BlockPos::new(-47, 64, 0) && block_state.block_id() == 35 => Some(()),
+            _ => None,
+        })
+        .await?;
+    setbacks += pkts_b2
+        .iter()
+        .filter(|p| matches!(p, PlayClientbound::PlayerPositionAndLook { .. }))
+        .count();
+    for pkt in p18.collect_for(Duration::from_millis(120), true).await? {
+        if matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }) {
+            setbacks += 1;
+        }
+    }
+    assert_eq!(arena_world.get_block(BlockPos::new(-47, 64, 0)).block_id(), 35);
+    assert_eq!(count_inventory_item(&handle, u18, 35), 62);
+    assert!(handle.get_player(u18).is_some(), "bridging player must stay connected");
+    assert_eq!(setbacks, 0, "bridging into empty-void chunk must produce 0 setbacks");
+    let p18_viols: Vec<_> = violations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(u, _, _)| *u == u18)
+        .cloned()
+        .collect();
+    assert!(
+        p18_viols.is_empty(),
+        "expected 0 anticheat violations when jumping & bridging into empty-void chunk, got: {p18_viols:?}"
+    );
+
+    // 1.21.4 client verifies UpdateViewDistance is emitted when view distance changes (ClientSettings).
+    let mut p21 = MockMcClient::connect_and_login_version(addr, ProtocolVersion::V1_21_4, "VoidBridge21")
+        .await?;
+    let u21 = p21.uuid().expect("1.21.4 uuid");
+    let _ = p21
+        .recv_until(Duration::from_secs(5), true, |pkt| {
+            matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }).then_some(())
+        })
+        .await?;
+    assert!(handle.transfer_player_world(u21, arena_name, spawn_loc));
+    let _ = wait_pos_xyz(&mut p21, spawn_loc).await?;
+    let _ = p21.collect_for(Duration::from_millis(120), true).await?;
+    p21.send_client_settings("en_US", 3, 0, true, 0x7f).await?;
+    p21.recv_until(Duration::from_secs(3), true, |pkt| {
+        matches!(
+            pkt,
+            PlayClientbound::PluginMessage { ref channel, ref data }
+                if channel == "__update_view_distance" && data.as_slice() == 3i32.to_be_bytes()
+        )
+        .then_some(())
+    })
+    .await?;
+
+    p18.disconnect().await?;
+    p21.disconnect().await?;
+    server.shutdown();
+    server.wait_stopped().await;
     Ok(())
 }

@@ -782,6 +782,11 @@ pub fn handle_play_packet(
                     }
                 };
                 if should_stream_now {
+                    if player.protocol_version >= 477 {
+                        player.send(PlayClientbound::UpdateViewDistance {
+                            view_distance: i32::from(new_vd.clamp(2, 16)),
+                        });
+                    }
                     sync_chunks_around_current_state(server, player);
                 }
             }
@@ -933,7 +938,8 @@ pub fn handle_play_packet(
                     if live_world != cur_world {
                         Some((live_world, player.state.read().location))
                     } else {
-                        if player.chunk_resync_due.lock().take().is_some() {
+                        let cleared_resync_due = player.chunk_resync_due.lock().take().is_some();
+                        if cleared_resync_due {
                             let _ = server.pending_chunk_resync_count.try_update(
                                 Ordering::AcqRel,
                                 Ordering::Acquire,
@@ -1033,6 +1039,12 @@ pub fn handle_play_packet(
                                     return;
                                 }
                             }
+                        }
+
+                        if cleared_resync_due && player.protocol_version >= 477 {
+                            player.send(PlayClientbound::UpdateViewDistance {
+                                view_distance: i32::from(view_distance.clamp(2, 16)),
+                            });
                         }
 
                         let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared);
@@ -1350,9 +1362,9 @@ fn eye_to_aabb_dist_sq(eye: (f64, f64, f64), aabb: &a05777mc_anticheat::Aabb) ->
 
 fn mob_aabb_for(mob_type: u8, loc: Location) -> a05777mc_anticheat::Aabb {
     let (half_w, height) = match mob_type {
-        99 => (0.7, 2.9),  // Iron Golem
-        60 => (0.2, 0.3),  // Silverfish
-        63 => (8.0, 4.0),  // Ender Dragon
+        99 => (0.7, 2.9),      // Iron Golem
+        60 => (0.2, 0.3),      // Silverfish
+        63 => (8.0, 8.0),      // Ender Dragon
         55 | 62 => (1.0, 2.0), // Slime / Magma Cube
         _ => (0.45, 1.8),
     };
@@ -1367,17 +1379,19 @@ fn mob_aabb_for(mob_type: u8, loc: Location) -> a05777mc_anticheat::Aabb {
 }
 
 fn object_aabb_for(kind: i8, loc: Location) -> a05777mc_anticheat::Aabb {
-    let (half_w, height) = match kind {
-        63 | 64 => (0.5, 1.0), // Fireball / SmallFireball
-        50 => (0.49, 0.98),    // PrimedTNT
-        _ => (0.35, 0.7),
+    let (half_w, y_min_off, y_max_off) = match kind {
+        // Fireball / SmallFireball: with the +0.1 collision border this matches vanilla's
+        // 3.0 x 3.0 x 3.0 (1.0F pick-radius) deflection hitbox.
+        63 | 64 => (1.4, -0.9, 1.9),
+        50 => (0.49, 0.0, 0.98), // PrimedTNT
+        _ => (0.35, 0.0, 0.7),
     };
     a05777mc_anticheat::Aabb::new(
         loc.x - half_w,
-        loc.y,
+        loc.y + y_min_off,
         loc.z - half_w,
         loc.x + half_w,
-        loc.y + height,
+        loc.y + y_max_off,
         loc.z + half_w,
     )
 }
@@ -1530,10 +1544,11 @@ fn handle_use_entity(
         }
     });
 
-    let (target_aabb, npc_id, non_player_attack_target): (
+    let (target_aabb, npc_id, non_player_attack_target, is_fireball_target): (
         a05777mc_anticheat::Aabb,
         Option<String>,
         Option<(Location, a05777mc_anticheat::Aabb)>,
+        bool,
     ) = if let Some(ref victim) = target_player {
         if victim.is_dead.load(Ordering::Acquire) {
             return;
@@ -1546,25 +1561,41 @@ fn handle_use_entity(
             return;
         }
         let vloc = victim.state.read().location;
-        (a05777mc_anticheat::Aabb::from_player_location(&vloc), None, None)
+        (
+            a05777mc_anticheat::Aabb::from_player_location(&vloc),
+            None,
+            None,
+            false,
+        )
     } else if let Some((id, nloc)) = npc_target {
         (
             a05777mc_anticheat::Aabb::from_player_location(&nloc),
             Some(id),
             None,
+            false,
         )
     } else if let Some((mob_type, mloc)) = mob_target {
         let aabb = mob_aabb_for(mob_type, mloc);
-        (aabb, None, Some((mloc, aabb)))
+        (aabb, None, Some((mloc, aabb)), false)
     } else if let Some((kind, oloc)) = obj_target {
         let aabb = object_aabb_for(kind, oloc);
-        (aabb, None, Some((oloc, aabb)))
+        let is_fireball = matches!(kind, 63 | 64);
+        // Fast-moving BedWars fireballs are not lag-compensated in `AnticheatEngine`; exempt
+        // fireball attacks from tight `check_attack_with_aabb` while still enforcing `hard_reach = 8.5`.
+        let ac_target = (!is_fireball).then_some((oloc, aabb));
+        (aabb, None, ac_target, is_fireball)
     } else {
         // Target entity does not exist in attacker's world.
         return;
     };
 
-    if eye_to_aabb_dist_sq(eye, &target_aabb) > hard_reach_sq {
+    let effective_hard_reach_sq = if is_attack && is_fireball_target {
+        8.5_f64 * 8.5_f64
+    } else {
+        hard_reach_sq
+    };
+
+    if eye_to_aabb_dist_sq(eye, &target_aabb) > effective_hard_reach_sq {
         // Out of hard server reach: never fire PlayerInteractEntityEvent or deal damage.
         // Still record Reach violation for attacks against live same-world players/mobs/objects.
         if is_attack {
@@ -1688,11 +1719,11 @@ fn handle_use_entity(
             let feet = attacker_loc.block_pos();
             let head = feet.offset(Direction::Up);
             let f_id = w
-                .get_block_if_loaded(feet)
+                .get_block_if_loaded_or_empty(feet)
                 .unwrap_or(BlockState::AIR)
                 .block_id();
             let h_id = w
-                .get_block_if_loaded(head)
+                .get_block_if_loaded_or_empty(head)
                 .unwrap_or(BlockState::AIR)
                 .block_id();
             let grounded = is_server_supported_on_ground(&w, attacker_loc, player.protocol_version);
@@ -1875,20 +1906,53 @@ fn rollback_player_movement(
     player: &Arc<ConnectedPlayer>,
     world_name: &str,
     from: Location,
+    expected_tp_seq: u64,
 ) {
+    if player.teleport_seq.load(Ordering::Acquire) != expected_tp_seq {
+        return;
+    }
     let from_supported_ground = from.on_ground
         && server
             .worlds
             .get_world(world_name)
             .is_some_and(|w| is_server_supported_on_ground(&w, from, player.protocol_version));
-    if from_supported_ground {
-        player.reset_fall();
+    let (tp_guard, setback_seq) = {
+        // Canonical lock order (`player.world` -> `anticheat_player_mutex` -> `player.state`):
+        // re-verify the player is still in `world_name` and no newer teleport intervened, commit
+        // `st.location` + `teleport_seq` under `player.state.write()`, then release `player.state`
+        // BEFORE calling `anticheat.on_player_setback` to avoid AB-BA deadlock with
+        // `SingleWorldBlockLookup::is_chunk_loaded`.
+        let world_guard = player.world.read();
+        let (guard, setback_seq) = {
+            let mut st = player.state.write();
+            if *world_guard != world_name
+                || player.teleport_seq.load(Ordering::Acquire) != expected_tp_seq
+            {
+                return;
+            }
+            if from_supported_ground {
+                player.reset_fall();
+            }
+            *player.last_vy.lock() = 0.0;
+            let guard = crate::server::OutboundTeleportGuard::new(player);
+            st.location = from;
+            let setback_seq = player
+                .teleport_seq
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            (guard, setback_seq)
+        };
+        if player.teleport_seq.load(Ordering::Acquire) != setback_seq {
+            return;
+        }
+        server
+            .anticheat
+            .on_player_setback(player.profile.uuid, world_name, from);
+        (guard, setback_seq)
+    };
+    if player.teleport_seq.load(Ordering::Acquire) != setback_seq {
+        return;
     }
-    *player.last_vy.lock() = 0.0;
-    player.teleport_seq.fetch_add(1, Ordering::Release);
-    server
-        .anticheat
-        .on_player_teleport(player.profile.uuid, world_name, from);
     player.send(PlayClientbound::PlayerPositionAndLook {
         x: from.x,
         y: from.y,
@@ -1897,6 +1961,7 @@ fn rollback_player_movement(
         pitch: from.pitch,
         flags: 0,
     });
+    drop(tp_guard);
     // Coalesce observer `EntityTeleport` + `EntityHeadLook` onto the 20 Hz movement flush loop
     // instead of spraying unthrottled world broadcasts on every invalid/cancelled movement packet.
     player.mark_force_teleport_sync();
@@ -1984,7 +2049,15 @@ fn handle_movement(
         if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before {
             return;
         }
-        let lookup = SingleWorldBlockLookup::new(&server.worlds, &world_name);
+        let lookup = match server.worlds.get_world(&world_name) {
+            Some(world) => SingleWorldBlockLookup::from_world_for_player(
+                &server.worlds,
+                &world_name,
+                world,
+                player,
+            ),
+            None => SingleWorldBlockLookup::new(&server.worlds, &world_name),
+        };
         let res = server.anticheat.check_movement_detailed(
             player.profile.uuid,
             &world_name,
@@ -2006,14 +2079,14 @@ fn handle_movement(
         }
         if outcome.cancelled {
             if outcome.setback_to.is_none() {
-                rollback_player_movement(server, player, &world_name, from);
+                rollback_player_movement(server, player, &world_name, from, tp_seq_before);
             }
             return;
         }
     }
 
     if non_finite_or_oob {
-        rollback_player_movement(server, player, &world_name, from);
+        rollback_player_movement(server, player, &world_name, from, tp_seq_before);
         return;
     }
 
@@ -2049,7 +2122,7 @@ fn handle_movement(
         return;
     }
     if ev.cancelled {
-        rollback_player_movement(server, player, &world_name, from);
+        rollback_player_movement(server, player, &world_name, from, tp_seq_before);
         return;
     }
     if !ev.to.x.is_finite()
@@ -2121,6 +2194,15 @@ fn handle_movement(
 pub(crate) fn sync_chunks_around_current_state(
     server: &ServerInner,
     player: &Arc<ConnectedPlayer>,
+) {
+    sync_chunks_around_current_state_ext(server, player, false, false);
+}
+
+pub(crate) fn sync_chunks_around_current_state_ext(
+    server: &ServerInner,
+    player: &Arc<ConnectedPlayer>,
+    sync_center: bool,
+    reset_queue: bool,
 ) {
     let _stream_guard = player.chunk_stream_lock.lock();
     if player.disconnect_flag.load(Ordering::Acquire) {
@@ -2215,7 +2297,14 @@ pub(crate) fn sync_chunks_around_current_state(
         let mut immediate_prepared = Vec::with_capacity(to_load.len().min(budget));
         let mut deferred_to_load = Vec::new();
         for cpos in to_load {
-            let ready_frames = if immediate_prepared.len() < budget {
+            let ready_frames = if sync_center && cpos == center {
+                server.get_or_encode_chunk_wire_frames(
+                    &world,
+                    cpos,
+                    player_ver,
+                    player.compression_threshold,
+                )
+            } else if immediate_prepared.len() < budget {
                 server.take_ready_or_cached_chunk(
                     player,
                     &world_name,
@@ -2253,7 +2342,15 @@ pub(crate) fn sync_chunks_around_current_state(
         }
 
         if !deferred_to_load.is_empty() {
-            server.queue_player_chunk_stream(player, &world_name, &world, deferred_to_load, false);
+            server.queue_player_chunk_stream(
+                player,
+                &world_name,
+                &world,
+                deferred_to_load,
+                reset_queue,
+            );
+        } else if reset_queue {
+            server.clear_player_chunk_stream(player);
         }
     } else if !to_unload.is_empty() && player.protocol_version >= 477 {
         let _ = player.send_preframed_chunk_batch(Some(center), Vec::new());
@@ -2731,10 +2828,16 @@ fn handle_digging(
     if !(0..256).contains(&location.y) {
         return;
     }
-    if player.is_dead.load(Ordering::Acquire)
-        || server.anticheat.has_pending_teleport(player.profile.uuid)
-    {
-        if let Some(existing) = world.get_block_if_loaded(location) {
+    let is_dead = player.is_dead.load(Ordering::Acquire);
+    if is_dead || server.anticheat.has_pending_teleport(player.profile.uuid) {
+        if status == 0 && !is_dead {
+            server.anticheat.on_ignored_dig_start(
+                player.profile.uuid,
+                location,
+                server.anticheat.elapsed_ms(),
+            );
+        }
+        if let Some(existing) = world.get_block_if_loaded_or_empty(location) {
             player.send(PlayClientbound::BlockChange {
                 location,
                 block_state: existing,
@@ -2778,7 +2881,7 @@ fn handle_digging(
     };
     let eye = player_eye_pos(player, loc, sneaking);
     if block_center_dist_sq(eye, location) > max_reach * max_reach {
-        if let Some(existing) = world.get_block_if_loaded(location) {
+        if let Some(existing) = world.get_block_if_loaded_or_empty(location) {
             if gamemode == GameMode::Survival && !existing.is_air() {
                 let lookup = SingleWorldBlockLookup::from_world(
                     &server.worlds,
@@ -2807,7 +2910,7 @@ fn handle_digging(
         return;
     }
 
-    let Some(initial_state) = world.get_block_if_loaded(location) else {
+    let Some(initial_state) = world.get_block_if_loaded_or_empty(location) else {
         return;
     };
 
@@ -2822,7 +2925,14 @@ fn handle_digging(
         };
         server.events.fire(&mut interact_ev);
         if interact_ev.is_cancelled() {
-            let existing = world.get_block_if_loaded(location).unwrap_or(initial_state);
+            server.anticheat.on_ignored_dig_start(
+                player.profile.uuid,
+                location,
+                server.anticheat.elapsed_ms(),
+            );
+            let existing = world
+                .get_block_if_loaded_or_empty(location)
+                .unwrap_or(initial_state);
             player.send(PlayClientbound::BlockChange {
                 location,
                 block_state: existing,
@@ -2836,7 +2946,7 @@ fn handle_digging(
     if status == 2
         && face <= 5
         && world
-            .get_block_if_loaded(location)
+            .get_block_if_loaded_or_empty(location)
             .is_some_and(BlockState::is_air)
     {
         let mut last = player.last_instant_break.lock();
@@ -2870,7 +2980,9 @@ fn handle_digging(
             return;
         }
         if outcome.cancelled {
-            let existing = world.get_block_if_loaded(location).unwrap_or(initial_state);
+            let existing = world
+                .get_block_if_loaded_or_empty(location)
+                .unwrap_or(initial_state);
             player.send(PlayClientbound::BlockChange {
                 location,
                 block_state: existing,
@@ -2879,7 +2991,7 @@ fn handle_digging(
         }
     }
 
-    let Some(previous_state) = world.get_block_if_loaded(location) else {
+    let Some(previous_state) = world.get_block_if_loaded_or_empty(location) else {
         return;
     };
     let mut survival_instant_break = false;
@@ -2904,9 +3016,10 @@ fn handle_digging(
                             player.raw_mining_effect_amplifiers(server.current_tick());
                         let ploc = player.state.read().location;
                         let head_pos = ploc.block_pos().offset(Direction::Up);
-                        let in_water = world.get_block_if_loaded(head_pos).is_some_and(|s| {
-                            matches!(s.block_id(), block::WATER | block::FLOWING_WATER)
-                        });
+                        let in_water =
+                            world.get_block_if_loaded_or_empty(head_pos).is_some_and(|s| {
+                                matches!(s.block_id(), block::WATER | block::FLOWING_WATER)
+                            });
                         let instant = a05777mc_anticheat::is_vanilla_instant_break(
                             block_id,
                             held_item_id,
@@ -2959,7 +3072,9 @@ fn handle_digging(
 
     if ev.cancelled || survival_unbreakable || *player.world.read() != world_name {
         if *player.world.read() == world_name {
-            let current_state = world.get_block_if_loaded(location).unwrap_or(previous_state);
+            let current_state = world
+                .get_block_if_loaded_or_empty(location)
+                .unwrap_or(previous_state);
             player.send(PlayClientbound::BlockChange {
                 location,
                 block_state: current_state,
@@ -2989,7 +3104,8 @@ fn handle_digging(
         );
         if let Some(partner_pos) = double_block_partner_pos(location, previous_state) {
             if (0..256).contains(&partner_pos.y) {
-                if let Some(partner_state) = world.get_block_if_loaded(partner_pos).filter(|s| {
+                if let Some(partner_state) =
+                    world.get_block_if_loaded_or_empty(partner_pos).filter(|s| {
                     s.block_id() == previous_state.block_id()
                         && (s.metadata() & 0x08) != (previous_state.metadata() & 0x08)
                 }) {
@@ -3357,7 +3473,7 @@ fn handle_block_placement(
             if let Some(w) = server.worlds.get_world(&world_name) {
                 let mut clicked_valid_support = false;
                 if (0..256).contains(&location.y) {
-                    if let Some(existing) = w.get_block_if_loaded(location) {
+                    if let Some(existing) = w.get_block_if_loaded_or_empty(location) {
                         clicked_valid_support = is_replaceable_clicked_block(existing.block_id())
                             || (!existing.is_air() && !block::is_liquid(existing.block_id()));
                         player.send(PlayClientbound::BlockChange {
@@ -3374,7 +3490,7 @@ fn handle_block_placement(
                 if let Some(dir) = face_dir {
                     let adj = location.offset(dir);
                     if (0..256).contains(&adj.y) {
-                        if let Some(existing) = w.get_block_if_loaded(adj) {
+                        if let Some(existing) = w.get_block_if_loaded_or_empty(adj) {
                             player.send(PlayClientbound::BlockChange {
                                 location: adj,
                                 block_state: existing,
@@ -3407,7 +3523,7 @@ fn handle_block_placement(
         {
             if (0..256).contains(&location.y) {
                 if let Some(w) = server.worlds.get_world(&world_name) {
-                    if let Some(clicked_state) = w.get_block_if_loaded(location) {
+                    if let Some(clicked_state) = w.get_block_if_loaded_or_empty(location) {
                         let replacing = is_replaceable_clicked_block(clicked_state.block_id());
                         let valid_support = replacing
                             || (!clicked_state.is_air()
@@ -3419,6 +3535,7 @@ fn handle_block_placement(
                         };
                         let now_ms = server.anticheat.elapsed_ms();
                         if gamemode == GameMode::Survival
+                            && !clicked_state.is_air()
                             && (0..256).contains(&target_pos.y)
                             && effective_item
                                 .as_ref()
@@ -3441,7 +3558,7 @@ fn handle_block_placement(
                             let _ = process_violations(server, player, violations);
                         }
                         if (0..256).contains(&target_pos.y) {
-                            if let Some(existing) = w.get_block_if_loaded(target_pos) {
+                            if let Some(existing) = w.get_block_if_loaded_or_empty(target_pos) {
                                 player.send(PlayClientbound::BlockChange {
                                     location: target_pos,
                                     block_state: existing,
@@ -3464,7 +3581,7 @@ fn handle_block_placement(
         if server
             .worlds
             .get_world(&world_name)
-            .and_then(|w| w.get_block_if_loaded(location))
+            .and_then(|w| w.get_block_if_loaded_or_empty(location))
             .is_none()
         {
             resync_held_slot(player, gamemode);
@@ -3485,7 +3602,7 @@ fn handle_block_placement(
         if let Some(dir) = face_dir {
             if let Some(w) = server.worlds.get_world(&world_name) {
                 let now_ms = server.anticheat.elapsed_ms();
-                let clicked_opt = w.get_block_if_loaded(location);
+                let clicked_opt = w.get_block_if_loaded_or_empty(location);
                 if let Some(clicked_state) = clicked_opt {
                     if is_client_toggleable_interactable(clicked_state.block_id()) {
                         player.send(PlayClientbound::BlockChange {
@@ -3495,7 +3612,9 @@ fn handle_block_placement(
                         if let Some(partner_pos) = double_block_partner_pos(location, clicked_state)
                         {
                             if (0..256).contains(&partner_pos.y) {
-                                if let Some(partner_state) = w.get_block_if_loaded(partner_pos) {
+                                if let Some(partner_state) =
+                                    w.get_block_if_loaded_or_empty(partner_pos)
+                                {
                                     player.send(PlayClientbound::BlockChange {
                                         location: partner_pos,
                                         block_state: partner_state,
@@ -3522,7 +3641,8 @@ fn handle_block_placement(
                     location.offset(dir)
                 };
                 let existing = if (0..256).contains(&target_pos.y) {
-                    w.get_block_if_loaded(target_pos).unwrap_or(BlockState::AIR)
+                    w.get_block_if_loaded_or_empty(target_pos)
+                        .unwrap_or(BlockState::AIR)
                 } else {
                     BlockState::AIR
                 };
@@ -3570,7 +3690,22 @@ fn handle_block_placement(
     let Some(world) = server.worlds.get_world(&world_name) else {
         return;
     };
-    let Some(clicked_state) = world.get_block_if_loaded(location) else {
+    let Some(clicked_state) = world.get_block_if_loaded_or_empty(location) else {
+        if holds_placeable {
+            let adj = location.offset(dir);
+            if (0..256).contains(&adj.y)
+                && block_center_dist_sq(player_eye_pos(player, loc, is_sneaking), adj) <= 8.0 * 8.0
+                && player.state.read().loaded_chunks.contains(&adj.chunk_pos())
+            {
+                let adj_state = world
+                    .get_block_if_loaded_or_empty(adj)
+                    .unwrap_or(BlockState::AIR);
+                player.send(PlayClientbound::BlockChange {
+                    location: adj,
+                    block_state: adj_state,
+                });
+            }
+        }
         resync_held_slot(player, gamemode);
         return;
     };
@@ -3602,7 +3737,7 @@ fn handle_block_placement(
             if !empty_hand {
                 let adj = location.offset(dir);
                 if (0..256).contains(&adj.y) {
-                    if let Some(existing_adj) = world.get_block_if_loaded(adj) {
+                    if let Some(existing_adj) = world.get_block_if_loaded_or_empty(adj) {
                         player.send(PlayClientbound::BlockChange {
                             location: adj,
                             block_state: existing_adj,
@@ -3631,7 +3766,9 @@ fn handle_block_placement(
                 });
                 if let Some(partner_pos) = double_block_partner_pos(location, clicked_state) {
                     if (0..256).contains(&partner_pos.y) {
-                        if let Some(partner_state) = world.get_block_if_loaded(partner_pos) {
+                        if let Some(partner_state) =
+                            world.get_block_if_loaded_or_empty(partner_pos)
+                        {
                             player.send(PlayClientbound::BlockChange {
                                 location: partner_pos,
                                 block_state: partner_state,
@@ -3645,7 +3782,7 @@ fn handle_block_placement(
             if !empty_hand {
                 let adj = location.offset(dir);
                 if (0..256).contains(&adj.y) {
-                    if let Some(existing_adj) = world.get_block_if_loaded(adj) {
+                    if let Some(existing_adj) = world.get_block_if_loaded_or_empty(adj) {
                         player.send(PlayClientbound::BlockChange {
                             location: adj,
                             block_state: existing_adj,
@@ -3693,7 +3830,28 @@ fn handle_block_placement(
         return;
     }
 
-    let Some(existing_target) = world.get_block_if_loaded(target_pos) else {
+    let Some(existing_target) = world.get_block_if_loaded_or_empty(target_pos) else {
+        let in_player_range =
+            block_center_dist_sq(player_eye_pos(player, loc, is_sneaking), target_pos)
+                <= 8.0 * 8.0
+                || player
+                    .state
+                    .read()
+                    .loaded_chunks
+                    .contains(&target_pos.chunk_pos());
+        if in_player_range {
+            player.send(PlayClientbound::BlockChange {
+                location: target_pos,
+                block_state: BlockState::AIR,
+            });
+            if holds_placeable && valid_clicked_support {
+                server.anticheat.on_cancelled_block_place(
+                    player.profile.uuid,
+                    target_pos,
+                    server.anticheat.elapsed_ms(),
+                );
+            }
+        }
         resync_held_slot(player, gamemode);
         return;
     };
@@ -3742,7 +3900,7 @@ fn handle_block_placement(
             if matches!(item.item_id, 324 | 330 | 427..=431) {
                 let upper = target_pos.offset(Direction::Up);
                 if (0..256).contains(&upper.y) {
-                    if let Some(ex_up) = world.get_block_if_loaded(upper) {
+                    if let Some(ex_up) = world.get_block_if_loaded_or_empty(upper) {
                         player.send(PlayClientbound::BlockChange {
                             location: upper,
                             block_state: ex_up,
@@ -3764,7 +3922,7 @@ fn handle_block_placement(
                 };
                 let head = target_pos.offset(bed_dir);
                 if (0..256).contains(&head.y) {
-                    if let Some(ex_head) = world.get_block_if_loaded(head) {
+                    if let Some(ex_head) = world.get_block_if_loaded_or_empty(head) {
                         player.send(PlayClientbound::BlockChange {
                             location: head,
                             block_state: ex_head,
@@ -3788,6 +3946,13 @@ fn handle_block_placement(
             location: target_pos,
             block_state: existing_target,
         });
+        if holds_placeable && valid_clicked_support {
+            server.anticheat.on_cancelled_block_place(
+                player.profile.uuid,
+                target_pos,
+                server.anticheat.elapsed_ms(),
+            );
+        }
         resync_held_slot(player, gamemode);
         return;
     }
@@ -3829,6 +3994,13 @@ fn handle_block_placement(
                 location: target_pos,
                 block_state: existing_target,
             });
+            if valid_clicked_support {
+                server.anticheat.on_cancelled_block_place(
+                    player.profile.uuid,
+                    target_pos,
+                    server.anticheat.elapsed_ms(),
+                );
+            }
             resync_held_slot(player, gamemode);
             return;
         }
@@ -3858,12 +4030,20 @@ fn handle_block_placement(
         !replacing_in_place && (clicked_state.is_air() || block::is_liquid(clicked_state.block_id()));
     if outcome.cancelled || invalid_air_or_liquid_support {
         let existing = world
-            .get_block_if_loaded(target_pos)
+            .get_block_if_loaded_or_empty(target_pos)
             .unwrap_or(existing_target);
         player.send(PlayClientbound::BlockChange {
             location: target_pos,
             block_state: existing,
         });
+        // Guard with `valid_clicked_support` so air/liquid-place hacks cannot farm ghost-block grace.
+        if outcome.cancelled && valid_clicked_support {
+            server.anticheat.on_cancelled_block_place(
+                player.profile.uuid,
+                target_pos,
+                server.anticheat.elapsed_ms(),
+            );
+        }
         resync_held_slot(player, gamemode);
         return;
     }
@@ -3892,7 +4072,7 @@ fn handle_block_placement(
     }
     if ev.cancelled {
         let existing = world
-            .get_block_if_loaded(target_pos)
+            .get_block_if_loaded_or_empty(target_pos)
             .unwrap_or(existing_target);
         player.send(PlayClientbound::BlockChange {
             location: target_pos,
@@ -3928,7 +4108,7 @@ fn handle_block_placement(
             };
             if consumed.is_none() {
                 let existing = world
-                    .get_block_if_loaded(target_pos)
+                    .get_block_if_loaded_or_empty(target_pos)
                     .unwrap_or(existing_target);
                 player.send(PlayClientbound::BlockChange {
                     location: target_pos,
@@ -3947,6 +4127,9 @@ fn handle_block_placement(
             None
         };
 
+        server
+            .anticheat
+            .record_recent_block_places(&world_name, &[target_pos]);
         world.set_block(target_pos, ev.new_state);
         let target_chunk = target_pos.chunk_pos();
         let pkt = PlayClientbound::BlockChange {
@@ -6477,7 +6660,8 @@ mod tests {
         let _ = drain_test_receiver(&mut dropper_rx);
         let _ = drain_test_receiver(&mut observer_rx);
         for _ in 0..20 {
-            rollback_player_movement(&inner, &dropper, &world_name, loc);
+            let tp_seq = dropper.teleport_seq.load(Ordering::Acquire);
+            rollback_player_movement(&inner, &dropper, &world_name, loc, tp_seq);
         }
         let self_setbacks = drain_test_receiver(&mut dropper_rx)
             .into_iter()
@@ -6516,6 +6700,172 @@ mod tests {
             immediate_obs_tp + post_tick_obs_tp >= 1,
             "observers must still receive a coalesced 20 Hz EntityTeleport after rollback"
         );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn place_block_across_border_into_empty_void_chunk_succeeds() {
+        use crate::server::ServerBuilder;
+        use a05777mc_types::{Difficulty, Dimension, GameProfile, ServerConfig};
+        use a05777mc_world::{EmptyGenerator, PlayerState, World};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+
+        let world_name = "void_bridge_border_test";
+        let void_world = Arc::new(World::new(
+            world_name,
+            Arc::new(EmptyGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        ));
+        inner
+            .worlds
+            .register_world(world_name, Arc::clone(&void_world));
+
+        let island_pos = BlockPos::new(15, 64, 0);
+        let target_pos = BlockPos::new(16, 64, 0);
+        let target_chunk = ChunkPos::new(1, 0);
+        void_world.set_block(island_pos, BlockState::new(block::STONE, 0));
+        assert!(void_world.is_chunk_loaded(ChunkPos::new(0, 0)));
+        assert!(
+            !void_world.is_chunk_loaded(target_chunk),
+            "empty-void chunk (1, 0) must start unloaded prior to placement"
+        );
+
+        let loc = Location::new(16.25, 65.0, 0.5, 90.0, 83.0, true);
+        let profile = GameProfile::offline("VoidBridger");
+        let eid = inner.entity_ids.allocate();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let mut state = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+        for cpos in chunks_in_radius(loc.chunk_pos(), state.view_distance as i32) {
+            state.loaded_chunks.insert(cpos);
+        }
+        state
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(block::WOOL as i16, 64, 0)));
+        let (player_raw, mut rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            47,
+            "1.8.9".to_string(),
+            world_name.to_string(),
+            state,
+        );
+        let player = Arc::new(player_raw);
+        inner.register_online_player(Arc::clone(&player), profile.name.to_ascii_lowercase());
+        inner.anticheat.on_player_join(
+            profile.uuid,
+            &profile.name,
+            world_name,
+            loc,
+            GameMode::Survival,
+        );
+
+        assert!(!void_world.is_chunk_loaded(target_chunk));
+        let _ = drain_test_receiver(&mut rx);
+
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: island_pos,
+                face: Direction::East.to_u8() as i8,
+                held_item: None,
+                cursor_x: 15,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
+
+        let expected_wool = BlockState::new(block::WOOL, 0);
+        assert!(
+            void_world.is_chunk_loaded(target_chunk),
+            "placing a block into empty-void chunk (1, 0) must materialize and load the chunk"
+        );
+        assert_eq!(
+            void_world.get_block(target_pos),
+            expected_wool,
+            "target position (16, 64, 0) must contain the placed wool block"
+        );
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|s| (s.item_id, s.count)),
+            Some((block::WOOL as i16, 63)),
+            "Survival wool stack must decrement by 1 after placement"
+        );
+        assert!(
+            drain_test_receiver(&mut rx).iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::BlockChange {
+                    location,
+                    block_state,
+                } if *location == target_pos && *block_state == expected_wool
+            )),
+            "placer must receive BlockChange for the newly placed wool block"
+        );
+
+        // Negative: clicking a far-away empty-void chunk must never allocate/load it.
+        let remote_pos = BlockPos::new(100_000, 64, 100_000);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: remote_pos,
+                face: Direction::Up.to_u8() as i8,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
+        assert!(
+            !void_world.is_chunk_loaded(remote_pos.chunk_pos()),
+            "out-of-reach empty-void click must never allocate or load remote chunk"
+        );
+
+        // Negative: stale `expected_tp_seq` in `rollback_player_movement` must be a no-op.
+        let _ = drain_test_receiver(&mut rx);
+        let stale_seq = player
+            .teleport_seq
+            .load(Ordering::Acquire)
+            .wrapping_sub(1);
+        let stale_from = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        rollback_player_movement(&inner, &player, world_name, stale_from, stale_seq);
+        assert!((player.state.read().location.x - loc.x).abs() < 1e-9);
+        assert!(
+            drain_test_receiver(&mut rx)
+                .iter()
+                .all(|pkt| !matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. })),
+            "rollback with stale teleport_seq must not emit PlayerPositionAndLook"
+        );
+
+        // Hitbox bounds for Fireball (63/64) and Ender Dragon (63).
+        let origin = Location::new(10.0, 20.0, 30.0, 0.0, 0.0, false);
+        let fb = object_aabb_for(63, origin);
+        assert!((fb.min_x - 8.6).abs() < 1e-9 && (fb.max_x - 11.4).abs() < 1e-9);
+        assert!((fb.min_y - 19.1).abs() < 1e-9 && (fb.max_y - 21.9).abs() < 1e-9);
+        assert!((fb.min_z - 28.6).abs() < 1e-9 && (fb.max_z - 31.4).abs() < 1e-9);
+        let dragon = mob_aabb_for(63, origin);
+        assert!((dragon.max_x - dragon.min_x - 16.0).abs() < 1e-9);
+        assert!((dragon.max_y - dragon.min_y - 8.0).abs() < 1e-9);
 
         running.shutdown();
         running.wait_stopped().await;

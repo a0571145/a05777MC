@@ -70,7 +70,7 @@ impl BlockLookup for World {
     }
 
     fn is_chunk_loaded(&self, _world: &str, pos: BlockPos) -> bool {
-        World::is_chunk_loaded(self, pos.chunk_pos())
+        World::is_chunk_loaded_or_empty(self, pos.chunk_pos())
     }
 
     fn is_solid(&self, state: BlockState) -> bool {
@@ -98,7 +98,7 @@ impl BlockLookup for Arc<World> {
     }
 
     fn is_chunk_loaded(&self, _world: &str, pos: BlockPos) -> bool {
-        World::is_chunk_loaded(self, pos.chunk_pos())
+        World::is_chunk_loaded_or_empty(self, pos.chunk_pos())
     }
 
     fn is_solid(&self, state: BlockState) -> bool {
@@ -129,7 +129,7 @@ impl BlockLookup for HashMap<String, Arc<World>> {
 
     fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
         self.get(world)
-            .is_some_and(|w| World::is_chunk_loaded(w, pos.chunk_pos()))
+            .is_some_and(|w| World::is_chunk_loaded_or_empty(w, pos.chunk_pos()))
     }
 
     fn sample_box(
@@ -161,7 +161,7 @@ impl BlockLookup for DashMap<String, Arc<World>> {
 
     fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
         let w = self.get(world).map(|entry| Arc::clone(entry.value()));
-        w.is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+        w.is_some_and(|w| World::is_chunk_loaded_or_empty(&w, pos.chunk_pos()))
     }
 
     fn sample_box(
@@ -916,12 +916,13 @@ pub const fn min_break_time_ms(block_id: u16) -> u64 {
     }
 }
 
-/// Tool material classes for MC 1.8.9 break-speed calculation.
+/// Tool material classes for MC 1.8.9+ break-speed calculation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum BlockToolClass {
     Pickaxe,
     Axe,
     Shovel,
+    Hoe,
     ShearsWool,
     ShearsLeaves,
     Vine,
@@ -997,7 +998,12 @@ const fn block_tool_class(block_id: u16) -> BlockToolClass {
         | block::ACTIVATOR_RAIL
         | block::STONE_PRESSURE_PLATE
         | block::LIGHT_WEIGHTED_PRESSURE_PLATE
-        | block::HEAVY_WEIGHTED_PRESSURE_PLATE => BlockToolClass::Pickaxe,
+        | block::HEAVY_WEIGHTED_PRESSURE_PLATE
+        | block::STONE_BUTTON
+        | block::STICKY_PISTON
+        | block::PISTON
+        | block::PISTON_HEAD
+        | block::MONSTER_EGG => BlockToolClass::Pickaxe,
         block::PLANKS
         | block::LOG
         | block::LOG2
@@ -1033,7 +1039,8 @@ const fn block_tool_class(block_id: u16) -> BlockToolClass {
         | block::PUMPKIN
         | block::LIT_PUMPKIN
         | block::MELON_BLOCK
-        | block::LADDER => BlockToolClass::Axe,
+        | block::LADDER
+        | block::WOODEN_BUTTON => BlockToolClass::Axe,
         block::DIRT
         | block::GRASS
         | block::SAND
@@ -1044,6 +1051,7 @@ const fn block_tool_class(block_id: u16) -> BlockToolClass {
         | block::CLAY
         | block::SNOW_BLOCK
         | block::SNOW_LAYER => BlockToolClass::Shovel,
+        block::SPONGE | block::HAY_BLOCK => BlockToolClass::Hoe,
         block::WOOL => BlockToolClass::ShearsWool,
         block::LEAVES | block::LEAVES2 => BlockToolClass::ShearsLeaves,
         block::VINE => BlockToolClass::Vine,
@@ -1080,6 +1088,16 @@ const fn tool_speed_for_block(block_id: u16, item_id: i16) -> (f64, bool, bool) 
         256 => Some(6.0),
         277 => Some(8.0),
         284 => Some(12.0),
+        _ => None,
+    };
+    // Hoes: Wood=290 (2), Stone=291 (4), Iron=292 (6), Diamond=293 (8), Gold=294 (12)
+    // (effective on sponge, hay blocks, and leaves on MC 1.16+ clients)
+    let hoe_speed: Option<f64> = match item_id {
+        290 => Some(2.0),
+        291 => Some(4.0),
+        292 => Some(6.0),
+        293 => Some(8.0),
+        294 => Some(12.0),
         _ => None,
     };
     let is_sword = matches!(item_id, 267 | 268 | 272 | 276 | 283);
@@ -1194,6 +1212,13 @@ const fn tool_speed_for_block(block_id: u16, item_id: i16) -> (f64, bool, bool) 
                 (1.0, false, true)
             }
         }
+        BlockToolClass::Hoe => {
+            if let Some(spd) = hoe_speed {
+                (spd, true, true)
+            } else {
+                (1.0, false, true)
+            }
+        }
         BlockToolClass::ShearsWool => {
             if is_shears {
                 (5.0, true, true)
@@ -1204,6 +1229,8 @@ const fn tool_speed_for_block(block_id: u16, item_id: i16) -> (f64, bool, bool) 
         BlockToolClass::ShearsLeaves => {
             if is_shears {
                 (15.0, true, true)
+            } else if let Some(spd) = hoe_speed {
+                (spd, true, true)
             } else if is_sword {
                 (1.5, false, true)
             } else {

@@ -583,19 +583,19 @@ impl AnticheatCheckConfig {
 /// Returns the default per-check configuration map for all 14 built-in checks.
 pub fn default_anticheat_checks() -> BTreeMap<String, AnticheatCheckConfig> {
     let mut map = BTreeMap::new();
-    map.insert("fly".to_string(), AnticheatCheckConfig::new(true, 15.0, 3.0, "kick"));
-    map.insert("speed".to_string(), AnticheatCheckConfig::new(true, 20.0, 4.0, "setback"));
-    map.insert("nofall".to_string(), AnticheatCheckConfig::new(true, 15.0, 3.0, "setback"));
-    map.insert("phase".to_string(), AnticheatCheckConfig::new(true, 10.0, 1.0, "setback"));
-    map.insert("timer".to_string(), AnticheatCheckConfig::new(true, 15.0, 5.0, "setback"));
-    map.insert("step".to_string(), AnticheatCheckConfig::new(true, 12.0, 2.0, "setback"));
+    map.insert("fly".to_string(), AnticheatCheckConfig::new(true, 25.0, 5.0, "kick"));
+    map.insert("speed".to_string(), AnticheatCheckConfig::new(true, 24.0, 6.0, "setback"));
+    map.insert("nofall".to_string(), AnticheatCheckConfig::new(true, 20.0, 5.0, "setback"));
+    map.insert("phase".to_string(), AnticheatCheckConfig::new(true, 12.0, 2.0, "setback"));
+    map.insert("timer".to_string(), AnticheatCheckConfig::new(true, 18.0, 6.0, "setback"));
+    map.insert("step".to_string(), AnticheatCheckConfig::new(true, 15.0, 2.0, "setback"));
     map.insert("velocity".to_string(), AnticheatCheckConfig::new(true, 15.0, 5.0, "alert"));
     map.insert("reach".to_string(), AnticheatCheckConfig::new(true, 12.0, 3.0, "cancel"));
-    map.insert("killaura".to_string(), AnticheatCheckConfig::new(true, 12.0, 3.0, "kick"));
+    map.insert("killaura".to_string(), AnticheatCheckConfig::new(true, 15.0, 3.0, "kick"));
     map.insert("autoclicker".to_string(), AnticheatCheckConfig::new(true, 20.0, 6.0, "cancel"));
-    map.insert("scaffold".to_string(), AnticheatCheckConfig::new(true, 12.0, 3.0, "cancel"));
-    map.insert("fastbreak".to_string(), AnticheatCheckConfig::new(true, 10.0, 2.0, "cancel"));
-    map.insert("bedfucker".to_string(), AnticheatCheckConfig::new(true, 6.0, 1.0, "kick"));
+    map.insert("scaffold".to_string(), AnticheatCheckConfig::new(true, 15.0, 4.0, "cancel"));
+    map.insert("fastbreak".to_string(), AnticheatCheckConfig::new(true, 12.0, 2.0, "cancel"));
+    map.insert("bedfucker".to_string(), AnticheatCheckConfig::new(true, 10.0, 1.0, "kick"));
     map.insert("badpackets".to_string(), AnticheatCheckConfig::new(true, 5.0, 1.0, "kick"));
     map
 }
@@ -609,11 +609,11 @@ fn default_bypass_permission() -> String {
 }
 
 fn default_vl_decay_interval_secs() -> u64 {
-    30
+    15
 }
 
 fn default_vl_decay_amount() -> f64 {
-    1.0
+    1.5
 }
 
 fn default_lag_compensation_ms() -> u64 {
@@ -831,7 +831,8 @@ generate-structures=true
         assert!(cfg.anticheat.enabled);
         assert_eq!(cfg.anticheat.alert_permission, "a05777mc.anticheat.alerts");
         assert_eq!(cfg.anticheat.bypass_permission, "a05777mc.anticheat.bypass");
-        assert_eq!(cfg.anticheat.vl_decay_interval_secs, 30);
+        assert_eq!(cfg.anticheat.vl_decay_interval_secs, 15);
+        assert!((cfg.anticheat.vl_decay_amount - 1.5).abs() < 1e-9);
         assert_eq!(cfg.anticheat.lag_compensation_ms, 500);
         assert_eq!(cfg.anticheat.max_ping_for_strict_checks_ms, 250);
         assert!(cfg.anticheat.auto_kick_enabled);

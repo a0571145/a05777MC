@@ -1,6 +1,6 @@
 //! Core-layer bridge between `a05777mc-server` and `a05777mc-anticheat`.
 
-use crate::server::{ConnectedPlayer, ServerInner};
+use crate::server::{ConnectedPlayer, OutboundTeleportGuard, ServerInner};
 use a05777mc_anticheat::{BlockLookup, CheckViolation, ViolationAction};
 use a05777mc_plugin::{
     AnticheatPunishEvent, AnticheatViolationEvent, PermissionProvider, ServerHandle,
@@ -26,7 +26,7 @@ impl BlockLookup for WorldManagerBlockLookup {
     fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
         self.0
             .get_world(world)
-            .is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+            .is_some_and(|w| World::is_chunk_loaded_or_empty(&w, pos.chunk_pos()))
     }
 
     fn sample_box(
@@ -56,6 +56,7 @@ pub struct SingleWorldBlockLookup<'a> {
     world_name: &'a str,
     world: Option<Arc<World>>,
     worlds: &'a WorldManager,
+    player: Option<&'a ConnectedPlayer>,
 }
 
 impl<'a> SingleWorldBlockLookup<'a> {
@@ -67,6 +68,7 @@ impl<'a> SingleWorldBlockLookup<'a> {
             world_name,
             world,
             worlds,
+            player: None,
         }
     }
 
@@ -77,6 +79,25 @@ impl<'a> SingleWorldBlockLookup<'a> {
             world_name,
             world: Some(world),
             worlds,
+            player: None,
+        }
+    }
+
+    /// Creates a [`SingleWorldBlockLookup`] from an already-fetched `Arc<World>`, requiring
+    /// queried chunks in `world_name` to also be present in `player`'s client-sent
+    /// `loaded_chunks` set (caller must not hold `player.state`).
+    #[inline]
+    pub fn from_world_for_player(
+        worlds: &'a WorldManager,
+        world_name: &'a str,
+        world: Arc<World>,
+        player: &'a ConnectedPlayer,
+    ) -> Self {
+        Self {
+            world_name,
+            world: Some(world),
+            worlds,
+            player: Some(player),
         }
     }
 
@@ -106,15 +127,23 @@ impl BlockLookup for SingleWorldBlockLookup<'_> {
     }
 
     fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
-        if world == self.world_name {
+        let cpos = pos.chunk_pos();
+        let server_loaded = if world == self.world_name {
             self.world
                 .as_deref()
-                .is_some_and(|w| World::is_chunk_loaded(w, pos.chunk_pos()))
+                .is_some_and(|w| World::is_chunk_loaded_or_empty(w, cpos))
         } else {
             self.worlds
                 .get_world(world)
-                .is_some_and(|w| World::is_chunk_loaded(&w, pos.chunk_pos()))
+                .is_some_and(|w| World::is_chunk_loaded_or_empty(&w, cpos))
+        };
+        if !server_loaded {
+            return false;
         }
+        if let Some(p) = self.player {
+            return world == self.world_name && p.state.read().loaded_chunks.contains(&cpos);
+        }
+        true
     }
 
     fn sample_box(
@@ -320,46 +349,69 @@ pub fn process_violations_with_movement(
     if !outcome.kicked {
         let teleported_by_listener = player.teleport_seq.load(Ordering::Acquire) != tp_seq_before;
         if let Some(safe_loc) = outcome.setback_to {
-            // Canonical lock order (`player.world` -> `player.state`): re-verify the player is
-            // still in `origin_world` and was not concurrently teleported before arming setback.
+            // Canonical lock order: `player.world` -> `anticheat_player_mutex` -> `player.state`.
+            // Re-verify the player is still in `origin_world` and was not concurrently teleported,
+            // commit `st.location` + `teleport_seq` under `player.state.write()`, then release
+            // `player.state` BEFORE calling `anticheat.on_player_setback` so it can never AB-BA
+            // deadlock with `SingleWorldBlockLookup::is_chunk_loaded` reading `player.state` while
+            // holding the per-player `AnticheatEngine` mutex.
+            let mut tp_guard = None;
             let applied = {
                 let world_guard = player.world.read();
-                let mut st = player.state.write();
-                if *world_guard != origin_world
-                    || player.teleport_seq.load(Ordering::Acquire) != tp_seq_before
-                {
-                    None
-                } else {
-                    let old_chunk = st.location.chunk_pos();
-                    let world_name = world_guard.clone();
-                    // Only reset fall distance when setting back onto server-verified solid ground;
-                    // mid-air setbacks must NEVER erase accumulated fall distance!
-                    let landed_on_ground = safe_loc.on_ground
-                        && server.worlds.get_world(&world_name).is_some_and(|w| {
-                            crate::play::handler::is_server_supported_on_ground(
-                                &w,
-                                safe_loc,
-                                player.protocol_version,
-                            )
-                        });
-                    if landed_on_ground {
-                        player.reset_fall();
+                let committed = {
+                    let mut st = player.state.write();
+                    if *world_guard != origin_world
+                        || player.teleport_seq.load(Ordering::Acquire) != tp_seq_before
+                    {
+                        None
+                    } else {
+                        let old_chunk = st.location.chunk_pos();
+                        let world_name = world_guard.clone();
+                        // Only reset fall distance when setting back onto server-verified solid ground;
+                        // mid-air setbacks must NEVER erase accumulated fall distance!
+                        let landed_on_ground = safe_loc.on_ground
+                            && server.worlds.get_world(&world_name).is_some_and(|w| {
+                                crate::play::handler::is_server_supported_on_ground(
+                                    &w,
+                                    safe_loc,
+                                    player.protocol_version,
+                                )
+                            });
+                        if landed_on_ground {
+                            player.reset_fall();
+                        }
+                        *player.last_vy.lock() = 0.0;
+                        // Keep `pending_outbound_teleports >= 1` across location update and chunk
+                        // sync until `PlayerPositionAndLook` is enqueued (or this guard drops).
+                        tp_guard = Some(OutboundTeleportGuard::new(player));
+                        st.location = safe_loc;
+                        let setback_seq = player
+                            .teleport_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                        Some((world_name, old_chunk, setback_seq))
                     }
-                    *player.last_vy.lock() = 0.0;
-                    // Arm anticheat setback BEFORE releasing locks so a concurrent movement
-                    // packet cannot observe `st.location == safe_loc` without `pending_teleport`.
-                    server
-                        .anticheat
-                        .on_player_setback(player.profile.uuid, &world_name, safe_loc);
-                    player.teleport_seq.fetch_add(1, Ordering::Release);
-                    st.location = safe_loc;
-                    Some((world_name, old_chunk))
+                };
+                if let Some((ref world_name, _, setback_seq)) = committed {
+                    if player.teleport_seq.load(Ordering::Acquire) == setback_seq {
+                        server.anticheat.on_player_setback(
+                            player.profile.uuid,
+                            world_name.as_str(),
+                            safe_loc,
+                        );
+                    }
                 }
+                committed
             };
-            if let Some((world_name, old_chunk)) = applied {
+            if let Some((world_name, old_chunk, setback_seq)) = applied {
+                if player.teleport_seq.load(Ordering::Acquire) != setback_seq {
+                    return outcome;
+                }
                 player.mark_movement_synced(&world_name, safe_loc);
                 if old_chunk != safe_loc.chunk_pos() {
-                    crate::play::handler::sync_chunks_around_current_state(server, player);
+                    crate::play::handler::sync_chunks_around_current_state_ext(
+                        server, player, true, true,
+                    );
                     server.sync_player_visibility_for_target(player);
                 }
                 // Self-heal any client ghost block / door / slab desync around the violation site
@@ -378,7 +430,7 @@ pub fn process_violations_with_movement(
                                 }
                                 for dz in -1..=1 {
                                     let bpos = BlockPos::new(cx + dx, by, cz + dz);
-                                    if let Some(bstate) = w.get_block_if_loaded(bpos) {
+                                    if let Some(bstate) = w.get_block_if_loaded_or_empty(bpos) {
                                         player.send(PlayClientbound::BlockChange {
                                             location: bpos,
                                             block_state: bstate,
@@ -389,6 +441,14 @@ pub fn process_violations_with_movement(
                         }
                     }
                 }
+                if player.teleport_seq.load(Ordering::Acquire) != setback_seq {
+                    return outcome;
+                }
+                // Refresh setback grace right before sending `PlayerPositionAndLook` so chunk-sync
+                // time does not eat into the setback grace ticks.
+                server
+                    .anticheat
+                    .on_player_setback(player.profile.uuid, &world_name, safe_loc);
                 player.send(PlayClientbound::PlayerPositionAndLook {
                     x: safe_loc.x,
                     y: safe_loc.y,
@@ -397,6 +457,7 @@ pub fn process_violations_with_movement(
                     pitch: safe_loc.pitch,
                     flags: 0,
                 });
+                drop(tp_guard);
                 player.mark_movement_synced(&world_name, safe_loc);
                 let (fx, fy, fz) = safe_loc.fixed_point_xyz();
                 let yaw_b = safe_loc.yaw_byte();

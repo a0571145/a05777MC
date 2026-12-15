@@ -256,9 +256,22 @@ impl PlayerSessionGuard {
 
         let removed_current = {
             let _login_guard = self.server.login_lock.lock();
-            self.server
+            let was_removed = self
+                .server
                 .unregister_online_player(uuid, entity_id, &profile_name.to_ascii_lowercase())
-                .is_some()
+                .is_some();
+            if was_removed {
+                // Purge per-UUID anticheat and session sets while still holding `login_lock` so a
+                // fast reconnect with the same UUID cannot reserve+join and have its fresh state
+                // wiped by the dying old connection.
+                self.server.anticheat.on_player_quit(uuid);
+                self.server.alerts_muted.remove(&uuid);
+                self.server.manual_exempt.remove(&uuid);
+                self.server
+                    .hidden_players
+                    .retain(|&(viewer, target)| viewer != uuid && target != uuid);
+            }
+            was_removed
         };
         if removed_current {
             self.server.clear_player_chunk_stream(&self.player);
@@ -286,12 +299,6 @@ impl PlayerSessionGuard {
             self.server.set_player_open_container(&self.player, None);
             *self.player.gui_window_slots.lock() = None;
             self.server.detach_all_links(uuid);
-            self.server.anticheat.on_player_quit(uuid);
-            self.server.alerts_muted.remove(&uuid);
-            self.server.manual_exempt.remove(&uuid);
-            self.server
-                .hidden_players
-                .retain(|&(viewer, target)| viewer != uuid && target != uuid);
 
             // Evict empty personal ender chest entries on disconnect and cap offline entries to
             // prevent unbounded memory growth across long-lived server sessions.
@@ -1322,6 +1329,11 @@ async fn flush_play_cancellable(
 #[inline]
 fn is_disconnect_outbound(pkt: &OutboundPacket) -> bool {
     matches!(pkt, OutboundPacket::Play(inner) if matches!(**inner, PlayClientbound::Disconnect { .. }))
+}
+
+#[inline]
+fn is_teleport_outbound(pkt: &OutboundPacket) -> bool {
+    matches!(pkt, OutboundPacket::Play(inner) if matches!(**inner, PlayClientbound::PlayerPositionAndLook { .. }))
 }
 
 async fn buffer_play_cancellable(
@@ -2805,6 +2817,7 @@ async fn handle_login_and_play(
     // === Play Packet Loop ===
     let mut pps_limiter = PlayPpsLimiter::new(server.config.network.max_play_packets_per_sec);
     let mut deferred_flush_deadline: Option<tokio::time::Instant> = None;
+    let mut unconfirmed_tp_since: Option<tokio::time::Instant> = None;
     loop {
         if initial_disconnect {
             break;
@@ -2876,6 +2889,9 @@ async fn handle_login_and_play(
                         let mut should_break = saw_disconnect_pkt;
                         let mut batch_only_low_priority =
                             matches!(pkt, OutboundPacket::PreFramedLowPriority(_));
+                        if is_teleport_outbound(&pkt) {
+                            unconfirmed_tp_since = None;
+                        }
                         match buffer_play_cancellable(
                             &mut stream,
                             &mut translator,
@@ -2936,6 +2952,9 @@ async fn handle_login_and_play(
                             if is_disconnect_outbound(&next_pkt) {
                                 saw_disconnect_pkt = true;
                                 should_break = true;
+                            }
+                            if is_teleport_outbound(&next_pkt) {
+                                unconfirmed_tp_since = None;
                             }
                             match buffer_play_cancellable(
                                 &mut stream,
@@ -3043,8 +3062,16 @@ async fn handle_login_and_play(
                                 break;
                             }
                         }
+                        let tp_seq_before = player_arc.teleport_seq.load(Ordering::Acquire);
                         match translator.decode_play_serverbound(packet_id, &payload) {
                             Ok(maybe_packet) => {
+                                let outbound_tp_queued = player_arc
+                                    .pending_outbound_teleports
+                                    .load(Ordering::Acquire)
+                                    > 0;
+                                if translator.pending_teleport_count() == 0 {
+                                    unconfirmed_tp_since = None;
+                                }
                                 if translator.take_saw_right_click() {
                                     server.anticheat.record_right_click(player_arc.profile.uuid);
                                 }
@@ -3053,6 +3080,12 @@ async fn handle_login_and_play(
                                         && pitch.is_finite()
                                         && pitch.abs() <= 90.001
                                         && yaw.abs() <= 10_000_000.0
+                                        && !player_arc.is_dead.load(Ordering::Acquire)
+                                        && !outbound_tp_queued
+                                        && !server
+                                            .anticheat
+                                            .has_pending_teleport(player_arc.profile.uuid)
+                                        && translator.pending_teleport_count() == 0
                                     {
                                         {
                                             let mut st = player_arc.state.write();
@@ -3074,10 +3107,6 @@ async fn handle_login_and_play(
                                             | a05777mc_protocol::PlayServerbound::PlayerLook { .. }
                                             | a05777mc_protocol::PlayServerbound::PlayerPositionAndLook { .. }
                                     );
-                                    let outbound_tp_queued = player_arc
-                                        .pending_outbound_teleports
-                                        .load(Ordering::Acquire)
-                                        > 0;
                                     // Rule A (all protocol versions including 1.8.9): if a server
                                     // `PlayerPositionAndLook` is STILL queued in `outbound_tx` and
                                     // has not even been written to TCP yet, any inbound movement
@@ -3092,18 +3121,26 @@ async fn handle_login_and_play(
                                             // ignores in-flight movement packets until the client confirms
                                             // pending server teleports via `ConfirmTeleportation`. When
                                             // anticheat is enabled (checked against `runtime_config` so
-                                            // `/ac reload` toggles live connections immediately), bound by
-                                            // `anticheat.has_pending_teleport`; when disabled, bound by a
-                                            // 1s window since the last `PlayerPositionAndLook` so withholding
-                                            // confirmation cannot freeze the player indefinitely while still
-                                            // filtering short `<= 8`-block stale moves.
+                                            // `/ac reload` toggles live connections immediately), keep
+                                            // ignoring while `anticheat.has_pending_teleport` or for up
+                                            // to 4s of unconfirmed pending teleport so a 0.7–2s terrain
+                                            // load or lag spike never feeds stale moves into physics;
+                                            // when disabled, bound by a 1s window since the last
+                                            // `PlayerPositionAndLook` so withholding confirmation cannot
+                                            // freeze the player indefinitely while still filtering short
+                                            // `<= 8`-block stale moves.
                                             if translator.pending_teleport_count() > 0 {
                                                 let ac_enabled =
                                                     server.runtime_config.read().anticheat.enabled;
                                                 if ac_enabled {
+                                                    let since = *unconfirmed_tp_since
+                                                        .get_or_insert_with(
+                                                            tokio::time::Instant::now,
+                                                        );
                                                     if server
                                                         .anticheat
                                                         .has_pending_teleport(player_arc.profile.uuid)
+                                                        || since.elapsed() < Duration::from_secs(4)
                                                     {
                                                         is_stale_pre_teleport_move = true;
                                                     }
@@ -3116,6 +3153,8 @@ async fn handle_login_and_play(
                                                         pending_teleport_dest = None;
                                                     }
                                                 }
+                                            } else {
+                                                unconfirmed_tp_since = None;
                                             }
                                         } else if let Some((tx, ty, tz, sent_at)) =
                                             pending_teleport_dest
@@ -3175,7 +3214,7 @@ async fn handle_login_and_play(
                                     translator.take_confirmed_teleport()
                                 {
                                     // Validate 26.3+ trailing confirmed coordinates against `expected_dest`
-                                    // (all 5 fields finite, pitch in bounds, and within 0.5 blocks) so
+                                    // (all 5 fields finite, pitch in bounds, and within 0.05 blocks) so
                                     // spoofed client coordinates cannot hijack anticheat position.
                                     let confirmed_loc = maybe_client_loc.filter(|loc| {
                                         loc.x.is_finite()
@@ -3185,25 +3224,46 @@ async fn handle_login_and_play(
                                             && loc.pitch.is_finite()
                                             && loc.pitch.abs() <= 90.001
                                             && loc.yaw.abs() <= 10_000_000.0
-                                            && (loc.x - expected_dest.x).abs() < 0.5
-                                            && (loc.y - expected_dest.y).abs() < 0.5
-                                            && (loc.z - expected_dest.z).abs() < 0.5
+                                            && (loc.x - expected_dest.x).abs() < 0.05
+                                            && (loc.y - expected_dest.y).abs() < 0.05
+                                            && (loc.z - expected_dest.z).abs() < 0.05
                                     });
-                                    if translator.pending_teleport_count() == 0
-                                        && player_arc
-                                            .pending_outbound_teleports
+                                    if translator.pending_teleport_count() == 0 {
+                                        unconfirmed_tp_since = None;
+                                        let mut still_current = player_arc
+                                            .teleport_seq
                                             .load(Ordering::Acquire)
-                                            == 0
-                                    {
-                                        pending_teleport_dest = None;
-                                        if let Some(loc) = confirmed_loc {
-                                            player_arc.state.write().location = loc;
+                                            == tp_seq_before
+                                            && player_arc
+                                                .pending_outbound_teleports
+                                                .load(Ordering::Acquire)
+                                                == 0;
+                                        if still_current {
+                                            if let Some(loc) = confirmed_loc {
+                                                let mut st = player_arc.state.write();
+                                                if player_arc
+                                                    .teleport_seq
+                                                    .load(Ordering::Acquire)
+                                                    == tp_seq_before
+                                                    && player_arc
+                                                        .pending_outbound_teleports
+                                                        .load(Ordering::Acquire)
+                                                        == 0
+                                                {
+                                                    st.location = loc;
+                                                } else {
+                                                    still_current = false;
+                                                }
+                                            }
                                         }
-                                        server.anticheat.on_teleport_confirm_with_loc(
-                                            player_arc.profile.uuid,
-                                            tp_id,
-                                            confirmed_loc,
-                                        );
+                                        if still_current {
+                                            pending_teleport_dest = None;
+                                            server.anticheat.on_teleport_confirm_with_loc(
+                                                player_arc.profile.uuid,
+                                                tp_id,
+                                                confirmed_loc,
+                                            );
+                                        }
                                     }
                                 }
                             }

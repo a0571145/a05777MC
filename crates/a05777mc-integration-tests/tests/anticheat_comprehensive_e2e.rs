@@ -1960,7 +1960,7 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
         teleport_ground_active(&mut c, &handle, u, Location::new(0.5, 4.0, -35.5, -90.0, 0.0, true))
             .await?;
         let mut sx = 0.5;
-        for _ in 0..14 {
+        for _ in 0..22 {
             sx += 0.39;
             c.send_position(sx, 4.0, -35.5, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
@@ -1985,7 +1985,7 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
         teleport_ground_active(&mut c, &handle, u, Location::new(0.5, 4.0, -39.5, -90.0, 0.0, true))
             .await?;
         let mut sx = 0.5;
-        for _ in 0..14 {
+        for _ in 0..18 {
             sx += 0.28; // full sprint speed inside cobweb!
             c.send_position(sx, 4.0, -39.5, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
@@ -2168,8 +2168,8 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
             Location::new(x_off, 4.0, -30.5, 0.0, 0.0, true),
         )
         .await?;
-        // 1.35x packet rate = ~37ms/pkt; send 32 stationary PosRot packets at 35ms interval
-        for _ in 0..32 {
+        // 1.35x packet rate = ~37ms/pkt; send 48 stationary PosRot packets at 35ms interval (from -150ms post-TP balance)
+        for _ in 0..48 {
             c.send_position_and_look(x_off, 4.0, -30.5, 0.0, 0.0, true)
                 .await?;
             tokio::time::sleep(Duration::from_millis(35)).await;
@@ -2213,8 +2213,8 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
             })
             .await
             .context("Check 7 expected EntityVelocity on AntiKB cheater")?;
-        // Ignore knockback completely (0% vertical & horizontal displacement over 12 ticks)
-        for _ in 0..12 {
+        // Ignore knockback completely (0% vertical & horizontal displacement over 18 ticks)
+        for _ in 0..18 {
             c_vel.send_position(-10.5, 4.0, -18.5, true).await?;
             tokio::time::sleep(Duration::from_millis(55)).await;
         }
@@ -2347,17 +2347,19 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
         .await?;
         tokio::time::sleep(Duration::from_millis(650)).await;
 
-        // Round 1: VL = 2.5
-        c_ka.send_player_on_ground(true).await?;
-        c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
-            .await?;
-        c_ka.send_use_entity(eid_vic_b, UseEntityAction::Attack)
-            .await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        handle.set_health(u_vic_b, 20.0, 20);
-        let _ = victim_b.collect_for(Duration::from_millis(60), true).await?;
+        // Warm-up rounds (4 rounds) to fill the 2-hit MultiAura buffer and cross setback_vl = 3.0
+        for _ in 0..4 {
+            c_ka.send_player_on_ground(true).await?;
+            c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
+                .await?;
+            c_ka.send_use_entity(eid_vic_b, UseEntityAction::Attack)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            handle.set_health(u_vic_b, 20.0, 20);
+            let _ = victim_b.collect_for(Duration::from_millis(60), true).await?;
+        }
 
-        // Round 2: VL = 5.0 >= 3.0 -> 2nd hit cancelled!
+        // Round 5: VL >= 3.0 -> 2nd hit cancelled!
         c_ka.send_player_on_ground(true).await?;
         c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
             .await?;
@@ -2402,12 +2404,15 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
         .await?;
         tokio::time::sleep(Duration::from_millis(650)).await;
 
-        c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
-            .await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        handle.set_health(u_vic_a, 20.0, 20);
-        let _ = victim_a.collect_for(Duration::from_millis(60), true).await?;
+        for _ in 0..2 {
+            c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            handle.set_health(u_vic_a, 20.0, 20);
+            let _ = victim_a.collect_for(Duration::from_millis(60), true).await?;
+        }
 
+        // 3rd hit crosses 2-hit wall buffer + setback_vl = 3.0 -> cancelled!
         c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
             .await?;
         let vic_pkts = victim_a.collect_for(Duration::from_millis(150), true).await?;
@@ -2569,13 +2574,20 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
         );
 
         // 11c: Backwards-facing placement (facing West yaw=90, placing to the East at (-38, 4, 0))
+        // Turn West and wait past the 150ms `prev_tick_angles` grace, then send 3 unconfirmed
+        // backwards placements (~135ms apart, accounting for -0.05/tick buffer decay) so
+        // `scaffold_angle_buffer` crosses 2.0 and flags & cancels the 3rd placement.
         c_sc.send_look(90.0, 0.0, true).await?;
-        tokio::time::sleep(Duration::from_millis(55)).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
         let back_target = BlockPos::new(-38, 4, 0);
-        world.set_block(back_target, BlockState::AIR);
-        c_sc.place_block_at(BlockPos::new(-38, 3, 0), 1, 35, 0)
-            .await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        for _ in 0..3 {
+            c_sc.send_look(90.0, 0.0, true).await?;
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            world.set_block(back_target, BlockState::AIR);
+            c_sc.place_block_at(BlockPos::new(-38, 3, 0), 1, 35, 0)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
         assert!(
             world.get_block(back_target).is_air(),
             "Scaffold backwards placement was NOT cancelled!"

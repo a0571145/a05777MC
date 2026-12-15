@@ -4183,7 +4183,7 @@ fn tp_adversarial_bypasses_all_blocked() {
         let start = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
         let (engine, uuid) = new_engine_with_player(47, start, Some(40));
         engine.on_player_setback(uuid, WORLD, start);
-        for t in 10..=20 {
+        for t in 10..=22 {
             engine.tick_decay(t);
         }
         let vs = engine.check_movement(
@@ -4191,8 +4191,8 @@ fn tp_adversarial_bypasses_all_blocked() {
             WORLD,
             Location::new(6.4, 64.0, 0.5, 0.0, 0.0, true),
             &world,
-            1600,
-            21,
+            1700,
+            23,
         );
         assert!(
             vs.iter().any(|v| matches!(v.check, CheckType::Phase | CheckType::Speed | CheckType::Fly)),

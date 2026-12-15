@@ -156,10 +156,10 @@ alert_permission = "a05777mc.anticheat.alerts"
 bypass_permission = "a05777mc.anticheat.bypass"
 
 # Violation Level (VL) decay interval in seconds.
-vl_decay_interval_secs = 30
+vl_decay_interval_secs = 15
 
 # VL subtracted per check at each decay interval.
-vl_decay_amount = 1.0
+vl_decay_amount = 1.5
 
 # Historical bounding-box (AABB) window in milliseconds for lag-compensated combat checks.
 lag_compensation_ms = 500
@@ -173,37 +173,37 @@ auto_kick_enabled = true
 # Per-check toggles and thresholds (punish_action: alert / cancel / setback / kick / ban)
 [anticheat.checks.fly]
 enabled = true
-max_vl = 15.0
-setback_vl = 3.0
+max_vl = 25.0
+setback_vl = 5.0
 punish_action = "kick"
 
 [anticheat.checks.speed]
 enabled = true
-max_vl = 20.0
-setback_vl = 4.0
+max_vl = 24.0
+setback_vl = 6.0
 punish_action = "setback"
 
 [anticheat.checks.nofall]
 enabled = true
-max_vl = 15.0
-setback_vl = 3.0
+max_vl = 20.0
+setback_vl = 5.0
 punish_action = "setback"
 
 [anticheat.checks.phase]
 enabled = true
-max_vl = 10.0
-setback_vl = 1.0
+max_vl = 12.0
+setback_vl = 2.0
 punish_action = "setback"
 
 [anticheat.checks.timer]
 enabled = true
-max_vl = 15.0
-setback_vl = 5.0
+max_vl = 18.0
+setback_vl = 6.0
 punish_action = "setback"
 
 [anticheat.checks.step]
 enabled = true
-max_vl = 12.0
+max_vl = 15.0
 setback_vl = 2.0
 punish_action = "setback"
 
@@ -221,7 +221,7 @@ punish_action = "cancel"
 
 [anticheat.checks.killaura]
 enabled = true
-max_vl = 12.0
+max_vl = 15.0
 setback_vl = 3.0
 punish_action = "kick"
 
@@ -233,19 +233,19 @@ punish_action = "cancel"
 
 [anticheat.checks.scaffold]
 enabled = true
-max_vl = 12.0
-setback_vl = 3.0
+max_vl = 15.0
+setback_vl = 4.0
 punish_action = "cancel"
 
 [anticheat.checks.fastbreak]
 enabled = true
-max_vl = 10.0
+max_vl = 12.0
 setback_vl = 2.0
 punish_action = "cancel"
 
 [anticheat.checks.bedfucker]
 enabled = true
-max_vl = 6.0
+max_vl = 10.0
 setback_vl = 1.0
 punish_action = "kick"
 

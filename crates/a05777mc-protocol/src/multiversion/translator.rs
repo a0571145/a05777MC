@@ -235,6 +235,7 @@ pub const fn is_stateless_play_clientbound(pkt: &PlayClientbound) -> bool {
             | PlayClientbound::PlayerListHeaderAndFooter { .. }
             | PlayClientbound::BlockChangedAck { .. }
             | PlayClientbound::SetCenterChunk { .. }
+            | PlayClientbound::UpdateViewDistance { .. }
             | PlayClientbound::ChunkBatchStart
             | PlayClientbound::ChunkBatchFinished { .. }
             | PlayClientbound::PongResponse { .. }
@@ -957,6 +958,7 @@ impl VersionTranslator {
                 pkt,
                 PlayClientbound::BlockChangedAck { .. }
                     | PlayClientbound::SetCenterChunk { .. }
+                    | PlayClientbound::UpdateViewDistance { .. }
                     | PlayClientbound::ChunkBatchStart
                     | PlayClientbound::ChunkBatchFinished { .. }
                     | PlayClientbound::PongResponse { .. }
@@ -3265,6 +3267,14 @@ impl VersionTranslator {
                 w.write_varint(*chunk_z);
                 out.push((ids.set_center_chunk, w.into_inner()));
             }
+            PlayClientbound::UpdateViewDistance { view_distance } => {
+                if ver.protocol < 477 || ids.update_view_distance == NO_PACKET_ID {
+                    return Ok(Vec::new());
+                }
+                let mut w = PacketWriter::new();
+                w.write_varint(*view_distance);
+                out.push((ids.update_view_distance, w.into_inner()));
+            }
             PlayClientbound::ChunkBatchStart => {
                 if ver.protocol < 764 || ids.chunk_batch_start == NO_PACKET_ID {
                     return Ok(Vec::new());
@@ -3660,12 +3670,16 @@ impl VersionTranslator {
             // 1.21.11–26.2 (774..=776) added STAB at 7;
             // 26.3+ (>= 777) inserted CHANGE_DESTROY_DIRECTION at 1, shifting old >=1 up by +1 (STAB at 8).
             // Reject negative / >255 VarInts (preventing `256 as u8 == 0` truncation aliasing),
-            // while forwarding unknown in-range u8 statuses (e.g. 9) so BadPackets anticheat flags them.
+            // drop unknown in-range u8 statuses on unmapped future protocols (> 778), and forward
+            // unknown in-range u8 statuses (e.g. 9) on known protocols so BadPackets flags them.
             let status = if ver.protocol >= 777 {
                 match raw_status {
                     0 => 0,
                     1 | 8 => return Ok(None),
                     2..=7 => (raw_status - 1) as u8,
+                    9..=255 if ver.protocol > ProtocolVersion::LATEST_KNOWN_PROTOCOL => {
+                        return Ok(None);
+                    }
                     9..=255 => raw_status as u8,
                     other => {
                         return Err(ProtocolError::InvalidEnumValue {
@@ -12819,5 +12833,77 @@ mod tests {
         assert!(crate::ct_eq(b"verify-token", b"verify-token"));
         assert!(!crate::ct_eq(b"verify-token", b"verify-tokeN"));
         assert!(crate::multiversion::ct_eq(b"abc", b"abc"));
+    }
+
+    #[test]
+    fn update_view_distance_and_future_player_digging_status() {
+        let pkt = PlayClientbound::UpdateViewDistance { view_distance: 12 };
+        assert!(is_stateless_play_clientbound(&pkt));
+
+        for ver in REPRESENTATIVE_VERSIONS.iter().copied().filter(|v| v.protocol < 477) {
+            let mut tr = VersionTranslator::new(ver);
+            assert!(
+                tr.encode_play_clientbound(&pkt).unwrap().is_empty(),
+                "UpdateViewDistance must be omitted on {ver} (< 477)"
+            );
+        }
+
+        let v1_14 = ProtocolVersion::from_protocol(477).unwrap();
+        let future =
+            ProtocolVersion::from_protocol(ProtocolVersion::LATEST_KNOWN_PROTOCOL + 1).unwrap();
+        for ver in std::iter::once(v1_14)
+            .chain(REPRESENTATIVE_VERSIONS.iter().copied().filter(|v| v.protocol >= 477))
+            .chain(std::iter::once(future))
+        {
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&pkt).unwrap();
+            assert_eq!(frames.len(), 1, "expected 1 UpdateViewDistance frame for {ver}");
+            assert_eq!(frames[0].0, ver.clientbound_ids().update_view_distance);
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 12);
+            assert!(r.is_empty());
+        }
+
+        // PlayerDigging status 9 on 26.4 (778) is forwarded for BadPackets;
+        // on future protocols (> 778) it is dropped cleanly while keeping sequence tracking.
+        for (ver, expect_none) in [(ProtocolVersion::V26_4, false), (future, true)] {
+            let mut tr = VersionTranslator::new(ver);
+            let sb = ver.serverbound_ids();
+            let mut dw = PacketWriter::new();
+            dw.write_varint(9);
+            write_versioned_position(&mut dw, BlockPos::new(1, 64, 1), ver);
+            dw.write_u8(1);
+            dw.write_varint(88);
+            let decoded = tr.decode_play_serverbound(sb.player_digging, dw.as_slice()).unwrap();
+            if expect_none {
+                assert_eq!(decoded, None);
+            } else {
+                assert_eq!(
+                    decoded,
+                    Some(PlayServerbound::PlayerDigging {
+                        status: 9,
+                        location: BlockPos::new(1, 64, 1),
+                        face: 1,
+                    })
+                );
+            }
+            assert_eq!(tr.take_action_sequence(), Some(88));
+        }
+
+        // Out-of-u8-range status (256) is still rejected on future protocols.
+        let mut tr_f = VersionTranslator::new(future);
+        let sb_f = future.serverbound_ids();
+        let mut dw_bad = PacketWriter::new();
+        dw_bad.write_varint(256);
+        write_versioned_position(&mut dw_bad, BlockPos::new(1, 64, 1), future);
+        dw_bad.write_u8(1);
+        dw_bad.write_varint(89);
+        assert!(matches!(
+            tr_f.decode_play_serverbound(sb_f.player_digging, dw_bad.as_slice()),
+            Err(ProtocolError::InvalidEnumValue {
+                name: "PlayerDigging.status",
+                value: 256
+            })
+        ));
     }
 }

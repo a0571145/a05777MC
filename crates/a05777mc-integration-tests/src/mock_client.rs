@@ -1251,6 +1251,7 @@ fn packet_summary(pkt: &PlayClientbound) -> &'static str {
         PlayClientbound::PlayerListHeaderAndFooter { .. } => "PlayerListHeaderAndFooter",
         PlayClientbound::BlockChangedAck { .. } => "BlockChangedAck",
         PlayClientbound::SetCenterChunk { .. } => "SetCenterChunk",
+        PlayClientbound::UpdateViewDistance { .. } => "UpdateViewDistance",
         PlayClientbound::ChunkBatchStart => "ChunkBatchStart",
         PlayClientbound::ChunkBatchFinished { .. } => "ChunkBatchFinished",
         PlayClientbound::PongResponse { .. } => "PongResponse",

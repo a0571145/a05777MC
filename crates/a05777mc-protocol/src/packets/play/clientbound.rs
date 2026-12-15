@@ -579,6 +579,8 @@ pub enum PlayClientbound {
     BlockChangedAck { sequence: i32 },
     /// Sets the client's chunk cache center (`1.14+` / `>= 477` only; no Protocol 47 wire ID).
     SetCenterChunk { chunk_x: i32, chunk_z: i32 },
+    /// Sets the client's chunk cache view distance (`1.14+` / `>= 477` only; no Protocol 47 wire ID).
+    UpdateViewDistance { view_distance: i32 },
     /// Marks the start of a chunk batch (`1.20.2+` / `>= 764` only; no Protocol 47 wire ID).
     ChunkBatchStart,
     /// Marks the end of a chunk batch (`1.20.2+` / `>= 764` only; no Protocol 47 wire ID).
@@ -683,6 +685,7 @@ impl PacketEncode for PlayClientbound {
             // Modern-only variants; translated via `ClientboundPacketIds` on newer protocols.
             Self::BlockChangedAck { .. }
             | Self::SetCenterChunk { .. }
+            | Self::UpdateViewDistance { .. }
             | Self::ChunkBatchStart
             | Self::ChunkBatchFinished { .. }
             | Self::PongResponse { .. }
@@ -1298,6 +1301,9 @@ impl PacketEncode for PlayClientbound {
             Self::SetCenterChunk { chunk_x, chunk_z } => {
                 writer.write_varint(*chunk_x);
                 writer.write_varint(*chunk_z);
+            }
+            Self::UpdateViewDistance { view_distance } => {
+                writer.write_varint(*view_distance);
             }
             Self::ChunkBatchStart => {}
             Self::ChunkBatchFinished { batch_size } => {
@@ -2846,6 +2852,10 @@ mod tests {
         assert_eq!(cr.read_varint().unwrap(), 3);
         assert_eq!(cr.read_varint().unwrap(), -2);
         assert!(cr.is_empty());
+
+        let view_dist = PlayClientbound::UpdateViewDistance { view_distance: 10 };
+        assert_eq!(view_dist.packet_id(), 0x00);
+        assert_eq!(view_dist.encode_payload(), vec![10]);
 
         assert_eq!(PlayClientbound::ChunkBatchStart.packet_id(), 0x00);
         assert!(PlayClientbound::ChunkBatchStart.encode_payload().is_empty());

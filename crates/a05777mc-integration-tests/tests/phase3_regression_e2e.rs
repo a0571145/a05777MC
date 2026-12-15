@@ -797,7 +797,8 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
     );
     cfg.anticheat.checks.insert(
         "bedfucker".to_string(),
-        AnticheatCheckConfig::new(true, 20.0, 4.0, "cancel"),
+        // START+FINISH on a single encased bed now charges VL once (2.5) with a 0-VL Cancel on FINISH.
+        AnticheatCheckConfig::new(true, 20.0, 2.0, "cancel"),
     );
     std::fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
 
@@ -901,9 +902,11 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
         0.0,
         "active Jump Boost III should keep upward jump exempt after removing Speed"
     );
-    // Sprint too fast now that Speed was removed
+    // Wait past the Speed-removal RTT tail (8 ticks / 400ms default without ping sample)
+    // and sprint too fast now that Speed was removed.
+    tokio::time::sleep(Duration::from_millis(450)).await;
     let mut sx = cur.x;
-    for _ in 0..4 {
+    for _ in 0..8 {
         sx += 0.48;
         pot_client
             .send_position(sx, cur.y, cur.z, true)
@@ -973,8 +976,10 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
     mod_client.send_command("deop ModUser").await?;
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = mod_client.collect_for(Duration::from_millis(50), true).await?;
+    // Wait past the 16-tick (800ms) 1.8.9 unconfirmed-setback grace window before re-flying.
+    let _ = fly_client.collect_for(Duration::from_millis(800), true).await?;
     let before_count = vio_log.lock().unwrap().len();
-    for i in 1..=4 {
+    for i in 1..=6 {
         fly_client
             .send_position(0.5, 4.0 + (i as f64) * 1.5, 0.5, false)
             .await?;
@@ -1065,6 +1070,12 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
             _ => None,
         })
         .await?;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        world.get_block(glass_bed_pos).block_id(),
+        block::BED,
+        "encased bed must remain intact after cancelled START+FINISH"
+    );
     assert!(
         server
             .anticheat()

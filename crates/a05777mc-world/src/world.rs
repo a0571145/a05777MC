@@ -4,19 +4,24 @@ use crate::anvil::{AnvilError, AnvilStorage};
 use crate::block;
 use crate::chunk::{empty_void_chunk_payload_1_8_9, Chunk, ChunkBlockEntity};
 use crate::generator::WorldGenerator;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
 use a05777mc_types::{BlockPos, BlockState, ChunkPos, Difficulty, Dimension, Location};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicI8, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicI8, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 const LOAD_LOCK_STRIPES: usize = 64;
+const MAX_KNOWN_EMPTY_CHUNKS: usize = 131_072;
+
+static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe Minecraft 1.8.9 world instance.
 pub struct World {
+    id: u64,
     name: String,
     chunks: DashMap<ChunkPos, Arc<RwLock<Chunk>>>,
+    known_empty_chunks: DashSet<ChunkPos>,
     load_locks: Box<[Mutex<()>; LOAD_LOCK_STRIPES]>,
     world_age: AtomicI64,
     time_of_day: AtomicI64,
@@ -39,8 +44,10 @@ impl World {
     ) -> Self {
         let spawn = generator.spawn_location();
         Self {
+            id: NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed),
             name: name.into(),
             chunks: DashMap::new(),
+            known_empty_chunks: DashSet::new(),
             load_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             world_age: AtomicI64::new(0),
             time_of_day: AtomicI64::new(0),
@@ -93,15 +100,68 @@ impl World {
         self.read_only.store(read_only, Ordering::Release);
     }
 
+    /// Returns the unique monotonically increasing runtime ID of this world instance.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Returns the world name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Returns `true` if this world's generator produces pure empty void chunks everywhere.
+    #[inline]
+    pub fn is_empty_void(&self) -> bool {
+        self.generator.is_empty_void()
     }
 
     /// Returns `true` if the chunk at `pos` is currently loaded in memory without triggering
     /// disk I/O or chunk generation.
     pub fn is_chunk_loaded(&self, pos: ChunkPos) -> bool {
         self.chunks.contains_key(&pos)
+    }
+
+    /// Returns `true` if `pos` is confirmed to be an unallocated empty-void chunk (not currently
+    /// loaded in memory, backed by an empty-void generator, and either storage-less or previously
+    /// probed as absent on disk).
+    ///
+    /// Never triggers disk I/O or chunk generation.
+    #[inline]
+    pub fn is_chunk_known_empty(&self, pos: ChunkPos) -> bool {
+        if self.chunks.contains_key(&pos) {
+            return false;
+        }
+        self.generator.is_empty_void()
+            && (self.storage.is_none() || self.known_empty_chunks.contains(&pos))
+    }
+
+    /// Returns `true` if the chunk at `pos` is currently loaded in memory or confirmed to be an
+    /// empty-void chunk, without triggering disk I/O or chunk generation.
+    #[inline]
+    pub fn is_chunk_loaded_or_empty(&self, pos: ChunkPos) -> bool {
+        if self.chunks.contains_key(&pos) {
+            return true;
+        }
+        if !self.generator.is_empty_void() {
+            return false;
+        }
+        // Re-check `chunks` after `known_empty_chunks` so concurrent promotion
+        // (`chunks.insert` followed by `known_empty_chunks.remove`) never flashes `false`.
+        self.storage.is_none()
+            || self.known_empty_chunks.contains(&pos)
+            || self.chunks.contains_key(&pos)
+    }
+
+    #[inline]
+    fn record_known_empty_chunk(&self, pos: ChunkPos) {
+        if !self.known_empty_chunks.contains(&pos) {
+            if self.known_empty_chunks.len() >= MAX_KNOWN_EMPTY_CHUNKS {
+                self.known_empty_chunks.clear();
+            }
+            self.known_empty_chunks.insert(pos);
+        }
     }
 
     /// Returns the monotonically increasing revision counter of the loaded chunk at `cpos`,
@@ -236,6 +296,25 @@ impl World {
         Some(guard.get_block(lx, pos.y as usize, lz))
     }
 
+    /// Returns the [`BlockState`] at world coordinates `pos` if its owning chunk is currently
+    /// loaded in memory or confirmed to be an empty-void chunk; returns `None` otherwise.
+    ///
+    /// Never triggers disk I/O or chunk generation.
+    pub fn get_block_if_loaded_or_empty(&self, pos: BlockPos) -> Option<BlockState> {
+        if let Some(state) = self.get_block_if_loaded(pos) {
+            return Some(state);
+        }
+        if !self.generator.is_empty_void() {
+            return None;
+        }
+        if self.is_chunk_known_empty(pos.chunk_pos()) {
+            return Some(BlockState::AIR);
+        }
+        // Re-check `chunks` after `known_empty_chunks` so concurrent promotion
+        // (`chunks.insert` followed by `known_empty_chunks.remove`) never flashes `None`.
+        self.get_block_if_loaded(pos)
+    }
+
     /// Returns `(sky_light, block_light)` at `pos` from loaded chunk section nibbles
     /// (`(15, 0)` if outside loaded chunks or in an empty all-air section).
     pub fn get_light_levels(&self, pos: BlockPos) -> (u8, u8) {
@@ -277,6 +356,7 @@ impl World {
             }
             if let Some(chunk) = storage.load_chunk(pos)? {
                 self.chunks.insert(pos, Arc::new(RwLock::new(chunk)));
+                self.known_empty_chunks.remove(&pos);
                 count += 1;
             }
         }
@@ -314,6 +394,7 @@ impl World {
         let chunk = loaded.unwrap_or_else(|| self.generator.generate_chunk(pos));
         let arc = Arc::new(RwLock::new(chunk));
         self.chunks.insert(pos, Arc::clone(&arc));
+        self.known_empty_chunks.remove(&pos);
         Ok(arc)
     }
 
@@ -331,18 +412,36 @@ impl World {
             let Some(storage) = &self.storage else {
                 return Ok(None);
             };
+            if self.is_read_only() && self.known_empty_chunks.contains(&pos) {
+                return Ok(None);
+            }
             let _load_guard = self.load_lock(pos).lock();
             if let Some(entry) = self.chunks.get(&pos) {
                 return Ok(Some(Arc::clone(entry.value())));
             }
+            if self.is_read_only() && self.known_empty_chunks.contains(&pos) {
+                return Ok(None);
+            }
             if let Some(chunk) = storage.load_chunk(pos)? {
                 let arc = Arc::new(RwLock::new(chunk));
                 self.chunks.insert(pos, Arc::clone(&arc));
+                self.known_empty_chunks.remove(&pos);
                 return Ok(Some(arc));
             }
+            self.record_known_empty_chunk(pos);
             return Ok(None);
         }
         self.get_or_load_chunk(pos).map(Some)
+    }
+
+    /// Probes whether `pos` holds a real chunk for wire streaming, loading it from storage (or
+    /// generating it for non-empty-void worlds) if necessary.
+    ///
+    /// Returns `Ok(true)` if the chunk is now loaded in memory, `Ok(false)` if it is confirmed
+    /// empty-void (recorded in `known_empty_chunks` when storage-backed), or `Err(err)` if Anvil
+    /// storage failed (without recording `pos` as empty so callers can avoid poisoning caches).
+    pub fn probe_chunk_for_wire(&self, pos: ChunkPos) -> Result<bool, AnvilError> {
+        self.get_or_load_chunk_if_present(pos).map(|opt| opt.is_some())
     }
 
     /// Loads or generates the chunk at `pos` and encodes its Minecraft 1.8.9 chunk data payload
@@ -762,6 +861,9 @@ impl World {
                 true
             })
             .is_some();
+        if removed {
+            self.known_empty_chunks.remove(&pos);
+        }
         Ok(removed)
     }
 

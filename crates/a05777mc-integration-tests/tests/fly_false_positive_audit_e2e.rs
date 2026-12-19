@@ -321,35 +321,68 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
         Location::new(14.5, 4.6875, 0.5, 0.0, 0.0, true),
     )
     .await?;
-    c121.send_position(14.5, 5.0, 0.85, true).await?;
-    tokio::time::sleep(Duration::from_millis(52)).await;
-    c121.send_position(14.5, 5.5, 1.15, true).await?;
-    tokio::time::sleep(Duration::from_millis(52)).await;
+    // Physically legal vanilla walk: bowl (4.6875) -> step onto rim (5.0) -> coast on rim ->
+    // step onto stone slab at z=1 (5.5) -> continue onto slab.
+    for &(y, z) in &[
+        (5.0, 0.598),
+        (5.0, 0.651508),
+        (5.5, 0.778723),
+        (5.5, 0.946183),
+        (5.5, 1.135616),
+    ] {
+        c121.send_position(14.5, y, z, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
     assert_zero_fly_or_movement_violations(&v_log, u121, "hopper 1.21.4 bowl->rim->slab");
 
     // === 3. Slime bounce through closed bottom trapdoor (0.1875) ===
-    teleport_ground_active(
-        &mut c18,
-        &handle,
-        u18,
-        Location::new(22.5, 4.1875, 0.5, 0.0, 0.0, true),
-    )
-    .await?;
-    let mut y = 4.1875;
-    let mut vy = 1.15;
-    for _ in 0..18 {
-        y += vy;
-        let on_g = y <= 4.1875;
-        if on_g {
+    // Drop from y=11.5 onto the closed bottom trapdoor (top 4.1875) directly over slime (y=3),
+    // triggering authentic vanilla `BlockSlime::onLanded` bounce (`-impact_vy`) and full bounce arc.
+    handle.teleport_player(u18, Location::new(22.5, 11.5, 0.5, 0.0, 0.0, false))?;
+    let (_, _) = c18
+        .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+            PlayClientbound::PlayerPositionAndLook { x, y, z, .. }
+                if (*x - 22.5).abs() < 0.25 && (*y - 11.5).abs() < 0.25 && (*z - 0.5).abs() < 0.25 =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await
+        .context("slime bounce drop teleport")?;
+    c18.send_position_and_look(22.5, 11.5, 0.5, 0.0, 0.0, false)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut y = 11.5_f64;
+    let mut vy = -0.0784000015258789_f64;
+    let mut bounced = false;
+    for _ in 0..45 {
+        if vy.abs() < 0.005 {
+            vy = 0.0;
+        }
+        if y + vy <= 4.1875 && vy < 0.0 {
+            let impact_vy = vy;
             y = 4.1875;
+            c18.send_position(22.5, y, 0.5, true).await?;
+            tokio::time::sleep(Duration::from_millis(52)).await;
+            if bounced {
+                break;
+            }
+            bounced = true;
+            vy = (-impact_vy - 0.08) * 0.9800000190734863;
+            assert!(
+                vy > 0.80,
+                "expected authentic slime bounce vy > 0.80, got {vy}"
+            );
+            continue;
         }
-        c18.send_position(22.5, y, 0.5, on_g).await?;
+        y += vy;
+        c18.send_position(22.5, y, 0.5, false).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
-        if on_g {
-            break;
-        }
         vy = (vy - 0.08) * 0.9800000190734863;
     }
+    assert!(bounced, "expected player to land and bounce on trapdoor over slime");
     assert_zero_fly_or_movement_violations(&v_log, u18, "slime bounce through bottom trapdoor");
 
     // === 4. Air-landing + vanilla stepHeight=0.6 step-up onto slab (H10 FP fix) ===
@@ -357,53 +390,77 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
         &mut c18,
         &handle,
         u18,
-        Location::new(24.5, 4.0, 0.5, 0.0, 0.0, true),
+        Location::new(24.5, 4.0, 0.32, 0.0, 0.0, true),
     )
     .await?;
-    // Jump toward slab at z=2 (staying at z < 1.65 so player does NOT intersect slab prematurely),
-    // falling to y=4.22 (vy=-0.38, unsupported), then hitting floor 4.0 + stepping up +0.5 onto slab in 1 tick!
-    let mut ay = 4.0;
-    let mut avy = 0.42;
-    let mut az: f64 = 0.5;
-    for _ in 0..12 {
+    // Exact vanilla walk-jump toward stone slab at z=2 (x=24, y=4, z=2 -> z=[2.0, 3.0]):
+    // stays at z <= 1.62 (z_max <= 1.92 < 2.0) through tick 10 (y=4.104, unsupported),
+    // then on tick 11 hits floor y=4.0 AND steps up +0.5 onto the slab (y=4.5, z=1.775) in 1 tick!
+    let mut ay = 4.0_f64;
+    let mut avy = 0.42_f64;
+    let mut az = 0.32_f64;
+    let mut avz = 0.098_f64; // takeoff tick ground walk accel (0.1 * 0.98)
+    let mut first_tick = true;
+    let mut stepped_onto_slab = false;
+    for _ in 0..14 {
+        if avy.abs() < 0.005 {
+            avy = 0.0;
+        }
+        if !first_tick {
+            avz += 0.02 * 0.98; // vanilla air walk accel
+        }
         let next_y = ay + avy;
+        az += avz;
         if avy < 0.0 && next_y <= 4.0 {
+            assert!(
+                az + 0.3 > 2.0,
+                "expected landing tick to reach stone slab at z=2.0, got z={az}"
+            );
             // Same-tick floor hit at 4.0 + step-up +0.5 onto slab at z=2!
-            c18.send_position(24.5, 4.5, 1.85, true).await?;
+            c18.send_position(24.5, 4.5, az, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
+            stepped_onto_slab = true;
             break;
         }
-        az = (az + 0.11).min(1.65);
+        assert!(
+            az + 0.3 < 2.0,
+            "airborne tick must stay clear of slab at z=2.0 before landing, got z={az}"
+        );
         ay = next_y;
         c18.send_position(24.5, ay, az, false).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
+        avz *= if first_tick { 0.546 } else { 0.91 };
+        first_tick = false;
         avy = (avy - 0.08) * 0.9800000190734863;
     }
+    assert!(stepped_onto_slab, "expected same-tick air-landing step-up onto slab");
     assert_zero_fly_or_movement_violations(&v_log, u18, "air-landing step-up onto slab");
 
     // === 5. Water shoreline +0.30 wall-climb exit ===
+    // Start in water at (26.5, 3.92, 0.68) right against the solid wall at (26, 3..=4, 1) (z=1.0).
+    // Tick 1: vanilla swim-up (+0.04) + forward (+0.02) into the wall triggers horizontal collision ->
+    // sets `motionY = +0.30` shoreline wall-climb impulse on Tick 2!
     teleport_ground_active(
         &mut c18,
         &handle,
         u18,
-        Location::new(26.5, 3.92, 0.65, 0.0, 0.0, false),
+        Location::new(26.5, 3.92, 0.68, 0.0, 0.0, false),
     )
     .await?;
-    c18.send_position(26.5, 4.02, 0.70, false).await?;
+    c18.send_position(26.5, 3.96, 0.70, false).await?;
     tokio::time::sleep(Duration::from_millis(52)).await;
-    let mut wy = 4.02;
-    let mut wvy = 0.30; // shoreline wall-climb boost out of water!
+    let mut wy = 3.96_f64;
+    let mut wvy = 0.30_f64; // shoreline wall-climb boost out of water!
     for _ in 0..8 {
-        wy += wvy;
-        let on_g = wy <= 4.0;
-        if on_g {
-            wy = 4.0;
+        if wvy.abs() < 0.005 {
+            wvy = 0.0;
         }
-        c18.send_position(26.5, wy, 0.70, on_g).await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
-        if on_g {
+        wy += wvy;
+        if wy <= 3.96 && wvy < 0.0 {
             break;
         }
+        c18.send_position(26.5, wy, 0.70, false).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
         wvy = (wvy - 0.08) * 0.9800000190734863;
     }
     assert_zero_fly_or_movement_violations(&v_log, u18, "water shoreline +0.30 wall-climb exit");
@@ -425,9 +482,13 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
             (BlockPos::new(28, 9, 2), BlockState::AIR),
         ],
     );
-    for step in 1..=3 {
-        c18.send_position(28.5, 10.0, 0.5 + (step as f64) * 0.25, true)
-            .await?;
+    let mut sp_z = 0.5_f64;
+    let mut sp_vz = 0.0_f64;
+    for _ in 0..3 {
+        sp_vz += 0.098;
+        sp_z += sp_vz;
+        sp_vz *= 0.546;
+        c18.send_position(28.5, 10.0, sp_z, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
     assert_zero_fly_or_movement_violations(&v_log, u18, "spleefed wool bridge 1-RTT grace");
@@ -448,9 +509,18 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
             (BlockPos::new(30, 4, 2), BlockState::AIR),
         ],
     );
-    for step in 1..=3 {
-        c18.send_position(30.5, 4.3 + (step as f64) * 0.04, 0.5 + (step as f64) * 0.12, false)
-            .await?;
+    let mut sw_y = 4.3_f64;
+    let mut sw_vy = 0.0_f64;
+    let mut sw_z = 0.5_f64;
+    let mut sw_vz = 0.0_f64;
+    for _ in 0..3 {
+        sw_vy += 0.03999999910593033;
+        sw_vz += 0.02 * 0.98;
+        sw_y += sw_vy;
+        sw_z += sw_vz;
+        sw_vy = sw_vy * 0.8 - 0.02;
+        sw_vz *= 0.8;
+        c18.send_position(30.5, sw_y, sw_z, false).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
     assert_zero_fly_or_movement_violations(&v_log, u18, "sponge water drain 1-RTT grace");
@@ -572,22 +642,29 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
     )
     .await?;
     handle.apply_velocity(u18, 0.4, 0.52, 0.0); // Iron Golem upward KB
-    // Simulate 1-RTT pre-KB sprint-jump packet arriving BEFORE client applies KB!
-    c18.send_position(0.5, 4.42, 16.08, false).await?;
+    // Simulate 1-RTT pre-KB sprint-jump packet from standstill (`0.20 + 0.1274 = 0.3274`) arriving BEFORE KB!
+    let pre_kb_z = 15.5 + 0.20 + 0.13 * 0.98;
+    c18.send_position(0.5, 4.42, pre_kb_z, false).await?;
     tokio::time::sleep(Duration::from_millis(52)).await;
-    // Now real KB arrives mid-air: vy = +0.52!
-    let mut ky = 4.42;
-    let mut kvy = 0.52;
-    let mut kx = 0.5;
-    let mut kvx = 0.4;
+    // Now real KB arrives mid-air: vy = +0.52, vx = +0.4!
+    let mut ky = 4.42_f64;
+    let mut kvy = 0.52_f64;
+    let mut kx = 0.5_f64;
+    let mut kvx = 0.4_f64;
     for _ in 0..16 {
+        if kvy.abs() < 0.005 {
+            kvy = 0.0;
+        }
+        if kvx.abs() < 0.005 {
+            kvx = 0.0;
+        }
         kx += kvx;
         ky += kvy;
         let on_g = ky <= 4.0;
         if on_g {
             ky = 4.0;
         }
-        c18.send_position(kx, ky, 16.08, on_g).await?;
+        c18.send_position(kx, ky, pre_kb_z, on_g).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
         if on_g {
             break;
@@ -641,15 +718,19 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
     c121.send_position_and_look(8.5, 14.0, 15.5, 0.0, 0.0, false)
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await; // Ensure 1-tick movement_exempt expires
-    // Tick 1: vanilla client moves horizontally with motionY = 0.0 before gravity!
-    c121.send_position(8.5, 14.0, 15.58, false).await?;
+    // Tick 1: vanilla client moves horizontally (`air_accel = 0.0196`) with motionY = 0.0 before gravity!
+    let mut fy = 14.0_f64;
+    let mut fvy = -0.0784000015258789_f64;
+    let mut fz = 15.5_f64;
+    let mut fvz = 0.0196_f64;
+    fz += fvz;
+    fvz *= 0.91;
+    c121.send_position(8.5, 14.0, fz, false).await?;
     tokio::time::sleep(Duration::from_millis(52)).await;
-    let mut fy = 14.0;
-    let mut fvy = -0.0784;
-    let mut fz = 15.58;
     for _ in 0..20 {
+        fvz += 0.0196;
         fy += fvy;
-        fz += 0.08;
+        fz += fvz;
         let on_g = fy <= 4.0;
         if on_g {
             fy = 4.0;
@@ -659,6 +740,7 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
         if on_g {
             break;
         }
+        fvz *= 0.91;
         fvy = (fvy - 0.08) * 0.9800000190734863;
     }
     assert_zero_fly_or_movement_violations(&v_log, u121, "mid-air teleport 1-tick motionY=0.0");
@@ -705,9 +787,13 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
     c121.send_position_and_look(0.5, 4.0, 0.5, 0.0, 0.0, true)
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
-    for step in 1..=5 {
-        c121.send_position(0.5 + (step as f64) * 0.2, 4.0, 0.5, true)
-            .await?;
+    let mut tx_x = 0.5_f64;
+    let mut tx_vx = 0.0_f64;
+    for _ in 0..5 {
+        tx_vx += 0.098;
+        tx_x += tx_vx;
+        tx_vx *= 0.546;
+        c121.send_position(tx_x, 4.0, 0.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
     assert_zero_fly_or_movement_violations(&v_log, u121, "same-dimension world transfer shared coords");
@@ -801,6 +887,7 @@ async fn fly_strict_true_positives_including_default_kick_and_jesus_e2e() -> any
         login_active(addr, ProtocolVersion::V1_8_9, "FlyKickBot", &handle).await?;
     flyer.set_auto_confirm_teleport(false);
     let mut kicked = false;
+    let mut kick_reason: Option<String> = None;
     let mut cur_y = 4.0;
     for step in 1..=45 {
         cur_y += if step == 1 { 0.42 } else { 0.25 };
@@ -815,8 +902,9 @@ async fn fly_strict_true_positives_including_default_kick_and_jesus_e2e() -> any
             Ok(list) => {
                 for pkt in list {
                     match pkt {
-                        PlayClientbound::Disconnect { .. } => {
+                        PlayClientbound::Disconnect { reason } => {
                             kicked = true;
+                            kick_reason = Some(reason.to_plain_text());
                         }
                         PlayClientbound::PlayerPositionAndLook { x, y, z, yaw, pitch, .. } => {
                             let _ = flyer.send_position_and_look(x, y, z, yaw, pitch, true).await;
@@ -836,6 +924,16 @@ async fn fly_strict_true_positives_including_default_kick_and_jesus_e2e() -> any
         }
     }
     assert!(kicked, "Sustained Fly cheat MUST reach default Kick (max_vl=15.0)!");
+    if let Some(reason) = kick_reason {
+        assert!(
+            reason.contains("疑似作弊")
+                && !reason.contains("Fly")
+                && !reason.contains("飞行")
+                && !reason.contains("VL")
+                && !reason.contains("[反作弊]"),
+            "Fly kick disconnect must be generic without leaking check name or VL: {reason}"
+        );
+    }
     assert!(
         p_log.lock().unwrap().iter().any(|p| p.uuid == u_flyer
             && p.check_name == CheckType::Fly.display_name_zh()

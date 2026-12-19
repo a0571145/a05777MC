@@ -538,6 +538,9 @@ pub enum PlayClientbound {
         action_number: i16,
         accepted: bool,
     },
+    /// Grim-style transaction ping (`ConfirmTransaction(0, id as i16, false)` on `< 755`,
+    /// `CommonPing(id: i32)` on `1.17+` / `>= 755`).
+    TransactionPing { id: i32 },
     /// `0x38` — Updates the player tab list.
     PlayerListItem(PlayerListAction),
     /// `0x39` — Synchronizes player abilities and speeds.
@@ -667,7 +670,7 @@ impl PacketEncode for PlayClientbound {
             Self::CloseWindow { .. } => 0x2E,
             Self::SetSlot { .. } => 0x2F,
             Self::WindowItems { .. } => 0x30,
-            Self::ConfirmTransaction { .. } => 0x32,
+            Self::ConfirmTransaction { .. } | Self::TransactionPing { .. } => 0x32,
             Self::UpdateSign { .. } => 0x33,
             Self::UpdateBlockEntity { .. } => 0x35,
             Self::PlayerListItem(_) => 0x38,
@@ -1201,6 +1204,11 @@ impl PacketEncode for PlayClientbound {
                 writer.write_i8(*window_id);
                 writer.write_i16(*action_number);
                 writer.write_bool(*accepted);
+            }
+            Self::TransactionPing { id } => {
+                writer.write_i8(0);
+                writer.write_i16(*id as i16);
+                writer.write_bool(false);
             }
             Self::PlayerListItem(action) => encode_player_list_item(writer, action),
             Self::PlayerAbilities(abilities) => {
@@ -2910,6 +2918,12 @@ mod tests {
         };
         assert_eq!(tx.packet_id(), 0x32);
         assert_eq!(tx.encode_payload(), vec![3, 0x01, 0x02, 0]);
+
+        // TransactionPing (0x32 on 1.8.9): window_id=0, action_number=id as i16, accepted=false
+        let tx_ping = PlayClientbound::TransactionPing { id: -42 };
+        assert_eq!(tx_ping.packet_id(), 0x32);
+        let [hi, lo] = (-42i16).to_be_bytes();
+        assert_eq!(tx_ping.encode_payload(), vec![0, hi, lo, 0]);
 
         // SpawnObject: negative data (<= 0) omits velocity matching vanilla 1.8.9 `data > 0`
         let neg_obj = PlayClientbound::SpawnObject {

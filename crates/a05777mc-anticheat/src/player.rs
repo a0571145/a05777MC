@@ -14,6 +14,10 @@ pub const POSITION_HISTORY_WINDOW_MS: u64 = 1000;
 pub const MAX_POSITION_HISTORY: usize = 40;
 /// Maximum number of click timestamps kept for CPS and variance analysis.
 pub const MAX_CLICK_HISTORY: usize = 45;
+/// Maximum number of `(delta_yaw, delta_pitch)` samples kept for aim analysis.
+pub const MAX_YAW_HISTORY: usize = 20;
+/// Maximum number of client-tick inter-click gaps kept for click-entropy analysis.
+pub const MAX_CLICK_TICK_GAPS: usize = 40;
 
 /// Timestamped bounding-box snapshot for lag-compensated combat checks.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +45,8 @@ pub struct PendingKnockback {
     pub horiz_blocked_by_wall: bool,
     pub observed_jump_reset: bool,
     pub observed_hit_slowdown: bool,
+    /// True for additive `Explosion` knockbacks (`0x27`), false for replacing `EntityVelocity`.
+    pub is_explosion: bool,
 }
 
 /// Pending server-sent vertical velocity impulse (`EntityVelocity` replacing or `Explosion` additive)
@@ -71,6 +77,23 @@ pub struct PendingScaffoldPlace {
 pub struct PendingAttackFov {
     pub target_aabbs: Vec<Aabb>,
     pub attacked_at_ms: u64,
+    pub pre_attack_yaw: f32,
+    pub pre_attack_pitch: f32,
+    pub had_ray_miss: bool,
+    pub had_fov_miss: bool,
+}
+
+/// Pending borderline `BedFucker` dig start awaiting 1-tick post-look confirmation
+/// (absorbs `PlayerDigging`-before-`Move/Look` packet ordering on fast flicks into 1x1 peepholes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingBedBreak {
+    pub bed_pos: BlockPos,
+    pub dig_started_at_ms: u64,
+    pub pre_yaw: f32,
+    pub pre_pitch: f32,
+    pub pre_eye_pos: (f64, f64, f64),
+    pub detail: String,
+    pub vl: f64,
 }
 
 /// Per-player state maintained by [`crate::AnticheatEngine`].
@@ -88,6 +111,11 @@ pub struct PlayerCheckData {
     pub pending_knockbacks: VecDeque<PendingKnockback>,
     pub ping_ms: u32,
     pub has_ping_sample: bool,
+    /// Monotonic counter incremented on every KeepAlive ping sample (`on_player_ping`).
+    pub ping_sample_seq: u64,
+    /// Most recent `ping_sample_seq` already evaluated against `PingSpoof` so a single stale
+    /// KeepAlive lag spike cannot fire repeated `PingSpoof` violations across burst transactions.
+    pub last_ping_spoof_sample_seq: u64,
     pub air_ticks: u32,
     pub ground_ticks: u32,
     pub last_safe_ground: Location,
@@ -99,6 +127,11 @@ pub struct PlayerCheckData {
     pub mining_fatigue_at_dig_start: u8,
     pub dig_saw_airborne: bool,
     pub dig_saw_water: bool,
+    /// Number of movement ticks observed airborne during the active dig (`START`..`FINISH`).
+    pub dig_airborne_ticks: u32,
+    /// Total movement ticks observed during the active dig (`START`..`FINISH`).
+    pub dig_total_ticks: u32,
+    pub dig_accum_progress: f64,
     pub dig_start_bed_los_clear: bool,
     pub dig_start_bed_pos: Option<BlockPos>,
     pub dig_start_bed_flagged: bool,
@@ -115,6 +148,7 @@ pub struct PlayerCheckData {
     pub click_history: VecDeque<(u64, u64)>,
     pub move_tick_timestamps_ms: VecDeque<u64>,
     pub timer_balance_ms: f64,
+    pub blink_burst_buffer: f64,
     pub timer_pause_credit_ms: f64,
     pub timer_pause_credit_expires_ms: u64,
     pub last_move_packet_ms: Option<u64>,
@@ -122,7 +156,17 @@ pub struct PlayerCheckData {
     pub last_was_dup_posrot: bool,
     pub last_dup_posrot_ms: Option<u64>,
     pub unconfirmed_dup_posrot_ms: Option<u64>,
+    pub pending_dup_posrot_ms: Option<u64>,
     pub dup_posrot_count_this_tick: u8,
+    /// Timestamp & timer balance delta of the most recently billed stationary 1.17+ `PosRot`,
+    /// refunded if `UseItem` arrives immediately afterward (<= 25ms).
+    pub last_dup_posrot_billed_ms: u64,
+    pub last_dup_posrot_billed_delta: f64,
+    pub dup_posrot_refund_credit: bool,
+    /// Interval (`dt_ms`) between the two most recent movement packets (for WiFi-coalescing PostPacket guard).
+    pub prev_move_packet_dt_ms: u64,
+    /// Timestamp of the last movement packet carrying a new position (`has_position == true`).
+    pub last_position_packet_ms: u64,
     pub last_right_click_ms: u64,
     pub last_timer_violation_tick: Option<u64>,
     pub client_tick_counter: u64,
@@ -132,6 +176,7 @@ pub struct PlayerCheckData {
     pub movement_exempt_ticks: u32,
     pub plugin_movement_exempt_ticks: u32,
     pub flight_revoke_grace_ticks: u32,
+    pub flight_revoke_tx_pending: bool,
     pub pending_teleport: Option<Location>,
     pub pending_teleport_ticks: u32,
     pub post_tp_zero_vy_pending: bool,
@@ -143,10 +188,12 @@ pub struct PlayerCheckData {
 
     // Additional physics/combat context
     pub sprinting: bool,
+    pub last_sprinted_tick: u64,
     pub sneaking: bool,
     pub sneak_ticks: u32,
     pub prev_sneaking_changed_ms: u64,
     pub prev_horiz_speed: f64,
+    pub prev_horiz_disp: f64,
     pub prev_supported_last: bool,
     pub was_just_landed: bool,
     pub air_ice_ticks: u8,
@@ -193,6 +240,8 @@ pub struct PlayerCheckData {
     pub step_up_ticks: u32,
     pub last_step_up_ms: u64,
     pub attacks_this_client_tick: Vec<(EntityId, Aabb)>,
+    pub same_tick_attack_count: u8,
+    pub was_sprinting_on_attack: bool,
     pub last_attack_tick: u64,
     pub last_attack_ms: u64,
     pub last_attack_angles: Option<(f32, f32)>,
@@ -210,20 +259,157 @@ pub struct PlayerCheckData {
     pub reach_buffer: f64,
     pub killaura_buffer: f64,
     pub killaura_fov_buffer: f64,
+    pub last_killaura_fov_counted_tick: u64,
     pub killaura_wall_buffer: f64,
     pub killaura_multi_buffer: f64,
     pub autoclicker_buffer: f64,
+    pub wall_cps_buffer: f64,
     pub last_autoclicker_vl_ms: u64,
     pub fastbreak_buffer: f64,
     pub scaffold_angle_buffer: f64,
     pub pending_scaffold_place: Option<PendingScaffoldPlace>,
+    pub pending_scaffold_places: VecDeque<PendingScaffoldPlace>,
     pub pending_attack_fov: Option<PendingAttackFov>,
+    pub pending_bed_break: Option<PendingBedBreak>,
     pub pre_setback_kinematics: Option<((f64, f64, f64), f64, f64)>,
     pub predicted_vy: f64,
     /// Consecutive airborne ticks spent relying on a recently cancelled ghost block (reset on real ground).
     pub ghost_air_ticks: u8,
     /// Upward movement ticks consumed atop cancelled ghost blocks since last real ground contact.
     pub ghost_up_ticks: u8,
+
+    // Grim-style 3D movement prediction state
+    pub pred_vx: f64,
+    pub pred_vy: f64,
+    pub pred_vz: f64,
+    pub pred_initialized: bool,
+    pub pred_prev_sprinting: bool,
+    pub pred_was_on_ground: bool,
+    pub pred_collided_horizontally: bool,
+    pub pred_collided_ground: bool,
+    pub pred_was_in_water: bool,
+    pub pred_was_in_lava: bool,
+    pub pred_was_in_web: bool,
+    pub pred_was_in_ladder: bool,
+    /// True if the previous grounded tick was supported by Ice / Packed Ice (1.20+ overhang drag).
+    pub pred_was_on_ice: bool,
+    /// Unclipped pre-collision `vy` from the tick the player impacted ground (for exact Bed/Slime bounce).
+    pub last_pre_col_vy: f64,
+    /// Set `true` in `check_attack` and consumed on the next movement tick (fixes pre-move attack tick off-by-one).
+    pub pending_attack_slowdown: bool,
+    /// Remaining ticks of 1.9+ nearby entity-collision push allowance (NPCs / crowded PvP).
+    pub entity_push_hint_ticks: u8,
+    /// True immediately after a `!has_position` movement packet due to vanilla's `< 0.03` position-skip optimization.
+    pub pred_uncertainty_003: bool,
+    pub prev_packet_had_no_position: bool,
+    /// Accumulated prediction residual buffer for micro-movement cheats.
+    pub pred_offset_buffer: f64,
+    /// Strict AntiKB prediction residual buffer.
+    pub velocity_pred_buffer: f64,
+    /// Exact `on_ground != predicted_ground` buffer.
+    pub ground_spoof_buffer: f64,
+    pub omni_sprint_buffer: f64,
+    pub noslow_buffer: f64,
+    pub noslow_proto_buffer: f64,
+    pub keepsprint_buffer: f64,
+
+    // Action / item / inventory / packet-order state
+    pub using_item: bool,
+    pub using_item_since_ms: u64,
+    pub last_using_item_is_consumable: bool,
+    pub last_held_slot: Option<i16>,
+    pub dup_slot_buffer: f64,
+    pub pending_server_slot_change: bool,
+    pub last_swing_ms: u64,
+    pub swing_since_last_attack: bool,
+    pub no_swing_buffer: f64,
+    pub open_window_id: Option<u8>,
+    pub open_window_since_ms: u64,
+    pub inv_move_buffer: f64,
+    /// Client tick on which `inv_move_buffer` was last incremented (per-tick dedup).
+    pub last_inv_move_client_tick: u64,
+    pub last_movement_packet_ms: u64,
+    pub saw_movement_this_tick: bool,
+    pub post_packet_buffer: f64,
+    pub pending_post_action_ms: Option<u64>,
+    pub pending_post_action_tick: u64,
+    /// Client tick on which `post_packet_buffer` was last incremented (per-tick dedup).
+    pub last_post_counted_client_tick: u64,
+    /// Last timestamp a `TransactionFreeze` violation was emitted (rate limit).
+    pub last_tx_freeze_alert_ms: u64,
+    /// Client tick of the most recent attack (for KeepSprint `0.6x` hit slowdown verification).
+    pub last_attack_client_tick: u64,
+    /// Track recent large rotation snap BEFORE an attack arrives (`PosLook` -> `UseEntity`).
+    pub last_rot_snap_tick: u64,
+    pub last_rot_snap_ms: u64,
+    pub last_rot_snap_prev_yaw: f32,
+    pub last_rot_snap_prev_pitch: f32,
+    pub last_rot_snap_angle: f32,
+    /// Track recent snap-to-target (`>= 25°`) for Silent-Aim snap-and-snap-back detection.
+    pub recent_attack_snap_tick: u64,
+    pub recent_attack_snap_prev_yaw: f32,
+    pub recent_attack_snap_prev_pitch: f32,
+    pub recent_attack_snap_angle: f32,
+    /// Pre-combat camera heading stored when a `>= 35°` snap enters combat, catching
+    /// continuous Silent-Aim exit snap-back (`SilentExitSnap`) after multi-tick fights.
+    pub combat_entry_snap: Option<(f32, f32, u64, u64)>,
+    /// Multi-tick smooth Silent-Aim V-return tracking:
+    /// `(anchor_yaw, anchor_pitch, atk_yaw, atk_pitch, swing_in_deg, atk_tick, victim_entity_id)`.
+    pub pending_v_return: Option<(f32, f32, f32, f32, f32, u64, EntityId)>,
+    /// Fixed 8-slot ring buffer of recent `(yaw, pitch, client_tick)` samples (zero alloc).
+    pub recent_rotations: [(f32, f32, u64); 8],
+    pub recent_rotations_head: u8,
+    pub recent_rotations_len: u8,
+    /// Buffers for Silent-Aim / SwitchAura / Aim-Lock / AutoBlock / SilentStrafe detectors.
+    pub snap_back_buffer: f64,
+    pub post_look_desync_buffer: f64,
+    pub silent_v_return_buffer: f64,
+    pub last_v_return_ms: u64,
+    pub last_v_return_entity: Option<EntityId>,
+    pub aim_lock_buffer: f64,
+    pub aim_lock_total_angle: f64,
+    pub prev_victim_bearing_yaw: Option<f64>,
+    pub prev_victim_pos: Option<(EntityId, f64, f64, f64)>,
+    pub snap_stop_armed: bool,
+    pub snap_stop_buffer: f64,
+    pub last_switch_target: Option<(EntityId, Aabb, u64, u64)>,
+    pub switch_aura_buffer: f64,
+    pub autoblock_buffer: f64,
+    pub inv_attack_buffer: f64,
+    pub silent_strafe_buffer: f64,
+    /// Timestamp of the last `KillAura` VL emission (prevents clean-hit decay from wiping rotation VLs).
+    pub last_killaura_vl_ms: u64,
+    /// Suppresses outgoing attacks until `now_ms >= killaura_suppress_until_ms` when a movement/rotation
+    /// `KillAura` subcheck reaches `setback_vl` (avoids rubberbanding movement into `pending_teleport`).
+    pub killaura_suppress_until_ms: u64,
+
+    // Rotation GCD & aim analysis state
+    pub prev_delta_yaw: f32,
+    pub prev_delta_pitch: f32,
+    pub estimated_gcd: f64,
+    pub aim_pitch_samples: VecDeque<f64>,
+    pub fitted_mouse_q: Option<f64>,
+    pub bad_gcd_buffer: f64,
+    pub constant_aim_buffer: f64,
+    pub snap_aim_buffer: f64,
+    /// Bounded sliding window (max [`MAX_YAW_HISTORY`] = 20) of `(delta_yaw, delta_pitch)` samples.
+    pub yaw_history: VecDeque<(f32, f32)>,
+
+    // Click entropy & autoclicker state
+    /// Client-tick gaps between consecutive clicks (bounded to [`MAX_CLICK_TICK_GAPS`] = 40),
+    /// immune to wall-clock jitter and high ping.
+    pub click_tick_gaps: VecDeque<u16>,
+    pub last_click_client_tick: Option<u64>,
+    pub click_consistency_buffer: f64,
+
+    // Grim-style transaction synchronization state
+    pub tx_tracker: crate::transaction::TransactionTracker,
+    /// Transaction-confirmed knockbacks with exact client-side arrival windows.
+    pub confirmed_kbs: VecDeque<PendingKnockback>,
+    /// Recently consumed unconfirmed knockbacks (`(vx, vy, vz, now_ms)`, max 8) so a
+    /// subsequent `TransactionPong` for the same velocity does not re-queue a duplicate
+    /// into `confirmed_kbs`.
+    pub recently_consumed_kbs: VecDeque<(f64, f64, f64, u64)>,
 }
 
 impl PlayerCheckData {
@@ -258,6 +444,8 @@ impl PlayerCheckData {
             pending_knockbacks: VecDeque::new(),
             ping_ms: 0,
             has_ping_sample: false,
+            ping_sample_seq: 0,
+            last_ping_spoof_sample_seq: 0,
             air_ticks: 0,
             ground_ticks: 0,
             last_safe_ground: location,
@@ -269,6 +457,9 @@ impl PlayerCheckData {
             mining_fatigue_at_dig_start: 0,
             dig_saw_airborne: false,
             dig_saw_water: false,
+            dig_airborne_ticks: 0,
+            dig_total_ticks: 0,
+            dig_accum_progress: 0.0,
             dig_start_bed_los_clear: false,
             dig_start_bed_pos: None,
             dig_start_bed_flagged: false,
@@ -284,7 +475,8 @@ impl PlayerCheckData {
             click_timestamps_ms: VecDeque::with_capacity(MAX_CLICK_HISTORY),
             click_history: VecDeque::with_capacity(MAX_CLICK_HISTORY),
             move_tick_timestamps_ms: VecDeque::with_capacity(22),
-            timer_balance_ms: 0.0,
+            timer_balance_ms: -150.0,
+            blink_burst_buffer: 0.0,
             timer_pause_credit_ms: 0.0,
             timer_pause_credit_expires_ms: 0,
             last_move_packet_ms: None,
@@ -292,7 +484,13 @@ impl PlayerCheckData {
             last_was_dup_posrot: false,
             last_dup_posrot_ms: None,
             unconfirmed_dup_posrot_ms: None,
+            pending_dup_posrot_ms: None,
             dup_posrot_count_this_tick: 0,
+            last_dup_posrot_billed_ms: 0,
+            last_dup_posrot_billed_delta: 0.0,
+            dup_posrot_refund_credit: false,
+            prev_move_packet_dt_ms: 50,
+            last_position_packet_ms: 0,
             last_right_click_ms: 0,
             last_timer_violation_tick: None,
             client_tick_counter: 0,
@@ -302,6 +500,7 @@ impl PlayerCheckData {
             movement_exempt_ticks: 0,
             plugin_movement_exempt_ticks: 0,
             flight_revoke_grace_ticks: 0,
+            flight_revoke_tx_pending: false,
             pending_teleport: None,
             pending_teleport_ticks: 0,
             post_tp_zero_vy_pending: false,
@@ -311,10 +510,12 @@ impl PlayerCheckData {
             is_flying: false,
             recent_cancelled_place: VecDeque::with_capacity(16),
             sprinting: false,
+            last_sprinted_tick: 0,
             sneaking: false,
             sneak_ticks: 0,
             prev_sneaking_changed_ms: 0,
             prev_horiz_speed: 0.0,
+            prev_horiz_disp: 0.0,
             prev_supported_last: false,
             was_just_landed: false,
             air_ice_ticks: 0,
@@ -361,6 +562,8 @@ impl PlayerCheckData {
             step_up_ticks: 0,
             last_step_up_ms: 0,
             attacks_this_client_tick: Vec::new(),
+            same_tick_attack_count: 0,
+            was_sprinting_on_attack: false,
             last_attack_tick: 0,
             last_attack_ms: 0,
             last_attack_angles: None,
@@ -376,18 +579,115 @@ impl PlayerCheckData {
             reach_buffer: 0.0,
             killaura_buffer: 0.0,
             killaura_fov_buffer: 0.0,
+            last_killaura_fov_counted_tick: u64::MAX,
             killaura_wall_buffer: 0.0,
             killaura_multi_buffer: 0.0,
             autoclicker_buffer: 0.0,
+            wall_cps_buffer: 0.0,
             last_autoclicker_vl_ms: 0,
             fastbreak_buffer: 0.0,
             scaffold_angle_buffer: 0.0,
             pending_scaffold_place: None,
+            pending_scaffold_places: VecDeque::with_capacity(4),
             pending_attack_fov: None,
+            pending_bed_break: None,
             pre_setback_kinematics: None,
             predicted_vy: 0.0,
             ghost_air_ticks: 0,
             ghost_up_ticks: 0,
+            pred_vx: 0.0,
+            pred_vy: 0.0,
+            pred_vz: 0.0,
+            pred_initialized: false,
+            pred_prev_sprinting: false,
+            pred_was_on_ground: location.on_ground,
+            pred_collided_horizontally: false,
+            pred_collided_ground: location.on_ground,
+            pred_was_in_water: false,
+            pred_was_in_lava: false,
+            pred_was_in_web: false,
+            pred_was_in_ladder: false,
+            pred_was_on_ice: false,
+            last_pre_col_vy: 0.0,
+            pending_attack_slowdown: false,
+            entity_push_hint_ticks: 0,
+            pred_uncertainty_003: false,
+            prev_packet_had_no_position: false,
+            pred_offset_buffer: 0.0,
+            velocity_pred_buffer: 0.0,
+            ground_spoof_buffer: 0.0,
+            omni_sprint_buffer: 0.0,
+            noslow_buffer: 0.0,
+            noslow_proto_buffer: 0.0,
+            keepsprint_buffer: 0.0,
+            using_item: false,
+            using_item_since_ms: 0,
+            last_using_item_is_consumable: false,
+            last_held_slot: None,
+            dup_slot_buffer: 0.0,
+            pending_server_slot_change: false,
+            last_swing_ms: 0,
+            swing_since_last_attack: false,
+            no_swing_buffer: 0.0,
+            open_window_id: None,
+            open_window_since_ms: 0,
+            inv_move_buffer: 0.0,
+            last_inv_move_client_tick: 0,
+            last_movement_packet_ms: 0,
+            saw_movement_this_tick: false,
+            post_packet_buffer: 0.0,
+            pending_post_action_ms: None,
+            pending_post_action_tick: 0,
+            last_post_counted_client_tick: 0,
+            last_tx_freeze_alert_ms: 0,
+            last_attack_client_tick: 0,
+            last_rot_snap_tick: 0,
+            last_rot_snap_ms: 0,
+            last_rot_snap_prev_yaw: 0.0,
+            last_rot_snap_prev_pitch: 0.0,
+            last_rot_snap_angle: 0.0,
+            recent_attack_snap_tick: 0,
+            recent_attack_snap_prev_yaw: 0.0,
+            recent_attack_snap_prev_pitch: 0.0,
+            recent_attack_snap_angle: 0.0,
+            combat_entry_snap: None,
+            pending_v_return: None,
+            recent_rotations: [(0.0, 0.0, 0); 8],
+            recent_rotations_head: 0,
+            recent_rotations_len: 0,
+            snap_back_buffer: 0.0,
+            post_look_desync_buffer: 0.0,
+            silent_v_return_buffer: 0.0,
+            last_v_return_ms: 0,
+            last_v_return_entity: None,
+            aim_lock_buffer: 0.0,
+            aim_lock_total_angle: 0.0,
+            prev_victim_bearing_yaw: None,
+            prev_victim_pos: None,
+            snap_stop_armed: false,
+            snap_stop_buffer: 0.0,
+            last_switch_target: None,
+            switch_aura_buffer: 0.0,
+            autoblock_buffer: 0.0,
+            inv_attack_buffer: 0.0,
+            silent_strafe_buffer: 0.0,
+            last_killaura_vl_ms: 0,
+            killaura_suppress_until_ms: 0,
+            prev_delta_yaw: 0.0,
+            prev_delta_pitch: 0.0,
+            estimated_gcd: 0.0,
+            aim_pitch_samples: VecDeque::with_capacity(24),
+            fitted_mouse_q: None,
+            bad_gcd_buffer: 0.0,
+            constant_aim_buffer: 0.0,
+            snap_aim_buffer: 0.0,
+            yaw_history: VecDeque::with_capacity(MAX_YAW_HISTORY),
+            click_tick_gaps: VecDeque::with_capacity(MAX_CLICK_TICK_GAPS),
+            last_click_client_tick: None,
+            click_consistency_buffer: 0.0,
+            tx_tracker: crate::transaction::TransactionTracker::new(),
+            confirmed_kbs: VecDeque::with_capacity(8),
+            recently_consumed_kbs: VecDeque::with_capacity(8),
         }
     }
 
@@ -532,14 +832,60 @@ impl PlayerCheckData {
         out
     }
 
+    /// Appends a `(delta_yaw, delta_pitch)` sample to `yaw_history`, keeping at most
+    /// [`MAX_YAW_HISTORY`] recent samples.
+    #[inline]
+    pub fn push_yaw_sample(&mut self, delta_yaw: f32, delta_pitch: f32) {
+        while self.yaw_history.len() >= MAX_YAW_HISTORY {
+            self.yaw_history.pop_front();
+        }
+        self.yaw_history.push_back((delta_yaw, delta_pitch));
+    }
+
+    /// Pushes `(yaw, pitch, client_tick)` into the fixed 8-slot zero-allocation ring buffer.
+    #[inline]
+    pub fn push_recent_rotation(&mut self, yaw: f32, pitch: f32, tick: u64) {
+        let idx = usize::from(self.recent_rotations_head);
+        self.recent_rotations[idx] = (yaw, pitch, tick);
+        self.recent_rotations_head = ((idx + 1) & 7) as u8;
+        if self.recent_rotations_len < 8 {
+            self.recent_rotations_len += 1;
+        }
+    }
+
+    /// Records a click at `client_tick` and appends the inter-click tick gap to
+    /// `click_tick_gaps`, keeping at most [`MAX_CLICK_TICK_GAPS`] recent gaps.
+    #[inline]
+    pub fn push_click_tick_gap(&mut self, client_tick: u64) {
+        if let Some(prev_tick) = self.last_click_client_tick {
+            let gap = client_tick.saturating_sub(prev_tick).min(u16::MAX as u64) as u16;
+            while self.click_tick_gaps.len() >= MAX_CLICK_TICK_GAPS {
+                self.click_tick_gaps.pop_front();
+            }
+            self.click_tick_gaps.push_back(gap);
+        }
+        self.last_click_client_tick = Some(client_tick);
+    }
+
     /// Clears transient movement/combat/digging buffers after a server teleport, setback, or respawn.
     pub fn reset_on_teleport(&mut self, world: &str, location: Location) {
-        if self.world.as_ref() != world {
+        let world_changed = self.world.as_ref() != world;
+        if world_changed {
             self.world = Arc::<str>::from(world);
             // Clear lag-compensation history on cross-world transitions so attacks from the old
             // world cannot match stale AABBs; same-world teleports/setbacks retain 1-RTT samples
             // (aabbs_in_window filters by world and skips interpolation when dist_sq > 64.0).
             self.position_history.clear();
+            self.tx_tracker.clear_on_world_or_respawn();
+            self.flight_revoke_tx_pending = false;
+            self.open_window_id = None;
+            self.open_window_since_ms = 0;
+            self.last_held_slot = None;
+            self.pending_server_slot_change = false;
+        } else {
+            // Same-world teleport/setback cancels any pre-teleport velocity on the client;
+            // neutralize in-flight Velocity tx events without breaking tx ID ordering or RTT.
+            self.tx_tracker.invalidate_pending_velocities();
         }
         self.prev_location = Some(location);
         self.location = location;
@@ -555,6 +901,9 @@ impl PlayerCheckData {
         self.mining_fatigue_at_dig_start = 0;
         self.dig_saw_airborne = false;
         self.dig_saw_water = false;
+        self.dig_airborne_ticks = 0;
+        self.dig_total_ticks = 0;
+        self.dig_accum_progress = 0.0;
         self.dig_start_bed_los_clear = false;
         self.dig_start_bed_pos = None;
         self.dig_start_bed_flagged = false;
@@ -571,21 +920,27 @@ impl PlayerCheckData {
         self.nofall_buffer = 0.0;
         self.phase_buffer = 0.0;
         self.timer_balance_ms = self.timer_balance_ms.min(-150.0);
+        self.blink_burst_buffer = 0.0;
         self.timer_pause_credit_ms = 0.0;
         self.timer_pause_credit_expires_ms = 0;
         self.last_was_dup_posrot = false;
         self.last_dup_posrot_ms = None;
         self.unconfirmed_dup_posrot_ms = None;
+        self.pending_dup_posrot_ms = None;
         self.dup_posrot_count_this_tick = 0;
         self.predicted_vy = 0.0;
         self.prev_horiz_speed = 0.0;
+        self.prev_horiz_disp = 0.0;
+        self.last_sprinted_tick = 0;
         self.prev_supported_last = false;
         self.was_just_landed = false;
         self.air_ice_ticks = 0;
         self.prev_ceiling = false;
         self.recent_cancelled_place.clear();
         self.pending_scaffold_place = None;
+        self.pending_scaffold_places.clear();
         self.pending_attack_fov = None;
+        self.pending_bed_break = None;
         self.pre_setback_kinematics = None;
         self.move_tick_timestamps_ms.clear();
         self.click_history.clear();
@@ -613,7 +968,360 @@ impl PlayerCheckData {
         self.step_up_ticks = 0;
         self.last_step_up_ms = 0;
         self.attacks_this_client_tick.clear();
+        self.same_tick_attack_count = 0;
+        self.was_sprinting_on_attack = false;
+        self.wall_cps_buffer = 0.0;
         self.last_attack_angles = None;
         self.prev_tick_angles = None;
+
+        // Reset Grim-style movement prediction & transient teleport-sensitive buffers
+        self.pred_vx = 0.0;
+        self.pred_vy = 0.0;
+        self.pred_vz = 0.0;
+        self.pred_initialized = false;
+        self.pred_prev_sprinting = false;
+        self.pred_was_on_ground = location.on_ground;
+        self.pred_collided_horizontally = false;
+        self.pred_collided_ground = location.on_ground;
+        self.pred_was_in_water = false;
+        self.pred_was_in_lava = false;
+        self.pred_was_in_web = false;
+        self.pred_was_in_ladder = false;
+        self.pred_was_on_ice = false;
+        self.last_pre_col_vy = 0.0;
+        self.pending_attack_slowdown = false;
+        self.entity_push_hint_ticks = 0;
+        self.ghost_air_ticks = 0;
+        self.ghost_up_ticks = 0;
+        self.last_dup_posrot_billed_ms = 0;
+        self.last_dup_posrot_billed_delta = 0.0;
+        self.dup_posrot_refund_credit = false;
+        self.prev_move_packet_dt_ms = 50;
+        self.last_rot_snap_tick = 0;
+        self.last_rot_snap_ms = 0;
+        self.last_rot_snap_angle = 0.0;
+        self.recent_attack_snap_tick = 0;
+        self.recent_attack_snap_angle = 0.0;
+        self.combat_entry_snap = None;
+        self.pending_v_return = None;
+        self.recent_rotations = [(0.0, 0.0, 0); 8];
+        self.recent_rotations_head = 0;
+        self.recent_rotations_len = 0;
+        self.snap_back_buffer = 0.0;
+        self.post_look_desync_buffer = 0.0;
+        self.silent_v_return_buffer = 0.0;
+        self.last_v_return_entity = None;
+        self.aim_lock_buffer = 0.0;
+        self.aim_lock_total_angle = 0.0;
+        self.prev_victim_bearing_yaw = None;
+        self.prev_victim_pos = None;
+        self.snap_stop_armed = false;
+        self.snap_stop_buffer = 0.0;
+        self.last_switch_target = None;
+        self.switch_aura_buffer = 0.0;
+        self.autoblock_buffer = 0.0;
+        self.inv_attack_buffer = 0.0;
+        self.silent_strafe_buffer = 0.0;
+        self.pred_uncertainty_003 = false;
+        self.prev_packet_had_no_position = false;
+        self.pred_offset_buffer = 0.0;
+        self.velocity_pred_buffer = 0.0;
+        self.ground_spoof_buffer = 0.0;
+        self.omni_sprint_buffer = 0.0;
+        self.noslow_buffer = 0.0;
+        self.noslow_proto_buffer = 0.0;
+        self.keepsprint_buffer = 0.0;
+
+        // Reset transient action/inventory/packet-order/aim/click/KB-sync state
+        self.using_item = false;
+        self.using_item_since_ms = 0;
+        self.last_using_item_is_consumable = false;
+        self.dup_slot_buffer = 0.0;
+        self.inv_move_buffer = 0.0;
+        self.saw_movement_this_tick = false;
+        self.post_packet_buffer = 0.0;
+        self.pending_post_action_ms = None;
+        self.pending_post_action_tick = 0;
+        self.prev_delta_yaw = 0.0;
+        self.prev_delta_pitch = 0.0;
+        self.snap_aim_buffer = 0.0;
+        self.yaw_history.clear();
+        self.click_tick_gaps.clear();
+        self.last_click_client_tick = None;
+        self.confirmed_kbs.clear();
+        self.recently_consumed_kbs.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transaction::{TxEvent, TxPongAnomaly};
+
+    #[test]
+    fn new_and_bounded_history_helpers() {
+        let loc = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+        let mut data = PlayerCheckData::new(
+            Uuid::nil(),
+            "Steve".to_string(),
+            "world".to_string(),
+            loc,
+            GameMode::Survival,
+        );
+
+        assert!((data.timer_balance_ms - (-150.0)).abs() < 1e-9);
+        assert_eq!(data.blink_burst_buffer, 0.0);
+        assert_eq!(data.pending_dup_posrot_ms, None);
+        assert!(!data.dup_posrot_refund_credit);
+        assert_eq!(data.pending_post_action_ms, None);
+        assert_eq!(data.pending_post_action_tick, 0);
+        assert_eq!(data.dup_slot_buffer, 0.0);
+        assert!(!data.pending_server_slot_change);
+        assert_eq!(data.open_window_since_ms, 0);
+        assert_eq!(data.noslow_proto_buffer, 0.0);
+        assert!(data.aim_pitch_samples.is_empty());
+        assert_eq!(data.fitted_mouse_q, None);
+        assert_eq!(data.last_killaura_fov_counted_tick, u64::MAX);
+        assert_eq!(data.wall_cps_buffer, 0.0);
+        assert!(!data.was_sprinting_on_attack);
+        assert_eq!(data.same_tick_attack_count, 0);
+        assert!(!data.pred_prev_sprinting);
+        assert!(!data.flight_revoke_tx_pending);
+        assert_eq!(data.dig_accum_progress, 0.0);
+        assert!(data.pending_scaffold_places.is_empty());
+        assert_eq!(data.pending_bed_break, None);
+        assert!(!data.prev_packet_had_no_position);
+        assert_eq!(data.prev_horiz_disp, 0.0);
+        assert!(!data.last_using_item_is_consumable);
+        assert_eq!(data.prev_victim_pos, None);
+        assert_eq!(data.last_sprinted_tick, 0);
+        assert!(!data.pred_initialized);
+        assert!(data.pred_was_on_ground);
+        assert!(data.pred_collided_ground);
+        assert!(!data.tx_tracker.is_active());
+        assert!(data.confirmed_kbs.is_empty());
+        assert!(data.recently_consumed_kbs.is_empty());
+        assert!(data.yaw_history.is_empty());
+        assert!(data.click_tick_gaps.is_empty());
+
+        for i in 0..30 {
+            data.push_yaw_sample(i as f32, -(i as f32));
+        }
+        assert_eq!(data.yaw_history.len(), MAX_YAW_HISTORY);
+        assert_eq!(data.yaw_history.front(), Some(&(10.0, -10.0)));
+        assert_eq!(data.yaw_history.back(), Some(&(29.0, -29.0)));
+
+        for i in 0..50u64 {
+            data.push_click_tick_gap(100 + i * 2);
+        }
+        assert_eq!(data.click_tick_gaps.len(), MAX_CLICK_TICK_GAPS);
+        assert!(data.click_tick_gaps.iter().all(|&g| g == 2));
+        assert_eq!(data.last_click_client_tick, Some(100 + 49 * 2));
+    }
+
+    #[test]
+    fn reset_on_teleport_resets_prediction_and_handles_world_transitions() {
+        let loc = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+        let mut data = PlayerCheckData::new(
+            Uuid::nil(),
+            "Alex".to_string(),
+            "world".to_string(),
+            loc,
+            GameMode::Survival,
+        );
+
+        // Populate prediction, combat, aim, click, and transaction states.
+        data.pred_vx = 0.28;
+        data.pred_vy = 0.42;
+        data.pred_vz = -0.15;
+        data.pred_initialized = true;
+        data.pred_collided_horizontally = true;
+        data.pred_was_in_water = true;
+        data.pred_uncertainty_003 = true;
+        data.pred_offset_buffer = 1.5;
+        data.velocity_pred_buffer = 2.0;
+        data.ground_spoof_buffer = 1.0;
+        data.omni_sprint_buffer = 1.2;
+        data.noslow_buffer = 0.8;
+        data.keepsprint_buffer = 0.9;
+        data.using_item = true;
+        data.using_item_since_ms = 5000;
+        data.last_using_item_is_consumable = true;
+        data.last_held_slot = Some(3);
+        data.dup_slot_buffer = 1.5;
+        data.pending_server_slot_change = true;
+        data.open_window_id = Some(2);
+        data.open_window_since_ms = 4900;
+        data.inv_move_buffer = 1.5;
+        data.saw_movement_this_tick = true;
+        data.post_packet_buffer = 1.0;
+        data.pending_post_action_ms = Some(5010);
+        data.pending_post_action_tick = 42;
+        data.blink_burst_buffer = 2.0;
+        data.pending_dup_posrot_ms = Some(5020);
+        data.dup_posrot_refund_credit = true;
+        data.noslow_proto_buffer = 1.25;
+        data.aim_pitch_samples.push_back(0.15);
+        data.fitted_mouse_q = Some(0.15);
+        data.wall_cps_buffer = 1.75;
+        data.was_sprinting_on_attack = true;
+        data.same_tick_attack_count = 2;
+        data.pred_prev_sprinting = true;
+        data.flight_revoke_tx_pending = true;
+        data.dig_accum_progress = 0.65;
+        data.pending_scaffold_places.push_back(PendingScaffoldPlace {
+            face_aabb: Aabb::from_player_location(&loc),
+            face_center: (0.5, 64.0, 0.5),
+            block_center: (0.5, 63.5, 0.5),
+            normal: (0, 1, 0),
+            check_face_side: true,
+            min_face_side: 0.0,
+            placed_at_ms: 5000,
+        });
+        data.pending_bed_break = Some(PendingBedBreak {
+            bed_pos: BlockPos::new(1, 64, 1),
+            dig_started_at_ms: 5000,
+            pre_yaw: 0.0,
+            pre_pitch: 0.0,
+            pre_eye_pos: (0.5, 65.62, 0.5),
+            detail: "peephole".to_string(),
+            vl: 1.0,
+        });
+        data.prev_packet_had_no_position = true;
+        data.prev_horiz_disp = 0.25;
+        data.prev_victim_pos = Some((EntityId(7), 2.0, 64.0, 2.0));
+        data.last_sprinted_tick = 88;
+        data.prev_delta_yaw = 12.5;
+        data.prev_delta_pitch = -4.2;
+        data.estimated_gcd = 0.15;
+        data.snap_aim_buffer = 2.0;
+        data.push_yaw_sample(5.0, 1.0);
+        data.push_click_tick_gap(10);
+        data.push_click_tick_gap(12);
+        data.confirmed_kbs.push_back(PendingKnockback {
+            vx: 0.4,
+            vy: 0.4,
+            vz: 0.0,
+            expected_horiz: 0.4,
+            sent_at_ms: 5000,
+            ticks_elapsed: 0,
+            max_wait_ticks: 10,
+            max_observed_dy: 0.0,
+            max_observed_horiz_proj: 0.0,
+            last_observed_tick: None,
+            vy_blocked_by_ceiling: false,
+            horiz_blocked_by_wall: false,
+            observed_jump_reset: false,
+            observed_hit_slowdown: false,
+            is_explosion: false,
+        });
+        data.recently_consumed_kbs
+            .push_back((0.4, 0.4, 0.0, 5000));
+
+        let init_tx = data.tx_tracker.send_and_record(1000, TxEvent::PingMarker);
+        let _ = data.tx_tracker.on_pong(init_tx, 1050, 50);
+        let vel_tx = data.tx_tracker.send_and_record(
+            1100,
+            TxEvent::Velocity {
+                vx: 0.3,
+                vy: 0.4,
+                vz: 0.0,
+                is_explosion: false,
+                grace_ticks: 10,
+            },
+        );
+        let potion_tx = data.tx_tracker.send_and_record(
+            1110,
+            TxEvent::PotionAdd {
+                effect_id: 1,
+                amplifier: 0,
+                duration_ticks: 200,
+            },
+        );
+
+        // Same-world teleport resets kinematics/buffers & confirmed_kbs, neutralizes stale
+        // pre-teleport Velocity tx events, and preserves held slot, estimated_gcd,
+        // open_window_id, and non-Velocity same-world transaction payloads (e.g. PotionAdd).
+        let same_world_dest = Location::new(20.5, 70.0, 20.5, 90.0, 0.0, false);
+        data.reset_on_teleport("world", same_world_dest);
+        assert_eq!((data.pred_vx, data.pred_vy, data.pred_vz), (0.0, 0.0, 0.0));
+        assert!(!data.pred_initialized);
+        assert!(!data.pred_was_on_ground);
+        assert!(!data.pred_collided_ground);
+        assert!(!data.pred_collided_horizontally);
+        assert!(!data.pred_was_in_water);
+        assert!(!data.pred_uncertainty_003);
+        assert_eq!(data.pred_offset_buffer, 0.0);
+        assert_eq!(data.velocity_pred_buffer, 0.0);
+        assert_eq!(data.ground_spoof_buffer, 0.0);
+        assert_eq!(data.omni_sprint_buffer, 0.0);
+        assert_eq!(data.noslow_buffer, 0.0);
+        assert_eq!(data.keepsprint_buffer, 0.0);
+        assert!(!data.using_item);
+        assert_eq!(data.using_item_since_ms, 0);
+        assert!(!data.last_using_item_is_consumable);
+        assert_eq!(data.last_held_slot, Some(3));
+        assert_eq!(data.dup_slot_buffer, 0.0);
+        assert!(data.pending_server_slot_change);
+        assert_eq!(data.open_window_id, Some(2));
+        assert_eq!(data.open_window_since_ms, 4900);
+        assert_eq!(data.inv_move_buffer, 0.0);
+        assert!(!data.saw_movement_this_tick);
+        assert_eq!(data.post_packet_buffer, 0.0);
+        assert_eq!(data.pending_post_action_ms, None);
+        assert_eq!(data.pending_post_action_tick, 0);
+        assert_eq!(data.blink_burst_buffer, 0.0);
+        assert_eq!(data.pending_dup_posrot_ms, None);
+        assert!(!data.dup_posrot_refund_credit);
+        assert_eq!(data.noslow_proto_buffer, 0.0);
+        assert_eq!(data.aim_pitch_samples.len(), 1);
+        assert_eq!(data.fitted_mouse_q, Some(0.15));
+        assert_eq!(data.wall_cps_buffer, 0.0);
+        assert!(!data.was_sprinting_on_attack);
+        assert_eq!(data.same_tick_attack_count, 0);
+        assert!(!data.pred_prev_sprinting);
+        assert!(data.flight_revoke_tx_pending);
+        assert_eq!(data.dig_accum_progress, 0.0);
+        assert!(data.pending_scaffold_places.is_empty());
+        assert_eq!(data.pending_bed_break, None);
+        assert!(!data.prev_packet_had_no_position);
+        assert_eq!(data.prev_horiz_disp, 0.0);
+        assert_eq!(data.prev_victim_pos, None);
+        assert_eq!(data.last_sprinted_tick, 0);
+        assert_eq!(data.prev_delta_yaw, 0.0);
+        assert_eq!(data.prev_delta_pitch, 0.0);
+        assert!((data.estimated_gcd - 0.15).abs() < 1e-9);
+        assert_eq!(data.snap_aim_buffer, 0.0);
+        assert!(data.yaw_history.is_empty());
+        assert!(data.click_tick_gaps.is_empty());
+        assert_eq!(data.last_click_client_tick, None);
+        assert!(data.confirmed_kbs.is_empty());
+        assert!(data.recently_consumed_kbs.is_empty());
+        assert!(matches!(
+            data.tx_tracker.pending.front().map(|t| &t.event),
+            Some(TxEvent::PingMarker)
+        ));
+        assert!(matches!(
+            data.tx_tracker.pending.back().map(|t| &t.event),
+            Some(TxEvent::PotionAdd { .. })
+        ));
+
+        // Cross-world teleport strips ALL remaining non-marker tx events, closes open window,
+        // and preserves transaction activity + smoothed RTT.
+        let other_world_dest = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+        data.reset_on_teleport("arena_1", other_world_dest);
+        assert_eq!(data.open_window_id, None);
+        assert_eq!(data.open_window_since_ms, 0);
+        assert_eq!(data.last_held_slot, None);
+        assert!(!data.pending_server_slot_change);
+        assert!(!data.flight_revoke_tx_pending);
+        assert!(data.tx_tracker.is_active());
+        assert_eq!(data.tx_tracker.smoothed_tx_rtt_ms, 50);
+        let pong1 = data.tx_tracker.on_pong(vel_tx, 1150, 50);
+        assert_eq!(pong1.anomaly, TxPongAnomaly::None);
+        assert_eq!(pong1.confirmed_events, vec![TxEvent::PingMarker]);
+        let pong2 = data.tx_tracker.on_pong(potion_tx, 1160, 50);
+        assert_eq!(pong2.anomaly, TxPongAnomaly::None);
+        assert_eq!(pong2.confirmed_events, vec![TxEvent::PingMarker]);
     }
 }

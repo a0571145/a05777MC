@@ -258,6 +258,7 @@ pub fn handle_play_packet(
             action,
         } => {
             player.is_digging.store(false, Ordering::Relaxed);
+            player.last_dig_swing_ms.store(0, Ordering::Relaxed);
             player.last_action_packet_ms.store(
                 server.anticheat.elapsed_ms().saturating_add(1),
                 Ordering::Relaxed,
@@ -314,15 +315,18 @@ pub fn handle_play_packet(
             location,
             face,
             held_item,
+            cursor_x,
             cursor_y,
-            ..
+            cursor_z,
         } => {
             player.is_digging.store(false, Ordering::Relaxed);
             player.last_action_packet_ms.store(
                 server.anticheat.elapsed_ms().saturating_add(1),
                 Ordering::Relaxed,
             );
-            handle_block_placement(server, player, location, face, held_item, cursor_y);
+            handle_block_placement(
+                server, player, location, face, held_item, cursor_x, cursor_y, cursor_z,
+            );
         }
         PlayServerbound::HeldItemChange { slot } => {
             let violations = server.anticheat.check_held_slot(player.profile.uuid, slot);
@@ -340,6 +344,11 @@ pub fn handle_play_packet(
                 let new_slot = slot as u8;
                 player.is_digging.store(false, Ordering::Relaxed);
                 let _ = server.clear_active_item_use(player);
+                let _ = server.anticheat.set_using_item(
+                    player.profile.uuid,
+                    false,
+                    server.anticheat.elapsed_ms(),
+                );
                 let new_item_if_changed = {
                     let mut st = player.state.write();
                     let old_slot = st.inventory.held_slot();
@@ -370,16 +379,34 @@ pub fn handle_play_packet(
                 return;
             }
             let prev_action_ms = player.last_action_packet_ms.load(Ordering::Relaxed);
-            let now_ms = server.anticheat.elapsed_ms().saturating_add(1);
+            let ac_now_ms = server.anticheat.elapsed_ms();
+            let now_ms = ac_now_ms.saturating_add(1);
+            let last_dig_ms = player.last_dig_swing_ms.load(Ordering::Relaxed);
             let mut active_digging = player.is_digging.load(Ordering::Relaxed);
             if active_digging {
-                let last_dig_ms = player.last_dig_swing_ms.load(Ordering::Relaxed);
                 if last_dig_ms != 0 && now_ms.saturating_sub(last_dig_ms) > 500 {
                     player.is_digging.store(false, Ordering::Relaxed);
                     active_digging = false;
                 } else {
                     player.last_dig_swing_ms.store(now_ms, Ordering::Relaxed);
                 }
+            }
+            // Only forward non-mining arm swings to anticheat (`NoSwing`, `PostPacket`,
+            // `AutoClicker`); 1.8.9 clients emit `Animation` every tick while mining blocks.
+            if !active_digging && (last_dig_ms == 0 || now_ms.saturating_sub(last_dig_ms) > 150) {
+                let ac_violations = server
+                    .anticheat
+                    .on_arm_swing(player.profile.uuid, ac_now_ms);
+                let ac_outcome = process_violations(server, player, ac_violations);
+                if ac_outcome.kicked {
+                    return;
+                }
+            } else {
+                // Still notify `NoSwing` when skipping `AutoClicker` for a mining swing so
+                // attacking immediately after breaking a block never false-flags.
+                server
+                    .anticheat
+                    .on_arm_swing_digging(player.profile.uuid, ac_now_ms);
             }
             if !active_digging
                 && (prev_action_ms == 0 || now_ms.saturating_sub(prev_action_ms) > 60)
@@ -436,6 +463,8 @@ pub fn handle_play_packet(
             }
         }
         PlayServerbound::CloseWindow { window_id } => {
+            server.anticheat.on_window_close(player.profile.uuid);
+            let _ = server.clear_active_item_use(player);
             let cur = player.open_window_id.load(Ordering::Acquire);
             if window_id == 0 || cur == window_id {
                 player.open_window_id.store(0, Ordering::Release);
@@ -459,6 +488,30 @@ pub fn handle_play_packet(
             clicked_item,
         } => {
             player.is_digging.store(false, Ordering::Relaxed);
+            let ac_violations = server.anticheat.check_window_click(
+                player.profile.uuid,
+                window_id,
+                slot,
+                button,
+                mode,
+                server.anticheat.elapsed_ms(),
+            );
+            let ac_outcome = process_violations(server, player, ac_violations);
+            if ac_outcome.kicked {
+                return;
+            }
+            if ac_outcome.cancelled {
+                resync_cancelled_window_click(
+                    server,
+                    player,
+                    window_id,
+                    button,
+                    action_number,
+                    mode,
+                    false,
+                );
+                return;
+            }
             let gui_seq_before = player.gui_seq.load(Ordering::Acquire);
             let mut ev = InventoryClickEvent {
                 uuid: player.profile.uuid,
@@ -471,99 +524,16 @@ pub fn handle_play_packet(
             };
             server.events.fire(&mut ev);
             if ev.cancelled {
-                if player.protocol_version < 755 {
-                    player.send(PlayClientbound::ConfirmTransaction {
-                        window_id: window_id as i8,
-                        action_number,
-                        accepted: false,
-                    });
-                }
-                if player.gui_seq.load(Ordering::Acquire) != gui_seq_before {
-                    // On 1.17.1+ (>= 755), also resync player inventory & offhand if swapped before cursor.
-                    if player.protocol_version >= 755 {
-                        let inv_slots = player.state.read().inventory.slots().to_vec();
-                        player.send(PlayClientbound::WindowItems {
-                            window_id: 0,
-                            slots: inv_slots,
-                        });
-                        if mode == 2 && button == 40 {
-                            player.send(PlayClientbound::SetSlot {
-                                window_id: 0,
-                                slot: 45,
-                                item: None,
-                            });
-                        }
-                    }
-                    // On 1.8.9–1.16.5 clients, clicking a slot locally picks up the item onto the
-                    // cursor even when the plugin immediately opens/closes a GUI; always sync the
-                    // authoritative cursor item so no ghost item lingers on the mouse cursor.
-                    let cursor_now = player.cursor_item.lock().clone();
-                    player.send(PlayClientbound::SetSlot {
-                        window_id: -1,
-                        slot: -1,
-                        item: cursor_now,
-                    });
-                    return;
-                }
-                let inv_slots = player.state.read().inventory.slots().to_vec();
-                player.send(PlayClientbound::WindowItems {
-                    window_id: 0,
-                    slots: inv_slots,
-                });
-                if window_id != 0 {
-                    let open_opt = player.open_container.lock().clone();
-                    if let Some(open) = open_opt {
-                        let resolved = match open {
-                            OpenContainer::WorldChest {
-                                window_id: wid,
-                                world,
-                                pos,
-                            } => server
-                                .world_chests
-                                .get(&(world, pos))
-                                .map(|r| (wid, Arc::clone(r.value()))),
-                            OpenContainer::EnderChest {
-                                window_id: wid,
-                                owner,
-                                ..
-                            } => Some((wid, server.ender_chest_arc(owner))),
-                        };
-                        if let Some((expected_wid, container_arc)) = resolved {
-                            if expected_wid == window_id {
-                                let cslots = container_arc.lock().to_vec();
-                                player.send(PlayClientbound::WindowItems {
-                                    window_id,
-                                    slots: cslots,
-                                });
-                            }
-                        }
-                    } else {
-                        let gui_slots = player.gui_window_slots.lock().clone();
-                        if let Some((wid, cached_slots)) = gui_slots {
-                            if wid == window_id {
-                                player.send(PlayClientbound::WindowItems {
-                                    window_id,
-                                    slots: cached_slots,
-                                });
-                            }
-                        }
-                    }
-                }
-                if mode == 2 && button == 40 && player.protocol_version >= 107 {
-                    player.send(PlayClientbound::SetSlot {
-                        window_id: 0,
-                        slot: 45,
-                        item: None,
-                    });
-                }
-                // Send cursor SetSlot(-1, -1) AFTER all WindowItems packets so 1.17.1+
-                // carried_item in WindowItems does not wipe the player's cursor item.
-                let cursor_now = player.cursor_item.lock().clone();
-                player.send(PlayClientbound::SetSlot {
-                    window_id: -1,
-                    slot: -1,
-                    item: cursor_now,
-                });
+                let gui_seq_changed = player.gui_seq.load(Ordering::Acquire) != gui_seq_before;
+                resync_cancelled_window_click(
+                    server,
+                    player,
+                    window_id,
+                    button,
+                    action_number,
+                    mode,
+                    gui_seq_changed,
+                );
             } else {
                 // Drop `open_container` guard BEFORE calling `handle_container_click` (Rust 2021
                 // `if let` temporaries otherwise live through the branch and deadlock `close_window`!).
@@ -617,6 +587,13 @@ pub fn handle_play_packet(
                     });
                 }
             }
+        }
+        PlayServerbound::TransactionPong { id } => {
+            let now_ms = server.anticheat.elapsed_ms();
+            let violations = server
+                .anticheat
+                .on_transaction_response(player.profile.uuid, id, now_ms);
+            let _ = process_violations(server, player, violations);
         }
         PlayServerbound::CreativeInventoryAction { slot, clicked_item } => {
             if player.is_dead.load(Ordering::Acquire) {
@@ -699,6 +676,9 @@ pub fn handle_play_packet(
                 });
             }
             if let Some(eq) = eq_slot {
+                if eq == 0 {
+                    let _ = server.clear_active_item_use(player);
+                }
                 if eq == 0 || !player.invisible.load(Ordering::Relaxed) {
                     let world_name = player.world.read().clone();
                     server.record_player_equipment_change(player, &world_name, eq, sanitized_item);
@@ -978,6 +958,7 @@ pub fn handle_play_packet(
                         for &cpos in &old_chunks {
                             target_w.touch_chunk(cpos);
                         }
+                        player.clear_loaded_chunks_sent();
                         server
                             .anticheat
                             .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
@@ -1049,10 +1030,16 @@ pub fn handle_play_packet(
 
                         let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared);
                         if !sent_chunks.is_empty() {
-                            let mut st = player.state.write();
-                            for cpos in sent_chunks {
-                                st.loaded_chunks.insert(cpos);
+                            {
+                                let mut st = player.state.write();
+                                for &cpos in &sent_chunks {
+                                    st.loaded_chunks.insert(cpos);
+                                }
                             }
+                            player.record_loaded_chunks_sent(
+                                &sent_chunks,
+                                server.anticheat.elapsed_ms(),
+                            );
                         }
                         if player.disconnect_flag.load(Ordering::Acquire) {
                             return;
@@ -1171,25 +1158,136 @@ pub fn handle_play_packet(
     }
 }
 
+fn resync_cancelled_window_click(
+    server: &ServerInner,
+    player: &ConnectedPlayer,
+    window_id: u8,
+    button: i8,
+    action_number: i16,
+    mode: i8,
+    gui_seq_changed: bool,
+) {
+    if player.protocol_version < 755 {
+        player.send(PlayClientbound::ConfirmTransaction {
+            window_id: window_id as i8,
+            action_number,
+            accepted: false,
+        });
+    }
+    if gui_seq_changed {
+        // On 1.17.1+ (>= 755), also resync player inventory & offhand if swapped before cursor.
+        if player.protocol_version >= 755 {
+            let inv_slots = player.state.read().inventory.slots().to_vec();
+            player.send(PlayClientbound::WindowItems {
+                window_id: 0,
+                slots: inv_slots,
+            });
+            if mode == 2 && button == 40 {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 45,
+                    item: None,
+                });
+            }
+        }
+        // On 1.8.9–1.16.5 clients, clicking a slot locally picks up the item onto the
+        // cursor even when the plugin immediately opens/closes a GUI; always sync the
+        // authoritative cursor item so no ghost item lingers on the mouse cursor.
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+    let inv_slots = player.state.read().inventory.slots().to_vec();
+    player.send(PlayClientbound::WindowItems {
+        window_id: 0,
+        slots: inv_slots,
+    });
+    if window_id != 0 {
+        let open_opt = player.open_container.lock().clone();
+        if let Some(open) = open_opt {
+            let resolved = match open {
+                OpenContainer::WorldChest {
+                    window_id: wid,
+                    world,
+                    pos,
+                } => server
+                    .world_chests
+                    .get(&(world, pos))
+                    .map(|r| (wid, Arc::clone(r.value()))),
+                OpenContainer::EnderChest {
+                    window_id: wid,
+                    owner,
+                    ..
+                } => Some((wid, server.ender_chest_arc(owner))),
+            };
+            if let Some((expected_wid, container_arc)) = resolved {
+                if expected_wid == window_id {
+                    let cslots = container_arc.lock().to_vec();
+                    player.send(PlayClientbound::WindowItems {
+                        window_id,
+                        slots: cslots,
+                    });
+                }
+            }
+        } else {
+            let gui_slots = player.gui_window_slots.lock().clone();
+            if let Some((wid, cached_slots)) = gui_slots {
+                if wid == window_id {
+                    player.send(PlayClientbound::WindowItems {
+                        window_id,
+                        slots: cached_slots,
+                    });
+                }
+            }
+        }
+    }
+    if mode == 2 && button == 40 && player.protocol_version >= 107 {
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: 45,
+            item: None,
+        });
+    }
+    // Send cursor SetSlot(-1, -1) AFTER all WindowItems packets so 1.17.1+
+    // carried_item in WindowItems does not wipe the player's cursor item.
+    let cursor_now = player.cursor_item.lock().clone();
+    player.send(PlayClientbound::SetSlot {
+        window_id: -1,
+        slot: -1,
+        item: cursor_now,
+    });
+}
+
 fn handle_keep_alive(
     server: &Arc<ServerInner>,
     player: &Arc<ConnectedPlayer>,
     keep_alive_id: i32,
 ) {
-    let rtt_ms = {
+    let matched_sent_at = {
         let mut pending = player.pending_keep_alives.write();
         if let Some(pos) = pending.iter().position(|&(id, _)| id == keep_alive_id) {
             let (_, sent_at) = pending[pos];
             pending.drain(..=pos);
             *player.last_keep_alive_ack.write() = Instant::now();
-            Some(sent_at.elapsed().as_millis().min(i32::MAX as u128) as i32)
+            Some(sent_at)
         } else {
             None
         }
     };
-    if let Some(ping) = rtt_ms {
+    if let Some(fallback_sent_at) = matched_sent_at {
+        // Prefer the actual socket-write timestamp recorded alongside the paired `TransactionPing`
+        // (avoiding outbound chunk/entity queue skew), falling back to channel-enqueue time.
+        let written_at = player
+            .take_keepalive_written(keep_alive_id)
+            .unwrap_or(fallback_sent_at);
+        let ping = written_at.elapsed().as_millis().min(i32::MAX as u128) as i32;
         player.state.write().ping = ping;
-        let clamped_sample = (ping.max(0) as u32).min(1000);
+        let raw_rtt_ms = ping.max(0) as u32;
+        let clamped_sample = raw_rtt_ms.min(1000);
         let ac_ping = {
             let mut smoothed = player.smoothed_ac_ping_ms.lock();
             let next = match *smoothed {
@@ -1201,6 +1299,15 @@ fn handle_keep_alive(
             next
         };
         server.anticheat.on_player_ping(player.profile.uuid, ac_ping);
+        let ping_spoof_violations = server.anticheat.on_raw_keepalive_rtt(
+            player.profile.uuid,
+            raw_rtt_ms,
+            server.anticheat.elapsed_ms(),
+        );
+        let ac_outcome = process_violations(server, player, ping_spoof_violations);
+        if ac_outcome.kicked {
+            return;
+        }
         let prev_sent = player.last_broadcast_ping.load(Ordering::Relaxed);
         if prev_sent == i32::MIN || (ping - prev_sent).abs() >= 3 {
             server.ping_dirty_players.insert(player.profile.uuid);
@@ -1576,7 +1683,30 @@ fn handle_use_entity(
         )
     } else if let Some((mob_type, mloc)) = mob_target {
         let aabb = mob_aabb_for(mob_type, mloc);
-        (aabb, None, Some((mloc, aabb)), false)
+        // Non-player living mobs do not have per-tick rewind history in `AnticheatEngine`;
+        // union with the mob's recent previous tick AABB (when moving) and expand horizontally
+        // by 0.25 and vertically by 0.15 so moving mobs under 50-150ms latency do not false-flag.
+        let mut ac_aabb = aabb;
+        if let Some((prev_loc, prev_tick)) = server.mob_prev_location(target_entity_id) {
+            if server.current_tick().saturating_sub(prev_tick) <= 5 {
+                let dx = mloc.x - prev_loc.x;
+                let dy = (mloc.y - prev_loc.y).abs();
+                let dz = mloc.z - prev_loc.z;
+                if dx * dx + dz * dz <= 1.5 * 1.5 && dy <= 1.5 {
+                    let prev_aabb = mob_aabb_for(mob_type, prev_loc);
+                    ac_aabb = a05777mc_anticheat::Aabb::new(
+                        ac_aabb.min_x.min(prev_aabb.min_x),
+                        ac_aabb.min_y.min(prev_aabb.min_y),
+                        ac_aabb.min_z.min(prev_aabb.min_z),
+                        ac_aabb.max_x.max(prev_aabb.max_x),
+                        ac_aabb.max_y.max(prev_aabb.max_y),
+                        ac_aabb.max_z.max(prev_aabb.max_z),
+                    );
+                }
+            }
+        }
+        let ac_aabb = ac_aabb.expanded(0.25, 0.15, 0.25);
+        (aabb, None, Some((mloc, ac_aabb)), false)
     } else if let Some((kind, oloc)) = obj_target {
         let aabb = object_aabb_for(kind, oloc);
         let is_fireball = matches!(kind, 63 | 64);
@@ -1693,17 +1823,23 @@ fn handle_use_entity(
     }
 
     let lookup = SingleWorldBlockLookup::new(&server.worlds, &attacker_world);
+    let ac_now_ms = server.anticheat.elapsed_ms();
     let violations = server.anticheat.check_attack(
         player.profile.uuid,
         Some(victim.profile.uuid),
         target_entity_id,
         victim_loc,
         &lookup,
-        server.anticheat.elapsed_ms(),
+        ac_now_ms,
         server.current_tick(),
     );
     let outcome = process_violations(server, player, violations);
-    if outcome.cancelled || outcome.kicked {
+    if outcome.cancelled
+        || outcome.kicked
+        || server
+            .anticheat
+            .is_attack_suppressed(player.profile.uuid, ac_now_ms)
+    {
         return;
     }
 
@@ -1879,11 +2015,11 @@ fn handle_use_entity(
     }
 
     // Authentic 1.8.9 W-tap / S-tap sprint reset on sprint hit.
+    // Do NOT force-clear `anticheat.set_player_sprinting(uuid, false)` here: vanilla Ctrl /
+    // ToggleSprint clears and immediately re-enables sprinting in the same client tick without
+    // resending `StartSprinting`, so `EntityAction` must remain the anticheat source of truth.
     if attacker_sprinting {
         player.state.write().sprinting = false;
-        server
-            .anticheat
-            .set_player_sprinting(player.profile.uuid, false);
         server.broadcast_world(
             &attacker_world,
             PlayClientbound::EntityMetadata {
@@ -1969,6 +2105,57 @@ fn rollback_player_movement(
     server.sync_carried_passenger(player.profile.uuid, world_name, from);
 }
 
+/// [`a05777mc_anticheat::BlockLookup`] wrapper for movement checks that treats chunks queued
+/// outbound fewer than `grace_ms` milliseconds ago (`max(effective_rtt_ms + 200, 250)`) as not
+/// yet guaranteed loaded on the client, preventing fast chunk streaming / fireball jumps from
+/// false-flagging `Fly`.
+struct ChunkGraceBlockLookup<'a> {
+    inner: SingleWorldBlockLookup<'a>,
+    world_name: &'a str,
+    player: &'a ConnectedPlayer,
+    now_ms: u64,
+    grace_ms: u64,
+}
+
+impl a05777mc_anticheat::BlockLookup for ChunkGraceBlockLookup<'_> {
+    #[inline]
+    fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+        self.inner.get_block(world, pos)
+    }
+
+    #[inline]
+    fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        if !self.inner.is_chunk_loaded(world, pos) {
+            return false;
+        }
+        if world != self.world_name {
+            return false;
+        }
+        let cpos = pos.chunk_pos();
+        let sent_ms_opt = self.player.loaded_chunk_sent_ms.read().get(&cpos).copied();
+        match sent_ms_opt {
+            Some(sent_ms) => self.now_ms.saturating_sub(sent_ms) >= self.grace_ms,
+            None => true,
+        }
+    }
+
+    #[inline]
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        self.inner
+            .sample_box(world, min_x, min_y, min_z, dx, dy, dz, out);
+    }
+}
+
 fn handle_movement(
     server: &Arc<ServerInner>,
     player: &Arc<ConnectedPlayer>,
@@ -2049,7 +2236,19 @@ fn handle_movement(
         if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before {
             return;
         }
-        let lookup = match server.worlds.get_world(&world_name) {
+        if player.protocol_version >= 107
+            && !non_finite_or_oob
+            && (has_position || pos_changed)
+            && server.has_nearby_push_entity(&world_name, player.profile.uuid, to)
+        {
+            server
+                .anticheat
+                .note_entity_push_nearby(player.profile.uuid);
+        }
+        let ac_now_ms = server.anticheat.elapsed_ms();
+        let effective_rtt_ms = player.smoothed_ac_ping_ms.lock().unwrap_or(100).min(600);
+        let chunk_grace_ms = u64::from(effective_rtt_ms).saturating_add(200).max(250);
+        let base_lookup = match server.worlds.get_world(&world_name) {
             Some(world) => SingleWorldBlockLookup::from_world_for_player(
                 &server.worlds,
                 &world_name,
@@ -2058,12 +2257,19 @@ fn handle_movement(
             ),
             None => SingleWorldBlockLookup::new(&server.worlds, &world_name),
         };
+        let lookup = ChunkGraceBlockLookup {
+            inner: base_lookup,
+            world_name: &world_name,
+            player,
+            now_ms: ac_now_ms,
+            grace_ms: chunk_grace_ms,
+        };
         let res = server.anticheat.check_movement_detailed(
             player.profile.uuid,
             &world_name,
             to,
             &lookup,
-            server.anticheat.elapsed_ms(),
+            ac_now_ms,
             server.current_tick(),
             has_position,
         );
@@ -2267,10 +2473,13 @@ pub(crate) fn sync_chunks_around_current_state_ext(
             }
         }
         if !unloaded_ok.is_empty() {
-            let mut st = player.state.write();
-            for cpos in unloaded_ok {
-                st.loaded_chunks.remove(&cpos);
+            {
+                let mut st = player.state.write();
+                for &cpos in &unloaded_ok {
+                    st.loaded_chunks.remove(&cpos);
+                }
             }
+            player.remove_loaded_chunks_sent(&unloaded_ok);
         }
         if stalled {
             player.kick(ChatComponent::from_legacy_str(
@@ -2326,10 +2535,13 @@ pub(crate) fn sync_chunks_around_current_state_ext(
         if !immediate_prepared.is_empty() {
             let sent_chunks = player.send_preframed_chunk_batch(Some(center), immediate_prepared);
             if !sent_chunks.is_empty() {
-                let mut st = player.state.write();
-                for cpos in sent_chunks {
-                    st.loaded_chunks.insert(cpos);
+                {
+                    let mut st = player.state.write();
+                    for &cpos in &sent_chunks {
+                        st.loaded_chunks.insert(cpos);
+                    }
                 }
+                player.record_loaded_chunks_sent(&sent_chunks, server.anticheat.elapsed_ms());
             }
             if player.disconnect_flag.load(Ordering::Acquire) {
                 return;
@@ -2460,22 +2672,29 @@ fn consume_one_arrow(server: &ServerInner, player: &ConnectedPlayer, world_name:
 }
 
 fn try_start_active_item_use(
-    server: &ServerInner,
-    player: &ConnectedPlayer,
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
     item: Option<&ItemStack>,
     gamemode: GameMode,
 ) {
     let Some(stack) = item.filter(|s| !s.is_empty()) else {
         return;
     };
-    let (active_slot, food) = {
+    let (active_slot, food, invulnerable) = {
         let st = player.state.read();
-        (HOTBAR_START + (st.inventory.held_slot() as usize), st.food)
+        (
+            HOTBAR_START + (st.inventory.held_slot() as usize),
+            st.food,
+            st.abilities.invulnerable,
+        )
     };
+    let has_arrow = stack.item_id == 261 && player_has_arrow(player);
     let kind = if stack.item_id == 261 {
+        // On 1.8.9 (`protocol < 107`), vanilla `ItemBow.onItemRightClick` requires at least 1
+        // arrow in inventory even with Infinity (unless Creative).
         let can_shoot = gamemode == GameMode::Creative
-            || combat::enchant_level(Some(stack), 51) > 0
-            || player_has_arrow(player);
+            || has_arrow
+            || (player.protocol_version >= 107 && combat::enchant_level(Some(stack), 51) > 0);
         if can_shoot {
             Some(ActiveItemUseKind::Bow)
         } else {
@@ -2491,9 +2710,21 @@ fn try_start_active_item_use(
         }
     } else if combat::is_sword_item(stack.item_id) {
         Some(ActiveItemUseKind::SwordBlock)
+    } else if stack.item_id == 442 {
+        Some(ActiveItemUseKind::Shield)
     } else {
         None
     };
+
+    // Continuous-use items that slow the vanilla client and emit `RELEASE_USE_ITEM` (or finish
+    // consumption): Bow (only when an arrow is actually present for non-Creative), Consume,
+    // 1.8.9 SwordBlock (`< 107`), and 1.9+ Shield (`442`).
+    let ac_continuous_use = matches!(
+        kind,
+        Some(ActiveItemUseKind::Consume { .. } | ActiveItemUseKind::Shield)
+    ) || (matches!(kind, Some(ActiveItemUseKind::Bow)) && has_arrow)
+        || (matches!(kind, Some(ActiveItemUseKind::SwordBlock))
+            && player.protocol_version < 107);
 
     if let Some(kind) = kind {
         server.start_active_item_use(
@@ -2505,6 +2736,22 @@ fn try_start_active_item_use(
                 started_tick: server.current_tick(),
             },
         );
+    }
+
+    // Exempt Creative / Spectator / invulnerable players from arming anticheat `using_item`
+    // (vanilla `EntityPlayer.canEat` returns false when `disableDamage`/`invulnerable` is set,
+    // so lobby/creative right-clicks never slow the client or send `RELEASE_USE_ITEM`).
+    let ac_exempt_item_use =
+        matches!(gamemode, GameMode::Creative | GameMode::Spectator) || invulnerable;
+    if ac_continuous_use && !ac_exempt_item_use {
+        let is_consumable = matches!(kind, Some(ActiveItemUseKind::Consume { .. }));
+        let violations = server.anticheat.set_using_item_ext(
+            player.profile.uuid,
+            true,
+            is_consumable,
+            server.anticheat.elapsed_ms(),
+        );
+        let _ = process_violations(server, player, violations);
     }
 }
 
@@ -2569,6 +2816,7 @@ fn handle_digging(
     // 1.9+ SwapItemWithOffhand (key F): immediately resync held hotbar slot and clear offhand slot 45
     // on >= 1.9 clients (protocol >= 107) so modern clients never display a ghost offhand item.
     if status == 6 {
+        let _ = server.clear_active_item_use(player);
         let (active_idx, held_item) = {
             let st = player.state.read();
             let idx = HOTBAR_START + (st.inventory.held_slot() as usize);
@@ -2592,6 +2840,11 @@ fn handle_digging(
     // Release Use Item (status == 5): shoot drawn bow, stop eating/drinking, or release sword block.
     if status == 5 {
         let active = server.clear_active_item_use(player);
+        let _ = server.anticheat.set_using_item(
+            player.profile.uuid,
+            false,
+            server.anticheat.elapsed_ms(),
+        );
         if player.is_dead.load(Ordering::Acquire) {
             return;
         }
@@ -2700,6 +2953,11 @@ fn handle_digging(
 
     if matches!(status, 3 | 4) {
         let _ = server.clear_active_item_use(player);
+        let _ = server.anticheat.set_using_item(
+            player.profile.uuid,
+            false,
+            server.anticheat.elapsed_ms(),
+        );
         if player.is_dead.load(Ordering::Acquire) {
             return;
         }
@@ -2821,16 +3079,54 @@ fn handle_digging(
         return;
     }
 
-    // Clear digging state on CancelDigging/FinishDigging and before validating StartDigging
-    // so any rejected/cancelled/instant-broken StartDigging never leaves `is_digging` stuck true.
-    player.is_digging.store(false, Ordering::Relaxed);
+    // Clear digging state immediately on ABORT_DIGGING (1) and FINISH_DIGGING (2).
+    if matches!(status, 1 | 2) {
+        player.is_digging.store(false, Ordering::Relaxed);
+    }
 
     if !(0..256).contains(&location.y) {
+        player.is_digging.store(false, Ordering::Relaxed);
         return;
     }
     let is_dead = player.is_dead.load(Ordering::Acquire);
-    if is_dead || server.anticheat.has_pending_teleport(player.profile.uuid) {
-        if status == 0 && !is_dead {
+    let (gamemode, held_item, has_aqua_affinity, loc, sneaking) = {
+        let st = player.state.read();
+        (
+            st.gamemode,
+            st.inventory.held_item().clone(),
+            combat::enchant_level(st.inventory.get_slot(5).as_ref(), 6) > 0,
+            st.location,
+            st.sneaking,
+        )
+    };
+    if is_dead || gamemode == GameMode::Spectator {
+        player.is_digging.store(false, Ordering::Relaxed);
+        if is_dead {
+            if let Some(existing) = world.get_block_if_loaded_or_empty(location) {
+                player.send(PlayClientbound::BlockChange {
+                    location,
+                    block_state: existing,
+                });
+            }
+        }
+        return;
+    }
+
+    // As soon as START_DIGGING (status == 0) arrives for a live non-Spectator player, ALWAYS
+    // mark `is_digging = true` and `last_dig_swing_ms = now_ms` BEFORE any gamemode, teleport,
+    // reach, protected-region (`PlayerInteractEvent`), anticheat, or instant-break early return
+    // so holding LMB on protected/Adventure/Creative/instant-break blocks never feeds exact 50ms
+    // client dig animations into `AutoClicker`.
+    if status == 0 {
+        player.last_dig_swing_ms.store(
+            server.anticheat.elapsed_ms().saturating_add(1),
+            Ordering::Relaxed,
+        );
+        player.is_digging.store(true, Ordering::Relaxed);
+    }
+
+    if server.anticheat.has_pending_teleport(player.profile.uuid) {
+        if status == 0 {
             server.anticheat.on_ignored_dig_start(
                 player.profile.uuid,
                 location,
@@ -2843,19 +3139,6 @@ fn handle_digging(
                 block_state: existing,
             });
         }
-        return;
-    }
-
-    let (gamemode, held_item, loc, sneaking) = {
-        let st = player.state.read();
-        (
-            st.gamemode,
-            st.inventory.held_item().clone(),
-            st.location,
-            st.sneaking,
-        )
-    };
-    if gamemode == GameMode::Spectator {
         return;
     }
     let (held_item_id, efficiency_level) = match held_item.as_ref() {
@@ -2877,7 +3160,7 @@ fn handle_digging(
     let max_reach = if gamemode == GameMode::Creative {
         7.5_f64
     } else {
-        6.5_f64
+        5.5_f64
     };
     let eye = player_eye_pos(player, loc, sneaking);
     if block_center_dist_sq(eye, location) > max_reach * max_reach {
@@ -2888,7 +3171,7 @@ fn handle_digging(
                     &world_name,
                     Arc::clone(&world),
                 );
-                let violations = server.anticheat.check_dig_with_tool(
+                let violations = server.anticheat.check_dig_with_tool_ext(
                     player.profile.uuid,
                     &world_name,
                     location,
@@ -2896,6 +3179,7 @@ fn handle_digging(
                     face,
                     Some(held_item_id),
                     efficiency_level,
+                    has_aqua_affinity,
                     &lookup,
                     server.anticheat.elapsed_ms(),
                     server.current_tick(),
@@ -2963,7 +3247,7 @@ fn handle_digging(
             &world_name,
             Arc::clone(&world),
         );
-        let violations = server.anticheat.check_dig_with_tool(
+        let violations = server.anticheat.check_dig_with_tool_ext(
             player.profile.uuid,
             &world_name,
             location,
@@ -2971,6 +3255,7 @@ fn handle_digging(
             face,
             Some(held_item_id),
             efficiency_level,
+            has_aqua_affinity,
             &lookup,
             server.anticheat.elapsed_ms(),
             server.current_tick(),
@@ -3046,18 +3331,6 @@ fn handle_digging(
                 false
             }
         };
-    if status == 0
-        && gamemode == GameMode::Survival
-        && !previous_state.is_air()
-        && !survival_instant_break
-        && !should_break
-    {
-        player.last_dig_swing_ms.store(
-            server.anticheat.elapsed_ms().saturating_add(1),
-            Ordering::Relaxed,
-        );
-        player.is_digging.store(true, Ordering::Relaxed);
-    }
     if !should_break {
         return;
     }
@@ -3164,6 +3437,54 @@ fn is_client_toggleable_interactable(block_id: u16) -> bool {
             | block::FENCE_GATE
             | 183..=187 // variant fence gates
     )
+}
+
+/// Returns `true` for blocks that intercept vanilla right-click activation when not sneaking
+/// (or empty-handed), preventing client-side item use (`onItemRightClick`) from starting.
+fn is_right_click_interactable_block(block_id: u16) -> bool {
+    block::is_interactable(block_id)
+        || matches!(
+            block_id,
+            block::CAKE
+                | block::FLOWER_POT
+                | block::CAULDRON
+                | block::DRAGON_EGG
+                | block::STANDING_SIGN
+                | block::WALL_SIGN
+        )
+}
+
+/// Reverts a client-predicted door, trapdoor, or fence-gate toggle (including the partner half of
+/// a 2-block door) and notifies anticheat via `on_cancelled_block_place` so the 1-RTT local
+/// open/close toggle does not trigger `Phase`.
+fn revert_client_toggleable_block(
+    server: &ServerInner,
+    player: &ConnectedPlayer,
+    world: &a05777mc_world::World,
+    location: BlockPos,
+    clicked_state: BlockState,
+    now_ms: u64,
+) {
+    player.send(PlayClientbound::BlockChange {
+        location,
+        block_state: clicked_state,
+    });
+    server
+        .anticheat
+        .on_cancelled_block_place(player.profile.uuid, location, now_ms);
+    if let Some(partner_pos) = double_block_partner_pos(location, clicked_state) {
+        if (0..256).contains(&partner_pos.y) {
+            if let Some(partner_state) = world.get_block_if_loaded_or_empty(partner_pos) {
+                player.send(PlayClientbound::BlockChange {
+                    location: partner_pos,
+                    block_state: partner_state,
+                });
+                server
+                    .anticheat
+                    .on_cancelled_block_place(player.profile.uuid, partner_pos, now_ms);
+            }
+        }
+    }
 }
 
 /// Returns `true` for MC 1.8.9 non-block item IDs (`>= 256`) that vanilla clients locally predict
@@ -3417,13 +3738,16 @@ pub(crate) fn compute_placed_block_state(
     BlockState::new(item_id, meta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_block_placement(
     server: &Arc<ServerInner>,
     player: &Arc<ConnectedPlayer>,
     location: a05777mc_types::BlockPos,
     face: i8,
     held_item: a05777mc_types::Slot,
+    cursor_x: u8,
     cursor_y: u8,
+    cursor_z: u8,
 ) {
     let _ = held_item;
     if player.is_dead.load(Ordering::Acquire) {
@@ -3446,13 +3770,28 @@ fn handle_block_placement(
 
     let clicked_block = if face >= 0 { Some(location) } else { None };
     let face_dir = u8::try_from(face).ok().and_then(Direction::from_u8);
+    // Normalize `0..=16` wire cursor coordinates to `0.0..=1.0` for `check_block_place_with_cursor_no_record`:
+    // - On 1.8.9–1.10.2 (`< 315`), `PlayServerbound::PlayerBlockPlacement` preserves exact `0..=16`
+    //   wire bytes (any byte `> 16` triggers `BadPackets`).
+    // - On 1.11+ (`>= 315`), `VersionTranslator` quantizes valid `0.0..=1.0` floats onto `0..=16`
+    //   (`1.0 -> 16`) and encodes out-of-range/non-finite floats as `255`, so both `BadPackets`
+    //   and `checks_world.rs` face-plane validation run on ALL protocols.
+    let ac_cursor = face_dir.map(|_| {
+        (
+            f32::from(cursor_x) / 16.0,
+            f32::from(cursor_y) / 16.0,
+            f32::from(cursor_z) / 16.0,
+        )
+    });
     if face != -1 && face_dir.is_none() {
         let lookup = SingleWorldBlockLookup::new(&server.worlds, &world_name);
-        let violations = server.anticheat.check_block_place(
+        let violations = server.anticheat.check_block_place_with_cursor_no_record(
             player.profile.uuid,
             &world_name,
             location,
             face as u8,
+            false,
+            None,
             &lookup,
             server.anticheat.elapsed_ms(),
         );
@@ -3476,15 +3815,23 @@ fn handle_block_placement(
                     if let Some(existing) = w.get_block_if_loaded_or_empty(location) {
                         clicked_valid_support = is_replaceable_clicked_block(existing.block_id())
                             || (!existing.is_air() && !block::is_liquid(existing.block_id()));
-                        player.send(PlayClientbound::BlockChange {
-                            location,
-                            block_state: existing,
-                        });
-                    }
-                    if holds_placeable && clicked_valid_support {
-                        server
-                            .anticheat
-                            .on_cancelled_block_place(player.profile.uuid, location, now_ms);
+                        if is_client_toggleable_interactable(existing.block_id()) {
+                            revert_client_toggleable_block(
+                                server, player, &w, location, existing, now_ms,
+                            );
+                        } else {
+                            player.send(PlayClientbound::BlockChange {
+                                location,
+                                block_state: existing,
+                            });
+                            if holds_placeable && clicked_valid_support {
+                                server.anticheat.on_cancelled_block_place(
+                                    player.profile.uuid,
+                                    location,
+                                    now_ms,
+                                );
+                            }
+                        }
                     }
                 }
                 if let Some(dir) = face_dir {
@@ -3546,15 +3893,17 @@ fn handle_block_placement(
                                 &world_name,
                                 Arc::clone(&w),
                             );
-                            let violations = server.anticheat.check_block_place_ext(
-                                player.profile.uuid,
-                                &world_name,
-                                target_pos,
-                                face as u8,
-                                replacing,
-                                &lookup,
-                                now_ms,
-                            );
+                            let violations =
+                                server.anticheat.check_block_place_with_cursor_no_record(
+                                    player.profile.uuid,
+                                    &world_name,
+                                    target_pos,
+                                    face as u8,
+                                    replacing,
+                                    ac_cursor,
+                                    &lookup,
+                                    now_ms,
+                                );
                             let _ = process_violations(server, player, violations);
                         }
                         if (0..256).contains(&target_pos.y) {
@@ -3605,23 +3954,14 @@ fn handle_block_placement(
                 let clicked_opt = w.get_block_if_loaded_or_empty(location);
                 if let Some(clicked_state) = clicked_opt {
                     if is_client_toggleable_interactable(clicked_state.block_id()) {
-                        player.send(PlayClientbound::BlockChange {
+                        revert_client_toggleable_block(
+                            server,
+                            player,
+                            &w,
                             location,
-                            block_state: clicked_state,
-                        });
-                        if let Some(partner_pos) = double_block_partner_pos(location, clicked_state)
-                        {
-                            if (0..256).contains(&partner_pos.y) {
-                                if let Some(partner_state) =
-                                    w.get_block_if_loaded_or_empty(partner_pos)
-                                {
-                                    player.send(PlayClientbound::BlockChange {
-                                        location: partner_pos,
-                                        block_state: partner_state,
-                                    });
-                                }
-                            }
-                        }
+                            clicked_state,
+                            now_ms,
+                        );
                     }
                 }
                 let is_slab_double = clicked_opt.is_some_and(|cs| {
@@ -3755,27 +4095,19 @@ fn handle_block_placement(
             }
             return;
         }
-        if block::is_interactable(block_id) {
+        if is_right_click_interactable_block(block_id) {
             // Vanilla clients locally toggle wooden doors, wooden trapdoors, and fence gates on
-            // right-click: revert `location` (plus door partner half) so client and server collision
-            // states stay synchronized and cannot trigger permanent Fly/NoFall/Phase desyncs!
+            // right-click: revert `location` (plus door partner half) and record cancelled-place
+            // grace so the 1-RTT client collision toggle never triggers Fly/NoFall/Phase desyncs!
             if is_client_toggleable_interactable(block_id) {
-                player.send(PlayClientbound::BlockChange {
+                revert_client_toggleable_block(
+                    server,
+                    player,
+                    &world,
                     location,
-                    block_state: clicked_state,
-                });
-                if let Some(partner_pos) = double_block_partner_pos(location, clicked_state) {
-                    if (0..256).contains(&partner_pos.y) {
-                        if let Some(partner_state) =
-                            world.get_block_if_loaded_or_empty(partner_pos)
-                        {
-                            player.send(PlayClientbound::BlockChange {
-                                location: partner_pos,
-                                block_state: partner_state,
-                            });
-                        }
-                    }
-                }
+                    clicked_state,
+                    server.anticheat.elapsed_ms(),
+                );
             }
             // Guard against 1-tick sneak-place packet skew (e.g. placing wool against a Bed/Workbench
             // when PlayerBlockPlacement arrives before StartSneaking).
@@ -4011,12 +4343,13 @@ fn handle_block_placement(
         &world_name,
         Arc::clone(&world),
     );
-    let violations = server.anticheat.check_block_place_ext(
+    let violations = server.anticheat.check_block_place_with_cursor_no_record(
         player.profile.uuid,
         &world_name,
         target_pos,
         face as u8,
         replacing_in_place,
+        ac_cursor,
         &lookup,
         server.anticheat.elapsed_ms(),
     );
@@ -4580,12 +4913,15 @@ fn handle_container_click(
             window_id: 0,
             slots: inv_slots,
         });
-        if mode == 2 && button == 40 && player.protocol_version >= 107 {
-            player.send(PlayClientbound::SetSlot {
-                window_id: 0,
-                slot: 45,
-                item: None,
-            });
+        if mode == 2 && button == 40 {
+            let _ = server.clear_active_item_use(player);
+            if player.protocol_version >= 107 {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 45,
+                    item: None,
+                });
+            }
         }
         player.send(PlayClientbound::SetSlot {
             window_id: -1,
@@ -4843,6 +5179,7 @@ fn handle_container_click(
             );
         }
         if let Some(held_item) = held_update {
+            let _ = server.clear_active_item_use(player);
             server.record_player_equipment_change(player, &world_name, 0, held_item);
         }
         return;
@@ -5049,6 +5386,7 @@ fn handle_container_click(
         );
     }
     if let Some(held_item) = held_update {
+        let _ = server.clear_active_item_use(player);
         server.record_player_equipment_change(player, &world_name, 0, held_item);
     }
 }
@@ -5110,6 +5448,9 @@ fn handle_player_inventory_click(
     }
 
     let world_name = player.world.read().clone();
+    if slot == 45 {
+        let _ = server.clear_active_item_use(player);
+    }
     let valid_slot = usize::try_from(slot).ok().filter(|&s| (5..45).contains(&s));
 
     // Reject unsupported click modes (e.g. mode 3 middle-click clone, mode 5 drag paint) and
@@ -5129,12 +5470,15 @@ fn handle_player_inventory_click(
             window_id: 0,
             slots: inv_slots,
         });
-        if mode == 2 && button == 40 && player.protocol_version >= 107 {
-            player.send(PlayClientbound::SetSlot {
-                window_id: 0,
-                slot: 45,
-                item: None,
-            });
+        if mode == 2 && button == 40 {
+            let _ = server.clear_active_item_use(player);
+            if player.protocol_version >= 107 {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 45,
+                    item: None,
+                });
+            }
         }
         player.send(PlayClientbound::SetSlot {
             window_id: -1,
@@ -5363,6 +5707,9 @@ fn handle_player_inventory_click(
             item: cursor_now,
         });
         if !equip_updates.is_empty() {
+            if equip_updates.iter().any(|&(eq_slot, _)| eq_slot == 0) {
+                let _ = server.clear_active_item_use(player);
+            }
             let is_invisible = player.invisible.load(Ordering::Relaxed);
             for (eq_slot, item) in equip_updates {
                 if eq_slot != 0 && is_invisible {
@@ -5568,6 +5915,9 @@ fn handle_player_inventory_click(
         item: cursor_now,
     });
     if !equip_updates.is_empty() {
+        if equip_updates.iter().any(|&(eq_slot, _)| eq_slot == 0) {
+            let _ = server.clear_active_item_use(player);
+        }
         let is_invisible = player.invisible.load(Ordering::Relaxed);
         for (eq_slot, item) in equip_updates {
             if eq_slot != 0 && is_invisible {
@@ -6866,6 +7216,794 @@ mod tests {
         let dragon = mob_aabb_for(63, origin);
         assert!((dragon.max_x - dragon.min_x - 16.0).abs() < 1e-9);
         assert!((dragon.max_y - dragon.min_y - 8.0).abs() < 1e-9);
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn wave4a_transaction_pong_swing_window_item_use_and_cursor_hooks() {
+        use crate::server::ServerBuilder;
+        use a05777mc_anticheat::{CheckType, TxEvent};
+        use a05777mc_plugin::EventPriority;
+        use a05777mc_types::{GameProfile, ServerConfig};
+        use a05777mc_world::PlayerState;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::AtomicUsize;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        cfg.anticheat.auto_kick_enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let world_name = inner.default_world_name.clone();
+        let world = inner.default_world();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 45.0, true);
+        let profile = GameProfile::offline("Wave4ATester");
+        let eid = inner.entity_ids.allocate();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let mut state = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+        for cpos in chunks_in_radius(loc.chunk_pos(), state.view_distance as i32) {
+            state.loaded_chunks.insert(cpos);
+        }
+        // Slot 0 (36): Wool; Slot 1 (37): Golden Apple; Slot 2 (38): Compass (instant-use);
+        // Slot 3 (39): Iron Sword (1.8.9 sword block)
+        state
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(block::WOOL as i16, 64, 0)));
+        state
+            .inventory
+            .set_slot(HOTBAR_START + 1, Some(ItemStack::new(322, 4, 0)));
+        state
+            .inventory
+            .set_slot(HOTBAR_START + 2, Some(ItemStack::new(345, 1, 0)));
+        state
+            .inventory
+            .set_slot(HOTBAR_START + 3, Some(ItemStack::new(267, 1, 0)));
+
+        let (player_raw, mut rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            47,
+            "1.8.9".to_string(),
+            world_name.clone(),
+            state,
+        );
+        let player = Arc::new(player_raw);
+        inner.register_online_player(Arc::clone(&player), profile.name.to_ascii_lowercase());
+        inner.anticheat.on_player_join(
+            profile.uuid,
+            &profile.name,
+            &world_name,
+            loc,
+            GameMode::Survival,
+        );
+        inner.anticheat.set_player_protocol(profile.uuid, 47);
+        // Clear join exempt ticks so checks run immediately.
+        for t in 1..=60 {
+            inner.anticheat.tick_decay(t);
+        }
+
+        // 1. TransactionPong activates TransactionTracker; unknown ID flags BadPackets.
+        let tx_id = inner
+            .anticheat
+            .next_transaction_id(profile.uuid)
+            .expect("tx id");
+        inner
+            .anticheat
+            .record_outbound_transaction(profile.uuid, tx_id, TxEvent::PingMarker);
+        handle_play_packet(&inner, &player, PlayServerbound::TransactionPong { id: tx_id });
+        assert!(inner.anticheat.has_active_transactions(profile.uuid));
+        assert!(inner.anticheat.get_violations(profile.uuid).is_empty());
+
+        handle_play_packet(&inner, &player, PlayServerbound::TransactionPong { id: -9999 });
+        assert!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::BadPackets)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            "unknown TransactionPong ID must flag BadPackets"
+        );
+        inner.anticheat.reset_violations(profile.uuid);
+
+        // 2. Animation: mining swings (is_digging=true) must NOT trigger AutoClicker, while
+        //    non-mining rapid swings (>26 CPS) MUST trigger AutoClicker!
+        let dig_now = inner.anticheat.elapsed_ms().saturating_add(1);
+        player.is_digging.store(true, Ordering::Relaxed);
+        player.last_dig_swing_ms.store(dig_now, Ordering::Relaxed);
+        for _ in 0..35 {
+            handle_play_packet(&inner, &player, PlayServerbound::Animation);
+        }
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::AutoClicker)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "mining arm swings must never trigger AutoClicker"
+        );
+        player.is_digging.store(false, Ordering::Relaxed);
+        player.last_dig_swing_ms.store(0, Ordering::Relaxed);
+        for _ in 0..35 {
+            handle_play_packet(&inner, &player, PlayServerbound::Animation);
+        }
+        assert!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::AutoClicker)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            "rapid non-mining arm swings must trigger AutoClicker"
+        );
+        inner.anticheat.reset_violations(profile.uuid);
+
+        // 3. ClickWindow bad packets (mode=9, slot=-5) must flag BadPackets, cancel click,
+        //    skip InventoryClickEvent, and resync inventory!
+        let click_events = Arc::new(AtomicUsize::new(0));
+        let click_events_clone = Arc::clone(&click_events);
+        inner.events.register::<InventoryClickEvent, _>(
+            "wave4a-click-counter",
+            EventPriority::Normal,
+            move |_| {
+                click_events_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: -5,
+                button: 0,
+                action_number: 1,
+                mode: 9,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(
+            click_events.load(Ordering::Relaxed),
+            0,
+            "anticheat-cancelled ClickWindow must not fire InventoryClickEvent"
+        );
+        assert!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::BadPackets)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            "invalid ClickWindow must flag BadPackets"
+        );
+        let resync = drain_test_receiver(&mut rx);
+        assert!(
+            resync
+                .iter()
+                .any(|p| matches!(p, PlayClientbound::WindowItems { window_id: 0, .. })),
+            "cancelled ClickWindow must resync player inventory"
+        );
+        handle_play_packet(&inner, &player, PlayServerbound::CloseWindow { window_id: 0 });
+        inner.anticheat.reset_violations(profile.uuid);
+
+        // 4. Item-use tracking: instant-use Compass must NOT trigger NoSlow while sprinting;
+        //    continuous-use Golden Apple + sprinting >= 150ms MUST trigger NoSlow-SprintUse,
+        //    and RELEASE_USE_ITEM (status=5) / HeldItemChange clear it cleanly!
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::EntityAction {
+                entity_id: eid,
+                action: EntityActionKind::StartSprinting,
+                action_parameter: 0,
+            },
+        );
+        // Switch to Compass (slot 2) and UseItem
+        handle_play_packet(&inner, &player, PlayServerbound::HeldItemChange { slot: 2 });
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: None,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        for _ in 0..4 {
+            handle_play_packet(&inner, &player, PlayServerbound::Player { on_ground: true });
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::Speed)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "instant-use Compass must never trigger NoSlow"
+        );
+
+        // Switch to Golden Apple (slot 1) and UseItem while sprinting -> triggers NoSlow!
+        handle_play_packet(&inner, &player, PlayServerbound::HeldItemChange { slot: 1 });
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: None,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        for _ in 0..5 {
+            handle_play_packet(&inner, &player, PlayServerbound::Player { on_ground: true });
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+        assert!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::Speed)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            "sprinting while eating Golden Apple must trigger Speed (NoSlow-SprintUse)"
+        );
+
+        // RELEASE_USE_ITEM (status=5) clears using_item -> subsequent sprinting has 0 violations!
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 5,
+                location: BlockPos::new(0, 0, 0),
+                face: 0,
+            },
+        );
+        inner.anticheat.reset_violations(profile.uuid);
+        for _ in 0..5 {
+            handle_play_packet(&inner, &player, PlayServerbound::Player { on_ground: true });
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::Speed)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "RELEASE_USE_ITEM must clear using_item state"
+        );
+
+        // 5. Block placement out-of-range cursor (> 16 on 1.8.9) flags BadPackets and cancels!
+        handle_play_packet(&inner, &player, PlayServerbound::HeldItemChange { slot: 0 });
+        let support = BlockPos::new(0, 3, 2);
+        let placed = BlockPos::new(0, 4, 2);
+        world.set_block(support, BlockState::new(block::STONE, 0));
+        world.set_block(placed, BlockState::AIR);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: support,
+                face: Direction::Up.to_u8() as i8,
+                held_item: None,
+                cursor_x: 24,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
+        assert!(
+            world.get_block(placed).is_air(),
+            "out-of-range cursor block placement must be cancelled"
+        );
+        assert!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::BadPackets)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            "out-of-range 1.8.9 placement cursor must flag BadPackets"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn fp_w3_server_anticheat_false_positive_fixes() {
+        use crate::server::ServerBuilder;
+        use a05777mc_anticheat::{BlockLookup, CheckType};
+        use a05777mc_plugin::{EventPriority, ServerHandle};
+        use a05777mc_types::{GameProfile, ServerConfig};
+        use a05777mc_world::PlayerState;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        cfg.anticheat.auto_kick_enabled = false;
+        cfg.world.pvp = true;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+        let world = inner.default_world();
+
+        let make_player = |name: &str, loc: Location| -> (Arc<ConnectedPlayer>, _) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.entity_ids.allocate();
+            let mut st = PlayerState::new(
+                eid,
+                profile.clone(),
+                loc,
+                GameMode::Survival,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565),
+            );
+            for cpos in chunks_in_radius(loc.chunk_pos(), 2) {
+                st.loaded_chunks.insert(cpos);
+            }
+            let (raw, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                47,
+                "1.8.9".to_string(),
+                world_name.clone(),
+                st,
+            );
+            let arc = Arc::new(raw);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            inner.anticheat.on_player_join(
+                profile.uuid,
+                &profile.name,
+                &world_name,
+                loc,
+                GameMode::Survival,
+            );
+            inner.anticheat.set_player_protocol(profile.uuid, 47);
+            (arc, rx)
+        };
+
+        let p_loc = Location::new(10.5, 4.0, 10.5, 0.0, 0.0, true);
+        let (player, _rx) = make_player("FpW3Tester", p_loc);
+        let uuid = player.profile.uuid;
+        let (victim, _rx_v) = make_player("FpW3Victim", Location::new(10.5, 4.0, 12.2, 0.0, 0.0, true));
+
+        for t in 1..=70 {
+            inner.anticheat.tick_decay(t);
+        }
+
+        // 1. Combat C6 + H2: START_DIGGING (status=0) on protected/cancelled, Adventure, Creative,
+        //    and Survival instant-break blocks MUST set `is_digging=true` immediately so mining
+        //    swings never trigger AutoClicker AND still notify NoSwing via `on_arm_swing_digging`!
+        let cancel_interact = Arc::new(AtomicBool::new(true));
+        let cancel_interact_cb = Arc::clone(&cancel_interact);
+        inner.events.register::<PlayerInteractEvent, _>(
+            "fp-w3-cancel-interact",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == uuid && cancel_interact_cb.load(Ordering::Relaxed) {
+                    ev.cancelled = true;
+                }
+            },
+        );
+        let block_pos = BlockPos::new(10, 4, 12);
+        world.set_block(block_pos, BlockState::new(block::STONE, 0));
+
+        // 1a. Protected / cancelled PlayerInteractEvent block
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 0,
+                location: block_pos,
+                face: 2,
+            },
+        );
+        assert!(
+            player.is_digging.load(Ordering::Relaxed),
+            "START_DIGGING on cancelled/protected block must set is_digging=true"
+        );
+        for _ in 0..30 {
+            handle_play_packet(&inner, &player, PlayServerbound::Animation);
+        }
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(uuid)
+                .get(&CheckType::AutoClicker)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "holding LMB on protected block must never trigger AutoClicker"
+        );
+        // Immediate attack after mining swing must NOT trigger NoSwing (on_arm_swing_digging ran!)
+        inner.anticheat.reset_violations(uuid);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::UseEntity {
+                target_entity_id: victim.entity_id,
+                action: UseEntityAction::Attack,
+            },
+        );
+        assert!(
+            inner.anticheat.get_violations(uuid).is_empty(),
+            "attack immediately after mining swing must satisfy NoSwing via on_arm_swing_digging: {:?}",
+            inner.anticheat.get_violations(uuid)
+        );
+
+        // 1b. Adventure, Creative, and Survival instant-break (torch) START_DIGGING all set is_digging
+        cancel_interact.store(false, Ordering::Relaxed);
+        player.state.write().gamemode = GameMode::Adventure;
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 0,
+                location: block_pos,
+                face: 2,
+            },
+        );
+        assert!(player.is_digging.load(Ordering::Relaxed));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 1,
+                location: block_pos,
+                face: 2,
+            },
+        );
+        assert!(!player.is_digging.load(Ordering::Relaxed));
+
+        player.state.write().gamemode = GameMode::Creative;
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 0,
+                location: block_pos,
+                face: 2,
+            },
+        );
+        assert!(player.is_digging.load(Ordering::Relaxed));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 2,
+                location: block_pos,
+                face: 2,
+            },
+        );
+        assert!(!player.is_digging.load(Ordering::Relaxed));
+
+        player.state.write().gamemode = GameMode::Survival;
+        world.set_block(block_pos, BlockState::new(block::TORCH, 5));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerDigging {
+                status: 0,
+                location: block_pos,
+                face: 2,
+            },
+        );
+        assert!(
+            player.is_digging.load(Ordering::Relaxed),
+            "instant-break START_DIGGING must set is_digging=true"
+        );
+        player.is_digging.store(false, Ordering::Relaxed);
+        player.last_dig_swing_ms.store(0, Ordering::Relaxed);
+
+        // 2. Combat C2: Melee attack resets gameplay `player.state.sprinting` without wiping
+        //    anticheat sprint state (EntityAction remains source of truth).
+        victim.reset_hurt_frames();
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::EntityAction {
+                entity_id: player.entity_id,
+                action: EntityActionKind::StartSprinting,
+                action_parameter: 0,
+            },
+        );
+        assert!(player.state.read().sprinting);
+        handle_play_packet(&inner, &player, PlayServerbound::Animation);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::UseEntity {
+                target_entity_id: victim.entity_id,
+                action: UseEntityAction::Attack,
+            },
+        );
+        assert!(!player.state.read().sprinting);
+        // Moving at sprint speed right after attack without re-sending StartSprinting must NOT flag Speed
+        inner.anticheat.reset_violations(uuid);
+        let mut x = p_loc.x;
+        for step in 0..8 {
+            x += 0.28;
+            let next_loc = Location::new(x, p_loc.y, p_loc.z, -90.0, 0.0, true);
+            handle_play_packet(
+                &inner,
+                &player,
+                PlayServerbound::PlayerPosition {
+                    x: next_loc.x,
+                    feet_y: next_loc.y,
+                    z: next_loc.z,
+                    on_ground: true,
+                },
+            );
+            inner.tick_count.fetch_add(1, Ordering::Relaxed);
+            if step == 0 {
+                // Keep victim away from path
+                victim.state.write().location = Location::new(25.5, 4.0, 25.5, 0.0, 0.0, true);
+            }
+        }
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(uuid)
+                .get(&CheckType::Speed)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "melee attack must not force-clear anticheat sprinting and cause Speed false positives"
+        );
+
+        // 3. Combat H8: 1.8.9 Infinity Bow with 0 arrows, interactable blocks (CAKE, SIGN, etc.),
+        //    and invulnerable/Creative players must NOT arm `using_item=true`!
+        let inf_bow = ItemStack::new(261, 1, 0).with_enchants(&[(51, 1)]);
+        player.state.write().inventory.set_held_slot(0);
+        player.state.write().inventory.set_slot(HOTBAR_START, Some(inf_bow));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: None,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert!(
+            player.active_item_use.lock().is_none(),
+            "1.8.9 Infinity bow without arrows must NOT start ActiveItemUse or arm using_item"
+        );
+
+        // Right-clicking CAKE / FLOWER_POT / CAULDRON / DRAGON_EGG / STANDING_SIGN / WALL_SIGN
+        // while holding a Golden Apple must NOT start eating or arm using_item.
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(322, 2, 0)));
+        let cur_loc = player.state.read().location;
+        let interact_pos = BlockPos::new(cur_loc.x.floor() as i32, 4, cur_loc.z.floor() as i32 + 2);
+        for &bid in &[
+            block::CAKE,
+            block::FLOWER_POT,
+            block::CAULDRON,
+            block::DRAGON_EGG,
+            block::STANDING_SIGN,
+            block::WALL_SIGN,
+        ] {
+            world.set_block(interact_pos, BlockState::new(bid, 0));
+            handle_play_packet(
+                &inner,
+                &player,
+                PlayServerbound::PlayerBlockPlacement {
+                    location: interact_pos,
+                    face: 2,
+                    held_item: None,
+                    cursor_x: 8,
+                    cursor_y: 8,
+                    cursor_z: 8,
+                },
+            );
+            assert!(
+                player.active_item_use.lock().is_none(),
+                "right-clicking interactable block {bid} must not arm item use"
+            );
+        }
+
+        // Invulnerable player right-clicking Golden Apple must NOT arm anticheat using_item
+        player.state.write().abilities.invulnerable = true;
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: None,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        inner.anticheat.reset_violations(uuid);
+        for _ in 0..8 {
+            handle_play_packet(&inner, &player, PlayServerbound::Player { on_ground: true });
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(uuid)
+                .get(&CheckType::Speed)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "invulnerable player must be exempt from arming anticheat using_item"
+        );
+        let _ = inner.clear_active_item_use(&player);
+        player.state.write().abilities.invulnerable = false;
+
+        // 4. Combat C7: Moving mob lag-comp (Silverfish moved recently -> expanded swept AABB)
+        let att_loc = player.state.read().location;
+        let mob_prev = Location::new(att_loc.x, att_loc.y, att_loc.z + 2.8, 0.0, 0.0, true);
+        let mob_cur = Location::new(att_loc.x, att_loc.y, att_loc.z + 3.45, 0.0, 0.0, true);
+        let mob_eid = handle.spawn_mob(&world_name, 60, mob_prev, None);
+        handle.move_entity(&world_name, mob_eid, mob_cur, None);
+        // Face +Z toward the Silverfish
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerLook {
+                yaw: 0.0,
+                pitch: 20.0,
+                on_ground: true,
+            },
+        );
+        inner.anticheat.reset_violations(uuid);
+        handle_play_packet(&inner, &player, PlayServerbound::Animation);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::UseEntity {
+                target_entity_id: mob_eid,
+                action: UseEntityAction::Attack,
+            },
+        );
+        assert_eq!(
+            inner
+                .anticheat
+                .get_violations(uuid)
+                .get(&CheckType::Reach)
+                .copied()
+                .unwrap_or(0.0),
+            0.0,
+            "moving Silverfish attacked via recent prev_loc + expansion must not false-flag Reach"
+        );
+
+        // 5. Mov H7: ChunkGraceBlockLookup returns false while chunk was queued < max(rtt+200, 250)ms
+        let test_cpos = ChunkPos::new(1, 1);
+        world.set_block(BlockPos::new(20, 3, 20), BlockState::new(block::STONE, 0));
+        player.state.write().loaded_chunks.insert(test_cpos);
+        player.record_loaded_chunks_sent(&[test_cpos], 10_000);
+        let base_lookup = SingleWorldBlockLookup::from_world_for_player(
+            &inner.worlds,
+            &world_name,
+            Arc::clone(&world),
+            &player,
+        );
+        let early_lookup = ChunkGraceBlockLookup {
+            inner: base_lookup,
+            world_name: &world_name,
+            player: &player,
+            now_ms: 10_200,
+            grace_ms: 250,
+        };
+        assert!(
+            !early_lookup.is_chunk_loaded(&world_name, BlockPos::new(20, 4, 20)),
+            "chunk sent 200ms ago (< 250ms grace) must be treated as not yet loaded"
+        );
+        let late_lookup = ChunkGraceBlockLookup {
+            inner: SingleWorldBlockLookup::from_world_for_player(
+                &inner.worlds,
+                &world_name,
+                Arc::clone(&world),
+                &player,
+            ),
+            world_name: &world_name,
+            player: &player,
+            now_ms: 10_260,
+            grace_ms: 250,
+        };
+        assert!(
+            late_lookup.is_chunk_loaded(&world_name, BlockPos::new(20, 4, 20)),
+            "chunk sent 260ms ago (>= 250ms grace) must be treated as loaded"
+        );
+
+        // 6. Proto H1: KeepAlive RTT prefers socket-write timestamp over stale enqueue timestamp
+        let stale_enqueue = Instant::now() - Duration::from_secs(2);
+        player.pending_keep_alives.write().push_back((7777, stale_enqueue));
+        player.record_keepalive_written(7777, Instant::now());
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::KeepAlive { keep_alive_id: 7777 },
+        );
+        assert!(
+            player.state.read().ping < 200,
+            "handle_keep_alive must use socket-write timestamp rather than stale enqueue timestamp (got {}ms)",
+            player.state.read().ping
+        );
+
+        // 7. Mov C8: Cancelled wooden door click sends BlockChange for both halves and does not crash
+        let door_lower = BlockPos::new(cur_loc.x.floor() as i32, 4, cur_loc.z.floor() as i32 - 2);
+        let door_upper = door_lower.offset(Direction::Up);
+        world.set_block(door_lower, BlockState::new(block::WOODEN_DOOR, 0));
+        world.set_block(door_upper, BlockState::new(block::WOODEN_DOOR, 8));
+        cancel_interact.store(true, Ordering::Relaxed);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: door_lower,
+                face: 3,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
+        cancel_interact.store(false, Ordering::Relaxed);
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: door_lower,
+                face: 3,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
 
         running.shutdown();
         running.wait_stopped().await;

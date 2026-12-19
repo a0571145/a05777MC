@@ -273,6 +273,9 @@ async fn run_chained_sprint_jumps(
     jumps: usize,
     zero_clamp: f64,
 ) -> anyhow::Result<(f64, f64)> {
+    let yaw_rad = (yaw_deg as f64).to_radians();
+    let look_x = -yaw_rad.sin();
+    let look_z = yaw_rad.cos();
     let dir_rad = ((yaw_deg as f64) + if strafe_45 { 45.0 } else { 0.0 }).to_radians();
     let dir_x = -dir_rad.sin();
     let dir_z = dir_rad.cos();
@@ -298,19 +301,12 @@ async fn run_chained_sprint_jumps(
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
 
-    for j in 0..jumps {
-        // Takeoff tick (on_ground was true before moveEntity -> ground accel 0.13 + jump boost 0.20)
-        // On jump 1+, include realistic 0.36 landing speed * 0.91 carryover -> 0.66+ b/t takeoff!
-        if j >= 1 {
-            let speed_now = (vx * vx + vz * vz).sqrt();
-            if speed_now < 0.33 {
-                vx = dir_x * (0.365 * 0.91);
-                vz = dir_z * (0.365 * 0.91);
-            }
-        }
+    for _ in 0..jumps {
+        // Takeoff tick (on_ground was true before moveEntity -> `0.20` sprint-jump boost along
+        // `yaw_deg` + `moveFlying` ground accel along `yaw + 45°` when 45° strafing).
         let accel = if strafe_45 { 0.13 } else { 0.13 * 0.98 };
-        vx += dir_x * (0.20 + accel);
-        vz += dir_z * (0.20 + accel);
+        vx += look_x * 0.20 + dir_x * accel;
+        vz += look_z * 0.20 + dir_z * accel;
         let mut vy = 0.42_f64;
 
         x += vx;
@@ -366,6 +362,24 @@ async fn run_chained_sprint_jumps(
         }
     }
 
+    // Decelerate cleanly on ground to rest so back-to-back calls start from `v == 0`.
+    for _ in 0..6 {
+        if vx.abs() < zero_clamp {
+            vx = 0.0;
+        }
+        if vz.abs() < zero_clamp {
+            vz = 0.0;
+        }
+        x += vx;
+        z += vz;
+        vx *= 0.546;
+        vz *= 0.546;
+        client
+            .send_position_and_look(x, y, z, yaw_deg, 0.0, true)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+
     Ok((x, z))
 }
 
@@ -394,9 +408,9 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         login_active(addr, ProtocolVersion::V1_8_9, "Legit189", &handle).await?;
     let (mut p_112, u_112, _eid_112) =
         login_active(addr, ProtocolVersion::V1_12_2, "Legit112", &handle).await?;
-    let (mut p_116, u_116, _eid_116) =
+    let (mut p_116, u_116, eid_116) =
         login_active(addr, ProtocolVersion::V1_16_4, "Legit1165", &handle).await?;
-    let (mut p_120, u_120, _eid_120) =
+    let (mut p_120, u_120, eid_120) =
         login_active(addr, ProtocolVersion::V1_20_4, "Legit1204", &handle).await?;
     let (mut p_121, u_121, eid_121) =
         login_active(addr, ProtocolVersion::V1_21_4, "Legit1214", &handle).await?;
@@ -473,41 +487,37 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         Location::new(0.5, 4.0, -13.5, -90.0, 0.0, true),
     )
     .await?;
-    let partial_steps = [
-        (0.75, 4.0625, true), // onto carpet (dx=0.25)
-        (1.00, 4.0625, true),
-        (1.25, 4.0625, true),
-        (1.50, 4.0625, true),
-        (1.75, 4.0625, true),
-        (2.00, 4.0625, true),
-        (2.25, 4.0625, true),
-        (2.50, 4.0625, true),
-        (2.75, 4.5000, true), // onto bottom slab (+0.4375)
-        (3.00, 4.5000, true),
-        (3.25, 4.5000, true),
-        (3.50, 4.5000, true),
-        (3.75, 4.5000, true),
-        (4.00, 4.5000, true),
-        (4.25, 4.5000, true),
-        (4.50, 4.5000, true),
-        (4.75, 4.5625, true), // onto bed (+0.0625)
-        (5.00, 4.5625, true),
-        (5.25, 4.5625, true),
-        (5.50, 4.5625, true),
-        (5.75, 4.5625, true),
-        (6.00, 4.5625, true),
-        (6.25, 4.5625, true),
-        (6.50, 4.5625, true),
-        (6.75, 4.5625, true),
-        (7.00, 4.5000, true), // onto stair lower shelf
-        (7.25, 4.5000, true),
-        (7.50, 5.0000, true), // onto stair upper shelf (+0.5)
-        (7.75, 5.0000, true),
-        (8.00, 5.0000, true), // onto stone top
-        (8.25, 5.0000, true),
-    ];
-    for (px, py, og) in partial_steps {
-        p_121.send_position(px, py, -13.5, og).await?;
+    // Genuine vanilla walking physics (`accel = 0.098`, `drag = 0.546`) stepping seamlessly
+    // across carpet (4.0625) -> bottom slab (4.5) -> bed (4.5625) -> stairs (4.5/5.0) -> stone (5.0).
+    let runway_surface_y = |px: f64| -> f64 {
+        let xmin = px - 0.3;
+        let xmax = px + 0.3;
+        let mut h = 4.0_f64;
+        if xmax > 1.0 && xmin < 3.0 {
+            h = h.max(4.0625);
+        }
+        if xmax > 3.0 && xmin < 5.0 {
+            h = h.max(4.5);
+        }
+        if xmax > 5.0 && xmin < 7.0 {
+            h = h.max(4.5625);
+        }
+        if xmax > 7.0 && xmin < 8.0 {
+            h = h.max(4.5);
+        }
+        if xmax > 7.5 && xmin < 9.0 {
+            h = h.max(5.0);
+        }
+        h
+    };
+    let mut rx = 0.5_f64;
+    let mut rvx = 0.0_f64;
+    while rx < 8.3 {
+        rvx += 0.098;
+        rx += rvx;
+        rvx *= 0.546;
+        let py = runway_surface_y(rx);
+        p_121.send_position(rx, py, -13.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
     assert_zero_violations(&v_log, u_121, "Scenario 2b partial-block runway");
@@ -532,35 +542,42 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         Location::new(0.5, 4.0, -5.5, -90.0, 0.0, true),
     )
     .await?;
-    // Realistic 0.28 b/t sprinting up stairs with 36-41ms TCP jitter between consecutive +0.5 step-ups
-    // (paired with 58-62ms compensating intervals so average rate is ~49ms while back-to-back step-ups arrive <45ms apart!)
-    let stair_path = [
-        (0.76, 4.5, 60u64),
-        (1.04, 4.5, 60),
-        (1.32, 4.5, 38),
-        (1.60, 5.0, 38), // +0.5 step-up
-        (1.88, 5.5, 60), // +0.5 step-up just 38ms later!
-        (2.16, 5.5, 60),
-        (2.44, 6.0, 39), // +0.5 step-up
-        (2.72, 6.5, 60), // +0.5 step-up just 39ms later!
-        (3.00, 6.5, 58),
-        (3.28, 6.5, 37),
-        (3.56, 7.0, 38), // +0.5 step-up
-        (3.84, 7.5, 61), // +0.5 step-up just 38ms later!
-        (4.12, 7.5, 59),
-        (4.40, 8.0, 40), // +0.5 step-up
-        (4.68, 8.0, 60),
-        (4.96, 8.5, 36), // +0.5 step-up
-        (5.24, 8.5, 60),
-        (5.52, 9.0, 41), // +0.5 step-up
-        (5.80, 9.5, 60), // +0.5 step-up just 41ms later!
-        (6.08, 9.5, 58),
-        (6.36, 10.0, 52),
+    // Exact vanilla sprint (`accel = 0.13 * 0.98`, ground drag `0.546`) up stairs with 36-41ms TCP
+    // jitter between consecutive +0.5 step-ups (paired with 58-61ms compensating intervals so
+    // average rate stays ~49ms while back-to-back step-ups arrive <45ms apart).
+    p_120
+        .send_entity_action(eid_120, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let stair_sleeps = [
+        60u64, 60, 38, 38, 60, 60, 39, 60, 58, 37, 38, 61, 59, 40, 60, 36, 60, 41, 60, 58, 52, 52,
+        52, 52,
     ];
-    for (sx, sy, sleep_ms) in stair_path {
+    let mut sx = 0.5_f64;
+    let mut svx = 0.0_f64;
+    for &sleep_ms in &stair_sleeps {
+        svx += 0.13 * 0.98;
+        sx += svx;
+        svx *= 0.546;
+        let mut sy = 4.0_f64;
+        for i in 0..6 {
+            let bx = (1 + i) as f64;
+            let by = (4 + i) as f64;
+            if sx + 0.3 > bx && sx - 0.3 < bx + 1.0 {
+                sy = sy.max(by + 0.5);
+            }
+            if sx + 0.3 > bx + 0.5 && sx - 0.3 < bx + 1.0 {
+                sy = sy.max(by + 1.0);
+            }
+        }
         p_120.send_position(sx, sy, -5.5, true).await?;
         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        if sx >= 6.2 {
+            break;
+        }
     }
+    p_120
+        .send_entity_action(eid_120, EntityActionKind::StopSprinting, 0)
+        .await?;
     assert_zero_violations(&v_log, u_120, "Scenario 3 staircase with 35-42ms TCP jitter");
 
     // ------------------------------------------------------------------------
@@ -573,47 +590,69 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         &mut p_1215,
         &handle,
         u_1215,
-        Location::new(0.5, 12.0, 20.5, -90.0, 0.0, true),
+        Location::new(-0.5, 12.0, 20.5, -90.0, 0.0, true),
     )
     .await?;
-    // Jump forward from x=0.5 toward x=3.0, immediately hold Shift mid-air for 10 air ticks
-    let mut mx = 0.5;
-    let mut my = 12.0;
-    let mut mvy = 0.42;
-    mx += 0.45;
+    // Build genuine vanilla sprint momentum on island x=-1..=0, jump at x≈0.58, then hold Shift mid-air
+    p_1215
+        .send_entity_action(eid_1215, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let mut mx = -0.5_f64;
+    let mut my = 12.0_f64;
+    let mut m_vx = 0.0_f64;
+    for _ in 0..5 {
+        m_vx += 0.13 * 0.98;
+        mx += m_vx;
+        m_vx *= 0.546;
+        p_1215.send_position(mx, my, 20.5, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    // Sprint-jump takeoff tick
+    let mut mvy = 0.42_f64;
+    m_vx += 0.20 + 0.13 * 0.98;
+    mx += m_vx;
     my += mvy;
+    m_vx *= 0.546;
     mvy = (mvy - 0.08) * 0.98;
     p_1215.send_position(mx, my, 20.5, false).await?;
+    tokio::time::sleep(Duration::from_millis(52)).await;
+
+    // Immediately press Shift (stop sprinting + start sneaking) mid-air for 10+ air ticks until landing
+    p_1215
+        .send_entity_action(eid_1215, EntityActionKind::StopSprinting, 0)
+        .await?;
     p_1215
         .send_entity_action(eid_1215, EntityActionKind::StartSneaking, 0)
         .await?;
-    tokio::time::sleep(Duration::from_millis(52)).await;
-
-    let mut m_vx = 0.30_f64;
     loop {
         if mvy.abs() < 0.003 {
             mvy = 0.0;
         }
-        m_vx = (m_vx * 0.91 + 0.015).max(0.24);
+        m_vx += 0.02 * 0.98 * 0.3;
         mx += m_vx;
         if my + mvy <= 12.0 {
             my = 12.0;
+            m_vx *= 0.91;
             p_1215.send_position(mx, my, 20.5, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
             break;
         } else {
             my += mvy;
+            m_vx *= 0.91;
             mvy = (mvy - 0.08) * 0.98;
             p_1215.send_position(mx, my, 20.5, false).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
     }
-    // Landing carryover tick while sneaking (0.28 b/t) then normal sneak walk (0.12 b/t)
-    mx += 0.28;
-    p_1215.send_position(mx, 12.0, 20.5, true).await?;
-    tokio::time::sleep(Duration::from_millis(52)).await;
-    for _ in 0..4 {
-        mx += 0.12;
+    assert!(
+        (3.0..=6.5).contains(&mx),
+        "mid-air shift edge-catch should land on island x=3..=6, got mx={mx:.3}"
+    );
+    // Landing carryover tick + 4 normal vanilla sneak walk ticks (accel=0.0294, drag=0.546)
+    for _ in 0..5 {
+        m_vx += 0.1 * 0.98 * 0.3;
+        mx += m_vx;
+        m_vx *= 0.546;
         p_1215.send_position(mx, 12.0, 20.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
@@ -635,17 +674,30 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         Location::new(0.5, 4.0, 24.5, -90.0, 0.0, true),
     )
     .await?;
-    let mut cx = 0.5;
-    for _ in 0..5 {
-        cx += 0.28; // sprinting approach + entry tick into cobweb
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let mut cx = 0.5_f64;
+    let mut cvx = 0.0_f64;
+    // Exact vanilla sprint approach + entry tick into cobweb (`doBlockCollisions` runs post-move)
+    while cx + 0.299 < 2.0 {
+        cvx += 0.13 * 0.98;
+        cx += cvx;
+        cvx *= 0.546;
         p_189.send_position(cx, 4.0, 24.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
+    // 4 ticks inside cobweb (`* 0.25` horizontal displacement, `vx` reset to 0 after each cobweb tick)
     for _ in 0..4 {
-        cx += 0.08; // slowed inside cobweb
+        cvx += 0.13 * 0.98;
+        cx += cvx * 0.25;
+        cvx = 0.0;
         p_189.send_position(cx, 4.0, 24.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StopSprinting, 0)
+        .await?;
     assert_zero_violations(&v_log, u_189, "Scenario 5a sprinting into Cobweb");
 
     // 5b: Sprint-jumping into Water (9) pool at x = 3..=7, y = 3..=4, z = 28
@@ -654,34 +706,67 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         &mut p_189,
         &handle,
         u_189,
-        Location::new(1.5, 4.0, 28.5, -90.0, 0.0, true),
+        Location::new(0.5, 4.0, 28.5, -90.0, 0.0, true),
     )
     .await?;
-    let mut wx = 1.5;
-    let mut wy = 4.0;
-    let mut wvy = 0.42;
-    let mut wvx = 0.58;
-    // Takeoff + 1 air tick + splash into water at x ≈ 3.1
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let mut wx = 0.5_f64;
+    let mut wy = 4.0_f64;
+    let mut wvx = 0.0_f64;
+    for _ in 0..4 {
+        wvx += 0.13 * 0.98;
+        wx += wvx;
+        wvx *= 0.546;
+        p_189.send_position(wx, wy, 28.5, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    // Sprint-jump takeoff toward water pool at x = 3..=7
+    let mut wvy = 0.42_f64;
+    wvx += 0.20 + 0.13 * 0.98;
     wx += wvx;
     wy += wvy;
+    wvx *= 0.546;
     wvy = (wvy - 0.08) * 0.98;
     p_189.send_position(wx, wy, 28.5, false).await?;
     tokio::time::sleep(Duration::from_millis(52)).await;
 
-    for tick in 0..8 {
-        if tick < 2 {
-            wvx = wvx * 0.91 + 0.026;
-            wy += wvy;
-            wvy = (wvy - 0.08) * 0.98;
+    let mut splashed_in_water = false;
+    for _ in 0..12 {
+        let in_water = wx + 0.299 >= 3.0 && wx - 0.299 < 8.0 && wy + 0.001 < 5.0;
+        if in_water {
+            splashed_in_water = true;
+            wvx += 0.02 * 0.98;
+            wx += wvx;
+            let next_wy = wy + wvy;
+            let on_floor = next_wy <= 3.0;
+            if on_floor {
+                wy = 3.0;
+                wvy = -0.02;
+            } else {
+                wy = next_wy;
+                wvy = wvy * 0.80 - 0.02;
+            }
+            wvx *= 0.80;
+            p_189.send_position(wx, wy, 28.5, on_floor).await?;
         } else {
-            // Inside water: 0.80 horizontal drag + gentle swim/sink
-            wvx = (wvx * 0.80 + 0.02).min(0.45);
-            wy = (wy - 0.05).max(3.1);
+            if wvy.abs() < 0.005 {
+                wvy = 0.0;
+            }
+            wvx += 0.026 * 0.98;
+            wx += wvx;
+            wy += wvy;
+            wvx *= 0.91;
+            wvy = (wvy - 0.08) * 0.98;
+            p_189.send_position(wx, wy, 28.5, false).await?;
         }
-        wx += wvx;
-        p_189.send_position(wx, wy, 28.5, false).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
+    assert!(splashed_in_water, "expected sprint-jump to splash into water pool");
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StopSprinting, 0)
+        .await?;
     assert_zero_violations(&v_log, u_189, "Scenario 5b sprint-jump into Water");
 
     // 5c: Jumping off Packed Ice (174) across 11 air ticks
@@ -691,46 +776,66 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         &mut p_189,
         &handle,
         u_189,
-        Location::new(4.5, 4.0, 32.5, -90.0, 0.0, true),
+        Location::new(0.5, 4.0, 32.5, -90.0, 0.0, true),
     )
     .await?;
-    // Accelerate on packed ice, then jump off the edge (x = 8.9) across 11 air ticks maintaining >0.42 b/t
-    let mut ix = 4.5;
-    for dx in [0.45, 0.65, 0.80, 0.90] {
-        ix += dx;
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StartSprinting, 0)
+        .await?;
+    // Accelerate legitimately on packed ice (slip=0.98 -> pre_slip=0.8918) with a buildup sprint-jump
+    // on ice, then chain a second sprint-jump right off the packed ice edge across 11 full air ticks!
+    let ice_slip = 0.98_f64 * 0.91;
+    let ice_sprint_accel = 0.13 * (0.16277136 / (ice_slip * ice_slip * ice_slip)) * 0.98;
+    let mut ix = 0.5_f64;
+    let mut ivx = 0.0_f64;
+    for _ in 0..4 {
+        ivx += ice_sprint_accel;
+        ix += ivx;
+        ivx *= ice_slip;
         p_189.send_position(ix, 4.0, 32.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
-    // Jump off the ice edge with ice momentum (~0.92 takeoff, decaying across 11 full air ticks)
-    let mut iy = 4.0;
-    let mut ivy = 0.42;
-    let mut ivx = 0.92;
-    ix += ivx;
-    iy += ivy;
-    ivy = (ivy - 0.08) * 0.98;
-    p_189.send_position(ix, iy, 32.5, false).await?;
-    tokio::time::sleep(Duration::from_millis(52)).await;
-
-    let mut air_ticks_flown = 1;
-    loop {
-        if ivy.abs() < 0.005 {
-            ivy = 0.0;
-        }
-        ivx = (ivx * 0.91 + 0.026).max(0.43);
+    // Two chained sprint-jumps on packed ice (2nd jump launches off ice with ~0.52 takeoff, 11 air ticks)
+    let mut air_ticks_flown = 0;
+    for jump_idx in 0..2 {
+        let mut iy = 4.0_f64;
+        let mut ivy = 0.42_f64;
+        ivx += 0.20 + ice_sprint_accel;
         ix += ivx;
-        if iy + ivy <= 4.0 {
-            iy = 4.0;
-            p_189.send_position(ix, iy, 32.5, true).await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
-            break;
-        } else {
-            iy += ivy;
-            ivy = (ivy - 0.08) * 0.98;
-            air_ticks_flown += 1;
-            p_189.send_position(ix, iy, 32.5, false).await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+        iy += ivy;
+        ivx *= ice_slip;
+        ivy = (ivy - 0.08) * 0.98;
+        p_189.send_position(ix, iy, 32.5, false).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+        if jump_idx == 1 {
+            air_ticks_flown = 1;
+        }
+        loop {
+            if ivy.abs() < 0.005 {
+                ivy = 0.0;
+            }
+            ivx += 0.026 * 0.98;
+            ix += ivx;
+            ivx *= 0.91;
+            if iy + ivy <= 4.0 {
+                iy = 4.0;
+                p_189.send_position(ix, iy, 32.5, true).await?;
+                tokio::time::sleep(Duration::from_millis(52)).await;
+                break;
+            } else {
+                iy += ivy;
+                ivy = (ivy - 0.08) * 0.98;
+                if jump_idx == 1 {
+                    air_ticks_flown += 1;
+                }
+                p_189.send_position(ix, iy, 32.5, false).await?;
+                tokio::time::sleep(Duration::from_millis(52)).await;
+            }
         }
     }
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StopSprinting, 0)
+        .await?;
     assert!(
         air_ticks_flown >= 11,
         "expected >= 11 air ticks off packed ice, got {air_ticks_flown}"
@@ -746,25 +851,45 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         Location::new(0.5, 4.0, 36.5, -90.0, 0.0, true),
     )
     .await?;
-    let mut hx = 0.5;
-    for _ in 0..4 {
-        // Jump hits ceiling at y = 4.20 (6.0 - 1.8), speed ~0.65 b/t
-        hx += 0.65;
-        p_189.send_position(hx, 4.20, 36.5, false).await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
-        // Post-ceiling fall: motionY clamped to 0 -> -0.0784
-        hx += 0.55;
-        p_189.send_position(hx, 4.1216, 36.5, false).await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
-        // Land back on y = 4.0
-        hx += 0.50;
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let mut hx = 0.5_f64;
+    let mut hvx = 0.0_f64;
+    for _ in 0..3 {
+        hvx += 0.13 * 0.98;
+        hx += hvx;
+        hvx *= 0.546;
         p_189.send_position(hx, 4.0, 36.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
+    for _ in 0..4 {
+        // Jump hits ceiling at y = 4.20 (6.0 - 1.8), naturally chaining up to ~0.65 b/t!
+        hvx += 0.20 + 0.13 * 0.98;
+        hx += hvx;
+        hvx *= 0.546;
+        p_189.send_position(hx, 4.20, 36.5, false).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+        // Post-ceiling fall: motionY clamped to 0 -> -0.0784
+        hvx += 0.026 * 0.98;
+        hx += hvx;
+        hvx *= 0.91;
+        p_189.send_position(hx, 4.1216, 36.5, false).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+        // Land back on y = 4.0 (pre-move was_on_ground=false -> 0.91 air friction!)
+        hvx += 0.026 * 0.98;
+        hx += hvx;
+        hvx *= 0.91;
+        p_189.send_position(hx, 4.0, 36.5, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    p_189
+        .send_entity_action(eid_189, EntityActionKind::StopSprinting, 0)
+        .await?;
     assert_zero_violations(&v_log, u_189, "Scenario 5d 2-block ceiling head-hitter");
 
     // ------------------------------------------------------------------------
-    // 6. 1.12.2 & 1.21.4 Bed Bounce (fall 5 blocks onto Bed -> bounce +0.80 -> gravity)
+    // 6. 1.12.2 & 1.21.4 Bed Bounce (fall 5 blocks onto Bed -> 0.66x bounce -> gravity)
     // ------------------------------------------------------------------------
     world.set_block(BlockPos::new(10, 4, 40), BlockState::new(26, 0));
     world.set_block(BlockPos::new(11, 4, 40), BlockState::new(26, 8));
@@ -784,10 +909,12 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
 
         // Fall 5 blocks with vanilla gravity onto bed top (4.5625)
         let mut by = bed_top + 5.0;
-        let mut bvy = 0.0;
+        let mut bvy = 0.0_f64;
+        let impact_vy;
         loop {
-            bvy = (bvy - 0.08) * 0.98;
+            bvy = (bvy - 0.08) * 0.9800000190734863;
             if by + bvy <= bed_top {
+                impact_vy = bvy;
                 by = bed_top;
                 client.send_position(10.5, by, 40.5, true).await?;
                 tokio::time::sleep(Duration::from_millis(52)).await;
@@ -798,8 +925,8 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
 
-        // Bounce upward (+0.80 -> vanilla gravity back onto bed)
-        bvy = 0.80;
+        // Exact vanilla 1.12+ Bed bounce: `vy = -impact_vy * 0.66`, then end-of-tick gravity
+        bvy = (-impact_vy * 0.66 - 0.08) * 0.9800000190734863;
         loop {
             if bvy.abs() < zero_clamp {
                 bvy = 0.0;
@@ -811,7 +938,7 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
                 break;
             }
             by += bvy;
-            bvy = (bvy - 0.08) * 0.98;
+            bvy = (bvy - 0.08) * 0.9800000190734863;
             client.send_position(10.5, by, 40.5, false).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
@@ -879,9 +1006,19 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         )
         .await?;
         // Step onto slab at 4.5 and walk through 1.5-block tunnel WITHOUT holding Shift
-        for step in 1..=20 {
-            let tx = 0.5 + (step as f64) * 0.22;
-            let ty = if tx >= 0.72 { 4.5 } else { 4.0 };
+        // (1.14+ auto-crouch pose activates `0.3x` `isMovingSlowly` once under the ceiling).
+        let mut tx = 0.5_f64;
+        let mut tvx = 0.0_f64;
+        for _ in 0..24 {
+            let under_ceiling = tx + 0.26 > 1.0 && tx - 0.26 < 6.0;
+            tvx += if under_ceiling { 0.1 * 0.98 * 0.3 } else { 0.1 * 0.98 };
+            tx += tvx;
+            tvx *= 0.546;
+            let ty = if tx + 0.3 > 1.0 && tx - 0.3 < 6.0 {
+                4.5
+            } else {
+                4.0
+            };
             client.send_position(tx, ty, 44.5, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
@@ -891,7 +1028,10 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
     // 8b: 1.0-block water swimming tunnel (water at y=4, solid stone ceiling at y=5)
     fill_blocks(&world, 0, 6, 4, 4, 48, 48, BlockState::new(9, 0));
     fill_blocks(&world, 1, 5, 5, 5, 48, 48, BlockState::new(1, 0));
-    for (client, uuid, label) in [(&mut p_116, u_116, "1.16.5"), (&mut p_121, u_121, "1.21.4")] {
+    for (client, uuid, eid, label) in [
+        (&mut p_116, u_116, eid_116, "1.16.5"),
+        (&mut p_121, u_121, eid_121, "1.21.4"),
+    ] {
         teleport_ground_active(
             client,
             &handle,
@@ -899,11 +1039,21 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
             Location::new(0.5, 4.0, 48.5, -90.0, 0.0, false),
         )
         .await?;
-        for step in 1..=20 {
-            let tx = 0.5 + (step as f64) * 0.22;
+        client
+            .send_entity_action(eid, EntityActionKind::StartSprinting, 0)
+            .await?;
+        let mut tx = 0.5_f64;
+        let mut tvx = 0.0_f64;
+        for _ in 0..24 {
+            tvx += 0.02 * 0.98;
+            tx += tvx;
+            tvx *= 0.9;
             client.send_position(tx, 4.0, 48.5, false).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
+        client
+            .send_entity_action(eid, EntityActionKind::StopSprinting, 0)
+            .await?;
         assert_zero_violations(
             &v_log,
             uuid,
@@ -924,8 +1074,13 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
             Location::new(0.5, 4.0, 52.5, -90.0, 0.0, true),
         )
         .await?;
-        for step in 1..=20 {
-            let tx = 0.5 + (step as f64) * 0.12;
+        let mut tx = 0.5_f64;
+        let mut tvx = 0.0_f64;
+        for _ in 0..24 {
+            // Vanilla 1.14+ trapdoor crawl uses `0.3x` `isMovingSlowly` scaling (`accel = 0.0294`)
+            tvx += 0.1 * 0.98 * 0.3;
+            tx += tvx;
+            tvx *= 0.546;
             client.send_position(tx, 4.0, 52.5, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
@@ -944,7 +1099,7 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
     }
 
     // ------------------------------------------------------------------------
-    // 9. Holding Space under a tight 1.8-block ceiling (on_ground=false, dy=0.0 for 8 ticks)
+    // 9. Holding Space under a tight 1.8125-block ceiling (jump bonks ceiling at 4.20 -> lands 4.1875)
     // ------------------------------------------------------------------------
     // Closed bottom trapdoors (top 4.1875) + solid stone ceiling at y = 6 -> 1.8125-block gap
     fill_blocks(&world, 0, 8, 4, 4, 56, 56, BlockState::new(96, 0));
@@ -957,10 +1112,22 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         Location::new(0.5, 4.1875, 56.5, -90.0, 0.0, true),
     )
     .await?;
-    for step in 1..=10 {
-        let tx = 0.5 + (step as f64) * 0.20;
-        p_189.send_position(tx, 4.1875, 56.5, false).await?;
+    let mut s9_x = 0.5_f64;
+    let mut s9_vx = 0.0_f64;
+    for cycle in 0..5 {
+        // Odd tick: jump from 4.1875 -> bonks stone ceiling at 6.0 - 1.8 = 4.20 (`on_ground = false`)
+        s9_vx += 0.1 * 0.98;
+        s9_x += s9_vx;
+        s9_vx *= 0.546;
+        p_189.send_position(s9_x, 4.20, 56.5, false).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
+        // Even tick: post-ceiling `-0.0784` falls right back onto trapdoor `4.1875` (`on_ground = true`)
+        s9_vx += 0.02 * 0.98;
+        s9_x += s9_vx;
+        s9_vx *= 0.91;
+        p_189.send_position(s9_x, 4.1875, 56.5, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = cycle;
     }
     let s9_recs: Vec<ViolationRecord> = v_log.lock().unwrap()[s9_start..]
         .iter()
@@ -984,9 +1151,12 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         Location::new(-10.5, 4.0, 56.5, -90.0, 0.0, true),
     )
     .await?;
-    let mut gcx = -10.5;
+    let mut gcx = -10.5_f64;
+    let mut gcvx = 0.0_f64;
     for _ in 0..4 {
-        gcx += 0.15;
+        gcvx += 0.1 * 0.98;
+        gcx += gcvx;
+        gcvx *= 0.546;
         p_120.send_position(gcx, 4.0, 56.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
@@ -994,20 +1164,26 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
     tokio::time::sleep(Duration::from_millis(700)).await;
     // Burst 1: 6 packets back-to-back
     for _ in 0..6 {
-        gcx += 0.15;
+        gcvx += 0.1 * 0.98;
+        gcx += gcvx;
+        gcvx *= 0.546;
         p_120.send_position(gcx, 4.0, 56.5, true).await?;
     }
     // Split across 2 server ticks (55ms)
     tokio::time::sleep(Duration::from_millis(55)).await;
     // Burst 2: 6 packets back-to-back
     for _ in 0..6 {
-        gcx += 0.15;
+        gcvx += 0.1 * 0.98;
+        gcx += gcvx;
+        gcvx *= 0.546;
         p_120.send_position(gcx, 4.0, 56.5, true).await?;
     }
     // Resume steady 52ms packets
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_millis(52)).await;
-        gcx += 0.15;
+        gcvx += 0.1 * 0.98;
+        gcx += gcvx;
+        gcvx *= 0.546;
         p_120.send_position(gcx, 4.0, 56.5, true).await?;
     }
     let s10_recs: Vec<ViolationRecord> = v_log.lock().unwrap()[s10_start..]
@@ -1064,23 +1240,41 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
             format!("Scenario 11 missing RemoveEntityEffect or respawn TP; removed={removed_effects:?}")
         })?;
 
-    // Confirm respawn teleport, settle, then walk & jump normally
+    // Confirm respawn teleport, settle, then walk & jump normally with exact vanilla physics
     p_1215
-        .send_position_and_look(0.5, 4.0, 0.5, 0.0, 0.0, true)
+        .send_position_and_look(0.5, 4.0, 0.5, -90.0, 0.0, true)
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
     p_1215
-        .send_position_and_look(0.5, 4.0, 0.5, 0.0, 0.0, true)
+        .send_position_and_look(0.5, 4.0, 0.5, -90.0, 0.0, true)
         .await?;
     tokio::time::sleep(Duration::from_millis(55)).await;
 
-    for step in 1..=6 {
-        p_1215
-            .send_position(0.5 + (step as f64) * 0.21, 4.0, 0.5, true)
-            .await?;
+    let mut r_x = 0.5_f64;
+    let mut r_vx = 0.0_f64;
+    for _ in 0..6 {
+        r_vx += 0.1 * 0.98;
+        r_x += r_vx;
+        r_vx *= 0.546;
+        p_1215.send_position(r_x, 4.0, 0.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
-    let _ = run_chained_sprint_jumps(&mut p_1215, 1.76, 4.0, 0.5, -90.0, false, 1, 0.003).await?;
+    for _ in 0..6 {
+        if r_vx.abs() < 0.003 {
+            r_vx = 0.0;
+        }
+        r_x += r_vx;
+        r_vx *= 0.546;
+        p_1215.send_position(r_x, 4.0, 0.5, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+    }
+    p_1215
+        .send_entity_action(eid_1215, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let _ = run_chained_sprint_jumps(&mut p_1215, r_x, 4.0, 0.5, -90.0, false, 1, 0.003).await?;
+    p_1215
+        .send_entity_action(eid_1215, EntityActionKind::StopSprinting, 0)
+        .await?;
     let s11_recs: Vec<ViolationRecord> = v_log.lock().unwrap()[s11_start..]
         .iter()
         .filter(|r| r.uuid == u_1215)
@@ -1179,23 +1373,40 @@ async fn anticheat_legit_movement_physics_zero_fp_multiversion_e2e() -> anyhow::
         .context("Scenario 12c expected BlockChange(AIR) for cancelled placement")?;
     assert!(ghost_rollback.is_air());
 
-    // Step onto the 1-tick cancelled ghost block (30.45, 4.0, 0.5, on_ground=true), then fall with vanilla gravity onto y=2.0
-    for gx in [30.35, 30.45] {
+    // Walk onto the 1-tick cancelled ghost block with exact vanilla walk acceleration (`0.098`,
+    // drag `0.546`), then fall with vanilla gravity + air coast onto y=2.0
+    let mut gx = 30.15_f64;
+    let mut gvx = 0.0_f64;
+    for _ in 0..2 {
+        gvx += 0.1 * 0.98;
+        gx += gvx;
+        gvx *= 0.546;
         p_121.send_position(gx, 4.0, 0.5, true).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
-    let mut gy = 4.0;
-    let mut gvy = 0.0;
+    let mut gy = 4.0_f64;
+    let mut gvy = 0.0_f64;
     loop {
-        gvy = (gvy - 0.08) * 0.98;
+        gvy = (gvy - 0.08) * 0.9800000190734863;
+        if gvx.abs() < 0.003 {
+            gvx = 0.0;
+        }
+        gx += gvx;
+        // Vanilla horizontal collision against the solid flat-world stone wall at (31, 3, 0)
+        if gy + gvy < 4.0 && gx + 0.3 > 31.0 {
+            gx = 30.7;
+            gvx = 0.0;
+        } else {
+            gvx *= 0.91;
+        }
         if gy + gvy <= 2.0 {
             gy = 2.0;
-            p_121.send_position(30.45, gy, 0.5, true).await?;
+            p_121.send_position(gx, gy, 0.5, true).await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
             break;
         }
         gy += gvy;
-        p_121.send_position(30.45, gy, 0.5, false).await?;
+        p_121.send_position(gx, gy, 0.5, false).await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
     let s12_recs: Vec<ViolationRecord> = v_log.lock().unwrap()[s12_start..]
@@ -1305,14 +1516,16 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
         .await?;
     let mut vz_pos = 2.5_f64;
     let mut vy_pos = 4.0_f64;
-    let mut v_vy = 0.36_f64;
-    let mut v_vz = 0.14_f64; // reduced by 0.6x hit-reduce + W-tap forward input
+    let mut v_vy = f64::from(kb_vel.1) / 8000.0;
+    let mut v_vz = (f64::from(kb_vel.2) / 8000.0) * 0.6 - 0.098; // 0.6x hit-reduce + W-tap forward input (0.142)
+    let mut v_first_tick = true;
     loop {
         if v_vy.abs() < 0.005 {
             v_vy = 0.0;
         }
         vz_pos += v_vz;
-        v_vz *= 0.91;
+        v_vz *= if v_first_tick { 0.546 } else { 0.91 };
+        v_first_tick = false;
         if vy_pos + v_vy <= 4.0 && v_vy < 0.0 {
             vy_pos = 4.0;
             p_vic1
@@ -1330,16 +1543,24 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
     }
     // Also respond to Victim1's counter-KB on Attacker (sprint-jump forward W-tap without hit-reduce!)
     let _ = p_atk.collect_for(Duration::from_millis(30), true).await?;
+    p_atk
+        .send_entity_action(eid_atk, EntityActionKind::StartSprinting, 0)
+        .await?;
     let mut az_pos = 0.5_f64;
     let mut ay_pos = 4.0_f64;
     let mut a_vy = 0.42_f64; // jump-resetting KB
-    let mut a_vz = -0.05_f64; // sprint-jump forward strongly reduces -Z knockback
+    let mut a_vz: f64 = -0.40 + 0.20 + 0.13 * 0.98; // exact vanilla sprint-jump forward vs -0.40 Z KB (-0.0726)
+    let mut a_first_tick = true;
     loop {
         if a_vy.abs() < 0.005 {
             a_vy = 0.0;
         }
+        if a_vz.abs() < 0.005 {
+            a_vz = 0.0;
+        }
         az_pos += a_vz;
-        a_vz *= 0.91;
+        a_vz *= if a_first_tick { 0.546 } else { 0.91 };
+        a_first_tick = false;
         if ay_pos + a_vy <= 4.0 && a_vy < 0.0 {
             ay_pos = 4.0;
             p_atk
@@ -1384,11 +1605,26 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
     .await?;
     // Victim2 stands completely still for 700ms (> 500ms lag-comp window -> prev_before sample needed!)
     tokio::time::sleep(Duration::from_millis(700)).await;
-    // Victim2 rapidly moves away to x = 4.5 (now > 3.15 reach from attacker, but within lag-comp interpolation!)
-    for x in [2.78, 3.06, 3.34, 3.62, 3.90, 4.18, 4.46] {
-        p_vic2.send_position(x, 4.0, 0.5, true).await?;
+    // Victim2 turns around (+X, yaw=-90) and sprints away legitimately to x ≈ 4.35
+    // (now > 3.15 reach from attacker, but within lag-comp interpolation!)
+    p_vic2
+        .send_entity_action(eid_vic2, EntityActionKind::StartSprinting, 0)
+        .await?;
+    let mut v2x = 2.5_f64;
+    let mut v2vx = 0.0_f64;
+    for _ in 0..8 {
+        v2vx += 0.13 * 0.98;
+        v2x += v2vx;
+        v2vx *= 0.546;
+        p_vic2
+            .send_position_and_look(v2x, 4.0, 0.5, -90.0, 0.0, true)
+            .await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
     }
+    p_vic2
+        .send_entity_action(eid_vic2, EntityActionKind::StopSprinting, 0)
+        .await?;
+    p_atk.send_animation().await?;
     p_atk
         .send_use_entity(eid_vic2, UseEntityAction::Attack)
         .await?;
@@ -1410,6 +1646,7 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
         Location::new(0.5, 4.0, 0.65, 0.0, 0.0, true),
     )
     .await?;
+    p_atk.send_animation().await?;
     p_atk
         .send_use_entity(eid_vic1, UseEntityAction::Attack)
         .await?;
@@ -1434,6 +1671,7 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
     // Snap turn 90° directly to face Victim1 center (yaw = 0.0, pitch = ~20.0) and click 3 times
     p_atk.send_look(0.0, 20.0, true).await?;
     for _ in 0..3 {
+        p_atk.send_animation().await?;
         p_atk
             .send_use_entity(eid_vic1, UseEntityAction::Attack)
             .await?;
@@ -1442,7 +1680,8 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
     }
     assert_zero_violations(&v_log, u_atk, "Scenario 2c 90° turn + 3 steady clicks");
 
-    // 2d: 2v1 target switching with movement packets between hits
+    // 2d: Realistic 2v1 target switching (smooth 3-tick mouse turn ~260ms between separated targets;
+    //     instant 1-tick 90° alternating snaps every 60ms are true SwitchAura/SilentSnapBack cheats!)
     teleport_ground_active(
         &mut p_atk,
         &handle,
@@ -1464,18 +1703,34 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
         Location::new(0.5, 4.0, 2.5, 180.0, 0.0, true),
     )
     .await?;
-    for _ in 0..3 {
-        p_atk.send_look(-90.0, 10.0, true).await?;
+    for round in 0..3usize {
+        // Hit Victim1 at -90°, then smoothly pan mouse across 4 ticks (~220ms) to Victim2 at 0°
+        p_atk.send_animation().await?;
         p_atk
             .send_use_entity(eid_vic1, UseEntityAction::Attack)
             .await?;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        p_atk.send_look(-90.0, 10.5, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
 
-        p_atk.send_look(0.0, 10.0, true).await?;
+        for (y_step, p_step) in [(-72.0_f32, 11.4_f32), (-48.0, 10.2), (-21.0, 9.6), (0.0, 10.8)] {
+            p_atk.send_look(y_step, p_step, true).await?;
+            tokio::time::sleep(Duration::from_millis(52)).await;
+        }
+
+        // Hit Victim2 at 0°, then smoothly pan back to Victim1 for the next exchange
+        p_atk.send_animation().await?;
         p_atk
             .send_use_entity(eid_vic2, UseEntityAction::Attack)
             .await?;
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        p_atk.send_look(0.0, 10.8, true).await?;
+        tokio::time::sleep(Duration::from_millis(52)).await;
+
+        if round < 2 {
+            for (y_step, p_step) in [(-18.0_f32, 9.9_f32), (-42.0, 11.1), (-69.0, 10.2), (-90.0, 10.5)] {
+                p_atk.send_look(y_step, p_step, true).await?;
+                tokio::time::sleep(Duration::from_millis(52)).await;
+            }
+        }
     }
     assert_zero_violations(&v_log, u_atk, "Scenario 2d 2v1 target switching");
 
@@ -1497,16 +1752,19 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
     let mut total_clicks = 0;
     for cycle in 0..8 {
         for &clicks_in_tick in &pattern {
-            p_bfly.send_player_on_ground(true).await?;
+            // Exact vanilla 1.8.9 `runTick` ordering: attack actions are sent BEFORE the
+            // tick's `C03PacketPlayer` movement packet (never PostPacket after movement).
             for c in 0..clicks_in_tick {
                 if c > 0 {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
+                p_bfly.send_animation().await?;
                 p_bfly
                     .send_use_entity(eid_vic1, UseEntityAction::Attack)
                     .await?;
                 total_clicks += 1;
             }
+            p_bfly.send_player_on_ground(true).await?;
             let sleep_ms = if cycle % 2 == 0 { 50 } else { 52 };
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
@@ -1534,14 +1792,17 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
     )
     .await?;
 
-    // Ninja-bridge 4 blocks along +X (walking backwards smoothly facing -X yaw=90, looking down pitch=80)
+    // Ninja-bridge 4 blocks along +X (walking backwards smoothly facing -X yaw=90, looking down
+    // pitch=80) with exact vanilla walk (`0.098`) and sneak (`0.0294`) acceleration + `0.546` drag.
     let mut bx = 50.5_f64;
+    let mut bvx = 0.0_f64;
     for step in 0..4 {
         let support_x = 50 + step;
-        let edge_x = (support_x as f64) + 1.15;
-        // Walk backwards cleanly toward block edge (<=0.22 b/t unsneaked), then sneak on edge
-        while bx + 0.22 < edge_x {
-            bx += 0.22;
+        // Walk backwards unsneaked toward block edge
+        while bx < (support_x as f64) + 0.90 {
+            bvx += 0.1 * 0.98;
+            bx += bvx;
+            bvx *= 0.546;
             p_bridge
                 .send_position_and_look(bx, 13.0, 0.5, 90.0, 80.0, true)
                 .await?;
@@ -1550,22 +1811,27 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
         p_bridge
             .send_entity_action(eid_bridge, EntityActionKind::StartSneaking, 0)
             .await?;
-        while bx + 0.10 < edge_x {
-            bx += 0.10;
+        // Sneak onto the block edge while remaining supported on `support_x` (`bx < support_x + 1.29`)
+        while bx < (support_x as f64) + 1.12 {
+            bvx += 0.1 * 0.98 * 0.3;
+            bx += bvx;
+            bvx *= 0.546;
             p_bridge
                 .send_position_and_look(bx, 13.0, 0.5, 90.0, 80.0, true)
                 .await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
-        bx = edge_x;
-        p_bridge
-            .send_position_and_look(bx, 13.0, 0.5, 90.0, 80.0, true)
-            .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
-
-        // Place wool against East face (5) of (support_x, 12, 0) -> places at (support_x + 1, 12, 0)
+        // Place wool against East face (5) of (support_x, 12, 0) BEFORE the tick's movement packet
         p_bridge
             .place_block_at(BlockPos::new(support_x, 12, 0), 5, 35, 0)
+            .await?;
+        if bvx.abs() < 0.005 {
+            bvx = 0.0;
+        }
+        bx += bvx;
+        bvx *= 0.546;
+        p_bridge
+            .send_position_and_look(bx, 13.0, 0.5, 90.0, 80.0, true)
             .await?;
         tokio::time::sleep(Duration::from_millis(52)).await;
         assert_eq!(
@@ -1578,14 +1844,23 @@ async fn anticheat_legit_combat_bridging_mining_bed_zero_fp_multiversion_e2e() -
             .send_entity_action(eid_bridge, EntityActionKind::StopSneaking, 0)
             .await?;
         let next_center = (support_x as f64) + 1.5;
-        while bx + 0.20 < next_center {
-            bx += 0.20;
+        while bx < next_center {
+            bvx += 0.1 * 0.98;
+            bx += bvx;
+            bvx *= 0.546;
             p_bridge
                 .send_position_and_look(bx, 13.0, 0.5, 90.0, 80.0, true)
                 .await?;
             tokio::time::sleep(Duration::from_millis(52)).await;
         }
-        bx = next_center;
+    }
+    // Coast smoothly to a stop before turning around to place against Cobweb
+    for _ in 0..6 {
+        if bvx.abs() < 0.005 {
+            bvx = 0.0;
+        }
+        bx += bvx;
+        bvx *= 0.546;
         p_bridge
             .send_position_and_look(bx, 13.0, 0.5, 90.0, 80.0, true)
             .await?;
@@ -2350,8 +2625,10 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
         // Warm-up rounds (4 rounds) to fill the 2-hit MultiAura buffer and cross setback_vl = 3.0
         for _ in 0..4 {
             c_ka.send_player_on_ground(true).await?;
+            c_ka.send_animation().await?;
             c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
                 .await?;
+            c_ka.send_animation().await?;
             c_ka.send_use_entity(eid_vic_b, UseEntityAction::Attack)
                 .await?;
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2361,8 +2638,10 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
 
         // Round 5: VL >= 3.0 -> 2nd hit cancelled!
         c_ka.send_player_on_ground(true).await?;
+        c_ka.send_animation().await?;
         c_ka.send_use_entity(eid_vic_a, UseEntityAction::Attack)
             .await?;
+        c_ka.send_animation().await?;
         c_ka.send_use_entity(eid_vic_b, UseEntityAction::Attack)
             .await?;
         let vic_b_pkts = victim_b.collect_for(Duration::from_millis(150), true).await?;
@@ -2468,6 +2747,7 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
             if i % 2 == 0 {
                 c_ac.send_player_on_ground(true).await?;
             }
+            c_ac.send_animation().await?;
             c_ac.send_use_entity(eid_vic_b, UseEntityAction::Attack)
                 .await?;
             tokio::time::sleep(Duration::from_millis(32)).await;
@@ -2504,6 +2784,7 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
                     std::hint::spin_loop();
                 }
             }
+            c_bot.send_animation().await?;
             c_bot
                 .send_use_entity(eid_vic_b, UseEntityAction::Attack)
                 .await?;
@@ -2788,7 +3069,14 @@ async fn anticheat_all_14_checks_strict_true_positives_e2e() -> anyhow::Result<(
             })
             .await
             .context("Check 14d BadPackets default max_vl kick")?;
-        assert!(kick_txt.contains("[反作弊]"), "unexpected kick text: {kick_txt}");
+        assert!(
+            kick_txt.contains("疑似作弊")
+                && !kick_txt.contains("BadPackets")
+                && !kick_txt.contains("异常发包")
+                && !kick_txt.contains("VL")
+                && !kick_txt.contains("[反作弊]"),
+            "kick text must be generic without leaking check name or VL: {kick_txt}"
+        );
         assert!(
             violations_for(&v_log, u_bp1)
                 .iter()

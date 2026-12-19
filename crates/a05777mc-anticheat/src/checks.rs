@@ -106,7 +106,7 @@ impl CheckType {
         }
     }
 
-    /// Localized Chinese display name for staff alerts, commands, and kick messages.
+    /// Localized Chinese display name for staff alerts and admin commands.
     pub const fn display_name_zh(&self) -> &'static str {
         match self {
             Self::Fly => "飞行 (Fly)",
@@ -164,6 +164,44 @@ impl CheckType {
 impl fmt::Display for CheckType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.display_name_zh())
+    }
+}
+
+/// Generic player-facing kick message emitted by the anticheat.
+///
+/// Intentionally omits the specific check name, violation level (VL), and technical detail
+/// so cheat developers cannot probe individual detection rules. Detailed diagnostics remain
+/// in server console logs and staff `/ac alerts`.
+#[inline]
+pub const fn generic_kick_message(lang: ServerLanguage) -> &'static str {
+    match lang {
+        ServerLanguage::Zh => "§c你已被踢出服务器。\n§7原因：§f疑似作弊",
+        ServerLanguage::En => {
+            "§cYou have been kicked from this server.\n§7Reason: §fSuspected cheating"
+        }
+    }
+}
+
+/// Generic player-facing ban disconnect message emitted by the anticheat.
+///
+/// Intentionally omits the specific check name, violation level (VL), and technical detail.
+#[inline]
+pub const fn generic_ban_message(lang: ServerLanguage) -> &'static str {
+    match lang {
+        ServerLanguage::Zh => "§c你已被永久封禁。\n§7原因：§f疑似作弊",
+        ServerLanguage::En => {
+            "§cYou have been permanently banned from this server.\n§7Reason: §fSuspected cheating"
+        }
+    }
+}
+
+/// Generic ban reason stored in `banned-players.json` and displayed in `/banlist` or on
+/// reconnect for anticheat-issued bans (strictly omits check name, VL, and technical detail).
+#[inline]
+pub const fn generic_ban_reason(lang: ServerLanguage) -> &'static str {
+    match lang {
+        ServerLanguage::Zh => "疑似作弊",
+        ServerLanguage::En => "Suspected cheating",
     }
 }
 

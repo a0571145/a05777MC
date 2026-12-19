@@ -1410,3 +1410,433 @@ pub fn is_vanilla_instant_break(
     let damage_per_tick = speed / (hardness * divisor);
     damage_per_tick >= 1.0
 }
+
+/// Computes the exact vanilla Minecraft `Block::getPlayerRelativeBlockHardness`
+/// per-tick mining damage applied to `block_id`.
+///
+/// - Returns `0.0` for survival-unbreakable blocks (`hardness < 0.0`: bedrock, barrier, portals, liquids, etc.).
+/// - Returns `f64::INFINITY` for zero-hardness instant-break blocks (`hardness == 0.0`: TNT, torch, tall grass, flowers, fire, etc.).
+/// - `held_item_id`: MC 1.8.9 item ID (`None` or `Some(0)` represents bare hand).
+/// - `efficiency_level`: Efficiency enchantment level (`0` = none). Applied only when base `dig_speed > 1.0`.
+/// - `haste_amplifier`: 1-indexed Haste level (`0` = none, `1` = Haste I / `1.2x`, `2` = Haste II / `1.4x`, ...).
+/// - `fatigue_amplifier`: 1-indexed Mining Fatigue level (`0` = none, `1` = `0.3x`, `2` = `0.09x`, `3` = `0.0027x`, `4+` = `0.00081x`).
+/// - `on_ground`: whether the player is grounded (`!on_ground` applies the `0.2x` airborne penalty).
+/// - `in_water`: whether the player is submerged in water (`in_water && !has_aqua_affinity` applies the `0.2x` underwater penalty).
+/// - `has_aqua_affinity`: whether the player has the Aqua Affinity enchantment (negates the underwater `0.2x` penalty).
+#[allow(clippy::too_many_arguments)]
+pub fn vanilla_break_damage_per_tick(
+    block_id: u16,
+    held_item_id: Option<i16>,
+    efficiency_level: u8,
+    haste_amplifier: u8,
+    fatigue_amplifier: u8,
+    on_ground: bool,
+    in_water: bool,
+    has_aqua_affinity: bool,
+) -> f64 {
+    const FATIGUE_MULTIPLIERS: [f64; 4] = [0.3, 0.09, 0.0027, 0.00081];
+
+    let hardness = block_hardness(block_id);
+    if hardness < 0.0 {
+        return 0.0;
+    }
+    if hardness == 0.0 {
+        return f64::INFINITY;
+    }
+
+    let item_id = held_item_id.unwrap_or(0);
+    let (base_speed, _is_effective, can_harvest) = tool_speed_for_block(block_id, item_id);
+    let mut dig_speed = base_speed;
+
+    if dig_speed > 1.0 && efficiency_level > 0 {
+        let eff = f64::from(efficiency_level);
+        dig_speed += eff * eff + 1.0;
+    }
+    if haste_amplifier > 0 {
+        dig_speed *= 1.0 + 0.2 * f64::from(haste_amplifier);
+    }
+    if fatigue_amplifier > 0 {
+        let idx = usize::from(fatigue_amplifier.min(4) - 1);
+        dig_speed *= FATIGUE_MULTIPLIERS[idx];
+    }
+    if in_water && !has_aqua_affinity {
+        dig_speed *= 0.2;
+    }
+    if !on_ground {
+        dig_speed *= 0.2;
+    }
+
+    let divisor = if can_harvest { 30.0 } else { 100.0 };
+    dig_speed / hardness / divisor
+}
+
+/// Computes the exact vanilla Minecraft number of ticks needed to break `block_id`.
+///
+/// - Returns `0` when `damage >= 1.0` (instant break on tick 0 / `START`).
+/// - Returns `u32::MAX` when `damage <= 0.0` (unbreakable).
+/// - Otherwise returns `ceil(1.0 / damage)` with a tiny relative IEEE-754 rounding
+///   guard (`1e-12`) so exact rational break times (e.g. `45.0` ticks) never round up by 1 tick.
+#[allow(clippy::too_many_arguments)]
+pub fn expected_break_ticks(
+    block_id: u16,
+    held_item_id: Option<i16>,
+    efficiency_level: u8,
+    haste_amplifier: u8,
+    fatigue_amplifier: u8,
+    on_ground: bool,
+    in_water: bool,
+    has_aqua_affinity: bool,
+) -> u32 {
+    let damage = vanilla_break_damage_per_tick(
+        block_id,
+        held_item_id,
+        efficiency_level,
+        haste_amplifier,
+        fatigue_amplifier,
+        on_ground,
+        in_water,
+        has_aqua_affinity,
+    );
+    if damage >= 1.0 - 1e-12 {
+        return 0;
+    }
+    if damage <= 0.0 || !damage.is_finite() {
+        return u32::MAX;
+    }
+    let raw_ticks = (1.0 / damage) * (1.0 - 1e-12);
+    let ceil_ticks = raw_ticks.ceil();
+    if ceil_ticks >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        ceil_ticks as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WOOD_PICKAXE: i16 = 270;
+    const STONE_PICKAXE: i16 = 274;
+    const IRON_PICKAXE: i16 = 257;
+    const DIAMOND_PICKAXE: i16 = 278;
+    const GOLD_PICKAXE: i16 = 285;
+    const SHEARS: i16 = 359;
+    const DIAMOND_SWORD: i16 = 276;
+
+    #[test]
+    fn pickaxe_tiers_vs_bare_hand_on_stone_end_stone_and_obsidian() {
+        // Stone (hardness 1.5): bare hand cannot harvest (/100), all pickaxes harvest (/30)
+        assert_eq!(
+            expected_break_ticks(block::STONE, None, 0, 0, 0, true, false, false),
+            150
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(0), 0, 0, 0, true, false, false),
+            150
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(WOOD_PICKAXE), 0, 0, 0, true, false, false),
+            23
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(STONE_PICKAXE), 0, 0, 0, true, false, false),
+            12
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(IRON_PICKAXE), 0, 0, 0, true, false, false),
+            8
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(DIAMOND_PICKAXE), 0, 0, 0, true, false, false),
+            6
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(GOLD_PICKAXE), 0, 0, 0, true, false, false),
+            4
+        );
+
+        // End Stone (hardness 3.0): bare hand cannot harvest (/100), all pickaxes harvest (/30)
+        assert_eq!(
+            expected_break_ticks(block::END_STONE, None, 0, 0, 0, true, false, false),
+            300
+        );
+        assert_eq!(
+            expected_break_ticks(block::END_STONE, Some(WOOD_PICKAXE), 0, 0, 0, true, false, false),
+            45
+        );
+        assert_eq!(
+            expected_break_ticks(block::END_STONE, Some(STONE_PICKAXE), 0, 0, 0, true, false, false),
+            23
+        );
+        assert_eq!(
+            expected_break_ticks(block::END_STONE, Some(IRON_PICKAXE), 0, 0, 0, true, false, false),
+            15
+        );
+        assert_eq!(
+            expected_break_ticks(block::END_STONE, Some(DIAMOND_PICKAXE), 0, 0, 0, true, false, false),
+            12
+        );
+        assert_eq!(
+            expected_break_ticks(block::END_STONE, Some(GOLD_PICKAXE), 0, 0, 0, true, false, false),
+            8
+        );
+
+        // Obsidian (hardness 50.0): only Diamond pickaxe (tier 3) harvests (/30); all others /100
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, None, 0, 0, 0, true, false, false),
+            5000
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(WOOD_PICKAXE), 0, 0, 0, true, false, false),
+            2500
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(STONE_PICKAXE), 0, 0, 0, true, false, false),
+            1250
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(IRON_PICKAXE), 0, 0, 0, true, false, false),
+            834
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(GOLD_PICKAXE), 0, 0, 0, true, false, false),
+            417
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 0, true, false, false),
+            188
+        );
+    }
+
+    #[test]
+    fn shears_efficiency_on_wool_and_instant_eff5() {
+        // Wool (hardness 0.8, divisor 30 -> denom 24)
+        // Bare hand: 1 / 24 -> 24 ticks
+        assert_eq!(
+            expected_break_ticks(block::WOOL, None, 0, 0, 0, true, false, false),
+            24
+        );
+        // Unenchanted shears: 5 / 24 -> ceil(4.8) = 5 ticks
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 0, 0, 0, true, false, false),
+            5
+        );
+        // Shears + Eff I: (5 + 1^2 + 1) / 24 = 7 / 24 -> ceil(3.4286) = 4 ticks
+        let dmg_eff1 = vanilla_break_damage_per_tick(block::WOOL, Some(SHEARS), 1, 0, 0, true, false, false);
+        assert!((dmg_eff1 - 7.0 / 24.0).abs() < 1e-12);
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 1, 0, 0, true, false, false),
+            4
+        );
+        // Shears + Eff IV: (5 + 17) / 24 = 22 / 24 < 1.0 -> 2 ticks (NOT instant)
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 4, 0, 0, true, false, false),
+            2
+        );
+        // Shears + Eff V: (5 + 26) / 24 = 31 / 24 >= 1.0 -> 0 ticks (instant break!)
+        let dmg_eff5 = vanilla_break_damage_per_tick(block::WOOL, Some(SHEARS), 5, 0, 0, true, false, false);
+        assert!(dmg_eff5 >= 1.0);
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 5, 0, 0, true, false, false),
+            0
+        );
+        // Airborne or underwater breaks Shears + Eff V instant-mine: 6.2 / 24 -> 4 ticks
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 5, 0, 0, false, false, false),
+            4
+        );
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 5, 0, 0, true, true, false),
+            4
+        );
+        // Aqua Affinity restores instant-mine underwater while grounded
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(SHEARS), 5, 0, 0, true, true, true),
+            0
+        );
+        // Efficiency on wrong tool (Eff V diamond pickaxe on wool) does NOT apply (dig_speed == 1.0)
+        assert_eq!(
+            expected_break_ticks(block::WOOL, Some(DIAMOND_PICKAXE), 5, 0, 0, true, false, false),
+            24
+        );
+        // Shears on leaves (instant) and cobweb (15 / 120 = 8 ticks); sword on cobweb (8 ticks) vs bare hand (400 ticks)
+        assert_eq!(
+            expected_break_ticks(block::LEAVES, Some(SHEARS), 0, 0, 0, true, false, false),
+            0
+        );
+        assert_eq!(
+            expected_break_ticks(block::WEB, Some(SHEARS), 0, 0, 0, true, false, false),
+            8
+        );
+        assert_eq!(
+            expected_break_ticks(block::WEB, Some(DIAMOND_SWORD), 0, 0, 0, true, false, false),
+            8
+        );
+        assert_eq!(
+            expected_break_ticks(block::WEB, None, 0, 0, 0, true, false, false),
+            400
+        );
+    }
+
+    #[test]
+    fn airborne_and_underwater_exact_5x_penalty_and_aqua_affinity() {
+        // Exact integer ground ticks verify exact 5x airborne, 5x underwater, and 25x combined penalties
+        let cases: &[(u16, Option<i16>, u32)] = &[
+            (block::STONE, None, 150),
+            (block::END_STONE, None, 300),
+            (block::END_STONE, Some(WOOD_PICKAXE), 45),
+            (block::END_STONE, Some(IRON_PICKAXE), 15),
+            (block::BED, None, 6),
+            (block::WOOL, None, 24),
+            (block::OBSIDIAN, None, 5000),
+            (block::BOOKSHELF, None, 45),
+        ];
+
+        for &(block_id, tool, ground_ticks) in cases {
+            let dmg_ground = vanilla_break_damage_per_tick(block_id, tool, 0, 0, 0, true, false, false);
+            let dmg_air = vanilla_break_damage_per_tick(block_id, tool, 0, 0, 0, false, false, false);
+            let dmg_water = vanilla_break_damage_per_tick(block_id, tool, 0, 0, 0, true, true, false);
+            let dmg_water_aqua = vanilla_break_damage_per_tick(block_id, tool, 0, 0, 0, true, true, true);
+            let dmg_air_water = vanilla_break_damage_per_tick(block_id, tool, 0, 0, 0, false, true, false);
+            let dmg_air_water_aqua = vanilla_break_damage_per_tick(block_id, tool, 0, 0, 0, false, true, true);
+
+            assert!((dmg_air - dmg_ground * 0.2).abs() < 1e-15);
+            assert!((dmg_water - dmg_ground * 0.2).abs() < 1e-15);
+            assert!((dmg_water_aqua - dmg_ground).abs() < 1e-15);
+            assert!((dmg_air_water - dmg_ground * 0.04).abs() < 1e-15);
+            assert!((dmg_air_water_aqua - dmg_ground * 0.2).abs() < 1e-15);
+
+            assert_eq!(expected_break_ticks(block_id, tool, 0, 0, 0, true, false, false), ground_ticks);
+            assert_eq!(expected_break_ticks(block_id, tool, 0, 0, 0, false, false, false), ground_ticks * 5);
+            assert_eq!(expected_break_ticks(block_id, tool, 0, 0, 0, true, true, false), ground_ticks * 5);
+            assert_eq!(expected_break_ticks(block_id, tool, 0, 0, 0, true, true, true), ground_ticks);
+            assert_eq!(expected_break_ticks(block_id, tool, 0, 0, 0, false, true, false), ground_ticks * 25);
+            assert_eq!(expected_break_ticks(block_id, tool, 0, 0, 0, false, true, true), ground_ticks * 5);
+        }
+    }
+
+    #[test]
+    fn haste2_eff3_diamond_pickaxe_on_end_stone_bedwars_staple() {
+        // End Stone (hardness 3.0, divisor 30 -> denom 90)
+        // Diamond pickaxe (8) + Eff III (3^2 + 1 = 10) = 18.0
+        // Haste II (* 1.4) = 25.2 -> damage = 25.2 / 90.0 = 0.28 -> ceil(1 / 0.28) = 4 ticks
+        let damage = vanilla_break_damage_per_tick(
+            block::END_STONE,
+            Some(DIAMOND_PICKAXE),
+            3,
+            2,
+            0,
+            true,
+            false,
+            false,
+        );
+        assert!((damage - 0.28).abs() < 1e-12);
+        assert_eq!(
+            expected_break_ticks(
+                block::END_STONE,
+                Some(DIAMOND_PICKAXE),
+                3,
+                2,
+                0,
+                true,
+                false,
+                false,
+            ),
+            4
+        );
+        // Airborne same setup: damage = 0.056 -> ceil(1 / 0.056) = 18 ticks
+        assert_eq!(
+            expected_break_ticks(
+                block::END_STONE,
+                Some(DIAMOND_PICKAXE),
+                3,
+                2,
+                0,
+                false,
+                false,
+                false,
+            ),
+            18
+        );
+        // Stone + Diamond Pickaxe + Eff V: Haste I = 2 ticks, Haste II = 0 ticks (instant)
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(DIAMOND_PICKAXE), 5, 1, 0, true, false, false),
+            2
+        );
+        assert_eq!(
+            expected_break_ticks(block::STONE, Some(DIAMOND_PICKAXE), 5, 2, 0, true, false, false),
+            0
+        );
+    }
+
+    #[test]
+    fn mining_fatigue_exact_slowdown_on_bed_and_obsidian() {
+        // Bed (hardness 0.2, bare hand, divisor 30 -> denom 6):
+        // Base = 1/6 (6 ticks), Fatigue I = 0.3/6 = 0.05 (20 ticks), Fatigue II = 0.09/6 = 0.015 (67 ticks)
+        let bed_base = vanilla_break_damage_per_tick(block::BED, None, 0, 0, 0, true, false, false);
+        let bed_fat1 = vanilla_break_damage_per_tick(block::BED, None, 0, 0, 1, true, false, false);
+        let bed_fat2 = vanilla_break_damage_per_tick(block::BED, None, 0, 0, 2, true, false, false);
+        assert!((bed_fat1 - bed_base * 0.3).abs() < 1e-15);
+        assert!((bed_fat2 - bed_base * 0.09).abs() < 1e-15);
+        assert_eq!(expected_break_ticks(block::BED, None, 0, 0, 0, true, false, false), 6);
+        assert_eq!(expected_break_ticks(block::BED, None, 0, 0, 1, true, false, false), 20);
+        assert_eq!(expected_break_ticks(block::BED, None, 0, 0, 2, true, false, false), 67);
+        assert_eq!(expected_break_ticks(block::BED, None, 0, 0, 3, true, false, false), 2223);
+        assert_eq!(expected_break_ticks(block::BED, None, 0, 0, 4, true, false, false), 7408);
+        // Amplifier > 4 clamps cleanly to level 4 (0.00081x) without panic
+        assert_eq!(expected_break_ticks(block::BED, None, 0, 0, 255, true, false, false), 7408);
+
+        // Obsidian (hardness 50.0, Diamond Pickaxe, divisor 30 -> denom 1500):
+        // Base = 8/1500 (188 ticks), Fatigue I = 2.4/1500 = 0.0016 (625 ticks), Fatigue II = 0.72/1500 (2084 ticks)
+        let obs_base = vanilla_break_damage_per_tick(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 0, true, false, false);
+        let obs_fat1 = vanilla_break_damage_per_tick(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 1, true, false, false);
+        let obs_fat2 = vanilla_break_damage_per_tick(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 2, true, false, false);
+        assert!((obs_fat1 - obs_base * 0.3).abs() < 1e-15);
+        assert!((obs_fat2 - obs_base * 0.09).abs() < 1e-15);
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 0, true, false, false),
+            188
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 1, true, false, false),
+            625
+        );
+        assert_eq!(
+            expected_break_ticks(block::OBSIDIAN, Some(DIAMOND_PICKAXE), 0, 0, 2, true, false, false),
+            2084
+        );
+    }
+
+    #[test]
+    fn instant_break_and_unbreakable_blocks() {
+        // Instant-break blocks (hardness 0.0) always return +inf damage and 0 ticks,
+        // even airborne, underwater, and under Mining Fatigue IV
+        for block_id in [block::TNT, block::TORCH, block::TALLGRASS, block::YELLOW_FLOWER, block::FIRE, block::SLIME] {
+            let dmg = vanilla_break_damage_per_tick(block_id, None, 0, 0, 4, false, true, false);
+            assert!(dmg.is_infinite() && dmg.is_sign_positive());
+            assert_eq!(
+                expected_break_ticks(block_id, None, 0, 0, 4, false, true, false),
+                0
+            );
+        }
+
+        // Unbreakable blocks (hardness < 0.0) always return 0.0 damage and u32::MAX ticks,
+        // even with Diamond Pickaxe + Eff V + Haste II
+        for block_id in [
+            block::BEDROCK,
+            block::BARRIER,
+            block::END_PORTAL,
+            block::END_PORTAL_FRAME,
+            block::WATER,
+            block::LAVA,
+        ] {
+            let dmg = vanilla_break_damage_per_tick(block_id, Some(DIAMOND_PICKAXE), 5, 2, 0, true, false, false);
+            assert_eq!(dmg, 0.0);
+            assert_eq!(
+                expected_break_ticks(block_id, Some(DIAMOND_PICKAXE), 5, 2, 0, true, false, false),
+                u32::MAX
+            );
+        }
+    }
+}

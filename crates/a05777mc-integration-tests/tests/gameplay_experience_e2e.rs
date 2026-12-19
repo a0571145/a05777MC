@@ -1565,7 +1565,8 @@ async fn tnt_primed_entity_bow_arrows_ender_pearl_clutch_and_bridge_egg_e2e() ->
     );
 
     assert!(handle.set_player_slot(u_189, 36, Some(ItemStack::new(368, 2, 0))));
-    p_189.send_held_item_change(0).await?;
+    // Slot 0 is already selected from drinking the Invisibility Potion above; avoid sending a
+    // redundant duplicate HeldItemChange(0) packet that vanilla clients never emit.
     p_189
         .send_position_and_look(
             pearl_launch.x,

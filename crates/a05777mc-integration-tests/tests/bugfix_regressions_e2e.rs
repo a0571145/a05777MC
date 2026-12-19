@@ -944,11 +944,14 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     let mut cur_z = az as f64 + 0.5;
+    let mut vz = 0.0_f64;
     let mut bridge_packets = Vec::new();
     for step in 1..=6 {
         let target_edge_z = az as f64 + f64::from(step - 1) + 0.95;
-        for _ in 0..4 {
-            cur_z = (cur_z + 0.1125).min(target_edge_z);
+        while cur_z + (vz + 0.0294) <= target_edge_z {
+            vz += 0.0294;
+            cur_z += vz;
+            vz *= 0.546;
             p_legacy
                 .send_position(ax as f64 + 0.5, 65.0, cur_z, true)
                 .await?;
@@ -965,8 +968,10 @@ async fn non_spawn_island_void_chunk_placement_visible_and_scaffold_zero_fp_e2e(
         tokio::time::sleep(Duration::from_millis(55)).await;
 
         let next_center_z = az as f64 + f64::from(step) + 0.5;
-        for _ in 0..5 {
-            cur_z = (cur_z + 0.11).min(next_center_z);
+        while cur_z + (vz + 0.0294) <= next_center_z {
+            vz += 0.0294;
+            cur_z += vz;
+            vz *= 0.546;
             p_legacy
                 .send_position(ax as f64 + 0.5, 65.0, cur_z, true)
                 .await?;

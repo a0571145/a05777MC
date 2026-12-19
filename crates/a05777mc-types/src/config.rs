@@ -644,6 +644,8 @@ pub struct AnticheatConfig {
     pub max_ping_for_strict_checks_ms: u32,
     #[serde(default = "default_true")]
     pub auto_kick_enabled: bool,
+    #[serde(default)]
+    pub disabled_worlds: Vec<String>,
     #[serde(default = "default_anticheat_checks")]
     pub checks: BTreeMap<String, AnticheatCheckConfig>,
 }
@@ -659,6 +661,7 @@ impl Default for AnticheatConfig {
             lag_compensation_ms: default_lag_compensation_ms(),
             max_ping_for_strict_checks_ms: default_max_ping_for_strict_checks_ms(),
             auto_kick_enabled: true,
+            disabled_worlds: Vec::new(),
             checks: default_anticheat_checks(),
         }
     }

@@ -1,7 +1,10 @@
 //! Core-layer bridge between `a05777mc-server` and `a05777mc-anticheat`.
 
 use crate::server::{ConnectedPlayer, OutboundTeleportGuard, ServerInner};
-use a05777mc_anticheat::{BlockLookup, CheckViolation, ViolationAction};
+use a05777mc_anticheat::{
+    generic_ban_message, generic_ban_reason, generic_kick_message, BlockLookup, CheckViolation,
+    ViolationAction,
+};
 use a05777mc_plugin::{
     AnticheatPunishEvent, AnticheatViolationEvent, PermissionProvider, ServerHandle,
 };
@@ -300,7 +303,7 @@ pub fn process_violations_with_movement(
                 outcome.cancelled = true;
                 outcome.setback_to = Some(safe_loc);
             }
-            ViolationAction::Kick(ref reason) | ViolationAction::Ban(ref reason) => {
+            ViolationAction::Kick(_) | ViolationAction::Ban(_) => {
                 let is_ban = matches!(v.action, ViolationAction::Ban(_));
                 let action_label = if is_ban { "ban" } else { "kick" };
                 let mut punish_ev = AnticheatPunishEvent {
@@ -315,28 +318,33 @@ pub fn process_violations_with_movement(
                 if !punish_ev.cancelled {
                     outcome.cancelled = true;
                     outcome.kicked = true;
-                    let kick_msg = if reason.contains("反作弊") || reason.contains("AntiCheat") {
-                        reason.clone()
-                    } else if lang.is_en() {
-                        format!(
-                            "§c[AntiCheat] Unfair advantage detected ({}), disconnected.",
-                            v.check.display_name()
-                        )
-                    } else {
-                        format!(
-                            "§c[反作弊] 检测到异常行为（{}），已断开连接",
-                            v.check.display_name_zh()
-                        )
-                    };
-                    if is_ban {
+                    tracing::warn!(
+                        player = %v.player_name,
+                        uuid = %v.player_uuid,
+                        check = %v.check.localized_name(lang),
+                        vl = v.vl,
+                        max_vl = v.max_vl,
+                        action = action_label,
+                        detail = %v.detail,
+                        "{}",
+                        if is_ban {
+                            lang.tr("反作弊自动封禁玩家", "Anticheat auto-banned player")
+                        } else {
+                            lang.tr("反作弊自动踢出玩家", "Anticheat auto-kicked player")
+                        }
+                    );
+                    let disconnect_msg = if is_ban {
                         server.ban_player(
                             Some(v.player_uuid),
                             Some(v.player_name.as_str()),
-                            &kick_msg,
+                            generic_ban_reason(lang),
                             "AntiCheat",
                         );
-                    }
-                    player.kick(ChatComponent::from_legacy_str(&kick_msg));
+                        generic_ban_message(lang)
+                    } else {
+                        generic_kick_message(lang)
+                    };
+                    player.kick(ChatComponent::from_legacy_str(disconnect_msg));
                     break;
                 } else if let Some(safe_loc) = v.setback_to {
                     outcome.cancelled = true;

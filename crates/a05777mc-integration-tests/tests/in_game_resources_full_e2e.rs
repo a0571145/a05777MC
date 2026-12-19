@@ -159,7 +159,7 @@ fn base_server_config(plugins_dir: &Path, view_distance: u8, anticheat: bool) ->
     cfg
 }
 
-/// Auto-responds to KeepAlive, Teleport confirmation, and 1.20.2+ ChunkBatchFinished.
+/// Auto-responds to KeepAlive, TransactionPing, Teleport confirmation, and 1.20.2+ ChunkBatchFinished.
 async fn auto_reply_packet(
     client: &mut MockMcClient,
     decoded: &DecodedClientbound,
@@ -168,6 +168,8 @@ async fn auto_reply_packet(
         client.send_keep_alive_i64(ka64).await?;
     } else if let PlayClientbound::KeepAlive { keep_alive_id } = &decoded.packet {
         client.send_keep_alive(*keep_alive_id).await?;
+    } else if let PlayClientbound::TransactionPing { id } = &decoded.packet {
+        client.send_transaction_pong(*id).await?;
     }
     if let Some(tid) = decoded.teleport_id {
         client.send_confirm_teleport(tid).await?;
@@ -2002,8 +2004,17 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
             move_pose(&handle, client, *uuid, pose_for_face(face)).await?;
             let target = BlockPos::new(pillar.x + offset.0, pillar.y + offset.1, pillar.z + offset.2);
             handle.set_block_in(world_name, target, BlockState::AIR);
+            let (cx, cy, cz) = match face {
+                0 => (8, 0, 8),
+                1 => (8, 16, 8),
+                2 => (8, 8, 0),
+                3 => (8, 8, 16),
+                4 => (0, 8, 8),
+                5 => (16, 8, 8),
+                _ => (8, 8, 8),
+            };
             client
-                .send_block_placement(pillar, face, Some(ItemStack::new(65, 64, 0)), 8, 8, 8)
+                .send_block_placement(pillar, face, Some(ItemStack::new(65, 64, 0)), cx, cy, cz)
                 .await?;
             let (bc_state, _) = client
                 .recv_until_with_meta(Duration::from_secs(3), true, |d| match d.packet {
@@ -2043,8 +2054,17 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
             move_pose(&handle, client, *uuid, pose_for_face(face)).await?;
             let target = BlockPos::new(pillar.x + offset.0, pillar.y + offset.1, pillar.z + offset.2);
             handle.set_block_in(world_name, target, BlockState::AIR);
+            let (cx, cy, cz) = match face {
+                0 => (8, 0, 8),
+                1 => (8, 16, 8),
+                2 => (8, 8, 0),
+                3 => (8, 8, 16),
+                4 => (0, 8, 8),
+                5 => (16, 8, 8),
+                _ => (8, 8, 8),
+            };
             client
-                .send_block_placement(pillar, face, Some(ItemStack::new(50, 64, 0)), 8, 8, 8)
+                .send_block_placement(pillar, face, Some(ItemStack::new(50, 64, 0)), cx, cy, cz)
                 .await?;
             let (bc_state, _) = client
                 .recv_until_with_meta(Duration::from_secs(3), true, |d| match d.packet {
@@ -2064,14 +2084,14 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         // 1c. Oak Stairs (53): player yaw=0.0 (facing South -> facing_bits=2); lower(face=1)=2, upper(face=2, cursor_y=12)=6
         handle.set_player_slot(*uuid, 36, Some(ItemStack::new(53, 64, 0)));
         move_pose(&handle, client, *uuid, pose_for_face(2)).await?;
-        for (face, cy, offset, expected_meta) in [
-            (1i8, 16u8, (0, 1, 0), 2u8),  // lower South stair
-            (2i8, 12u8, (0, 0, -1), 6u8), // upper South stair against visible North face
+        for (face, cy, cz, offset, expected_meta) in [
+            (1i8, 16u8, 8u8, (0, 1, 0), 2u8),  // lower South stair
+            (2i8, 12u8, 0u8, (0, 0, -1), 6u8), // upper South stair against visible North face
         ] {
             let target = BlockPos::new(pillar.x + offset.0, pillar.y + offset.1, pillar.z + offset.2);
             handle.set_block_in(world_name, target, BlockState::AIR);
             client
-                .send_block_placement(pillar, face, Some(ItemStack::new(53, 64, 0)), 8, cy, 8)
+                .send_block_placement(pillar, face, Some(ItemStack::new(53, 64, 0)), 8, cy, cz)
                 .await?;
             let (bc_state, _) = client
                 .recv_until_with_meta(Duration::from_secs(3), true, |d| match d.packet {
@@ -2091,14 +2111,14 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         // 1d. Stone Slab (44, damage=3 cobblestone): lower(face=1)=3, upper(face=2, cursor_y=12)=11
         handle.set_player_slot(*uuid, 36, Some(ItemStack::new(44, 64, 3)));
         let _ = strict_collect_for_with_meta(client, Duration::from_millis(35)).await?;
-        for (face, cy, offset, expected_meta) in [
-            (1i8, 16u8, (0, 1, 0), 3u8),
-            (2i8, 12u8, (0, 0, -1), 11u8),
+        for (face, cy, cz, offset, expected_meta) in [
+            (1i8, 16u8, 8u8, (0, 1, 0), 3u8),
+            (2i8, 12u8, 0u8, (0, 0, -1), 11u8),
         ] {
             let target = BlockPos::new(pillar.x + offset.0, pillar.y + offset.1, pillar.z + offset.2);
             handle.set_block_in(world_name, target, BlockState::AIR);
             client
-                .send_block_placement(pillar, face, Some(ItemStack::new(44, 64, 3)), 8, cy, 8)
+                .send_block_placement(pillar, face, Some(ItemStack::new(44, 64, 3)), 8, cy, cz)
                 .await?;
             let (bc_state, _) = client
                 .recv_until_with_meta(Duration::from_secs(3), true, |d| match d.packet {
@@ -2153,8 +2173,17 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
             move_pose(&handle, client, *uuid, pose_for_face(face)).await?;
             let target = BlockPos::new(pillar.x + offset.0, pillar.y + offset.1, pillar.z + offset.2);
             handle.set_block_in(world_name, target, BlockState::AIR);
+            let (cx, cy, cz) = match face {
+                0 => (8, 0, 8),
+                1 => (8, 16, 8),
+                2 => (8, 8, 0),
+                3 => (8, 8, 16),
+                4 => (0, 8, 8),
+                5 => (16, 8, 8),
+                _ => (8, 8, 8),
+            };
             client
-                .send_block_placement(pillar, face, Some(ItemStack::new(17, 64, 1)), 8, 8, 8)
+                .send_block_placement(pillar, face, Some(ItemStack::new(17, 64, 1)), cx, cy, cz)
                 .await?;
             let (bc_state, _) = client
                 .recv_until_with_meta(Duration::from_secs(3), true, |d| match d.packet {
@@ -2210,7 +2239,7 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
                 .lock()
                 .expect("ac lock")
                 .iter()
-                .filter(|(u, chk, _)| *u == *uuid && chk.eq_ignore_ascii_case("fastbreak"))
+                .filter(|(u, chk, _)| *u == *uuid && chk.to_ascii_lowercase().contains("fastbreak"))
                 .cloned()
                 .collect();
             assert!(

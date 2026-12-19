@@ -87,6 +87,7 @@ pub struct ClientboundPacketIds {
     pub player_list_header_footer: i32,
     pub hurt_animation: i32,
     pub attach_entity: i32,
+    pub ping: i32,
     pub pong_response: i32,
     pub entity_event: i32,
     pub update_tags: i32,
@@ -119,6 +120,7 @@ pub struct ServerboundPacketIds {
     pub steer_vehicle: i32,
     pub close_window: i32,
     pub click_window: i32,
+    pub confirm_transaction: i32,
     pub creative_inventory_action: i32,
     pub player_abilities: i32,
     pub tab_complete: i32,
@@ -358,6 +360,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x47,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x1B,
+            ping: NO_PACKET_ID,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1A,
             update_tags: NO_PACKET_ID,
@@ -443,6 +446,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     player_list_header_footer: 0x48,
                     hurt_animation: NO_PACKET_ID,
                     attach_entity: 0x3A,
+                    ping: NO_PACKET_ID,
                     pong_response: NO_PACKET_ID,
                     entity_event: 0x1B,
                     update_tags: NO_PACKET_ID,
@@ -526,6 +530,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     player_list_header_footer: 0x47,
                     hurt_animation: NO_PACKET_ID,
                     attach_entity: 0x3A,
+                    ping: NO_PACKET_ID,
                     pong_response: NO_PACKET_ID,
                     entity_event: 0x1B,
                     update_tags: NO_PACKET_ID,
@@ -613,6 +618,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     player_list_header_footer: 0x49,
                     hurt_animation: NO_PACKET_ID,
                     attach_entity: 0x3C,
+                    ping: NO_PACKET_ID,
                     pong_response: NO_PACKET_ID,
                     entity_event: 0x1B,
                     update_tags: NO_PACKET_ID,
@@ -696,6 +702,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
                     player_list_header_footer: 0x4A,
                     hurt_animation: NO_PACKET_ID,
                     attach_entity: 0x3D,
+                    ping: NO_PACKET_ID,
                     pong_response: NO_PACKET_ID,
                     entity_event: 0x1B,
                     update_tags: NO_PACKET_ID,
@@ -780,6 +787,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x4E,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x40,
+            ping: NO_PACKET_ID,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1C,
             update_tags: 0x55,
@@ -862,6 +870,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x53,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x44,
+            ping: NO_PACKET_ID,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1B,
             update_tags: 0x5B,
@@ -944,6 +953,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x54,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x45,
+            ping: NO_PACKET_ID,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1C,
             update_tags: 0x5C,
@@ -1026,6 +1036,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x53,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x45,
+            ping: NO_PACKET_ID,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1B,
             update_tags: 0x5B,
@@ -1108,6 +1119,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x53,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x45,
+            ping: NO_PACKET_ID,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1A,
             update_tags: 0x5B,
@@ -1190,6 +1202,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x5E,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x4E,
+            ping: 0x30,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1B,
             update_tags: 0x66,
@@ -1272,6 +1285,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x5F,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x4E,
+            ping: 0x30,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1B,
             update_tags: 0x67,
@@ -1354,6 +1368,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x60,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x4E,
+            ping: 0x2D,
             pong_response: NO_PACKET_ID,
             entity_event: 0x18,
             update_tags: 0x68,
@@ -1436,6 +1451,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x63,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x51,
+            ping: 0x2F,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1A,
             update_tags: 0x6B,
@@ -1518,6 +1534,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x61,
             hurt_animation: NO_PACKET_ID,
             attach_entity: 0x4F,
+            ping: 0x2E,
             pong_response: NO_PACKET_ID,
             entity_event: 0x19,
             update_tags: 0x6A,
@@ -1600,6 +1617,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x65,
             hurt_animation: 0x21,
             attach_entity: 0x53,
+            ping: 0x32,
             pong_response: NO_PACKET_ID,
             entity_event: 0x1C,
             update_tags: 0x6E,
@@ -1682,6 +1700,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x68,
             hurt_animation: 0x22,
             attach_entity: 0x55,
+            ping: 0x33,
             pong_response: 0x34,
             entity_event: 0x1D,
             update_tags: 0x70,
@@ -1764,6 +1783,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x6A,
             hurt_animation: 0x22,
             attach_entity: 0x57,
+            ping: 0x33,
             pong_response: 0x34,
             entity_event: 0x1D,
             update_tags: 0x74,
@@ -1846,6 +1866,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x6D,
             hurt_animation: 0x24,
             attach_entity: 0x59,
+            ping: 0x35,
             pong_response: 0x36,
             entity_event: 0x1F,
             update_tags: 0x78,
@@ -1928,6 +1949,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x74,
             hurt_animation: 0x25,
             attach_entity: 0x5E,
+            ping: 0x37,
             pong_response: 0x38,
             entity_event: 0x1F,
             update_tags: 0x7F,
@@ -2010,6 +2032,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x73,
             hurt_animation: 0x24,
             attach_entity: 0x5D,
+            ping: 0x36,
             pong_response: 0x37,
             entity_event: 0x1E,
             update_tags: 0x7F,
@@ -2092,6 +2115,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x78,
             hurt_animation: 0x29,
             attach_entity: 0x62,
+            ping: 0x3B,
             pong_response: 0x3C,
             entity_event: 0x22,
             update_tags: 0x84,
@@ -2174,6 +2198,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x7A,
             hurt_animation: 0x2A,
             attach_entity: 0x64,
+            ping: 0x3D,
             pong_response: 0x3E,
             entity_event: 0x22,
             update_tags: 0x86,
@@ -2256,6 +2281,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x7D,
             hurt_animation: 0x2B,
             attach_entity: 0x66,
+            ping: 0x3E,
             pong_response: 0x3F,
             entity_event: 0x22,
             update_tags: 0x89,
@@ -2338,6 +2364,7 @@ const fn build_clientbound_ids(version: ProtocolVersion) -> ClientboundPacketIds
             player_list_header_footer: 0x7E,
             hurt_animation: 0x2C,
             attach_entity: 0x67,
+            ping: 0x3F,
             pong_response: 0x40,
             entity_event: 0x23,
             update_tags: 0x8A,
@@ -2372,6 +2399,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x0C,
             close_window: 0x0D,
             click_window: 0x0E,
+            confirm_transaction: 0x0F,
             creative_inventory_action: 0x10,
             player_abilities: 0x13,
             tab_complete: 0x14,
@@ -2410,6 +2438,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x15,
             close_window: 0x08,
             click_window: 0x07,
+            confirm_transaction: 0x05,
             creative_inventory_action: 0x18,
             player_abilities: 0x12,
             tab_complete: 0x01,
@@ -2451,6 +2480,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
                     steer_vehicle: 0x16,
                     close_window: 0x09,
                     click_window: 0x08,
+                    confirm_transaction: 0x06,
                     creative_inventory_action: 0x1B,
                     player_abilities: 0x13,
                     tab_complete: 0x02,
@@ -2490,6 +2520,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
                     steer_vehicle: 0x16,
                     close_window: 0x08,
                     click_window: 0x07,
+                    confirm_transaction: 0x05,
                     creative_inventory_action: 0x1B,
                     player_abilities: 0x13,
                     tab_complete: 0x01,
@@ -2530,6 +2561,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1A,
             close_window: 0x09,
             click_window: 0x08,
+            confirm_transaction: 0x06,
             creative_inventory_action: 0x24,
             player_abilities: 0x17,
             tab_complete: 0x05,
@@ -2568,6 +2600,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1C,
             close_window: 0x0A,
             click_window: 0x09,
+            confirm_transaction: 0x07,
             creative_inventory_action: 0x26,
             player_abilities: 0x19,
             tab_complete: 0x06,
@@ -2606,6 +2639,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1D,
             close_window: 0x0A,
             click_window: 0x09,
+            confirm_transaction: 0x07,
             creative_inventory_action: 0x27,
             player_abilities: 0x1A,
             tab_complete: 0x06,
@@ -2644,6 +2678,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1D,
             close_window: 0x0A,
             click_window: 0x09,
+            confirm_transaction: 0x07,
             creative_inventory_action: 0x28,
             player_abilities: 0x1A,
             tab_complete: 0x06,
@@ -2682,6 +2717,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1C,
             close_window: 0x09,
             click_window: 0x08,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x28,
             player_abilities: 0x19,
             tab_complete: 0x06,
@@ -2720,6 +2756,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1E,
             close_window: 0x0B,
             click_window: 0x0A,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x2A,
             player_abilities: 0x1B,
             tab_complete: 0x08,
@@ -2758,6 +2795,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1F,
             close_window: 0x0C,
             click_window: 0x0B,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x2B,
             player_abilities: 0x1C,
             tab_complete: 0x09,
@@ -2796,6 +2834,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1E,
             close_window: 0x0B,
             click_window: 0x0A,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x2B,
             player_abilities: 0x1B,
             tab_complete: 0x08,
@@ -2834,6 +2873,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x1F,
             close_window: 0x0C,
             click_window: 0x0B,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x2B,
             player_abilities: 0x1C,
             tab_complete: 0x09,
@@ -2872,6 +2912,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x22,
             close_window: 0x0E,
             click_window: 0x0D,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x2E,
             player_abilities: 0x1F,
             tab_complete: 0x0A,
@@ -2910,6 +2951,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x23,
             close_window: 0x0E,
             click_window: 0x0D,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x2F,
             player_abilities: 0x20,
             tab_complete: 0x0A,
@@ -2948,6 +2990,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x26,
             close_window: 0x0F,
             click_window: 0x0E,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x32,
             player_abilities: 0x23,
             tab_complete: 0x0B,
@@ -2986,6 +3029,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x28,
             close_window: 0x11,
             click_window: 0x10,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x34,
             player_abilities: 0x25,
             tab_complete: 0x0D,
@@ -3024,6 +3068,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x29,
             close_window: 0x11,
             click_window: 0x10,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x36,
             player_abilities: 0x26,
             tab_complete: 0x0D,
@@ -3062,6 +3107,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x29,
             close_window: 0x11,
             click_window: 0x10,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x36,
             player_abilities: 0x26,
             tab_complete: 0x0D,
@@ -3100,6 +3146,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x2A,
             close_window: 0x12,
             click_window: 0x11,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x37,
             player_abilities: 0x27,
             tab_complete: 0x0E,
@@ -3138,6 +3185,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x2B,
             close_window: 0x13,
             click_window: 0x12,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x38,
             player_abilities: 0x28,
             tab_complete: 0x0F,
@@ -3176,6 +3224,7 @@ const fn build_serverbound_ids(version: ProtocolVersion) -> ServerboundPacketIds
             steer_vehicle: 0x2B,
             close_window: 0x13,
             click_window: 0x12,
+            confirm_transaction: NO_PACKET_ID,
             creative_inventory_action: 0x39,
             player_abilities: 0x28,
             tab_complete: 0x0F,
@@ -3229,6 +3278,16 @@ mod tests {
             assert_eq!(cb.chunk_batch_start != NO_PACKET_ID, p >= 764, "chunk_batch_start for {ver}");
             assert_eq!(cb.chunk_batch_finished != NO_PACKET_ID, p >= 764, "chunk_batch_finished for {ver}");
             assert_eq!(cb.pong_response != NO_PACKET_ID, p >= 764, "pong_response for {ver}");
+            assert_eq!(cb.ping != NO_PACKET_ID, p >= 755, "ping for {ver}");
+            if p >= 764 {
+                assert_eq!(cb.ping, cb.pong_response - 1, "ping order vs pong_response for {ver}");
+            } else if p >= 755 {
+                assert_eq!(
+                    cb.ping,
+                    cb.player_abilities - 2,
+                    "ping order vs player_abilities for {ver}"
+                );
+            }
             assert_eq!(cb.update_tags != NO_PACKET_ID, p >= 393, "update_tags for {ver}");
             assert_eq!(cb.swing_animation != NO_PACKET_ID, p >= 777, "swing_animation for {ver}");
             assert_eq!(cb.add_entity_motion != NO_PACKET_ID, p >= 778, "add_entity_motion for {ver}");
@@ -3258,6 +3317,20 @@ mod tests {
             }
 
             assert_eq!(sb.pong != NO_PACKET_ID, p >= 755, "pong for {ver}");
+            assert_eq!(
+                sb.confirm_transaction != NO_PACKET_ID,
+                p < 755,
+                "serverbound confirm_transaction for {ver}"
+            );
+            if p == 47 {
+                assert_eq!(sb.confirm_transaction, 0x0F);
+            } else if p < 755 {
+                assert_eq!(
+                    sb.confirm_transaction,
+                    sb.click_window - 2,
+                    "serverbound confirm_transaction order vs click_window for {ver}"
+                );
+            }
             assert_eq!(sb.acknowledge_message != NO_PACKET_ID, p >= 760, "acknowledge_message for {ver}");
             assert_eq!(sb.chat_session_update != NO_PACKET_ID, p >= 761, "chat_session_update for {ver}");
             assert_eq!(sb.ping_request != NO_PACKET_ID, p >= 764, "ping_request for {ver}");
@@ -3348,6 +3421,7 @@ mod tests {
                 ("player_list_header_footer", cb.player_list_header_footer),
                 ("hurt_animation", cb.hurt_animation),
                 ("attach_entity", cb.attach_entity),
+                ("ping", cb.ping),
                 ("pong_response", cb.pong_response),
                 ("entity_event", cb.entity_event),
                 ("update_tags", cb.update_tags),
@@ -3394,6 +3468,7 @@ mod tests {
                 ("steer_vehicle", sb.steer_vehicle),
                 ("close_window", sb.close_window),
                 ("click_window", sb.click_window),
+                ("confirm_transaction", sb.confirm_transaction),
                 ("creative_inventory_action", sb.creative_inventory_action),
                 ("player_abilities", sb.player_abilities),
                 ("tab_complete", sb.tab_complete),
@@ -3627,6 +3702,63 @@ mod tests {
             let cb = clientbound_ids_for(ver);
             assert_eq!(cb.update_tags, exp_tags, "update_tags mismatch for {ver}");
             assert_eq!(cb.swing_animation, exp_swing, "swing_animation mismatch for {ver}");
+        }
+    }
+
+    #[test]
+    fn golden_transaction_ping_and_confirm_transaction_ids_across_all_eras() {
+        // (version, cb.confirm_transaction, cb.ping, sb.confirm_transaction, sb.pong)
+        let expected: &[(ProtocolVersion, i32, i32, i32, i32)] = &[
+            (ProtocolVersion::V1_8_9, 0x32, NO_PACKET_ID, 0x0F, NO_PACKET_ID),
+            (ProtocolVersion::V1_9, 0x11, NO_PACKET_ID, 0x05, NO_PACKET_ID),
+            (ProtocolVersion::V1_9_4, 0x11, NO_PACKET_ID, 0x05, NO_PACKET_ID),
+            (ProtocolVersion::V1_10, 0x11, NO_PACKET_ID, 0x05, NO_PACKET_ID),
+            (ProtocolVersion::V1_11_2, 0x11, NO_PACKET_ID, 0x05, NO_PACKET_ID),
+            (ProtocolVersion::V1_12, 0x11, NO_PACKET_ID, 0x06, NO_PACKET_ID),
+            (ProtocolVersion::V1_12_1, 0x11, NO_PACKET_ID, 0x05, NO_PACKET_ID),
+            (ProtocolVersion::V1_12_2, 0x11, NO_PACKET_ID, 0x05, NO_PACKET_ID),
+            (ProtocolVersion::V1_13, 0x12, NO_PACKET_ID, 0x06, NO_PACKET_ID),
+            (ProtocolVersion::V1_13_2, 0x12, NO_PACKET_ID, 0x06, NO_PACKET_ID),
+            (ProtocolVersion::V1_14, 0x12, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_14_4, 0x12, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_15_2, 0x13, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_16, 0x12, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_16_1, 0x12, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_16_2, 0x11, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_16_4, 0x11, NO_PACKET_ID, 0x07, NO_PACKET_ID),
+            (ProtocolVersion::V1_17, NO_PACKET_ID, 0x30, NO_PACKET_ID, 0x1D),
+            (ProtocolVersion::V1_17_1, NO_PACKET_ID, 0x30, NO_PACKET_ID, 0x1D),
+            (ProtocolVersion::V1_18, NO_PACKET_ID, 0x30, NO_PACKET_ID, 0x1D),
+            (ProtocolVersion::V1_18_2, NO_PACKET_ID, 0x30, NO_PACKET_ID, 0x1D),
+            (ProtocolVersion::V1_19, NO_PACKET_ID, 0x2D, NO_PACKET_ID, 0x1F),
+            (ProtocolVersion::V1_19_2, NO_PACKET_ID, 0x2F, NO_PACKET_ID, 0x20),
+            (ProtocolVersion::V1_19_3, NO_PACKET_ID, 0x2E, NO_PACKET_ID, 0x1F),
+            (ProtocolVersion::V1_19_4, NO_PACKET_ID, 0x32, NO_PACKET_ID, 0x20),
+            (ProtocolVersion::V1_20, NO_PACKET_ID, 0x32, NO_PACKET_ID, 0x20),
+            (ProtocolVersion::V1_20_2, NO_PACKET_ID, 0x33, NO_PACKET_ID, 0x23),
+            (ProtocolVersion::V1_20_4, NO_PACKET_ID, 0x33, NO_PACKET_ID, 0x24),
+            (ProtocolVersion::V1_20_6, NO_PACKET_ID, 0x35, NO_PACKET_ID, 0x27),
+            (ProtocolVersion::V1_21_1, NO_PACKET_ID, 0x35, NO_PACKET_ID, 0x27),
+            (ProtocolVersion::V1_21_3, NO_PACKET_ID, 0x37, NO_PACKET_ID, 0x29),
+            (ProtocolVersion::V1_21_4, NO_PACKET_ID, 0x37, NO_PACKET_ID, 0x2B),
+            (ProtocolVersion::V1_21_5, NO_PACKET_ID, 0x36, NO_PACKET_ID, 0x2B),
+            (ProtocolVersion::V1_21_8, NO_PACKET_ID, 0x36, NO_PACKET_ID, 0x2C),
+            (ProtocolVersion::V1_21_10, NO_PACKET_ID, 0x3B, NO_PACKET_ID, 0x2C),
+            (ProtocolVersion::V1_21_11, NO_PACKET_ID, 0x3B, NO_PACKET_ID, 0x2C),
+            (ProtocolVersion::V26_1, NO_PACKET_ID, 0x3D, NO_PACKET_ID, 0x2D),
+            (ProtocolVersion::V26_2, NO_PACKET_ID, 0x3D, NO_PACKET_ID, 0x2D),
+            (ProtocolVersion::V26_3, NO_PACKET_ID, 0x3E, NO_PACKET_ID, 0x2D),
+            (ProtocolVersion::V26_4, NO_PACKET_ID, 0x3F, NO_PACKET_ID, 0x2D),
+            (ProtocolVersion::V26_4_1, NO_PACKET_ID, 0x3F, NO_PACKET_ID, 0x2D),
+        ];
+
+        for &(ver, exp_cb_tx, exp_cb_ping, exp_sb_tx, exp_sb_pong) in expected {
+            let cb = clientbound_ids_for(ver);
+            let sb = serverbound_ids_for(ver);
+            assert_eq!(cb.confirm_transaction, exp_cb_tx, "cb.confirm_transaction for {ver}");
+            assert_eq!(cb.ping, exp_cb_ping, "cb.ping for {ver}");
+            assert_eq!(sb.confirm_transaction, exp_sb_tx, "sb.confirm_transaction for {ver}");
+            assert_eq!(sb.pong, exp_sb_pong, "sb.pong for {ver}");
         }
     }
 

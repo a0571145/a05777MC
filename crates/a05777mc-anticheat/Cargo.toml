@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Core-layer commercial anticheat engine for a05777MC (GrimAC/Polar/Vulcan-inspired physics and combat checks)"
+description = "Core-layer anticheat engine for a05777MC (Grim-style 1:1 movement prediction and cross-version transaction synchronization)"
 
 [dependencies]
 a05777mc-types = { workspace = true }

@@ -631,6 +631,17 @@ pub fn encode_play_serverbound(
             }
             Ok((ids.click_window, w.into_inner()))
         }
+        PlayServerbound::TransactionPong { id } => {
+            if version.protocol < 755 {
+                w.write_i8(0);
+                w.write_i16(*id as i16);
+                w.write_bool(true);
+                Ok((ids.confirm_transaction, w.into_inner()))
+            } else {
+                w.write_i32(*id);
+                Ok((ids.pong, w.into_inner()))
+            }
+        }
         PlayServerbound::CreativeInventoryAction { slot, clicked_item } => {
             w.write_i16(*slot);
             if version.protocol >= 770 {
@@ -899,6 +910,20 @@ pub fn decode_play_clientbound(
                 "trailing {} bytes in 1.8.9 Play clientbound 0x{packet_id:02X}",
                 r.remaining()
             );
+        }
+        if let PlayClientbound::ConfirmTransaction {
+            window_id: 0,
+            action_number,
+            accepted: false,
+        } = packet
+        {
+            if action_number < 0 {
+                return Ok(DecodedClientbound::plain(
+                    PlayClientbound::TransactionPing {
+                        id: i32::from(action_number),
+                    },
+                ));
+            }
         }
         if let PlayClientbound::ChunkData {
             chunk_x,
@@ -1681,6 +1706,16 @@ pub fn decode_play_clientbound(
         ));
     }
 
+    if packet_id == ids.ping && ids.ping != NO_PACKET_ID {
+        let id = r.read_i32()?;
+        if !r.is_empty() {
+            bail!("trailing {} bytes in Ping for {version}", r.remaining());
+        }
+        return Ok(DecodedClientbound::plain(
+            PlayClientbound::TransactionPing { id },
+        ));
+    }
+
     if packet_id == ids.pong_response && ids.pong_response != NO_PACKET_ID {
         let payload = r.read_i64()?;
         return Ok(DecodedClientbound::plain(PlayClientbound::PongResponse {
@@ -2026,6 +2061,13 @@ pub fn decode_play_clientbound(
                 "trailing {} bytes in ConfirmTransaction for {version}",
                 r.remaining()
             );
+        }
+        if window_id == 0 && action_number < 0 && !accepted {
+            return Ok(DecodedClientbound::plain(
+                PlayClientbound::TransactionPing {
+                    id: i32::from(action_number),
+                },
+            ));
         }
         return Ok(DecodedClientbound::plain(
             PlayClientbound::ConfirmTransaction {
@@ -5306,6 +5348,29 @@ mod tests {
                 );
             }
 
+            // TransactionPing: emitted & decoded across ALL versions (ConfirmTransaction on < 755, CommonPing on >= 755).
+            let tx_ping_id = if ver.protocol < 755 { -42 } else { -123_456 };
+            let tx_ping = PlayClientbound::TransactionPing { id: tx_ping_id };
+            let tx_ping_encoded = vt.encode_play_clientbound(&tx_ping).unwrap();
+            assert_eq!(tx_ping_encoded.len(), 1, "expected 1 TransactionPing on {ver:?}");
+            let (ping_wire_id, ping_wire_payload) = &tx_ping_encoded[0];
+            let expected_ping_wire_id = if ver.protocol < 755 {
+                ver.clientbound_ids().confirm_transaction
+            } else {
+                ver.clientbound_ids().ping
+            };
+            assert_eq!(*ping_wire_id, expected_ping_wire_id, "wrong TransactionPing wire ID on {ver:?}");
+            let ping_decoded = decode_play_clientbound(ver, *ping_wire_id, ping_wire_payload)
+                .unwrap_or_else(|e| panic!("failed decoding TransactionPing for {ver:?}: {e}"));
+            assert_eq!(ping_decoded.packet, tx_ping, "TransactionPing round-trip mismatch on {ver:?}");
+            // Trailing byte must be rejected.
+            let mut bad_ping_payload = ping_wire_payload.clone();
+            bad_ping_payload.push(0xAA);
+            assert!(
+                decode_play_clientbound(ver, *ping_wire_id, &bad_ping_payload).is_err(),
+                "trailing byte in TransactionPing must fail on {ver:?}"
+            );
+
             // EntityStatus(2) emits EntityEvent + HurtAnimation on >= 762, and EntityEvent only on < 762.
             let hurt_status = PlayClientbound::EntityStatus {
                 entity_id: EntityId(8),
@@ -5394,6 +5459,9 @@ mod tests {
                     mode: 0,
                     clicked_item: Some(ItemStack::new(35, 16, 14)),
                 },
+                PlayServerbound::TransactionPong {
+                    id: if ver.protocol < 755 { -42 } else { -123_456 },
+                },
                 PlayServerbound::CreativeInventoryAction {
                     slot: 36,
                     clicked_item: Some(ItemStack::new(276, 1, 5).with_nbt(custom_nbt)),
@@ -5445,6 +5513,22 @@ mod tests {
                 if matches!(sb, PlayServerbound::Animation) && ver.protocol >= 777 {
                     assert_eq!(wire_id, ver.serverbound_ids().punch);
                     assert!(wire_payload.is_empty());
+                }
+                if let PlayServerbound::TransactionPong { id } = sb {
+                    let expected_sb_id = if ver.protocol < 755 {
+                        ver.serverbound_ids().confirm_transaction
+                    } else {
+                        ver.serverbound_ids().pong
+                    };
+                    assert_eq!(wire_id, expected_sb_id, "TransactionPong wire ID on {ver:?}");
+                    assert_eq!(wire_payload.len(), 4, "TransactionPong payload len on {ver:?}");
+                    let decoded_back = vt.decode_play_serverbound(wire_id, &wire_payload).unwrap();
+                    assert_eq!(
+                        decoded_back,
+                        Some(PlayServerbound::TransactionPong { id: *id }),
+                        "TransactionPong round-trip mismatch on {ver:?}"
+                    );
+                    continue;
                 }
                 let back = vt
                     .decode_play_serverbound(wire_id, &wire_payload)

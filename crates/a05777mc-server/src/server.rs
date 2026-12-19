@@ -483,6 +483,7 @@ pub enum ActiveItemUseKind {
     Bow,
     Consume { duration_ticks: u64 },
     SwordBlock,
+    Shield,
 }
 
 /// Active held-item use state tracked on a [`ConnectedPlayer`].
@@ -559,6 +560,9 @@ pub struct ConnectedPlayer {
     pub(crate) last_client_settings_stream: Mutex<Option<Instant>>,
     pub(crate) chunk_resync_due: Mutex<Option<Instant>>,
     pub(crate) smoothed_ac_ping_ms: Mutex<Option<u32>>,
+    /// Outbound enqueue timestamps (`anticheat.elapsed_ms()`) per sent chunk for movement
+    /// 1-RTT chunk-load grace (strict leaf lock; never locks any other mutex/rwlock).
+    pub(crate) loaded_chunk_sent_ms: RwLock<HashMap<ChunkPos, u64>>,
     pub sidebar: Mutex<SidebarState>,
     pub created_teams: Mutex<HashMap<String, TrackedTeamState>>,
     pub outbound_tx: mpsc::Sender<OutboundPacket>,
@@ -567,6 +571,9 @@ pub struct ConnectedPlayer {
     pub disconnect_notify: Notify,
     pub last_keep_alive_ack: RwLock<Instant>,
     pub pending_keep_alives: RwLock<VecDeque<(i32, Instant)>>,
+    /// Actual socket-write timestamps recorded when `connection.rs` buffers outbound `KeepAlive`
+    /// packets alongside their paired `TransactionPing` markers (strict leaf lock).
+    pub(crate) keepalive_written_at: Mutex<VecDeque<(i32, Instant)>>,
 }
 
 impl ConnectedPlayer {
@@ -659,6 +666,7 @@ impl ConnectedPlayer {
             last_client_settings_stream: Mutex::new(None),
             chunk_resync_due: Mutex::new(None),
             smoothed_ac_ping_ms: Mutex::new(None),
+            loaded_chunk_sent_ms: RwLock::new(HashMap::new()),
             sidebar: Mutex::new(SidebarState::default()),
             created_teams: Mutex::new(HashMap::new()),
             outbound_tx: tx,
@@ -667,8 +675,54 @@ impl ConnectedPlayer {
             disconnect_notify: Notify::new(),
             last_keep_alive_ack: RwLock::new(Instant::now()),
             pending_keep_alives: RwLock::new(VecDeque::with_capacity(8)),
+            keepalive_written_at: Mutex::new(VecDeque::with_capacity(8)),
         };
         (player, rx)
+    }
+
+    /// Records the outbound enqueue timestamp (`sent_ms`) for each chunk sent to this player.
+    pub(crate) fn record_loaded_chunks_sent(&self, chunks: &[ChunkPos], sent_ms: u64) {
+        if chunks.is_empty() {
+            return;
+        }
+        let mut map = self.loaded_chunk_sent_ms.write();
+        for &cpos in chunks {
+            map.insert(cpos, sent_ms);
+        }
+    }
+
+    /// Removes unload timestamps for chunks evicted from this player's loaded set.
+    pub(crate) fn remove_loaded_chunks_sent(&self, chunks: &[ChunkPos]) {
+        if chunks.is_empty() {
+            return;
+        }
+        let mut map = self.loaded_chunk_sent_ms.write();
+        for cpos in chunks {
+            map.remove(cpos);
+        }
+    }
+
+    /// Clears all per-chunk outbound send timestamps (e.g., on world switch or respawn).
+    pub(crate) fn clear_loaded_chunks_sent(&self) {
+        self.loaded_chunk_sent_ms.write().clear();
+    }
+
+    /// Records the actual socket-write timestamp for an outbound `KeepAlive` packet.
+    pub(crate) fn record_keepalive_written(&self, keep_alive_id: i32, written_at: Instant) {
+        let mut q = self.keepalive_written_at.lock();
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back((keep_alive_id, written_at));
+    }
+
+    /// Consumes and returns the recorded socket-write timestamp for `keep_alive_id`.
+    pub(crate) fn take_keepalive_written(&self, keep_alive_id: i32) -> Option<Instant> {
+        let mut q = self.keepalive_written_at.lock();
+        let pos = q.iter().position(|&(id, _)| id == keep_alive_id)?;
+        let (_, written_at) = q[pos];
+        q.drain(..=pos);
+        Some(written_at)
     }
 
     /// Updates the player's last-broadcast movement anchor (e.g. after teleport/setback/world switch)
@@ -1167,6 +1221,9 @@ pub struct ServerInner {
     pub dropped_items: DashMap<EntityId, DroppedItemEntry>,
     pub dropped_items_by_world: DashMap<String, Arc<RwLock<HashSet<EntityId>>>>,
     pub mobs: DashMap<EntityId, MobEntry>,
+    /// Previous mob location + server tick recorded on each mob movement update for
+    /// non-player combat lag compensation.
+    pub(crate) mob_prev_locations: DashMap<EntityId, (Location, u64)>,
     pub objects: DashMap<EntityId, ObjectEntityEntry>,
     pub arrows: DashMap<EntityId, ArrowEntry>,
     pub chunk_wire_cache: Arc<ChunkWireCache>,
@@ -1436,6 +1493,100 @@ impl ServerInner {
         };
         let guard = bucket.read();
         guard.values().cloned().collect()
+    }
+
+    /// Returns `true` if any other live non-spectator player, NPC, or mob in `world` is within
+    /// `1.85` horizontal blocks and `1.95` vertical blocks of `pos` (for `1.9+` entity-push hints).
+    ///
+    /// Strictly respects canonical lock order (`world_players` bucket is never held while reading
+    /// `other.state`) and avoids heap allocations for worlds with up to 17 players.
+    pub(crate) fn has_nearby_push_entity(
+        &self,
+        world: &str,
+        self_uuid: Uuid,
+        pos: Location,
+    ) -> bool {
+        const MAX_HORIZ_SQ: f64 = 1.85 * 1.85;
+        const MAX_VERT: f64 = 1.95;
+
+        if let Some(bucket_ref) = self.world_players.get(world) {
+            let bucket = Arc::clone(bucket_ref.value());
+            drop(bucket_ref);
+            let mut stack_buf: [Option<Arc<ConnectedPlayer>>; 16] = Default::default();
+            let mut stack_len = 0usize;
+            let mut overflow: Vec<Arc<ConnectedPlayer>> = Vec::new();
+            {
+                let guard = bucket.read();
+                if guard.len() > 1 {
+                    for other in guard.values() {
+                        if other.profile.uuid == self_uuid
+                            || other.is_dead.load(Ordering::Relaxed)
+                            || self.hidden_players.contains(&(self_uuid, other.profile.uuid))
+                        {
+                            continue;
+                        }
+                        if stack_len < stack_buf.len() {
+                            stack_buf[stack_len] = Some(Arc::clone(other));
+                            stack_len += 1;
+                        } else {
+                            overflow.push(Arc::clone(other));
+                        }
+                    }
+                }
+            }
+            for other in stack_buf[..stack_len]
+                .iter()
+                .flatten()
+                .chain(overflow.iter())
+            {
+                let (oloc, ogm) = {
+                    let st = other.state.read();
+                    (st.location, st.gamemode)
+                };
+                if ogm == GameMode::Spectator {
+                    continue;
+                }
+                let dx = oloc.x - pos.x;
+                let dz = oloc.z - pos.z;
+                if dx * dx + dz * dz <= MAX_HORIZ_SQ && (oloc.y - pos.y).abs() <= MAX_VERT {
+                    return true;
+                }
+            }
+        }
+
+        for entry in self.npcs.iter() {
+            let npc = entry.value();
+            if npc.spec.world != world {
+                continue;
+            }
+            let nloc = npc.spec.location;
+            let dx = nloc.x - pos.x;
+            let dz = nloc.z - pos.z;
+            if dx * dx + dz * dz <= MAX_HORIZ_SQ && (nloc.y - pos.y).abs() <= MAX_VERT {
+                return true;
+            }
+        }
+
+        for entry in self.mobs.iter() {
+            let mob = entry.value();
+            if mob.world != world {
+                continue;
+            }
+            let mloc = mob.location;
+            let dx = mloc.x - pos.x;
+            let dz = mloc.z - pos.z;
+            if dx * dx + dz * dz <= MAX_HORIZ_SQ && (mloc.y - pos.y).abs() <= MAX_VERT {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Returns the most recently recorded previous `(location, tick)` for a moving mob entity, if any.
+    #[inline]
+    pub(crate) fn mob_prev_location(&self, entity_id: EntityId) -> Option<(Location, u64)> {
+        self.mob_prev_locations.get(&entity_id).map(|e| *e.value())
     }
 
     /// Inserts `entity_id` into the per-world dropped-item index for `world`.
@@ -3767,8 +3918,9 @@ impl ServerInner {
         }
     }
 
-    /// Ensures `viewer` has the [`NPC_HIDE_NAMETAG_TEAM`] scoreboard team (`nameTagVisibility = "never"`)
-    /// and adds any new `"NPC_<id>"` profile names so raw fake-player nametags stay hidden.
+    /// Ensures `viewer` has the [`NPC_HIDE_NAMETAG_TEAM`] scoreboard team (`nameTagVisibility = "never"`,
+    /// and `collisionRule = "never"` on `1.9+` via `VersionTranslator`) and adds any new `"NPC_<id>"`
+    /// profile names so raw fake-player nametags stay hidden and NPCs never push modern clients.
     pub(crate) fn send_npc_team_add(&self, viewer: &ConnectedPlayer, npc_names: Vec<String>) {
         if npc_names.is_empty() {
             return;
@@ -3957,11 +4109,17 @@ impl ServerInner {
         }
     }
 
-    /// Clears any active held-item use (`Bow`, `Consume`, `SwordBlock`), notifies the player
-    /// themselves for server-initiated hand-state sync, and coalesces observer metadata updates
-    /// at 20 Hz.
+    /// Clears any active held-item use (`Bow`, `Consume`, `SwordBlock`, `Shield`), synchronously
+    /// clears anticheat `using_item` (even when `active_item_use` was already `None`), notifies
+    /// the player themselves for server-initiated hand-state sync, and coalesces observer metadata
+    /// updates at 20 Hz.
     pub(crate) fn clear_active_item_use(&self, player: &ConnectedPlayer) -> Option<ActiveItemUse> {
         let prev = player.active_item_use.lock().take();
+        let _ = self.anticheat.set_using_item(
+            player.profile.uuid,
+            false,
+            self.anticheat.elapsed_ms(),
+        );
         if prev.is_some() {
             if !player.is_disconnecting() {
                 player.send(PlayClientbound::EntityMetadata {
@@ -4575,6 +4733,7 @@ impl ServerInner {
             });
         }
         if let Some(held) = held_update {
+            let _ = self.clear_active_item_use(player);
             let world = player.world.read().clone();
             self.broadcast_world_except(
                 &world,
@@ -5414,6 +5573,7 @@ impl ServerInner {
                 return false;
             };
 
+            player.clear_loaded_chunks_sent();
             player.mark_movement_synced(world_name, location);
             self.clear_player_chunk_stream(&player);
             let cleared_resync_due = player.chunk_resync_due.lock().take().is_some();
@@ -5589,10 +5749,13 @@ impl ServerInner {
             // then queue outer chunks for incremental tick-budgeted delivery.
             let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared_chunks);
             if !sent_chunks.is_empty() {
-                let mut st = player.state.write();
-                for cpos in sent_chunks {
-                    st.loaded_chunks.insert(cpos);
+                {
+                    let mut st = player.state.write();
+                    for &cpos in &sent_chunks {
+                        st.loaded_chunks.insert(cpos);
+                    }
                 }
+                player.record_loaded_chunks_sent(&sent_chunks, self.anticheat.elapsed_ms());
             }
             if !deferred_chunks.is_empty() && !player.is_disconnecting() {
                 self.queue_player_chunk_stream(
@@ -5720,7 +5883,8 @@ impl ServerInner {
             return true;
         }
 
-        // Close any active GUI screen and return cursor item before snapshotting inventory.
+        // Close any active GUI screen, clear active item use, and return cursor item before snapshotting inventory.
+        let _ = self.clear_active_item_use(&player);
         let prev_wid = player.open_window_id.swap(0, Ordering::AcqRel);
         if prev_wid != 0 {
             player.send(PlayClientbound::CloseWindow {
@@ -5841,6 +6005,7 @@ impl ServerInner {
                 ));
             }
 
+            player.clear_loaded_chunks_sent();
             player.teleport_seq.fetch_add(1, Ordering::Release);
             self.clear_player_chunk_stream(&player);
             if player.chunk_resync_due.lock().take().is_some() {
@@ -5967,10 +6132,13 @@ impl ServerInner {
             // Re-stream immediate chunks, record only actually enqueued chunks, and queue outer chunks.
             let sent_chunks = player.send_preframed_chunk_batch(Some(dest_chunk), prepared_chunks);
             if !sent_chunks.is_empty() {
-                let mut st = player.state.write();
-                for cpos in sent_chunks {
-                    st.loaded_chunks.insert(cpos);
+                {
+                    let mut st = player.state.write();
+                    for &cpos in &sent_chunks {
+                        st.loaded_chunks.insert(cpos);
+                    }
                 }
+                player.record_loaded_chunks_sent(&sent_chunks, self.anticheat.elapsed_ms());
             }
             if !deferred_chunks.is_empty() && !player.is_disconnecting() {
                 self.queue_player_chunk_stream(
@@ -6293,8 +6461,10 @@ impl ServerHandle for ServerInner {
         {
             player.reset_fall();
         }
-        if gamemode == GameMode::Spectator {
+        if matches!(gamemode, GameMode::Spectator | GameMode::Creative) {
             let _ = self.clear_active_item_use(&player);
+        }
+        if gamemode == GameMode::Spectator {
             let prev_wid = player.open_window_id.swap(0, Ordering::AcqRel);
             if prev_wid != 0 {
                 player.send(PlayClientbound::CloseWindow {
@@ -6497,7 +6667,14 @@ impl ServerHandle for ServerInner {
         self.holograms.retain(|_, v| v.world != name);
         self.dropped_items.retain(|_, v| v.world != name);
         self.dropped_items_by_world.remove(name);
-        self.mobs.retain(|_, v| v.world != name);
+        self.mobs.retain(|eid, v| {
+            if v.world == name {
+                self.mob_prev_locations.remove(eid);
+                false
+            } else {
+                true
+            }
+        });
         self.objects.retain(|_, v| v.world != name);
         self.arrows.retain(|_, v| v.world != name);
         self.world_chests.retain(|(w, _), _| w != name);
@@ -6632,14 +6809,17 @@ impl ServerHandle for ServerInner {
         let Some(player) = self.player(uuid) else {
             return false;
         };
+        if slot == 45 {
+            let _ = self.clear_active_item_use(&player);
+            return false;
+        }
         if slot >= 45 {
             return false;
         }
         let item = item.filter(|s| !s.is_empty());
-        let (eq_slot, held_changed) = {
+        let (eq_slot, is_held) = {
             let mut st = player.state.write();
             let held = slot == HOTBAR_START + (st.inventory.held_slot() as usize);
-            let held_changed = held && *st.inventory.get_slot(slot) != item;
             st.inventory.set_slot(slot, item.clone());
             let eq = match slot {
                 8 => Some(1i16),
@@ -6649,9 +6829,9 @@ impl ServerHandle for ServerInner {
                 _ if held => Some(0i16),
                 _ => None,
             };
-            (eq, held_changed)
+            (eq, held)
         };
-        if held_changed {
+        if is_held {
             let _ = self.clear_active_item_use(&player);
         }
         player.send(PlayClientbound::SetSlot {
@@ -7198,6 +7378,7 @@ impl ServerHandle for ServerInner {
 
     fn close_window(&self, uuid: Uuid, window_id: u8) {
         if let Some(player) = self.player(uuid) {
+            let _ = self.clear_active_item_use(&player);
             let cur = player.open_window_id.load(Ordering::Acquire);
             if window_id == 0 || cur == window_id {
                 player.open_window_id.store(0, Ordering::Release);
@@ -8497,7 +8678,12 @@ impl ServerHandle for ServerInner {
                     e.world
                 })
             })
-            .or_else(|| self.mobs.remove(&entity_id).map(|(_, e)| e.world))
+            .or_else(|| {
+                self.mobs.remove(&entity_id).map(|(_, e)| {
+                    self.mob_prev_locations.remove(&entity_id);
+                    e.world
+                })
+            })
             .or_else(|| self.objects.remove(&entity_id).map(|(_, e)| e.world))
             .or_else(|| self.arrows.remove(&entity_id).map(|(_, e)| e.world));
         if let Some(world_name) = actual_world {
@@ -8573,6 +8759,8 @@ impl ServerHandle for ServerInner {
         } else if let Some(mut mob) = self.mobs.get_mut(&entity_id) {
             let prev = mob.location;
             mob.location = location;
+            self.mob_prev_locations
+                .insert(entity_id, (prev, self.current_tick()));
             let spawn_pkts = if prev.chunk_pos() != location.chunk_pos() {
                 Some(vec![mob.spawn_packet()])
             } else {
@@ -9333,6 +9521,7 @@ impl ServerBuilder {
             dropped_items: DashMap::new(),
             dropped_items_by_world: DashMap::new(),
             mobs: DashMap::new(),
+            mob_prev_locations: DashMap::new(),
             objects: DashMap::new(),
             arrows: DashMap::new(),
             chunk_wire_cache: Arc::new(ChunkWireCache::new(DEFAULT_CHUNK_WIRE_CACHE_CAP)),
@@ -10529,7 +10718,7 @@ fn tick_player_vitals_with_snapshot(
                     });
                 (held_matches, st.gamemode)
             };
-            if !slot_matches {
+            if !slot_matches || gamemode == GameMode::Spectator {
                 server.clear_active_item_use(player);
             } else if let ActiveItemUseKind::Consume { duration_ticks } = active.kind {
                 if tick_count >= active.started_tick.saturating_add(duration_ticks) {
@@ -12277,10 +12466,13 @@ fn flush_pending_chunk_streams_with_snapshot(
         if !prepared.is_empty() {
             let sent_chunks = player.send_preframed_chunk_batch(None, prepared);
             if !sent_chunks.is_empty() {
-                let mut st = player.state.write();
-                for &cpos in &sent_chunks {
-                    st.loaded_chunks.insert(cpos);
+                {
+                    let mut st = player.state.write();
+                    for &cpos in &sent_chunks {
+                        st.loaded_chunks.insert(cpos);
+                    }
                 }
+                player.record_loaded_chunks_sent(&sent_chunks, server.anticheat.elapsed_ms());
             }
             if player.is_disconnecting() {
                 server.clear_player_chunk_stream(player);
@@ -14876,7 +15068,7 @@ mod tests {
         assert!(p1.fall_start_y.lock().is_none());
 
         // 8. Spoofed PlayerAbilities(flying=true) in Survival flags BadPackets & resyncs abilities
-        for t in 71..=120 {
+        for t in 71..=135 {
             inner.anticheat.tick_decay(t);
         }
         inner.anticheat.reset_violations(p1.profile.uuid);
@@ -14925,7 +15117,7 @@ mod tests {
 
         // 10. Cancelled AnticheatViolationEvent on setback reverts AC location to attempted_to
         inner.anticheat.reset_violations(p2.profile.uuid);
-        for t in 121..=160 {
+        for t in 136..=175 {
             inner.anticheat.tick_decay(t);
         }
         let p2_uuid = p2.profile.uuid;
@@ -20001,5 +20193,245 @@ mod tests {
             (1..=16).contains(&dropped_delta),
             "40 rapid full-inventory return_cursor_item overflow drops must be bounded by drop_bucket burst <= 16 (got {dropped_delta})"
         );
+    }
+
+    #[tokio::test]
+    async fn shield_and_active_item_use_synchronously_clear_anticheat_using_item() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let world_name = inner.default_world_name.clone();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (player, _rx) = insert_test_player(&inner, "ShieldTester", loc, GameMode::Survival);
+        let uuid = player.profile.uuid;
+        inner
+            .anticheat
+            .on_player_join(uuid, "ShieldTester", &world_name, loc, GameMode::Survival);
+        inner.anticheat.set_player_protocol(uuid, 769);
+        inner.anticheat.set_player_sprinting(uuid, true);
+
+        // Helper: probes whether anticheat still considers `using_item == true` via NoSlow-SprintUse.
+        let is_ac_using_item = |base_ms: &mut u64| -> bool {
+            for t in 1..=60u64 {
+                inner.anticheat.tick_decay(t);
+            }
+            inner.anticheat.reset_violations(uuid);
+            let lookup =
+                crate::anticheat_bridge::SingleWorldBlockLookup::new(&inner.worlds, &world_name);
+            *base_ms += 250;
+            for step in 0..5u64 {
+                let res = inner.anticheat.check_movement_detailed(
+                    uuid,
+                    &world_name,
+                    loc,
+                    &lookup,
+                    *base_ms + step * 50,
+                    step + 1,
+                    false,
+                );
+                if res
+                    .violations
+                    .iter()
+                    .any(|v| v.check == a05777mc_anticheat::CheckType::Speed)
+                {
+                    *base_ms += 300;
+                    return true;
+                }
+            }
+            *base_ms += 300;
+            false
+        };
+
+        let mut now_ms = inner.anticheat.elapsed_ms().saturating_add(1_000);
+        let raise_shield = || {
+            assert!(inner.set_player_slot(uuid, HOTBAR_START, Some(ItemStack::new(442, 1, 0))));
+            crate::play::handler::handle_play_packet(
+                &inner,
+                &player,
+                a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(-1, -1, -1),
+                    face: -1,
+                    held_item: None,
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_z: 0,
+                },
+            );
+            assert_eq!(
+                player.active_item_use.lock().as_ref().map(|u| u.kind),
+                Some(ActiveItemUseKind::Shield),
+                "right-clicking Shield (442) must track ActiveItemUseKind::Shield"
+            );
+        };
+
+        // 1. Raising a shield sets active_item_use=Shield and anticheat using_item=true.
+        raise_shield();
+        assert!(
+            is_ac_using_item(&mut now_ms),
+            "raised Shield must set anticheat using_item=true"
+        );
+
+        // 2. clear_active_item_use clears BOTH active_item_use and anticheat using_item synchronously,
+        //    EVEN when active_item_use was already None!
+        let _ = inner.clear_active_item_use(&player);
+        assert!(player.active_item_use.lock().is_none());
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "clear_active_item_use must clear anticheat using_item"
+        );
+
+        let _ = inner.anticheat.set_using_item(uuid, true, now_ms);
+        assert!(player.active_item_use.lock().is_none());
+        assert!(is_ac_using_item(&mut now_ms));
+        let _ = inner.clear_active_item_use(&player);
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "clear_active_item_use must clear anticheat using_item even if active_item_use was None"
+        );
+
+        // 3. set_player_slot on held hotbar slot (even same item!) & offhand slot 45 clear using_item.
+        raise_shield();
+        assert!(inner.set_player_slot(uuid, HOTBAR_START, Some(ItemStack::new(442, 1, 0))));
+        assert!(player.active_item_use.lock().is_none());
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "set_player_slot on held slot must synchronously clear using_item"
+        );
+
+        raise_shield();
+        assert!(!inner.set_player_slot(uuid, 45, None));
+        assert!(player.active_item_use.lock().is_none());
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "set_player_slot on offhand slot 45 must synchronously clear using_item"
+        );
+
+        // 4. clear_inventory clears both active_item_use and anticheat using_item.
+        raise_shield();
+        inner.clear_inventory(uuid);
+        assert!(player.active_item_use.lock().is_none());
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "clear_inventory must synchronously clear using_item"
+        );
+
+        // 5. set_gamemode(Spectator) and set_gamemode(Creative) clear both.
+        raise_shield();
+        inner.set_gamemode(uuid, GameMode::Creative).unwrap();
+        assert!(player.active_item_use.lock().is_none());
+        inner.set_gamemode(uuid, GameMode::Survival).unwrap();
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "set_gamemode(Creative) must synchronously clear using_item"
+        );
+
+        raise_shield();
+        inner.set_gamemode(uuid, GameMode::Spectator).unwrap();
+        assert!(player.active_item_use.lock().is_none());
+        inner.set_gamemode(uuid, GameMode::Survival).unwrap();
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "set_gamemode(Spectator) must synchronously clear using_item"
+        );
+
+        // 6. apply_player_skin_change clears both active_item_use and anticheat using_item.
+        raise_shield();
+        assert!(inner.apply_player_skin_change(uuid, None));
+        assert!(player.active_item_use.lock().is_none());
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "apply_player_skin_change must synchronously clear using_item"
+        );
+
+        // 7. ClickWindow modifying held hotbar slot clears both active_item_use and using_item.
+        raise_shield();
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: HOTBAR_START as i16,
+                button: 0,
+                action_number: 1,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert!(player.active_item_use.lock().is_none());
+        assert!(
+            !is_ac_using_item(&mut now_ms),
+            "ClickWindow modifying held slot must synchronously clear using_item"
+        );
+    }
+
+    #[tokio::test]
+    async fn has_nearby_push_entity_detects_players_npcs_and_mobs() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let world_name = inner.default_world_name.clone();
+        let p_loc = Location::new(10.5, 4.0, 10.5, 0.0, 0.0, true);
+        let (p1, _rx1) = insert_test_player(&inner, "PusherOne", p_loc, GameMode::Survival);
+
+        // Alone -> false
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+
+        // Another Survival player within 1.85 horiz & 1.95 vert -> true
+        let (p2, _rx2) = insert_test_player(
+            &inner,
+            "PusherTwo",
+            Location::new(11.4, 5.5, 10.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        // Still detected at 1.65 horizontal blocks (<= 1.85 widened PvP/cramming radius)
+        p2.state.write().location = Location::new(12.15, 4.0, 10.5, 0.0, 0.0, true);
+        assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        // Beyond 1.85 horizontal blocks -> false
+        p2.state.write().location = Location::new(12.5, 4.0, 10.5, 0.0, 0.0, true);
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        p2.state.write().location = Location::new(11.4, 5.5, 10.5, 0.0, 0.0, true);
+
+        // Spectator or hidden or dead -> false
+        p2.state.write().gamemode = GameMode::Spectator;
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        p2.state.write().gamemode = GameMode::Survival;
+        inner.hidden_players.insert((p1.profile.uuid, p2.profile.uuid));
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        inner.hidden_players.remove(&(p1.profile.uuid, p2.profile.uuid));
+        p2.is_dead.store(true, Ordering::Release);
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+
+        // Nearby NPC in same world -> true; despawned -> false
+        let npc_eid = inner.spawn_npc(NpcSpec {
+            id: "push_npc".to_string(),
+            name: "NPC".to_string(),
+            world: world_name.clone(),
+            location: Location::new(10.5, 4.0, 11.4, 0.0, 0.0, true),
+            skin_value: None,
+            skin_signature: None,
+            hologram_lines: vec![],
+            look_at_players: false,
+        });
+        assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        inner.despawn_npc(npc_eid);
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+
+        // Nearby mob in same world -> true
+        let mob_eid = inner.spawn_mob(&world_name, 120, Location::new(10.5, 4.0, 9.6, 0.0, 0.0, true), None);
+        assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+        inner.despawn_entity(&world_name, mob_eid);
+        assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
     }
 }

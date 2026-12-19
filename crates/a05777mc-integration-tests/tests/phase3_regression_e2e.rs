@@ -865,12 +865,17 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
     handle.add_potion_effect(pot_uuid, 8, 1, 12); // Jump II for 12 ticks (0.6s)
     tokio::time::sleep(Duration::from_millis(750)).await; // Jump expires; Speed remains active!
 
-    // Sprint at Speed II pace -> 0 Speed VL while Speed still active
-    for i in 1..=5 {
+    // Sprint East (+X, yaw=-90°) at Speed II pace (exact vanilla acceleration up to ~0.388 b/t) -> 0 Speed VL while Speed still active
+    let mut px = 0.5_f64;
+    let mut pvx = 0.0_f64;
+    for _ in 1..=6 {
+        pvx += 0.13 * 1.4 * 0.98;
+        px += pvx;
         pot_client
-            .send_position(0.5 + 0.34 * (i as f64), 4.0, 0.5, true)
+            .send_position_and_look(px, 4.0, 0.5, -90.0, 0.0, true)
             .await?;
         tokio::time::sleep(Duration::from_millis(55)).await;
+        pvx *= 0.546;
     }
     assert_eq!(
         server
@@ -883,13 +888,13 @@ async fn anticheat_regressions_e2e() -> anyhow::Result<()> {
         "active Speed II should remain exempt after Jump II expired"
     );
 
-    // Now re-grant Jump Boost II (80t) & remove ONLY Speed -> Jump stays exempt, Speed flags!
+    // Now re-grant Jump Boost III (80t) & remove ONLY Speed -> Jump stays exempt, Speed flags!
     handle.add_potion_effect(pot_uuid, 8, 2, 80);
     handle.remove_potion_effect(pot_uuid, 1);
     tokio::time::sleep(Duration::from_millis(60)).await;
     let cur = handle.get_player(pot_uuid).unwrap().location;
     pot_client
-        .send_position(cur.x, cur.y + 0.65, cur.z, false)
+        .send_position(cur.x, cur.y + 0.72, cur.z, false)
         .await?;
     tokio::time::sleep(Duration::from_millis(55)).await;
     assert_eq!(

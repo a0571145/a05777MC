@@ -670,6 +670,9 @@ impl LoadClient {
                             }
 
                             let is_control = pkt_id == ids.keep_alive
+                                || (ids.ping != NO_PACKET_ID && pkt_id == ids.ping)
+                                || (ids.confirm_transaction != NO_PACKET_ID
+                                    && pkt_id == ids.confirm_transaction)
                                 || pkt_id == ids.player_position_and_look
                                 || (ids.chunk_batch_finished != NO_PACKET_ID
                                     && pkt_id == ids.chunk_batch_finished)
@@ -794,6 +797,15 @@ impl LoadClient {
                                                     r_stats
                                                         .setbacks_during_active
                                                         .fetch_add(1, Ordering::Relaxed);
+                                                }
+                                            }
+                                            PlayClientbound::TransactionPing { id } => {
+                                                if let Ok(frame) = encode_play_serverbound(
+                                                    version,
+                                                    &PlayServerbound::TransactionPong { id: *id },
+                                                    0,
+                                                ) {
+                                                    let _ = r_tx.try_send(frame);
                                                 }
                                             }
                                             PlayClientbound::ChunkBatchFinished { .. } => {

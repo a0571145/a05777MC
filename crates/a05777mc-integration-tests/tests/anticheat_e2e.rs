@@ -3,14 +3,14 @@
 //! legit zero false positives, setbacks, max_vl kicks, and `/ac` admin commands).
 
 use a05777mc_anticheat::CheckType;
-use a05777mc_integration_tests::MockMcClient;
+use a05777mc_integration_tests::{LoginOutcome, MockMcClient};
 use a05777mc_plugin::{AnticheatPunishEvent, AnticheatViolationEvent, EventPriority};
 use a05777mc_protocol::multiversion::ProtocolVersion;
 use a05777mc_protocol::{PlayClientbound, UseEntityAction};
 use a05777mc_server::{RunningServer, ServerBuilder};
 use a05777mc_types::{
     offline_uuid, AnticheatCheckConfig, AnticheatConfig, BlockPos, BlockState, Location,
-    ServerConfig,
+    ServerConfig, ServerLanguage,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -217,7 +217,7 @@ async fn anticheat_fly_speed_nofall_reach_badpackets_and_kick_e2e() -> anyhow::R
         violations_log.lock().unwrap()
     );
 
-    // 4. NoFall check (teleport high, wait out 10-tick teleport grace, follow gravity, spoof on_ground=true midair)
+    // 4. NoFall check (teleport high, confirm teleport like a real 1.8.9 client, follow gravity, spoof on_ground=true midair)
     handle.teleport_player(cheater_uuid, Location::new(0.5, 14.0, 0.5, 0.0, 0.0, false))?;
     let (_, _) = cheater
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
@@ -225,7 +225,10 @@ async fn anticheat_fly_speed_nofall_reach_badpackets_and_kick_e2e() -> anyhow::R
             _ => None,
         })
         .await?;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    cheater
+        .send_position_and_look(0.5, 14.0, 0.5, 0.0, 0.0, false)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let mut cy = 14.0;
     for dy in [-0.08, -0.15, -0.23, -0.30] {
         cy += dy;
@@ -256,6 +259,9 @@ async fn anticheat_fly_speed_nofall_reach_badpackets_and_kick_e2e() -> anyhow::R
             _ => None,
         })
         .await?;
+    cheater
+        .send_position_and_look(0.5, 4.0, 0.5, 0.0, 0.0, true)
+        .await?;
     handle.teleport_player(victim_uuid, Location::new(10.5, 4.0, 0.5, 0.0, 0.0, true))?;
     let (_, _) = victim
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
@@ -265,7 +271,10 @@ async fn anticheat_fly_speed_nofall_reach_badpackets_and_kick_e2e() -> anyhow::R
             _ => None,
         })
         .await?;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    victim
+        .send_position_and_look(10.5, 4.0, 0.5, 0.0, 0.0, true)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
 
     let _ = victim.collect_for(Duration::from_millis(80), true).await?;
     cheater
@@ -300,8 +309,12 @@ async fn anticheat_fly_speed_nofall_reach_badpackets_and_kick_e2e() -> anyhow::R
         })
         .await?;
     assert!(
-        kick_reason.contains("[反作弊]") && kick_reason.contains(CheckType::BadPackets.display_name_zh()),
-        "unexpected kick reason: {kick_reason}"
+        kick_reason.contains("疑似作弊")
+            && !kick_reason.contains("BadPackets")
+            && !kick_reason.contains("异常发包")
+            && !kick_reason.contains("VL")
+            && !kick_reason.contains("[反作弊]"),
+        "kick reason must be generic without leaking check name or VL: {kick_reason}"
     );
     assert!(
         punish_log
@@ -494,5 +507,117 @@ async fn anticheat_bedfucker_encased_bed_and_admin_commands_e2e() -> anyhow::Res
     admin.disconnect().await?;
     hacker.disconnect().await?;
     server.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anticheat_auto_ban_reason_is_generic_zh_and_en_e2e() -> anyhow::Result<()> {
+    let has_cjk = |s: &str| s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+
+    for lang in [ServerLanguage::Zh, ServerLanguage::En] {
+        let mut ac_cfg = AnticheatConfig::default();
+        ac_cfg.checks.insert(
+            "badpackets".to_string(),
+            AnticheatCheckConfig::new(true, 3.0, 1.0, "ban"),
+        );
+
+        let mut cfg = ServerConfig::default_for_language(lang);
+        cfg.anticheat = ac_cfg;
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.view_distance = 2;
+        cfg.plugins.enabled = false;
+
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()?
+            .start()?;
+        server
+            .world()
+            .set_spawn_location(Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true));
+
+        let addr = server.local_addr();
+        let punish_log: Arc<Mutex<Vec<(Uuid, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let pl = Arc::clone(&punish_log);
+            server
+                .plugin_events()
+                .register::<AnticheatPunishEvent, _>("ac_ban_test", EventPriority::Monitor, move |ev| {
+                    pl.lock()
+                        .unwrap()
+                        .push((ev.uuid, ev.check_name.clone(), ev.action.clone()));
+                });
+        }
+
+        let player_name = if lang.is_en() { "EnBannedBot" } else { "ZhBannedBot" };
+        let (mut cheater, _) = login_ready(addr, ProtocolVersion::V1_8_9, player_name).await?;
+        let cheater_uuid = cheater.uuid().expect("cheater uuid");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        for _ in 0..4 {
+            let _ = cheater.send_look(0.0, 120.0, true).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let (ban_disconnect, _) = cheater
+            .recv_until(Duration::from_secs(3), false, |pkt| match pkt {
+                PlayClientbound::Disconnect { reason } => Some(reason.to_plain_text()),
+                _ => None,
+            })
+            .await?;
+
+        let expected_reason = if lang.is_en() {
+            "Suspected cheating"
+        } else {
+            "疑似作弊"
+        };
+        assert!(
+            ban_disconnect.contains(expected_reason)
+                && !ban_disconnect.contains("BadPackets")
+                && !ban_disconnect.contains("异常发包")
+                && !ban_disconnect.contains("VL")
+                && (!lang.is_en() || !has_cjk(&ban_disconnect)),
+            "online ban disconnect leaked specific check/VL ({lang:?}): {ban_disconnect}"
+        );
+
+        // Persisted ban record must store strictly generic reason while internal event stays detailed.
+        let bans = server.list_bans();
+        let entry = bans
+            .iter()
+            .find(|b| b.uuid == Some(cheater_uuid))
+            .expect("auto-banned cheater must exist in server.list_bans()");
+        assert_eq!(entry.reason, expected_reason);
+        assert_eq!(entry.source, "AntiCheat");
+        assert!(
+            punish_log.lock().unwrap().iter().any(|(u, c, act)| {
+                *u == cheater_uuid
+                    && c == CheckType::BadPackets.localized_name(lang)
+                    && act == "ban"
+            }),
+            "AnticheatPunishEvent must still carry detailed check name for staff/audit"
+        );
+
+        // Reconnecting while banned must also receive strictly generic ban reason.
+        match MockMcClient::login_direct(addr, player_name, "127.0.0.1", addr.port()).await? {
+            LoginOutcome::Disconnected(reason) => {
+                let text = reason.to_plain_text();
+                assert!(
+                    text.contains(expected_reason)
+                        && !text.contains("BadPackets")
+                        && !text.contains("异常发包")
+                        && !text.contains("VL")
+                        && (!lang.is_en() || !has_cjk(&text)),
+                    "reconnect ban screen leaked specific check/VL ({lang:?}): {text}"
+                );
+            }
+            LoginOutcome::Success { .. } => {
+                anyhow::bail!("auto-banned player {player_name} must not be allowed to reconnect");
+            }
+        }
+
+        server.shutdown();
+    }
+
     Ok(())
 }

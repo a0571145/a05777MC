@@ -1337,7 +1337,115 @@ fn is_teleport_outbound(pkt: &OutboundPacket) -> bool {
     matches!(pkt, OutboundPacket::Play(inner) if matches!(**inner, PlayClientbound::PlayerPositionAndLook { .. }))
 }
 
+/// Resolves the Grim-style anticheat [`a05777mc_anticheat::TxEvent`] to anchor via a trailing
+/// `PlayClientbound::TransactionPing` (and performs immediate window/item-use state sync)
+/// for an outbound `PlayClientbound` packet sent to `player`.
+fn anticheat_tx_event_for_outbound(
+    server: &ServerInner,
+    player: &ConnectedPlayer,
+    pkt: &PlayClientbound,
+) -> Option<a05777mc_anticheat::TxEvent> {
+    use a05777mc_anticheat::TxEvent;
+
+    let uuid = player.profile.uuid;
+    let player_eid = player.entity_id.0;
+
+    match pkt {
+        PlayClientbound::EntityVelocity {
+            entity_id,
+            velocity_x,
+            velocity_y,
+            velocity_z,
+        } if entity_id.0 == player_eid => Some(TxEvent::Velocity {
+            vx: f64::from(*velocity_x) / 8000.0,
+            vy: f64::from(*velocity_y) / 8000.0,
+            vz: f64::from(*velocity_z) / 8000.0,
+            is_explosion: false,
+            grace_ticks: 0,
+        }),
+        PlayClientbound::Explosion {
+            player_vx,
+            player_vy,
+            player_vz,
+            ..
+        } if (*player_vx != 0.0 || *player_vy != 0.0 || *player_vz != 0.0)
+            && player_vx.is_finite()
+            && player_vy.is_finite()
+            && player_vz.is_finite() =>
+        {
+            Some(TxEvent::Velocity {
+                vx: f64::from(*player_vx),
+                vy: f64::from(*player_vy),
+                vz: f64::from(*player_vz),
+                is_explosion: true,
+                grace_ticks: 15,
+            })
+        }
+        PlayClientbound::EntityEffect {
+            entity_id,
+            effect_id,
+            amplifier,
+            duration,
+            ..
+        } if entity_id.0 == player_eid => Some(TxEvent::PotionAdd {
+            effect_id: *effect_id,
+            amplifier: *amplifier,
+            duration_ticks: *duration,
+        }),
+        PlayClientbound::RemoveEntityEffect {
+            entity_id,
+            effect_id,
+        } if entity_id.0 == player_eid => Some(TxEvent::PotionRemove {
+            effect_id: *effect_id,
+        }),
+        PlayClientbound::PlayerAbilities(abilities) => Some(TxEvent::Abilities {
+            allow_flying: abilities.allow_flying,
+            is_flying: abilities.flying,
+        }),
+        PlayClientbound::ChangeGameState { reason: 3, value } => {
+            if value.is_finite() && (0.0..=255.0).contains(value) {
+                GameMode::from_u8(*value as u8).map(TxEvent::Gamemode)
+            } else {
+                None
+            }
+        }
+        PlayClientbound::OpenWindow { window_id, .. } => {
+            server.anticheat.on_window_open(uuid, *window_id);
+            let _ = server
+                .anticheat
+                .set_using_item(uuid, false, server.anticheat.elapsed_ms());
+            None
+        }
+        PlayClientbound::CloseWindow { .. } => {
+            server.anticheat.on_window_close(uuid);
+            None
+        }
+        PlayClientbound::HeldItemChange { slot } => Some(TxEvent::HeldSlot(i16::from(*slot))),
+        PlayClientbound::Respawn { .. } => Some(TxEvent::HeldSlot(-1)),
+        PlayClientbound::KeepAlive { .. } => Some(TxEvent::PingMarker),
+        PlayClientbound::EntityStatus {
+            entity_id,
+            status: 9,
+        } if entity_id.0 == player_eid => {
+            let _ = server
+                .anticheat
+                .set_using_item(uuid, false, server.anticheat.elapsed_ms());
+            None
+        }
+        PlayClientbound::EntityMetadata { entity_id, .. } if entity_id.0 == player_eid => {
+            if player.active_item_use.lock().is_none() {
+                let _ = server
+                    .anticheat
+                    .set_using_item(uuid, false, server.anticheat.elapsed_ms());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 async fn buffer_play_cancellable(
+    server: &ServerInner,
     stream: &mut MinecraftStream<TcpStream>,
     translator: &mut VersionTranslator,
     outbound: &OutboundPacket,
@@ -1355,6 +1463,10 @@ async fn buffer_play_cancellable(
         }
         OutboundPacket::Play(pkt) => {
             let is_disconnect = matches!(**pkt, PlayClientbound::Disconnect { .. });
+            let keep_alive_id = match &**pkt {
+                PlayClientbound::KeepAlive { keep_alive_id } => Some(*keep_alive_id),
+                _ => None,
+            };
             let is_non_essential = matches!(
                 **pkt,
                 PlayClientbound::EntityEquipment { .. }
@@ -1411,7 +1523,55 @@ async fn buffer_play_cancellable(
                     }
                     Err(_) => return PlayWriteStatus::IoError,
                 }
-                if !is_disconnect && stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+                if !is_disconnect
+                    && keep_alive_id.is_none()
+                    && stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES
+                {
+                    let status = flush_play_cancellable(stream, player, shutdown_rx).await;
+                    if status != PlayWriteStatus::Ok {
+                        return status;
+                    }
+                }
+            }
+            if !is_disconnect {
+                if let Some(ka_id) = keep_alive_id {
+                    // Stamp actual socket-write time after any queued chunk/entity backlog drained,
+                    // right alongside the paired `TransactionPing(TxEvent::PingMarker)` below.
+                    player.record_keepalive_written(ka_id, Instant::now());
+                }
+                if let Some(tx_event) = anticheat_tx_event_for_outbound(server, player, pkt) {
+                    if let Some(tx_id) = server.anticheat.next_transaction_id(player.profile.uuid) {
+                        server.anticheat.record_outbound_transaction(
+                            player.profile.uuid,
+                            tx_id,
+                            tx_event,
+                        );
+                        if keep_alive_id.is_some() {
+                            server
+                                .anticheat
+                                .mark_keepalive_pair_tx(player.profile.uuid, tx_id);
+                        }
+                        if let Ok(tx_frames) = translator
+                            .encode_play_clientbound(&PlayClientbound::TransactionPing { id: tx_id })
+                        {
+                            for (id, payload) in tx_frames {
+                                if stream.buffer_raw_packet(id, &payload).is_err() {
+                                    return PlayWriteStatus::IoError;
+                                }
+                                if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+                                    let status =
+                                        flush_play_cancellable(stream, player, shutdown_rx).await;
+                                    if status != PlayWriteStatus::Ok {
+                                        return status;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if keep_alive_id.is_some()
+                    && stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES
+                {
                     let status = flush_play_cancellable(stream, player, shutdown_rx).await;
                     if status != PlayWriteStatus::Ok {
                         return status;
@@ -2535,6 +2695,11 @@ async fn handle_login_and_play(
     player_raw.language = lang;
     let player_arc = Arc::new(player_raw);
     {
+        let initial_loaded: Vec<ChunkPos> =
+            player_arc.state.read().loaded_chunks.iter().copied().collect();
+        player_arc.record_loaded_chunks_sent(&initial_loaded, server.anticheat.elapsed_ms());
+    }
+    {
         let mut sent_tab = player_arc.sent_tab_players.lock();
         sent_tab.insert(profile.uuid);
         for &u in &seen_in_initial_tab {
@@ -2545,6 +2710,9 @@ async fn handle_login_and_play(
         .pending_keep_alives
         .write()
         .push_back((initial_ka_id, initial_ka_sent_at));
+    if legacy_join_payload.is_none() {
+        player_arc.record_keepalive_written(initial_ka_id, initial_ka_sent_at);
+    }
     // Register anticheat state BEFORE promoting into `server.players` so concurrent ticks or
     // plugin callbacks observing the player can never race with initial anticheat registration.
     server.anticheat.on_player_join(
@@ -2648,6 +2816,34 @@ async fn handle_login_and_play(
                 "failed to buffer initial `< 1.20.2` Play join burst"
             );
             initial_buffer_failed = true;
+        } else {
+            player_arc.record_keepalive_written(initial_ka_id, Instant::now());
+        }
+    }
+
+    // Grim-style initial transaction ping marker right AFTER `PlayerListHeaderAndFooter`
+    // (0 extra bytes before JoinGame, no-op when anticheat is disabled) so `tx_tracker.is_active()`
+    // activates immediately on the first round-trip after login across all protocol versions.
+    if !initial_buffer_failed {
+        if let Some(tx_id) = server.anticheat.next_transaction_id(profile.uuid) {
+            server.anticheat.record_outbound_transaction(
+                profile.uuid,
+                tx_id,
+                a05777mc_anticheat::TxEvent::PingMarker,
+            );
+            if let Err(err) = buffer_translated_only(
+                &mut stream,
+                &mut translator,
+                &PlayClientbound::TransactionPing { id: tx_id },
+            ) {
+                tracing::warn!(
+                    player = %player_arc.profile.name,
+                    version = %version,
+                    error = %err,
+                    "failed to buffer initial anticheat TransactionPing"
+                );
+                initial_buffer_failed = true;
+            }
         }
     }
 
@@ -2753,6 +2949,7 @@ async fn handle_login_and_play(
             }
             let is_disconnect = is_disconnect_outbound(&pkt);
             match buffer_play_cancellable(
+                &server,
                 &mut stream,
                 &mut translator,
                 &pkt,
@@ -2894,6 +3091,7 @@ async fn handle_login_and_play(
                             unconfirmed_tp_since = None;
                         }
                         match buffer_play_cancellable(
+                            &server,
                             &mut stream,
                             &mut translator,
                             &pkt,
@@ -2958,6 +3156,7 @@ async fn handle_login_and_play(
                                 unconfirmed_tp_since = None;
                             }
                             match buffer_play_cancellable(
+                                &server,
                                 &mut stream,
                                 &mut translator,
                                 &next_pkt,
@@ -6495,6 +6694,508 @@ mod tests {
         // Keep witness connected across both checks above, then shut down cleanly.
         assert!(witness_stream.get_ref().peer_addr().is_ok());
         drop(witness_stream);
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn wave4a_transaction_ping_bracketing_1_8_9_and_1_21_4_and_disabled() {
+        use crate::server::ServerBuilder;
+        use a05777mc_protocol::PacketWriter;
+        use a05777mc_types::{offline_uuid, ServerConfig};
+
+        // 1. Anticheat enabled: verify initial PingMarker + state-packet TransactionPing bracketing
+        //    on both 1.8.9 (ConfirmTransaction 0x32) and 1.21.4 (CommonPing).
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+        let inner = running.server_inner_for_test();
+
+        // --- 1a. Minecraft 1.8.9 (Protocol 47) ---
+        {
+            let uuid = offline_uuid("TxPing189");
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: 47,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut lw = PacketWriter::new();
+            lw.write_string("TxPing189");
+            stream.write_raw_packet(0x00, lw.as_slice()).await.unwrap();
+
+            let (succ_id, _) = tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(succ_id, 0x02, "expected LoginSuccess on 1.8.9");
+
+            // Read initial Play burst: NO TransactionPing before PlayerListHeaderAndFooter (0x47),
+            // then initial TransactionPing (0x32, window=0, action<0, accepted=false) right after!
+            let mut saw_join = false;
+            let mut saw_tx_before_footer = false;
+            let mut saw_footer = false;
+            let mut initial_tx_id = None;
+            for _ in 0..128 {
+                let (pid, payload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if pid == 0x01 {
+                    saw_join = true;
+                } else if pid == 0x47 {
+                    saw_footer = true;
+                } else if pid == 0x32 {
+                    let mut r = PacketReader::new(&payload);
+                    let wid = r.read_i8().unwrap();
+                    let act = r.read_i16().unwrap();
+                    let acc = r.read_bool().unwrap();
+                    if wid == 0 && act < 0 && !acc {
+                        if !saw_footer {
+                            saw_tx_before_footer = true;
+                        } else {
+                            initial_tx_id = Some(i32::from(act));
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(saw_join && saw_footer);
+            assert!(
+                !saw_tx_before_footer,
+                "initial TransactionPing must be buffered AFTER PlayerListHeaderAndFooter"
+            );
+            let tx0 = initial_tx_id.expect("expected initial PingMarker TransactionPing on 1.8.9");
+            assert!(tx0 < 0);
+
+            // Reply with 1.8.9 ConfirmTransaction (0x0F) -> activates tx_tracker!
+            let mut pw = PacketWriter::new();
+            pw.write_i8(0);
+            pw.write_i16(tx0 as i16);
+            pw.write_bool(true);
+            stream.write_raw_packet(0x0F, pw.as_slice()).await.unwrap();
+
+            for _ in 0..50 {
+                if inner.anticheat.has_active_transactions(uuid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                inner.anticheat.has_active_transactions(uuid),
+                "1.8.9 TransactionPong must activate TransactionTracker"
+            );
+
+            // Queue state packets directly on the player and verify each emits a trailing TransactionPing:
+            // EntityVelocity (self), Explosion (non-zero), EntityEffect (self), RemoveEntityEffect (self),
+            // PlayerAbilities, ChangeGameState(3), KeepAlive; plus non-self EntityVelocity (no ping).
+            let player = inner.player(uuid).expect("player online");
+            let self_eid = player.entity_id;
+            let other_eid = EntityId(self_eid.0 + 999);
+            player.send(PlayClientbound::EntityVelocity {
+                entity_id: other_eid,
+                velocity_x: 1000,
+                velocity_y: 2000,
+                velocity_z: 0,
+            });
+            player.send(PlayClientbound::EntityVelocity {
+                entity_id: self_eid,
+                velocity_x: 1600,
+                velocity_y: 2880,
+                velocity_z: 0,
+            });
+            player.send(PlayClientbound::Explosion {
+                x: 0.0,
+                y: 4.0,
+                z: 0.0,
+                radius: 2.0,
+                records: Vec::new(),
+                player_vx: 0.25,
+                player_vy: 0.5,
+                player_vz: 0.0,
+            });
+            player.send(PlayClientbound::EntityEffect {
+                entity_id: self_eid,
+                effect_id: 1,
+                amplifier: 1,
+                duration: 200,
+                hide_particles: false,
+            });
+            player.send(PlayClientbound::RemoveEntityEffect {
+                entity_id: self_eid,
+                effect_id: 1,
+            });
+            player.send(PlayClientbound::PlayerAbilities(
+                PlayerAbilities::from_gamemode(GameMode::Survival),
+            ));
+            player.send(PlayClientbound::ChangeGameState {
+                reason: 3,
+                value: 0.0,
+            });
+            player.send(PlayClientbound::KeepAlive { keep_alive_id: 777 });
+
+            // Read wire sequence: expect 7 trailing TransactionPings (one immediately AFTER each
+            // of the 7 self/state packets, and ZERO after other_eid EntityVelocity).
+            let mut state_and_tx: Vec<i32> = Vec::new();
+            let mut tx_ids: Vec<i32> = Vec::new();
+            while tx_ids.len() < 7 {
+                let (pid, payload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                match pid {
+                    0x12 | 0x27 | 0x1D | 0x1E | 0x39 | 0x2B | 0x00 => {
+                        state_and_tx.push(pid);
+                    }
+                    0x32 => {
+                        let mut r = PacketReader::new(&payload);
+                        let wid = r.read_i8().unwrap();
+                        let act = r.read_i16().unwrap();
+                        let acc = r.read_bool().unwrap();
+                        if wid == 0 && act < 0 && !acc {
+                            state_and_tx.push(0x32);
+                            tx_ids.push(i32::from(act));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                state_and_tx,
+                vec![
+                    0x12, // other_eid velocity (NO trailing 0x32!)
+                    0x12, 0x32, // self EntityVelocity + TransactionPing
+                    0x27, 0x32, // Explosion + TransactionPing
+                    0x1D, 0x32, // EntityEffect + TransactionPing
+                    0x1E, 0x32, // RemoveEntityEffect + TransactionPing
+                    0x39, 0x32, // PlayerAbilities + TransactionPing
+                    0x2B, 0x32, // ChangeGameState(3) + TransactionPing
+                    0x00, 0x32, // KeepAlive + TransactionPing
+                ]
+            );
+
+            // Echo all 7 pongs in FIFO order -> zero BadPackets anomalies!
+            for tid in tx_ids {
+                let mut pw = PacketWriter::new();
+                pw.write_i8(0);
+                pw.write_i16(tid as i16);
+                pw.write_bool(true);
+                stream.write_raw_packet(0x0F, pw.as_slice()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(
+                inner.anticheat.get_violations(uuid).is_empty(),
+                "valid FIFO TransactionPong sequence must produce 0 violations: {:?}",
+                inner.anticheat.get_violations(uuid)
+            );
+        }
+
+        // --- 1b. Minecraft 1.21.4 (Protocol 769) CommonPing / Pong ---
+        {
+            let ver = ProtocolVersion::V1_21_4;
+            let uuid = offline_uuid("TxPing1214");
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = MinecraftStream::new(tcp);
+            stream
+                .write_packet(&HandshakingServerbound::Handshake {
+                    protocol_version: ver.protocol,
+                    server_address: "127.0.0.1".to_string(),
+                    server_port: addr.port(),
+                    next_state: NextState::Login,
+                })
+                .await
+                .unwrap();
+            let mut lw = PacketWriter::new();
+            lw.write_string("TxPing1214");
+            lw.write_uuid(&uuid);
+            stream.write_raw_packet(0x00, lw.as_slice()).await.unwrap();
+            let (succ_id, _) = stream.read_raw_packet().await.unwrap();
+            assert_eq!(succ_id, 0x02);
+            stream
+                .write_raw_packet(LoginAcknowledged::packet_id(), &[])
+                .await
+                .unwrap();
+            // Config phase: reply KnownPacks then FinishConfiguration
+            loop {
+                let (cid, cpayload) = stream.read_raw_packet().await.unwrap();
+                match ConfigClientbound::decode(cid, &cpayload, ver).unwrap() {
+                    ConfigClientbound::ClientboundKnownPacks { packs } => {
+                        let (id, pl) =
+                            ConfigServerbound::ServerboundKnownPacks { packs }.encode(ver);
+                        stream.write_raw_packet(id, &pl).await.unwrap();
+                    }
+                    ConfigClientbound::FinishConfiguration => {
+                        let (id, pl) =
+                            ConfigServerbound::AcknowledgeFinishConfiguration.encode(ver);
+                        stream.write_raw_packet(id, &pl).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let cb = ver.clientbound_ids();
+            let sb = ver.serverbound_ids();
+            let mut saw_footer = false;
+            let mut ping_id = None;
+            for _ in 0..128 {
+                let (pid, payload) =
+                    tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if pid == cb.player_list_header_footer {
+                    saw_footer = true;
+                } else if pid == cb.ping {
+                    assert!(
+                        saw_footer,
+                        "1.21.4 initial CommonPing must arrive AFTER PlayerListHeaderAndFooter"
+                    );
+                    let mut r = PacketReader::new(&payload);
+                    ping_id = Some(r.read_i32().unwrap());
+                    break;
+                }
+            }
+            let tid = ping_id.expect("expected initial 1.21.4 CommonPing");
+            assert!(tid < 0);
+            stream
+                .write_raw_packet(sb.pong, &tid.to_be_bytes())
+                .await
+                .unwrap();
+            for _ in 0..50 {
+                if inner.anticheat.has_active_transactions(uuid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                inner.anticheat.has_active_transactions(uuid),
+                "1.21.4 Pong must activate TransactionTracker"
+            );
+        }
+
+        running.shutdown();
+        running.wait_stopped().await;
+
+        // 2. Anticheat disabled: ZERO TransactionPing emitted on login or outbound velocity!
+        let mut cfg_off = ServerConfig::default();
+        cfg_off.network.bind_address = "127.0.0.1:0".to_string();
+        cfg_off.network.online_mode = false;
+        cfg_off.network.compression_threshold = -1;
+        cfg_off.plugins.enabled = false;
+        cfg_off.anticheat.enabled = false;
+        cfg_off.world.view_distance = 2;
+        let running_off = ServerBuilder::new(cfg_off)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr_off = running_off.local_addr();
+        let inner_off = running_off.server_inner_for_test();
+        let uuid_off = offline_uuid("TxDisabled189");
+
+        let tcp = TcpStream::connect(addr_off).await.unwrap();
+        let mut stream = MinecraftStream::new(tcp);
+        stream
+            .write_packet(&HandshakingServerbound::Handshake {
+                protocol_version: 47,
+                server_address: "127.0.0.1".to_string(),
+                server_port: addr_off.port(),
+                next_state: NextState::Login,
+            })
+            .await
+            .unwrap();
+        let mut lw = PacketWriter::new();
+        lw.write_string("TxDisabled189");
+        stream.write_raw_packet(0x00, lw.as_slice()).await.unwrap();
+        assert_eq!(stream.read_raw_packet().await.unwrap().0, 0x02);
+        loop {
+            let (pid, _) = stream.read_raw_packet().await.unwrap();
+            assert_ne!(pid, 0x32, "anticheat disabled must not emit TransactionPing");
+            if pid == 0x47 {
+                break;
+            }
+        }
+        let player_off = inner_off.player(uuid_off).unwrap();
+        player_off.send(PlayClientbound::EntityVelocity {
+            entity_id: player_off.entity_id,
+            velocity_x: 1000,
+            velocity_y: 2000,
+            velocity_z: 0,
+        });
+        player_off.send(PlayClientbound::KeepAlive { keep_alive_id: 99 });
+        let mut saw_ka = false;
+        while !saw_ka {
+            let (pid, _) = tokio::time::timeout(Duration::from_secs(2), stream.read_raw_packet())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                pid, 0x32,
+                "anticheat disabled must never bracket outbound packets with TransactionPing"
+            );
+            if pid == 0x00 {
+                saw_ka = true;
+            }
+        }
+
+        running_off.shutdown();
+        running_off.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn fp_w3_held_slot_respawn_tx_bracketing_and_keepalive_written_timestamp() {
+        use crate::server::ServerBuilder;
+        use a05777mc_protocol::PacketWriter;
+        use a05777mc_types::{offline_uuid, Difficulty, Dimension, ServerConfig};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        cfg.anticheat.auto_kick_enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+        let inner = running.server_inner_for_test();
+
+        let uuid = offline_uuid("FpW3Proto189");
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = MinecraftStream::new(tcp);
+        stream
+            .write_packet(&HandshakingServerbound::Handshake {
+                protocol_version: 47,
+                server_address: "127.0.0.1".to_string(),
+                server_port: addr.port(),
+                next_state: NextState::Login,
+            })
+            .await
+            .unwrap();
+        let mut lw = PacketWriter::new();
+        lw.write_string("FpW3Proto189");
+        stream.write_raw_packet(0x00, lw.as_slice()).await.unwrap();
+        assert_eq!(stream.read_raw_packet().await.unwrap().0, 0x02);
+
+        let mut initial_tx_id = None;
+        while initial_tx_id.is_none() {
+            let (pid, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if pid == 0x32 {
+                let mut r = PacketReader::new(&payload);
+                let wid = r.read_i8().unwrap();
+                let act = r.read_i16().unwrap();
+                let acc = r.read_bool().unwrap();
+                if wid == 0 && act < 0 && !acc {
+                    initial_tx_id = Some(act);
+                }
+            }
+        }
+        let tx0 = initial_tx_id.unwrap();
+        let mut pw = PacketWriter::new();
+        pw.write_i8(0);
+        pw.write_i16(tx0);
+        pw.write_bool(true);
+        stream.write_raw_packet(0x0F, pw.as_slice()).await.unwrap();
+        for _ in 0..30 {
+            if inner.anticheat.has_active_transactions(uuid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(inner.anticheat.has_active_transactions(uuid));
+
+        let player = inner.player(uuid).expect("player online");
+        player.send(PlayClientbound::HeldItemChange { slot: 4 });
+        player.send(PlayClientbound::Respawn {
+            dimension: Dimension::Overworld,
+            difficulty: Difficulty::Normal,
+            gamemode: GameMode::Survival,
+            level_type: "default".to_string(),
+        });
+        player.send(PlayClientbound::KeepAlive { keep_alive_id: 909 });
+
+        let mut seq = Vec::new();
+        let mut tx_ids = Vec::new();
+        while tx_ids.len() < 3 {
+            let (pid, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match pid {
+                0x09 | 0x07 | 0x00 => seq.push(pid),
+                0x32 => {
+                    let mut r = PacketReader::new(&payload);
+                    let wid = r.read_i8().unwrap();
+                    let act = r.read_i16().unwrap();
+                    let acc = r.read_bool().unwrap();
+                    if wid == 0 && act < 0 && !acc {
+                        seq.push(0x32);
+                        tx_ids.push(act);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seq,
+            vec![
+                0x09, 0x32, // HeldItemChange + TxEvent::HeldSlot(4)
+                0x07, 0x32, // Respawn + TxEvent::HeldSlot(-1)
+                0x00, 0x32, // KeepAlive + paired PingMarker
+            ]
+        );
+        assert!(
+            player.take_keepalive_written(909).is_some(),
+            "connection.rs must record socket-write timestamp for outbound KeepAlive(909)"
+        );
+
+        // Echo all 3 TransactionPongs in FIFO order -> zero BadPackets violations!
+        for tid in tx_ids {
+            let mut pong = PacketWriter::new();
+            pong.write_i8(0);
+            pong.write_i16(tid);
+            pong.write_bool(true);
+            stream.write_raw_packet(0x0F, pong.as_slice()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            inner.anticheat.get_violations(uuid).is_empty(),
+            "TxEvent::HeldSlot + paired KeepAlive pongs must produce 0 violations: {:?}",
+            inner.anticheat.get_violations(uuid)
+        );
+
         running.shutdown();
         running.wait_stopped().await;
     }

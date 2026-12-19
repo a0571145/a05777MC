@@ -239,6 +239,7 @@ pub const fn is_stateless_play_clientbound(pkt: &PlayClientbound) -> bool {
             | PlayClientbound::ChunkBatchStart
             | PlayClientbound::ChunkBatchFinished { .. }
             | PlayClientbound::PongResponse { .. }
+            | PlayClientbound::TransactionPing { .. }
             | PlayClientbound::UpdateTags
     ) || matches!(
         pkt,
@@ -3033,6 +3034,16 @@ impl VersionTranslator {
                     out.push((ids.confirm_transaction, w.into_inner()));
                 }
             }
+            PlayClientbound::TransactionPing { id } => {
+                if ver.protocol < 755 {
+                    if ids.confirm_transaction != NO_PACKET_ID {
+                        let [hi, lo] = (*id as i16).to_be_bytes();
+                        out.push((ids.confirm_transaction, vec![0, hi, lo, 0]));
+                    }
+                } else if ids.ping != NO_PACKET_ID {
+                    out.push((ids.ping, id.to_be_bytes().to_vec()));
+                }
+            }
             PlayClientbound::PlayerListItem(action) => {
                 out.extend(encode_player_list_modern(action, ver, ids));
             }
@@ -3321,18 +3332,29 @@ impl VersionTranslator {
         let mut r = PacketReader::new(payload);
         if self.version.is_native_1_8_9() {
             // Clear right-click burst deduplication windows on any unrelated packet.
-            if packet_id != 0x08 && packet_id != 0x0A {
+            if packet_id != 0x08 && packet_id != 0x0A && packet_id != 0x0F {
                 self.last_use_item_on = None;
             }
-            if packet_id != 0x02 && packet_id != 0x0A {
+            if packet_id != 0x02 && packet_id != 0x0A && packet_id != 0x0F {
                 self.last_interact_at = None;
             }
             match packet_id {
                 // 0x0F ConfirmTransaction: window_id i8, action_number i16, accepted bool
                 0x0F => {
-                    let _window_id = r.read_i8()?;
-                    let _action_number = r.read_i16()?;
+                    let window_id = r.read_i8()?;
+                    let action_number = r.read_i16()?;
                     let _accepted = r.read_bool()?;
+                    if !r.is_empty() {
+                        return Err(ProtocolError::InvalidFrame(format!(
+                            "trailing {} bytes in 1.8.9 ConfirmTransaction",
+                            r.remaining()
+                        )));
+                    }
+                    if window_id == 0 && (-32000..0).contains(&action_number) {
+                        return Ok(Some(PlayServerbound::TransactionPong {
+                            id: i32::from(action_number),
+                        }));
+                    }
                     return Ok(None);
                 }
                 // 0x11 EnchantItem: window_id i8, enchantment i8
@@ -3404,14 +3426,19 @@ impl VersionTranslator {
         let ids = self.sb_ids;
 
         // Clear right-click burst deduplication windows on any unrelated packet.
-        if packet_id != ids.use_item
+        let is_tx_pong_id = (ids.confirm_transaction != NO_PACKET_ID
+            && packet_id == ids.confirm_transaction)
+            || (ids.pong != NO_PACKET_ID && packet_id == ids.pong);
+        if !is_tx_pong_id
+            && packet_id != ids.use_item
             && packet_id != ids.player_block_placement
             && packet_id != ids.animation
             && (ids.punch == NO_PACKET_ID || packet_id != ids.punch)
         {
             self.last_use_item_on = None;
         }
-        if packet_id != ids.use_entity
+        if !is_tx_pong_id
+            && packet_id != ids.use_entity
             && packet_id != ids.animation
             && (ids.punch == NO_PACKET_ID || packet_id != ids.punch)
         {
@@ -3470,11 +3497,39 @@ impl VersionTranslator {
             return Ok(None);
         }
 
+        if ids.confirm_transaction != NO_PACKET_ID && packet_id == ids.confirm_transaction {
+            let window_id = r.read_i8()?;
+            let action_number = r.read_i16()?;
+            let _accepted = r.read_bool()?;
+            if !r.is_empty() {
+                return Err(ProtocolError::InvalidFrame(format!(
+                    "trailing {} bytes in ConfirmTransaction for {ver}",
+                    r.remaining()
+                )));
+            }
+            if window_id == 0 && (-32000..0).contains(&action_number) {
+                return Ok(Some(PlayServerbound::TransactionPong {
+                    id: i32::from(action_number),
+                }));
+            }
+            return Ok(None);
+        }
+
+        if ids.pong != NO_PACKET_ID && packet_id == ids.pong {
+            let id = r.read_i32()?;
+            if !r.is_empty() {
+                return Err(ProtocolError::InvalidFrame(format!(
+                    "trailing {} bytes in Pong for {ver}",
+                    r.remaining()
+                )));
+            }
+            return Ok(Some(PlayServerbound::TransactionPong { id }));
+        }
+
         if (ids.chunk_batch_received != NO_PACKET_ID && packet_id == ids.chunk_batch_received)
             || (ids.player_loaded != NO_PACKET_ID && packet_id == ids.player_loaded)
             || (ids.acknowledge_message != NO_PACKET_ID && packet_id == ids.acknowledge_message)
             || (ids.chat_session_update != NO_PACKET_ID && packet_id == ids.chat_session_update)
-            || (ids.pong != NO_PACKET_ID && packet_id == ids.pong)
         {
             return Ok(None);
         }
@@ -3728,15 +3783,9 @@ impl VersionTranslator {
                     });
                 }
                 let face = raw_face as i8;
-                let cx = (r.read_f32()? * 16.0).round().clamp(0.0, 15.0) as u8;
-                let fy = r.read_f32()?.clamp(0.0, 1.0);
-                // Vanilla slabs/stairs/trapdoors use strict `hit_y > 0.5` for upper half (`cursor_y >= 8`).
-                let cy = if fy <= 0.5 {
-                    (fy * 16.0).floor().min(7.0) as u8
-                } else {
-                    (fy * 16.0).ceil().clamp(8.0, 15.0) as u8
-                };
-                let cz = (r.read_f32()? * 16.0).round().clamp(0.0, 15.0) as u8;
+                let cx = encode_modern_cursor(r.read_f32()?);
+                let cy = encode_modern_cursor(r.read_f32()?);
+                let cz = encode_modern_cursor(r.read_f32()?);
                 let _inside_block = r.read_bool()?;
                 if ver.protocol >= 768 {
                     let _world_border_hit = r.read_bool()?;
@@ -3772,22 +3821,17 @@ impl VersionTranslator {
                 let face = raw_face as i8;
                 let hand = r.read_varint()?;
                 let cx = if ver.protocol >= 315 {
-                    (r.read_f32()? * 16.0).round().clamp(0.0, 15.0) as u8
+                    encode_modern_cursor(r.read_f32()?)
                 } else {
                     r.read_u8()?
                 };
                 let cy = if ver.protocol >= 315 {
-                    let fy = r.read_f32()?.clamp(0.0, 1.0);
-                    if fy <= 0.5 {
-                        (fy * 16.0).floor().min(7.0) as u8
-                    } else {
-                        (fy * 16.0).ceil().clamp(8.0, 15.0) as u8
-                    }
+                    encode_modern_cursor(r.read_f32()?)
                 } else {
                     r.read_u8()?
                 };
                 let cz = if ver.protocol >= 315 {
-                    (r.read_f32()? * 16.0).round().clamp(0.0, 15.0) as u8
+                    encode_modern_cursor(r.read_f32()?)
                 } else {
                     r.read_u8()?
                 };
@@ -5747,6 +5791,7 @@ fn encode_teams_modern(
             w.write_i8(0);
             write_team_params(
                 w,
+                team_name,
                 display_name,
                 prefix,
                 suffix,
@@ -5776,6 +5821,7 @@ fn encode_teams_modern(
             w.write_i8(2);
             write_team_params(
                 w,
+                team_name,
                 display_name,
                 prefix,
                 suffix,
@@ -5810,9 +5856,22 @@ fn encode_teams_modern(
     }
 }
 
+/// Quantizes a `1.11+` (`>= 315`) `PlayerBlockPlacement` float cursor coordinate into `1.8.9`'s
+/// `0..=16` scale (`1.0 -> 16`), encoding non-finite or out-of-range values as `255` so downstream
+/// `BadPackets` validation rejects malformed floats instead of silently clamping them.
+#[inline]
+fn encode_modern_cursor(f: f32) -> u8 {
+    if !f.is_finite() || !(-0.01..=1.01).contains(&f) {
+        255
+    } else {
+        (f * 16.0).round().clamp(0.0, 16.0) as u8
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_team_params(
     w: &mut PacketWriter,
+    team_name: &str,
     display_name: &str,
     prefix: &str,
     suffix: &str,
@@ -5821,6 +5880,11 @@ fn write_team_params(
     color: i8,
     ver: ProtocolVersion,
 ) {
+    // NPC scoreboard team (`_a05777mc_npcs`) sets `collisionRule = never` on 1.9+ (`>= 107`) so
+    // Lobby and BedWars Shop/Upgrade NPCs never push modern clients into movement false flags.
+    let no_collision = team_name == "_a05777mc_npcs";
+    let collision_varint = if no_collision { 1 } else { 0 }; // 0 = Always, 1 = Never
+    let collision_str = if no_collision { "never" } else { "always" };
     if ver.protocol >= 776 {
         // 26.2+ (>= 776): display_name, prefix, suffix, name_tag_visibility(VarInt),
         // collision_rule(VarInt), color(BOOL_OPTIONAL_VAR_INT: 0..=15 only), friendly_flags(i8).
@@ -5835,7 +5899,7 @@ fn write_team_params(
             _ => 0,
         };
         w.write_varint(vis);
-        w.write_varint(0); // CollisionRule::Always
+        w.write_varint(collision_varint);
         if (0..=15).contains(&color) {
             w.write_bool(true);
             w.write_varint(color as i32);
@@ -5855,10 +5919,10 @@ fn write_team_params(
                 _ => 0,
             };
             w.write_varint(vis);
-            w.write_varint(0); // CollisionRule::Always
+            w.write_varint(collision_varint);
         } else {
             w.write_string(name_tag_visibility);
-            w.write_string("always");
+            w.write_string(collision_str);
         }
         w.write_varint(if (0..=21).contains(&color) {
             color as i32
@@ -5879,7 +5943,7 @@ fn write_team_params(
             name_tag_visibility,
             32,
         ));
-        w.write_string("always");
+        w.write_string(collision_str);
         w.write_i8(color);
     }
 }
@@ -12912,5 +12976,291 @@ mod tests {
                 value: 256
             })
         ));
+    }
+
+    #[test]
+    fn transaction_ping_pong_across_all_protocols() {
+        let mut protocols: Vec<i32> = (47..=ProtocolVersion::LATEST_KNOWN_PROTOCOL)
+            .filter(|&p| ProtocolVersion::is_known_protocol(p))
+            .collect();
+        protocols.push(ProtocolVersion::LATEST_KNOWN_PROTOCOL + 1);
+
+        assert!(is_stateless_play_clientbound(&PlayClientbound::TransactionPing { id: -1 }));
+
+        for p in protocols {
+            let ver = ProtocolVersion::from_protocol(p).unwrap();
+            let cb = ver.clientbound_ids();
+            let sb = ver.serverbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+
+            // 1. S->C TransactionPing encoding (stateful & stateless paths match).
+            let ping_id = if p < 755 { -321 } else { -123_456 };
+            let frames = tr
+                .encode_play_clientbound(&PlayClientbound::TransactionPing { id: ping_id })
+                .unwrap();
+            let stateless = encode_play_clientbound_raw_stateless(
+                ver,
+                &PlayClientbound::TransactionPing { id: ping_id },
+            )
+            .expect("TransactionPing must be stateless");
+            assert_eq!(frames, stateless, "stateless mismatch on {ver}");
+            assert_eq!(frames.len(), 1, "expected 1 TransactionPing frame on {ver}");
+
+            if p < 755 {
+                assert_eq!(frames[0].0, cb.confirm_transaction, "cb ping ID on {ver}");
+                let [hi, lo] = (ping_id as i16).to_be_bytes();
+                assert_eq!(frames[0].1, vec![0, hi, lo, 0], "cb ping payload on {ver}");
+
+                // 2. C->S TransactionPong (window_id=0, negative action_number) decodes cleanly.
+                let pong_payload = [0u8, hi, lo, 1u8];
+                assert_eq!(
+                    tr.decode_play_serverbound(sb.confirm_transaction, &pong_payload)
+                        .unwrap(),
+                    Some(PlayServerbound::TransactionPong { id: ping_id }),
+                    "sb pong decode on {ver}"
+                );
+
+                // Inventory ConfirmTransaction (positive action_number or non-zero window_id) -> Ok(None).
+                assert_eq!(
+                    tr.decode_play_serverbound(sb.confirm_transaction, &[0, 0, 1, 1])
+                        .unwrap(),
+                    None,
+                    "inventory ConfirmTransaction should be Ok(None) on {ver}"
+                );
+                assert_eq!(
+                    tr.decode_play_serverbound(sb.confirm_transaction, &[2, hi, lo, 1])
+                        .unwrap(),
+                    None,
+                    "non-zero window ConfirmTransaction should be Ok(None) on {ver}"
+                );
+
+                // Trailing bytes rejected.
+                assert!(
+                    tr.decode_play_serverbound(sb.confirm_transaction, &[0, hi, lo, 1, 0xFF])
+                        .is_err(),
+                    "trailing bytes must fail ConfirmTransaction on {ver}"
+                );
+            } else {
+                assert_eq!(frames[0].0, cb.ping, "cb ping ID on {ver}");
+                assert_eq!(
+                    frames[0].1,
+                    ping_id.to_be_bytes().to_vec(),
+                    "cb ping payload on {ver}"
+                );
+
+                // 2. C->S Pong (i32) decodes cleanly.
+                let pong_payload = ping_id.to_be_bytes();
+                assert_eq!(
+                    tr.decode_play_serverbound(sb.pong, &pong_payload).unwrap(),
+                    Some(PlayServerbound::TransactionPong { id: ping_id }),
+                    "sb pong decode on {ver}"
+                );
+
+                // Trailing bytes rejected.
+                let mut bad = pong_payload.to_vec();
+                bad.push(0xFF);
+                assert!(
+                    tr.decode_play_serverbound(sb.pong, &bad).is_err(),
+                    "trailing bytes must fail Pong on {ver}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn modern_cursor_quantization_and_confirm_transaction_range() {
+        // 1. Direct helper checks
+        assert_eq!(encode_modern_cursor(0.0), 0);
+        assert_eq!(encode_modern_cursor(0.5), 8);
+        assert_eq!(encode_modern_cursor(1.0), 16);
+        assert_eq!(encode_modern_cursor(1.25), 255);
+        assert_eq!(encode_modern_cursor(-0.5), 255);
+        assert_eq!(encode_modern_cursor(f32::NAN), 255);
+        assert_eq!(encode_modern_cursor(f32::INFINITY), 255);
+        assert_eq!(encode_modern_cursor(f32::NEG_INFINITY), 255);
+
+        // 2. Wire PlayerBlockPlacement across 1.12.2 (340), 1.14.4 (498), 1.21.4 (769), 26.3 (777)
+        for ver in [
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_14_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_3,
+        ] {
+            let sb = ver.serverbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+            let build_place = |fx: f32, fy: f32, fz: f32| -> Vec<u8> {
+                let mut pw = PacketWriter::new();
+                if ver.protocol >= 477 {
+                    pw.write_varint(0); // hand = main
+                    write_versioned_position(&mut pw, BlockPos::new(10, 64, 10), ver);
+                    pw.write_varint(1); // face = Up
+                    pw.write_f32(fx);
+                    pw.write_f32(fy);
+                    pw.write_f32(fz);
+                    pw.write_bool(false); // inside_block
+                    if ver.protocol >= 768 {
+                        pw.write_bool(false); // world_border_hit
+                    }
+                    if ver.protocol >= 759 {
+                        pw.write_varint(1); // sequence
+                    }
+                } else {
+                    write_versioned_position(&mut pw, BlockPos::new(10, 64, 10), ver);
+                    pw.write_varint(1); // face = Up
+                    pw.write_varint(0); // hand = main
+                    pw.write_f32(fx);
+                    pw.write_f32(fy);
+                    pw.write_f32(fz);
+                }
+                pw.into_inner()
+            };
+
+            // Legit top face (0.5, 1.0, 0.0) -> (8, 16, 0)
+            let ok_pkt = tr
+                .decode_play_serverbound(sb.player_block_placement, &build_place(0.5, 1.0, 0.0))
+                .unwrap();
+            assert_eq!(
+                ok_pkt,
+                Some(PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(10, 64, 10),
+                    face: 1,
+                    held_item: None,
+                    cursor_x: 8,
+                    cursor_y: 16,
+                    cursor_z: 0,
+                }),
+                "1.0f32 cursor must map to 16 on {ver}"
+            );
+
+            // Out-of-range 1.25f32 & NaN -> 255
+            let oob_pkt = tr
+                .decode_play_serverbound(
+                    sb.player_block_placement,
+                    &build_place(1.25, f32::NAN, f32::INFINITY),
+                )
+                .unwrap();
+            assert_eq!(
+                oob_pkt,
+                Some(PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(10, 64, 10),
+                    face: 1,
+                    held_item: None,
+                    cursor_x: 255,
+                    cursor_y: 255,
+                    cursor_z: 255,
+                }),
+                "out-of-range/non-finite float cursors must map to 255 on {ver}"
+            );
+        }
+
+        // 3. < 755 ConfirmTransaction ignores action_number outside -32000..0 (e.g. -32768, -32001)
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_16_4,
+        ] {
+            let sb = ver.serverbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+            for ignored in [i16::MIN, -32001, 0, 1] {
+                let [hi, lo] = ignored.to_be_bytes();
+                assert_eq!(
+                    tr.decode_play_serverbound(sb.confirm_transaction, &[0, hi, lo, 1])
+                        .unwrap(),
+                    None,
+                    "action_number={ignored} must be ignored on {ver}"
+                );
+            }
+            for accepted in [-32000i16, -1i16] {
+                let [hi, lo] = accepted.to_be_bytes();
+                assert_eq!(
+                    tr.decode_play_serverbound(sb.confirm_transaction, &[0, hi, lo, 1])
+                        .unwrap(),
+                    Some(PlayServerbound::TransactionPong {
+                        id: i32::from(accepted),
+                    }),
+                    "action_number={accepted} must decode as TransactionPong on {ver}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn npc_team_encodes_collision_rule_never_on_modern_protocols() {
+        let npc_pkt = PlayClientbound::Teams {
+            team_name: "_a05777mc_npcs".to_string(),
+            mode: TeamMode::Create {
+                display_name: String::new(),
+                prefix: String::new(),
+                suffix: String::new(),
+                friendly_fire: 0,
+                name_tag_visibility: "never".to_string(),
+                color: -1,
+                players: vec!["NPC_1".to_string()],
+            },
+        };
+
+        // 1.9–1.12.2 (107..393): legacy string collision_rule == "never"
+        for ver in [ProtocolVersion::V1_9, ProtocolVersion::V1_12_2] {
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&npc_pkt).unwrap();
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_string().unwrap(), "_a05777mc_npcs");
+            assert_eq!(r.read_i8().unwrap(), 0);
+            let _disp = r.read_string().unwrap();
+            let _pref = r.read_string().unwrap();
+            let _suff = r.read_string().unwrap();
+            let _ff = r.read_i8().unwrap();
+            assert_eq!(r.read_string().unwrap(), "never");
+            assert_eq!(
+                r.read_string().unwrap(),
+                "never",
+                "expected collisionRule=never on {ver}"
+            );
+        }
+
+        // 1.13–1.21.4 (393..770): string collision_rule == "never"
+        for ver in [ProtocolVersion::V1_16_4, ProtocolVersion::V1_21_4] {
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&npc_pkt).unwrap();
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_string().unwrap(), "_a05777mc_npcs");
+            assert_eq!(r.read_i8().unwrap(), 0);
+            let _disp = crate::multiversion::nbt_text::read_text_component(&mut r, ver).unwrap();
+            let _ff = r.read_i8().unwrap();
+            assert_eq!(r.read_string().unwrap(), "never");
+            assert_eq!(
+                r.read_string().unwrap(),
+                "never",
+                "expected collisionRule=never on {ver}"
+            );
+        }
+
+        // 1.21.5+ (770..776): VarInt collision_rule == 1 (Never)
+        {
+            let ver = ProtocolVersion::V1_21_5;
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&npc_pkt).unwrap();
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_string().unwrap(), "_a05777mc_npcs");
+            assert_eq!(r.read_i8().unwrap(), 0);
+            let _disp = crate::multiversion::nbt_text::read_text_component(&mut r, ver).unwrap();
+            let _ff = r.read_i8().unwrap();
+            assert_eq!(r.read_varint().unwrap(), 1); // Visibility::Never
+            assert_eq!(r.read_varint().unwrap(), 1); // CollisionRule::Never
+        }
+
+        // 26.2+ (>= 776): VarInt collision_rule == 1 (Never)
+        for ver in [ProtocolVersion::V26_2, ProtocolVersion::V26_3] {
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&npc_pkt).unwrap();
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_string().unwrap(), "_a05777mc_npcs");
+            assert_eq!(r.read_i8().unwrap(), 0);
+            let _disp = crate::multiversion::nbt_text::read_text_component(&mut r, ver).unwrap();
+            let _pref = crate::multiversion::nbt_text::read_text_component(&mut r, ver).unwrap();
+            let _suff = crate::multiversion::nbt_text::read_text_component(&mut r, ver).unwrap();
+            assert_eq!(r.read_varint().unwrap(), 1); // Visibility::Never
+            assert_eq!(r.read_varint().unwrap(), 1); // CollisionRule::Never
+        }
     }
 }

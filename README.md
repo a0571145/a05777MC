@@ -15,22 +15,22 @@
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
 > **Try it right now (no mods, no proxy):** Connect with any Minecraft Java Edition client from **1.8.9 to 26.4.1+** to `test.rustmc.dev`  
-> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.6`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.5 MiB / Windows 23.2 MiB)
+> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.7`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.7 MiB / Windows 23.5 MiB)
 
 ---
 
 ## 10-Second Quick Start
 
-No JVM, no ViaVersion, no external map pack download. Grab the `v0.0.6` bundle (includes `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` bundles under `plugins-cdylib/`, hub lobby, and 18 original BedWars maps) and launch:
+No JVM, no ViaVersion, no external map pack download. Grab the `v0.0.7` bundle (includes `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` bundles under `plugins-cdylib/`, hub lobby, and 18 original BedWars maps) and launch:
 
 ```bash
-# Linux x86_64 (12.5 MiB bundle)
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.6/a05777mc-v0.0.6-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.6-linux-x86_64.tar.gz && cd a05777mc-v0.0.6-linux-x86_64
+# Linux x86_64 (12.7 MiB bundle)
+curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.7/a05777mc-v0.0.7-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.7-linux-x86_64.tar.gz && cd a05777mc-v0.0.7-linux-x86_64
 ./start-en.sh    # or ./start.sh for Simplified Chinese
 ```
 
-On Windows, download [`a05777mc-v0.0.6-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.6/a05777mc-v0.0.6-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
+On Windows, download [`a05777mc-v0.0.7-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.7/a05777mc-v0.0.7-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
 
 > **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for instant local testing. Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (supports built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption).
 
@@ -40,7 +40,7 @@ On Windows, download [`a05777mc-v0.0.6-windows-x86_64.zip`](https://github.com/a
 
 Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion proxies, separate BedWars plugins, and manually sourced maps. `a05777MC` models the entire internal engine strictly around **Minecraft 1.8.9 (Protocol 47)** combat and block physics while translating newer clients at the connection edge.
 
-| Aspect | a05777MC (`v0.0.6`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
+| Aspect | a05777MC (`v0.0.7`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
 | :--- | :--- | :--- |
 | **Memory (200 players)** | `59.24 MiB` total RSS (`~0.115 MiB/player`) | Typically `2–4 GiB` JVM heap + proxy overhead |
 | **Cross-Version Support** | Native `1.8.9–26.4.1+` (51 versions) in-process, zero proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
@@ -90,10 +90,11 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 | **200-player single lobby** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB` (`~0.115 MiB/player`) | `521k+ pkt/s`, `0.00 MiB` leak drift across waves |
 | **160-player 10-arena BedWars** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` main-tick `fsync` stalls, auto idle-arena unload |
 
-**Engineering & `v0.0.5` / `v0.0.51` / `v0.0.6` Hardening:**
+**Engineering & `v0.0.5` / `v0.0.51` / `v0.0.6` / `v0.0.7` Hardening:**
 - **Performance:** Per-connection Tokio tasks with bounded `<= 32 B` `OutboundPacket` queues, SIMD `zlib-rs` thread-local reusable compressors, bounded `ChunkWireCache` with empty-void fast path, reverse `tracked_by` index + 20 Hz combined movement pre-framing, spatial chunk bucketing, copy-on-write `EventBus`, and async coalescing `FileStatsStorage`.
 - **Dual-Mode Plugin SDK (`cdylib` + `rlib`):** Load `.so`/`.dylib`/`.dll` plugins or statically link `rlib`s sharing 26 system events, 17 BedWars events, 10 extension hooks, and `Arc<dyn BedwarsApi>`. Cross-DSO safety uses 128-bit schema IDs, layout checks, and build-time `A05777MC_ABI_FINGERPRINT` verification instead of `TypeId`.
-- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and real-world anticheat false positives, and `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support. Verified with **800 / 800** workspace tests and **0** Clippy warnings (`-D warnings`).
+- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and real-world anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, and `v0.0.7` Anticheat v2 prediction engine + Silent-Aim & zero-FP hardening. Verified with **995 / 995** workspace tests and **0** Clippy warnings (`-D warnings`).
+- **Built-In Prediction Anticheat (`a05777mc-anticheat` v2):** Clean-room `AGPL-3.0-only` Grim-inspired in-process engine covering 14 check families with 1:1 vanilla 3D movement prediction, zero-allocation 3D multi-box collision & occlusion, cross-version transaction ping-pong lag compensation (`ConfirmTransaction` / `CommonPing`), raycast Reach/Hitbox, mouse-sensitivity GCD aim analysis, Shannon-entropy AutoClicker, and exact tick-based FastBreak/BedFucker. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
 - **Bilingual (`en` / `zh`):** Switch all commands, menus, arena names, scoreboards, lobby NPCs, and alerts via `language = "en"` or `--lang en`.
 
 ---
@@ -101,7 +102,7 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 ## Honest Limitations
 
 - **Not a vanilla survival server:** `a05777MC` is intentionally scoped to 1.8.9 minigames and BedWars. Vanilla survival mechanics, redstone, and full mob AI are out of scope.
-- **Basic built-in anticheat only:** `a05777mc-anticheat` runs 14 lightweight server-side checks inside the packet pipeline to catch obvious cheats. It will not stop modern hacked clients; treat it as a minimal baseline rather than a replacement for Grim/Polar. PRs are welcome.
+- **BedWars-scoped prediction anticheat:** `a05777mc-anticheat` v2 is a rewritten, clean-room Grim-inspired engine covering 14 check families with 1:1 3D movement prediction, cross-version transaction ping-pong sync, raycast Reach/Hitbox, rotation GCD, and entropy AutoClicker tailored to 1.8.9 BedWars & multi-version `1.8.9–26.4.1+` clients. Non-1.8.9 survival movement mechanics (such as Elytra gliding, Riptide tridents, vehicle physics, and Wind Charges) remain intentionally out of scope, and no server-side anticheat can guarantee 100% detection against every custom bypass. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
 
 ---
 
@@ -184,7 +185,7 @@ All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a
 | `a05777mc-nbt` | Binary NBT codec (Modified UTF-8, Gzip/Zlib, depth guard, `NbtBudget`) and SNBT formatter. | [crates/a05777mc-nbt](crates/a05777mc-nbt) |
 | `a05777mc-protocol` | Protocol 47 codecs, framing, `VersionTranslator` (1.8.9–26.4.1+), Config phase, and BungeeCord wire codecs. | [crates/a05777mc-protocol](crates/a05777mc-protocol) |
 | `a05777mc-world` | Chunk sections, lighting, `WorldManager`, diff rollback, `.mca` storage, and deterministic procedural map builder (`build_maps`). | [crates/a05777mc-world](crates/a05777mc-world) |
-| `a05777mc-anticheat` | Basic in-process anticheat with 14 checks, lag compensation, and staff alerts. | [crates/a05777mc-anticheat](crates/a05777mc-anticheat) |
+| `a05777mc-anticheat` | Clean-room Grim-inspired in-process anticheat (v2): 1:1 3D movement prediction, 3D multi-box collision/occlusion, transaction ping-pong sync, raycast Reach/Hitbox, rotation GCD, entropy AutoClicker, and 14 check families. | [crates/a05777mc-anticheat](crates/a05777mc-anticheat) |
 | `a05777mc-plugin` | Plugin SDK: `Plugin`, `PluginManager`, `EventBus`, `ServiceRegistry`, commands, scheduler, `ServerHandle`, `BungeeApi`. | [crates/a05777mc-plugin](crates/a05777mc-plugin) |
 | `a05777mc-example-plugin` | Reference `rlib` + `cdylib` plugin (bedrock protection, join title, `/hub`, `/bcinfo`, `/welcome`). | [crates/a05777mc-example-plugin](crates/a05777mc-example-plugin) |
 | `a05777mc-bedwars-api` | Lightweight contract crate defining `BedwarsApi`, 17 BedWars events, and 10 extension hooks. | [crates/a05777mc-bedwars-api](crates/a05777mc-bedwars-api) |

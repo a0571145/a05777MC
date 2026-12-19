@@ -785,7 +785,7 @@ async fn adversarial_server_and_anticheat_e2e() -> anyhow::Result<()> {
         // Now confirm teleport + send confirming PosRot -> actions MUST succeed!
         p_main.send_confirm_teleport(pending_tid).await?;
         p_main
-            .send_position_and_look(tp_dest.x, tp_dest.y, tp_dest.z, 0.0, 0.0, true)
+            .send_position_and_look(tp_dest.x, tp_dest.y, tp_dest.z, -90.0, 10.0, true)
             .await?;
         tokio::time::sleep(Duration::from_millis(60)).await;
         p_main.set_auto_confirm_teleport(true);
@@ -794,8 +794,11 @@ async fn adversarial_server_and_anticheat_e2e() -> anyhow::Result<()> {
             "confirming teleport + PosRot must clear pending_teleport"
         );
 
+        p_main.send_animation().await?;
         p_main.send_use_entity(victim_eid, UseEntityAction::Attack).await?;
+        p_main.send_look(0.0, 20.0, true).await?;
         p_main.send_digging(0, dig_pos, Direction::Up.to_u8()).await?;
+        p_main.send_look(180.0, 20.0, true).await?;
         p_main.place_block_at(place_base, Direction::Up.to_u8() as i8, 1, 0).await?;
         tokio::time::sleep(Duration::from_millis(120)).await;
 

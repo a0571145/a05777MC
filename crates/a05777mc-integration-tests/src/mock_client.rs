@@ -76,6 +76,7 @@ impl MockMcClient {
         let tcp = TcpStream::connect(addr)
             .await
             .with_context(|| format!("failed to connect to {addr}"))?;
+        let _ = tcp.set_nodelay(true);
         let peer_addr = tcp.peer_addr()?;
         Ok(Self {
             stream: MinecraftStream::new(tcp),
@@ -714,6 +715,8 @@ impl MockMcClient {
             self.send_keep_alive_i64(ka64).await?;
         } else if let PlayClientbound::KeepAlive { keep_alive_id } = &decoded.packet {
             self.send_keep_alive(*keep_alive_id).await?;
+        } else if let PlayClientbound::TransactionPing { id } = &decoded.packet {
+            self.send_transaction_pong(*id).await?;
         }
         if self.auto_confirm_teleport {
             if let Some(tid) = decoded.teleport_id {
@@ -861,6 +864,13 @@ impl MockMcClient {
             .await
     }
 
+    /// Sends a Grim-style transaction pong (`ConfirmTransaction(0, id as i16, true)` on `< 755`,
+    /// `Pong(id: i32)` on `1.17+` / `>= 755`).
+    pub async fn send_transaction_pong(&mut self, id: i32) -> anyhow::Result<()> {
+        self.send_play(&PlayServerbound::TransactionPong { id })
+            .await
+    }
+
     /// Sends a chat message (or slash command automatically translated on `1.19+`).
     pub async fn send_chat(&mut self, message: impl Into<String>) -> anyhow::Result<()> {
         self.send_play(&PlayServerbound::ChatMessage {
@@ -976,13 +986,22 @@ impl MockMcClient {
         block_item_id: i16,
         damage: i16,
     ) -> anyhow::Result<()> {
+        let (cx, cy, cz) = match face {
+            0 => (8, 0, 8),
+            1 => (8, 16, 8),
+            2 => (8, 8, 0),
+            3 => (8, 8, 16),
+            4 => (0, 8, 8),
+            5 => (16, 8, 8),
+            _ => (8, 8, 8),
+        };
         self.send_block_placement(
             placed_against,
             face,
             Some(ItemStack::new(block_item_id, 64, damage)),
-            8,
-            8,
-            8,
+            cx,
+            cy,
+            cz,
         )
         .await
     }
@@ -1237,6 +1256,7 @@ fn packet_summary(pkt: &PlayClientbound) -> &'static str {
         PlayClientbound::SetSlot { .. } => "SetSlot",
         PlayClientbound::WindowItems { .. } => "WindowItems",
         PlayClientbound::ConfirmTransaction { .. } => "ConfirmTransaction",
+        PlayClientbound::TransactionPing { .. } => "TransactionPing",
         PlayClientbound::PlayerListItem(_) => "PlayerListItem",
         PlayClientbound::PlayerAbilities(_) => "PlayerAbilities",
         PlayClientbound::TabComplete { .. } => "TabComplete",

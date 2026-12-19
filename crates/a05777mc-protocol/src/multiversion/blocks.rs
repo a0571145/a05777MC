@@ -941,6 +941,7 @@ mod tests {
             ProtocolVersion::V26_2,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             for &s in &samples {
                 let wire = translate_block_state(s, ver);
@@ -1172,6 +1173,7 @@ mod tests {
             ProtocolVersion::V1_20_4,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             let white_standing = translate_block_state(BlockState::new(176, 4), ver);
             let red_standing = translate_colored_banner(176, 4, 14, ver);
@@ -1191,24 +1193,26 @@ mod tests {
             assert_eq!(wither_wall_n - skel_wall_n, stride);
         }
 
-        // Exact Mojang 26.4 block state IDs (shifted by +2117 states vs 26.3)
-        assert_eq!(
-            translate_block_state(BlockState::new(121, 0), ProtocolVersion::V26_4),
-            11624,
-            "26.4 end_stone state ID"
-        );
-        assert_eq!(
-            translate_block_state(BlockState::new(159, 0), ProtocolVersion::V26_4),
-            13624,
-            "26.4 white_terracotta state ID"
-        );
-        assert_eq!(
-            reverse_block_state(11624, ProtocolVersion::V26_4),
-            BlockState::new(121, 0)
-        );
-        assert_eq!(
-            reverse_block_state(13624, ProtocolVersion::V26_4),
-            BlockState::new(159, 0)
-        );
+        // Exact Mojang 26.4 / 26.4.1 block state IDs (shifted by +2117 states vs 26.3)
+        for ver in [ProtocolVersion::V26_4, ProtocolVersion::V26_4_1] {
+            assert_eq!(
+                translate_block_state(BlockState::new(121, 0), ver),
+                11624,
+                "{ver} end_stone state ID"
+            );
+            assert_eq!(
+                translate_block_state(BlockState::new(159, 0), ver),
+                13624,
+                "{ver} white_terracotta state ID"
+            );
+            assert_eq!(
+                reverse_block_state(11624, ver),
+                BlockState::new(121, 0)
+            );
+            assert_eq!(
+                reverse_block_state(13624, ver),
+                BlockState::new(159, 0)
+            );
+        }
     }
 }

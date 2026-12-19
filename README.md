@@ -2,7 +2,7 @@
 
 # a05777MC
 
-**A self-contained Rust Minecraft BedWars server: native 1.8.9 to 26.4+ without ViaVersion, ~60 MiB RAM for 200 players, unzip and run.**
+**A self-contained Rust Minecraft BedWars server: native 1.8.9 to 26.4.1+ without ViaVersion, ~60 MiB RAM for 200 players, unzip and run.**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Release](https://img.shields.io/github/v/release/a0571145/a05777MC)](https://github.com/a0571145/a05777MC/releases/latest)
@@ -14,25 +14,25 @@
 
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
-> **Try it right now (no mods, no proxy):** Connect with any Minecraft Java Edition client from **1.8.9 to 26.4+** to `test.rustmc.dev`  
-> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.51`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.5 MiB / Windows 23.2 MiB)
+> **Try it right now (no mods, no proxy):** Connect with any Minecraft Java Edition client from **1.8.9 to 26.4.1+** to `test.rustmc.dev`  
+> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.6`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.5 MiB / Windows 23.2 MiB)
 
 ---
 
 ## 10-Second Quick Start
 
-No JVM, no ViaVersion, no external map pack download. Grab the `v0.0.51` bundle (includes `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` bundles under `plugins-cdylib/`, hub lobby, and 18 original BedWars maps) and launch:
+No JVM, no ViaVersion, no external map pack download. Grab the `v0.0.6` bundle (includes `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` bundles under `plugins-cdylib/`, hub lobby, and 18 original BedWars maps) and launch:
 
 ```bash
 # Linux x86_64 (12.5 MiB bundle)
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.51/a05777mc-v0.0.51-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.51-linux-x86_64.tar.gz && cd a05777mc-v0.0.51-linux-x86_64
+curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.6/a05777mc-v0.0.6-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.6-linux-x86_64.tar.gz && cd a05777mc-v0.0.6-linux-x86_64
 ./start-en.sh    # or ./start.sh for Simplified Chinese
 ```
 
-On Windows, download [`a05777mc-v0.0.51-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.51/a05777mc-v0.0.51-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
+On Windows, download [`a05777mc-v0.0.6-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.6/a05777mc-v0.0.6-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
 
-> **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for instant local testing. Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (supports built-in Mojang session verification including pure-Rust 26.4 X25519 login encryption).
+> **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for instant local testing. Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (supports built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption).
 
 ---
 
@@ -40,24 +40,24 @@ On Windows, download [`a05777mc-v0.0.51-windows-x86_64.zip`](https://github.com/
 
 Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion proxies, separate BedWars plugins, and manually sourced maps. `a05777MC` models the entire internal engine strictly around **Minecraft 1.8.9 (Protocol 47)** combat and block physics while translating newer clients at the connection edge.
 
-| Aspect | a05777MC (`v0.0.51`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
+| Aspect | a05777MC (`v0.0.6`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
 | :--- | :--- | :--- |
 | **Memory (200 players)** | `59.24 MiB` total RSS (`~0.115 MiB/player`) | Typically `2–4 GiB` JVM heap + proxy overhead |
-| **Cross-Version Support** | Native `1.8.9–26.4+` (50 versions) in-process, zero proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
+| **Cross-Version Support** | Native `1.8.9–26.4.1+` (51 versions) in-process, zero proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
 | **Out-of-the-Box Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 6 default plugins | Manual plugin wiring, config tuning, and map sourcing |
 | **Startup & Arena Reset** | `44 ms` cold boot (`11.3 MiB` idle); post-match **diff rollback** (reverts modified blocks only) | Tens of seconds JVM boot; world copy or full chunk reload |
 
 ---
 
-## Multi-Version Without a Proxy (`1.8.9–26.4+`)
+## Multi-Version Without a Proxy (`1.8.9–26.4.1+`)
 
 <p align="center">
-  <img src="docs/assets/proxyless-protocol.png" alt="Proxyless edge VersionTranslator architecture for 1.8.9 to 26.4+" width="880" />
+  <img src="docs/assets/proxyless-protocol.png" alt="Proxyless edge VersionTranslator architecture for 1.8.9 to 26.4.1+" width="880" />
 </p>
 
-- **Edge `VersionTranslator` (Protocol `47–778+`):** 1.8.9 clients hit the native codec directly. Newer clients get automatic `1.20.2+` Configuration phase handling, 24-section chunks, anonymous Network NBT text, `1.20.5+` Data Components, and flattened block/item mapping.
+- **Edge `VersionTranslator` (Protocol `47–779+`):** 1.8.9 clients hit the native codec directly. Newer clients get automatic `1.20.2+` Configuration phase handling, 24-section chunks, anonymous Network NBT text, `1.20.5+` Data Components, and flattened block/item mapping.
 - **1.8.9 PvP Feel on Modern Clients:** Automatically sends `generic.attack_speed = 1024.0` to `1.9+` clients so swing cooldowns stay consistent across versions.
-- **Pure-Rust 26.4 Login Crypto:** Live-verified with the official Minecraft 26.4 client. Implements zero-C-dependency RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + separate-key/IV `AES-128-CFB8` and deferred Login compression, plus `rsa 0.10` constant-time implicit rejection for `1.8.9–26.3`.
+- **Pure-Rust 26.4+ Login Crypto:** Live-verified with the official Minecraft `26.4` and `26.4.1` clients. Implements zero-C-dependency RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + separate-key/IV `AES-128-CFB8` and deferred Login compression, plus `rsa 0.10` constant-time implicit rejection for `1.8.9–26.3`.
 
 ---
 
@@ -90,10 +90,10 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 | **200-player single lobby** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB` (`~0.115 MiB/player`) | `521k+ pkt/s`, `0.00 MiB` leak drift across waves |
 | **160-player 10-arena BedWars** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` main-tick `fsync` stalls, auto idle-arena unload |
 
-**Engineering & `v0.0.5` / `v0.0.51` Hardening:**
+**Engineering & `v0.0.5` / `v0.0.51` / `v0.0.6` Hardening:**
 - **Performance:** Per-connection Tokio tasks with bounded `<= 32 B` `OutboundPacket` queues, SIMD `zlib-rs` thread-local reusable compressors, bounded `ChunkWireCache` with empty-void fast path, reverse `tracked_by` index + 20 Hz combined movement pre-framing, spatial chunk bucketing, copy-on-write `EventBus`, and async coalescing `FileStatsStorage`.
 - **Dual-Mode Plugin SDK (`cdylib` + `rlib`):** Load `.so`/`.dylib`/`.dll` plugins or statically link `rlib`s sharing 26 system events, 17 BedWars events, 10 extension hooks, and `Arc<dyn BedwarsApi>`. Cross-DSO safety uses 128-bit schema IDs, layout checks, and build-time `A05777MC_ABI_FINGERPRINT` verification instead of `TypeId`.
-- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, and `v0.0.51` fixes for empty-void chunk split-brain and real-world anticheat false positives. Verified with **688 / 688** workspace tests and **0** Clippy warnings (`-D warnings`).
+- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and real-world anticheat false positives, and `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support. Verified with **800 / 800** workspace tests and **0** Clippy warnings (`-D warnings`).
 - **Bilingual (`en` / `zh`):** Switch all commands, menus, arena names, scoreboards, lobby NPCs, and alerts via `language = "en"` or `--lang en`.
 
 ---
@@ -182,7 +182,7 @@ All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a
 | :--- | :--- | :--- |
 | `a05777mc-types` | Shared coordinates, block states, slots, chat components, profiles, and `ServerConfig`. | [crates/a05777mc-types](crates/a05777mc-types) |
 | `a05777mc-nbt` | Binary NBT codec (Modified UTF-8, Gzip/Zlib, depth guard, `NbtBudget`) and SNBT formatter. | [crates/a05777mc-nbt](crates/a05777mc-nbt) |
-| `a05777mc-protocol` | Protocol 47 codecs, framing, `VersionTranslator` (1.8.9–26.4+), Config phase, and BungeeCord wire codecs. | [crates/a05777mc-protocol](crates/a05777mc-protocol) |
+| `a05777mc-protocol` | Protocol 47 codecs, framing, `VersionTranslator` (1.8.9–26.4.1+), Config phase, and BungeeCord wire codecs. | [crates/a05777mc-protocol](crates/a05777mc-protocol) |
 | `a05777mc-world` | Chunk sections, lighting, `WorldManager`, diff rollback, `.mca` storage, and deterministic procedural map builder (`build_maps`). | [crates/a05777mc-world](crates/a05777mc-world) |
 | `a05777mc-anticheat` | Basic in-process anticheat with 14 checks, lag compensation, and staff alerts. | [crates/a05777mc-anticheat](crates/a05777mc-anticheat) |
 | `a05777mc-plugin` | Plugin SDK: `Plugin`, `PluginManager`, `EventBus`, `ServiceRegistry`, commands, scheduler, `ServerHandle`, `BungeeApi`. | [crates/a05777mc-plugin](crates/a05777mc-plugin) |

@@ -1,4 +1,4 @@
-//! a05777MC Minecraft (1.8.9 - 26.4+) standalone server binary.
+//! a05777MC Minecraft (1.8.9 - 26.4.1+) standalone server binary.
 
 use clap::Parser;
 use a05777mc_bedwars::BedwarsPlugin;
@@ -20,7 +20,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "a05777mc-server",
     version,
-    about = "a05777MC Multi-Version Minecraft (1.8.9 - 26.4+) Server"
+    about = "a05777MC Multi-Version Minecraft (1.8.9 - 26.4.1+) Server"
 )]
 struct Cli {
     /// Server TOML config path (auto-generated with defaults if missing)

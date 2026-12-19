@@ -2254,7 +2254,7 @@ mod tests {
             serde_json::from_str(&bad_item.to_json_string_for_protocol(770)).unwrap();
         assert!(b770.get("hover_event").is_none());
 
-        for proto in [770, 778] {
+        for proto in [770, 778, 779] {
             let vb: serde_json::Value =
                 serde_json::from_str(&big_item.to_json_string_for_protocol(proto)).unwrap();
             assert_eq!(vb["hover_event"]["action"], "show_item");

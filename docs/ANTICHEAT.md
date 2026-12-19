@@ -11,7 +11,7 @@ Be realistic about what it does: **this is a basic built-in anticheat, and it wi
 If you wonder why it underperforms against serious cheats, the trade-offs are straightforward:
 
 - **Threshold heuristics, not full client simulation.** Dedicated anticheats like Grim replay the exact Minecraft physics engine tick-by-tick against client inputs. `a05777mc-anticheat` instead checks simplified bounds (gravity curve, horizontal speed caps, token-bucket timing, raycasts), which leaves room for subtle bypasses.
-- **Wide margins for lag and BedWars mechanics.** To avoid rubber-banding legitimate players across 1.8.9–26.4+ clients, high ping, fireball jumps, and TNT launches, the engine grants generous knockback grace windows, ping buffers, and skips strict timing/velocity checks above 250 ms RTT.
+- **Wide margins for lag and BedWars mechanics.** To avoid rubber-banding legitimate players across 1.8.9–26.4.1+ clients, high ping, fireball jumps, and TNT launches, the engine grants generous knockback grace windows, ping buffers, and skips strict timing/velocity checks above 250 ms RTT.
 - **Weak against ghost clients.** Low-reach (3.1–3.2 blocks), subtle velocity reduction, legit-scaffold timing, and well-randomized autoclickers will generally slip past these checks.
 
 ## 2. How the Engine Works
@@ -24,7 +24,7 @@ Treating every non-air block as a full `1.0`-block cube triggers constant false 
 
 ### 2.2 Cross-Version Handling and Potion Grace
 
-Because clients from 1.8.9 through 26.4+ share the same server, the engine accounts for version-specific movement quirks: duplicate same-position `PosRot` packets sent on `1.17+` interactions, `1.12+` bed bouncing, `1.13+` swimming height, `1.14+` sneak height, `1.21.11+` `dig_status::STAB`, and `26.3+` coordinate-bearing teleport confirmations.
+Because clients from 1.8.9 through 26.4.1+ share the same server, the engine accounts for version-specific movement quirks: duplicate same-position `PosRot` packets sent on `1.17+` interactions, `1.12+` bed bouncing, `1.13+` swimming height, `1.14+` sneak height, `1.21.11+` `dig_status::STAB`, and `26.3+` coordinate-bearing teleport confirmations.
 
 Potion transitions use RTT-aware grace tails: positive effects (Speed, Haste, Jump Boost, Levitation, Slow Falling) linger briefly after expiring, while negative effects (Slowness, Mining Fatigue) wait `ping + 100 ms` before tightening limits. `FastBreak` snapshots Mining Fatigue at dig start so walking into a BedWars trap mid-break does not retroactively flag the player.
 

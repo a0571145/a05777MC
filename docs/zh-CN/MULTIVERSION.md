@@ -1,12 +1,12 @@
-# 核心层多版本兼容指南（1.8.9 – 26.4+）
+# 核心层多版本兼容指南（1.8.9 – 26.4.1+）
 
 [English](../MULTIVERSION.md) | **简体中文**
 
-传统跨版本服往往要在前面套一层 ViaVersion 代理；a05777MC 把双向协议翻译直接做进了协议层 [`a05777mc_protocol::multiversion`](../../crates/a05777mc-protocol/src/multiversion/mod.rs) 与连接循环里。服务端内部始终只维护 **Minecraft 1.8.9（Protocol 47）** 一套方块、物品与实体模型，但对外可从 **1.8.9（47）** 直连到 **26.4（778）**，开启 `allow_future_protocols` 后还能沿用最新纪元向前兼容更高协议号。
+传统跨版本服往往要在前面套一层 ViaVersion 代理；a05777MC 把双向协议翻译直接做进了协议层 [`a05777mc_protocol::multiversion`](../../crates/a05777mc-protocol/src/multiversion/mod.rs) 与连接循环里。服务端内部始终只维护 **Minecraft 1.8.9（Protocol 47）** 一套方块、物品与实体模型，但对外可从 **1.8.9（47）** 直连到 **26.4.1（779）**，开启 `allow_future_protocols` 后还能沿用最新纪元向前兼容更高协议号。
 
 这样拆分的好处很直接：除多版本模块本身外，世界引擎、反作弊、插件 SDK 与起床战争都不用堆 `if protocol >= ...` 分支，版本差异被完全收拢在连接边缘。
 
-## 1. 支持版本与 30 个协议纪元
+## 1. 支持版本与 31 个协议纪元
 
 版本枚举位于 [crates/a05777mc-protocol/src/multiversion/version.rs](../../crates/a05777mc-protocol/src/multiversion/version.rs)。登录阶段结合 `[multiversion]` 中的 `min_protocol`、`max_protocol` 和 `allow_future_protocols` 确定该连接使用的 `ProtocolEra`：
 
@@ -41,13 +41,14 @@
 | `1.21.11` | `774` | `V1_21_11` | 新增 `PlayerDigging` 刺击动作 `STAB = 7` |
 | `26.1`–`26.1.2` | `775` | `V26_1` | Minecraft 26.1 年度版本纪元 |
 | `26.2` | `776` | `V26_2` | Minecraft 26.2 协议纪元 |
-| `26.3` / `26.4` | `777`/`778` | `V26_3` | 支持带坐标的 `ConfirmTeleportation`，当前 `LATEST_KNOWN_PROTOCOL = 778` |
-| `> 778` | `779+` | `V26_3` | 开启 `allow_future_protocols` 时沿用最新纪元向前兼容 |
+| `26.3` | `777` | `V26_3` | 支持带坐标的 `ConfirmTeleportation`、`VarInt` 游戏模式、Configuration 包 ID 迁移 |
+| `26.4` / `26.4.1` | `778`/`779` | `V26_4` | X25519+HKDF Login 加密与延迟压缩/选项、`26.4` 注册表/方块表、`26.4.1` KnownPack，当前 `LATEST_KNOWN_PROTOCOL = 779` |
+| `> 779` | `780+` | `V26_4` | 开启 `allow_future_protocols` 时沿用最新纪元向前兼容 |
 
 ## 2. 连接级翻译管线
 
 ```text
-  客户端 (1.8.9 .. 26.4+)
+  客户端 (1.8.9 .. 26.4.1+)
           │
           ▼  [TCP / MinecraftStream]
   VersionTranslator (每连接独立实例)
@@ -79,7 +80,7 @@ sequenceDiagram
     S->>C: CustomPayload ("minecraft:brand")
     alt 1.20.2 - 1.20.4 (764..=765)
         S->>C: RegistryData (统一 CodecNbt)
-    else 1.20.5 - 26.4+ (766+)
+    else 1.20.5 - 26.4.1+ (766+)
         S->>C: ClientboundKnownPacks (minecraft:core)
         S->>C: RegistryData (逐注册表下发维度/生物群系/伤害/聊天/动物变体表)
     end
@@ -97,7 +98,7 @@ sequenceDiagram
 
 在 `blocks.rs` 中，低于 Protocol 393 的客户端沿用 `(block_id << 4) | (meta & 0x0F)`；1.13 及以上版本则将 16 色羊毛、硬化粘土、染色玻璃、床朝向与头尾位、末地石、黑曜石等 1.8.9 方块状态双向映射为现代扁平化状态 ID，确保挖掘、放置与反作弊查表一致。
 
-物品槽位在 `items.rs` 中按四个历史格式分发：1.8.9–1.12.2 使用 `i16 id + i8 count + i16 damage + NBT`；1.13–1.13.1 去掉了 `damage`；1.13.2–1.20.4 改为 `bool present + VarInt id + i8 count + NBT`；1.20.5–26.4+ 改用 Data Components 格式。
+物品槽位在 `items.rs` 中按四个历史格式分发：1.8.9–1.12.2 使用 `i16 id + i8 count + i16 damage + NBT`；1.13–1.13.1 去掉了 `damage`；1.13.2–1.20.4 改为 `bool present + VarInt id + i8 count + NBT`；1.20.5–26.4.1+ 改用 Data Components 格式。
 
 ### 4.2 区块转换与卸载
 
@@ -106,7 +107,7 @@ sequenceDiagram
 1. **1.8.9**：直接透传非交错原始字节。
 2. **1.9–1.12.2**：转为 16 个带调色板的截面，附带方块光、天空光与 256 字节生物群系。
 3. **1.13–1.17.1**：扁平化方块后附加 `MOTION_BLOCKING` Heightmaps NBT 与对应生物群系，1.17+ 改用 BitSet 主掩码。
-4. **1.18–26.4+**：封装为 24 截面的 `ChunkDataAndUpdateLight`，覆盖 `y = -64..319`——底部 4 层全空气、中间 16 层由 1.8.9 区块转换、顶部 4 层全空气，并附带 Heightmaps（1.21.5+ 用类型前缀数组）与 26 层光照截面。
+4. **1.18–26.4.1+**：封装为 24 截面的 `ChunkDataAndUpdateLight`，覆盖 `y = -64..319`——底部 4 层全空气、中间 16 层由 1.8.9 区块转换、顶部 4 层全空气，并附带 Heightmaps（1.21.5+ 用类型前缀数组）与 26 层光照截面。
 
 跨世界切换时，服务端发出 1.8.9 风格的卸载空块（`primary_bit_mask == 0` 且数据为空）。翻译层会将其改写为目标版本的 `UnloadChunk`：1.9–1.20.1 发送 `(chunk_x: i32, chunk_z: i32)`，1.20.2 及以上版本则合并为单个 `i64`，高 32 位存 `chunk_z`、低 32 位存无符号 `chunk_x`。
 
@@ -137,7 +138,7 @@ sequenceDiagram
 [multiversion]
 enabled = true
 min_protocol = 47
-max_protocol = 778
+max_protocol = 779
 allow_future_protocols = true
 legacy_pvp_1_8 = true
 ```

@@ -4109,8 +4109,8 @@ fn skip_nbt_payload(r: &mut PacketReader<'_>, tag_type: u8) -> anyhow::Result<()
     }
 }
 
-/// All 9 representative protocol versions verified in core multi-version integration suites.
-pub const REPRESENTATIVE_VERSIONS: [ProtocolVersion; 9] = [
+/// All 10 representative protocol versions verified in core multi-version integration suites.
+pub const REPRESENTATIVE_VERSIONS: [ProtocolVersion; 10] = [
     ProtocolVersion::V1_8_9,
     ProtocolVersion::V1_12_2,
     ProtocolVersion::V1_16_4,
@@ -4120,10 +4120,11 @@ pub const REPRESENTATIVE_VERSIONS: [ProtocolVersion; 9] = [
     ProtocolVersion::V1_21_11,
     ProtocolVersion::V26_1,
     ProtocolVersion::V26_4,
+    ProtocolVersion::V26_4_1,
 ];
 
-/// All 32 critical protocol era boundaries from Minecraft `1.8.9 (47)` through `26.4 (778)`.
-pub const ALL_CRITICAL_ERA_VERSIONS: [ProtocolVersion; 32] = [
+/// All 33 critical protocol era boundaries from Minecraft `1.8.9 (47)` through `26.4.1 (779)`.
+pub const ALL_CRITICAL_ERA_VERSIONS: [ProtocolVersion; 33] = [
     ProtocolVersion::V1_8_9,   // 47
     ProtocolVersion::V1_9,     // 107
     ProtocolVersion::V1_9_4,   // 110
@@ -4156,6 +4157,7 @@ pub const ALL_CRITICAL_ERA_VERSIONS: [ProtocolVersion; 32] = [
     ProtocolVersion::V26_2,    // 776
     ProtocolVersion::V26_3,    // 777
     ProtocolVersion::V26_4,    // 778
+    ProtocolVersion::V26_4_1,  // 779
 ];
 
 #[allow(dead_code)]
@@ -4327,6 +4329,7 @@ mod tests {
             ProtocolVersion::V26_2,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ];
         let mut chunk_payload = vec![0u8; 8192 + 2048 + 2048 + 256];
         chunk_payload[0..2].copy_from_slice(&(1u16 << 4).to_le_bytes()); // Stone at (0,0,0)
@@ -5584,6 +5587,7 @@ mod tests {
             ProtocolVersion::V1_20_4,
             ProtocolVersion::V1_21_4,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ];
         let packets = vec![
             PlayClientbound::OpenWindow {

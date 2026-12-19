@@ -9411,8 +9411,8 @@ impl Server {
             lang = %lang,
             "{}",
             lang.tr(
-                "a05777MC 服务器开始监听连接（支持 Minecraft 1.8.9 - 26.4+）",
-                "a05777MC server listening for connections (Minecraft 1.8.9 - 26.4+)",
+                "a05777MC 服务器开始监听连接（支持 Minecraft 1.8.9 - 26.4.1+）",
+                "a05777MC server listening for connections (Minecraft 1.8.9 - 26.4.1+)",
             )
         );
 

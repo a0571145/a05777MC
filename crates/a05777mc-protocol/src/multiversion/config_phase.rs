@@ -1792,10 +1792,15 @@ fn build_update_tags_packet_uncached(version: ProtocolVersion) -> ConfigClientbo
         }
         if proto >= 778 {
             // `26.4+` (`>= 778`): tool & armor repair item tags required by `DataComponentInitializers`.
-            item_tags.push((
-                "minecraft:wooden_tool_materials".to_string(),
-                collect_item_tag_ids(proto, &[5]),
-            ));
+            // Include all 6 legacy plank variants (`5:0..=5`: oak, spruce, birch, jungle, acacia, dark_oak).
+            let mut plank_ids = Vec::with_capacity(6);
+            for meta in 0..=5i16 {
+                let wire = item_to_wire(proto, 5, meta);
+                if wire > 0 && !plank_ids.contains(&wire) {
+                    plank_ids.push(wire);
+                }
+            }
+            item_tags.push(("minecraft:wooden_tool_materials".to_string(), plank_ids));
             item_tags.push((
                 "minecraft:stone_tool_materials".to_string(),
                 collect_item_tag_ids(proto, &[4]),
@@ -4869,6 +4874,7 @@ mod tests {
             ProtocolVersion::V26_2,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             let packets = build_initial_config_packets(ver, "a05777MC");
             assert!(packets.len() >= 4, "version {ver} had too few config packets");
@@ -4923,6 +4929,7 @@ mod tests {
         assert_eq!(tags.packet_id(ProtocolVersion::V26_2), 0x0D);
         assert_eq!(tags.packet_id(ProtocolVersion::V26_3), 0x0E);
         assert_eq!(tags.packet_id(ProtocolVersion::V26_4), 0x0E);
+        assert_eq!(tags.packet_id(ProtocolVersion::V26_4_1), 0x0E);
 
         let kp = ConfigClientbound::ClientboundKnownPacks { packs: vec![] };
         assert_eq!(kp.packet_id(ProtocolVersion::V1_20_2), -1);
@@ -4931,6 +4938,7 @@ mod tests {
         assert_eq!(kp.packet_id(ProtocolVersion::V26_2), 0x0E);
         assert_eq!(kp.packet_id(ProtocolVersion::V26_3), 0x0F);
         assert_eq!(kp.packet_id(ProtocolVersion::V26_4), 0x0F);
+        assert_eq!(kp.packet_id(ProtocolVersion::V26_4_1), 0x0F);
 
         // `0x0E` must be rejected on `<= 765` (never misidentified as KnownPacks).
         assert!(ConfigClientbound::decode(0x0E, &[0x00], ProtocolVersion::V1_20_4).is_err());
@@ -6010,6 +6018,7 @@ mod tests {
             ProtocolVersion::V1_21_5,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             let a = build_post_known_packs_config_packets_cached(ver, true);
             let b = build_post_known_packs_config_packets_cached(ver, true);
@@ -6164,6 +6173,46 @@ mod tests {
                 .unwrap()
                 .len(),
             16
+        );
+        // Wooden tool materials must include all 6 legacy plank variants (oak..dark_oak).
+        assert_eq!(
+            find_tag(&tags_264, "minecraft:item", "minecraft:wooden_tool_materials")
+                .unwrap()
+                .len(),
+            6
+        );
+
+        // 3. Verify 26.4.1 (779) advertises `"26.4.1"` in SelectKnownPacks, only accepts `"26.4.1"`
+        //    (not `"26.4"`), and produces byte-identical post-known-packs registries/tags to 26.4.
+        let pre_2641 = build_pre_known_packs_config_packets(ProtocolVersion::V26_4_1, "a05777MC");
+        let kp_2641 = pre_2641
+            .iter()
+            .find_map(|(id, raw)| match ConfigClientbound::decode(*id, raw, ProtocolVersion::V26_4_1).unwrap() {
+                ConfigClientbound::ClientboundKnownPacks { packs } => Some(packs),
+                _ => None,
+            })
+            .expect("26.4.1 must emit ClientboundKnownPacks");
+        assert_eq!(
+            kp_2641,
+            vec![KnownPack {
+                namespace: "minecraft".to_string(),
+                id: "core".to_string(),
+                version: "26.4.1".to_string(),
+            }]
+        );
+        assert!(client_accepted_minecraft_core_pack(&kp_2641, ProtocolVersion::V26_4_1));
+        assert!(!client_accepted_minecraft_core_pack(
+            &[KnownPack {
+                namespace: "minecraft".to_string(),
+                id: "core".to_string(),
+                version: "26.4".to_string(),
+            }],
+            ProtocolVersion::V26_4_1
+        ));
+        assert_eq!(
+            build_post_known_packs_config_packets(ProtocolVersion::V26_4_1, false),
+            pkts_264,
+            "26.4.1 post-known-packs registries & tags must match 26.4 byte-for-byte"
         );
     }
 }

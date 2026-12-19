@@ -113,7 +113,7 @@ fn base_server_config(plugins_dir: &Path) -> ServerConfig {
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: false,
         legacy_pvp_1_8: true,
     };
@@ -1654,7 +1654,7 @@ async fn amber_bastion_empty_void_chunk_bridging_jump_and_dropped_item_e2e() -> 
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: false,
         legacy_pvp_1_8: true,
     };

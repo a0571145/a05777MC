@@ -128,7 +128,7 @@ fn base_server_config(plugins_dir: &Path, anticheat_enabled: bool) -> ServerConf
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: false,
         legacy_pvp_1_8: true,
     };

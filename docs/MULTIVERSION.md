@@ -1,12 +1,12 @@
-# Multi-Version Compatibility (`1.8.9`–`26.4+`)
+# Multi-Version Compatibility (`1.8.9`–`26.4.1+`)
 
 **English** | [简体中文](zh-CN/MULTIVERSION.md)
 
-Rather than requiring a ViaVersion proxy, [`a05777mc_protocol::multiversion`](../crates/a05777mc-protocol/src/multiversion/mod.rs) translates wire packets directly inside each connection task. Clients from **1.8.9 (Protocol 47)** through **26.4 (Protocol 778)** — plus newer versions when `allow_future_protocols = true` — connect over standard TCP while the rest of the server sees canonical 1.8.9 packets.
+Rather than requiring a ViaVersion proxy, [`a05777mc_protocol::multiversion`](../crates/a05777mc-protocol/src/multiversion/mod.rs) translates wire packets directly inside each connection task. Clients from **1.8.9 (Protocol 47)** through **26.4.1 (Protocol 779)** — plus newer versions when `allow_future_protocols = true` — connect over standard TCP while the rest of the server sees canonical 1.8.9 packets.
 
-## 1. Supported Versions and 30 Protocol Eras
+## 1. Supported Versions and 31 Protocol Eras
 
-Version policies live in [version.rs](../crates/a05777mc-protocol/src/multiversion/version.rs). During login, `ProtocolVersion::from_protocol_with_policy` checks `min_protocol`, `max_protocol`, and `allow_future_protocols` under `[multiversion]` and assigns one of 30 `ProtocolEra` values:
+Version policies live in [version.rs](../crates/a05777mc-protocol/src/multiversion/version.rs). During login, `ProtocolVersion::from_protocol_with_policy` checks `min_protocol`, `max_protocol`, and `allow_future_protocols` under `[multiversion]` and assigns one of 31 `ProtocolEra` values:
 
 | Minecraft Version | Protocol | `ProtocolEra` | Key Wire Changes |
 | :--- | :--- | :--- | :--- |
@@ -39,13 +39,14 @@ Version policies live in [version.rs](../crates/a05777mc-protocol/src/multiversi
 | `1.21.11` | `774` | `V1_21_11` | Adds `PlayerDigging` stab status (`STAB = 7`) and 1.21.11 packet IDs |
 | `26.1`–`26.1.2` | `775` | `V26_1` | Year-based release numbering, updated packet IDs and registries |
 | `26.2` | `776` | `V26_2` | 26.2 packet ID and registry table updates |
-| `26.3` / `26.4` | `777`, `778` | `V26_3` | Coordinate-bearing `ConfirmTeleportation`; `LATEST_KNOWN_PROTOCOL = 778` |
-| `> 778` | `779+` | `V26_3` | Forward-mapped onto `V26_3` when `allow_future_protocols = true` |
+| `26.3` | `777` | `V26_3` | Coordinate-bearing `ConfirmTeleportation`, `VarInt` gamemode, shifted Config packet IDs |
+| `26.4` / `26.4.1` | `778`, `779` | `V26_4` | X25519+HKDF Login encryption, deferred compression/options, `26.4` registries/states, `26.4.1` `minecraft:core` known pack; `LATEST_KNOWN_PROTOCOL = 779` |
+| `> 779` | `780+` | `V26_4` | Forward-mapped onto `V26_4` when `allow_future_protocols = true` |
 
 ## 2. Per-Connection Translation Pipeline
 
 ```text
-  Client (1.8.9 .. 26.4+)
+  Client (1.8.9 .. 26.4.1+)
           |
           v  [TCP / MinecraftStream]
   VersionTranslator (one instance per connection)
@@ -56,7 +57,7 @@ Version policies live in [version.rs](../crates/a05777mc-protocol/src/multiversi
   a05777mc-server core (World / Anticheat / EventBus / BedWars / Lobby)
 ```
 
-Protocol 47 clients bypass translation and go straight through the native codec. For `1.9`–`26.4+` clients, `VersionTranslator` tracks per-connection state (`next_teleport_id`, `pending_teleports`, `window_state_id`, and passenger-to-vehicle bindings) and expands single canonical packets into multiple target packets where required — for example, `JoinGame` into `JoinGame + EntityProperties`, or `1.17+` `Title` into `SetTitleText`, `SetSubtitleText`, and `SetTitleTimes`.
+Protocol 47 clients bypass translation and go straight through the native codec. For `1.9`–`26.4.1+` clients, `VersionTranslator` tracks per-connection state (`next_teleport_id`, `pending_teleports`, `window_state_id`, and passenger-to-vehicle bindings) and expands single canonical packets into multiple target packets where required — for example, `JoinGame` into `JoinGame + EntityProperties`, or `1.17+` `Title` into `SetTitleText`, `SetSubtitleText`, and `SetTitleTimes`.
 
 Acknowledgements that do not exist in 1.8.9 (`ConfirmTeleportation`, `ClientTickEnd`, `ChunkBatchReceived`) are consumed inside `decode_play_serverbound`, returning `Ok(None)`. Because `1.19+` clients send slash commands via `ChatCommand` or `ChatCommandSigned` without a leading `'/'`, the decoder prepends `'/'` and emits a canonical `PlayServerbound::ChatMessage` so command dispatch works identically across all versions.
 
@@ -77,7 +78,7 @@ sequenceDiagram
     S->>C: CustomPayload ("minecraft:brand")
     alt 1.20.2 - 1.20.4 (764..=765)
         S->>C: RegistryData (single CodecNbt)
-    else 1.20.5 - 26.4+ (766+)
+    else 1.20.5 - 26.4.1+ (766+)
         S->>C: ClientboundKnownPacks (minecraft:core)
         S->>C: RegistryData (per-registry: dimension_type / biome / damage_type / chat_type / variants)
     end
@@ -100,7 +101,7 @@ Item slots (`encode_slot` / `decode_slot`) switch across four eras:
 - `1.8.9`–`1.12.2`: `i16 id + i8 count + i16 damage + NBT`
 - `1.13`–`1.13.1`: omits `damage`
 - `1.13.2`–`1.20.4`: `bool present + VarInt id + i8 count + NBT`
-- `1.20.5`–`26.4+`: Data Components (`VarInt count`, `VarInt id`, `VarInt components_to_add`, `VarInt components_to_remove`)
+- `1.20.5`–`26.4.1+`: Data Components (`VarInt count`, `VarInt id`, `VarInt components_to_add`, `VarInt components_to_remove`)
 
 ### 4.2 Chunk Translation (`chunk_translator.rs`)
 
@@ -109,7 +110,7 @@ Implemented in [chunk_translator.rs](../crates/a05777mc-protocol/src/multiversio
 1. `1.8.9` (`47`) passes non-interleaved bytes straight through.
 2. `1.9`–`1.12.2` (`107..=340`) re-encodes into 16 paletted sections with block light, sky light, and 256-byte biomes.
 3. `1.13`–`1.17.1` (`393..=756`) flattens block states, adds `MOTION_BLOCKING` Heightmaps NBT, and switches to BitSet masks in `1.17+`.
-4. `1.18`–`26.4+` (`757+`) emits 24-section `ChunkDataAndUpdateLight` covering `y = -64..319`: 4 bottom air sections (`y = -64..-1`), 16 translated 1.8.9 sections (`y = 0..255`, `plains` biome), 4 top air sections (`y = 256..319`), Heightmaps (NBT through `1.21.4`, type-prefixed long array in `1.21.5+`), and 26 sky/block light sections including top and bottom borders.
+4. `1.18`–`26.4.1+` (`757+`) emits 24-section `ChunkDataAndUpdateLight` covering `y = -64..319`: 4 bottom air sections (`y = -64..-1`), 16 translated 1.8.9 sections (`y = 0..255`, `plains` biome), 4 top air sections (`y = 256..319`), Heightmaps (NBT through `1.21.4`, type-prefixed long array in `1.21.5+`), and 26 sky/block light sections including top and bottom borders.
 5. Canonical 1.8.9 chunk unloads (`primary_bit_mask == 0 && data.is_empty()`) rewrite into the dedicated `UnloadChunk` packet for `>= 107`: `(chunk_x: i32, chunk_z: i32)` on `107..764`, and packed `((chunk_z as i64) << 32) | ((chunk_x as u32) as i64)` on `>= 764`.
 
 ### 4.3 `1.20.3+` Network NBT Text Components and `Position` Packing
@@ -126,7 +127,7 @@ Leaving `1.9+` swing cooldowns active puts modern clients at a steep disadvantag
 
 ### 4.5 Bidirectional Mount and Dismount Translation
 
-Outbound entity mounting translates canonical `0x1B AttachEntity` into `SetPassengers` for `1.9`–`26.4+` clients (exact per-era packet IDs live in [packet_ids.rs](../crates/a05777mc-protocol/src/multiversion/packet_ids.rs)). Each connection keeps a `passenger_to_vehicle` map: attaching records the pair and sends `SetPassengers(vehicle_id, [entity_id])`; detaching (`vehicle_id < 0`, `leash = false`) looks up the previous vehicle and sends an empty passenger list; leash packets are ignored.
+Outbound entity mounting translates canonical `0x1B AttachEntity` into `SetPassengers` for `1.9`–`26.4.1+` clients (exact per-era packet IDs live in [packet_ids.rs](../crates/a05777mc-protocol/src/multiversion/packet_ids.rs)). Each connection keeps a `passenger_to_vehicle` map: attaching records the pair and sends `SetPassengers(vehicle_id, [entity_id])`; detaching (`vehicle_id < 0`, `leash = false`) looks up the previous vehicle and sends an empty passenger list; leash packets are ignored.
 
 Inbound dismount handling normalizes `SteerVehicle` (`1.8.9`–`1.21.1`) and `1.21.2+` `PlayerInput` (`0x29`) into canonical `PlayServerbound::SteerVehicle`. On `protocol >= 768`, the single-byte input bitmask maps directional bits (`0x01`/`0x02`/`0x04`/`0x08`) to `forward`/`sideways`, `0x10` to `JUMP`, and `0x20` (sneak) to `UNMOUNT`, which triggers `EntityDismountEvent` on the server.
 
@@ -138,7 +139,7 @@ Under `[multiversion]` in `server.toml`:
 [multiversion]
 enabled = true
 min_protocol = 47
-max_protocol = 778
+max_protocol = 779
 allow_future_protocols = true
 legacy_pvp_1_8 = true
 ```

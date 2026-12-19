@@ -2485,8 +2485,8 @@ fn all_72_worlds_multiversion_chunk_translation_full_corpus_audit() -> anyhow::R
     }
     assert_eq!(all_worlds.len(), 19, "expected exactly 19 total .mca worlds (18 arenas + bw_lobby)");
 
-    const AUDIT_PROTOCOLS: [i32; 17] = [
-        47, 110, 340, 404, 498, 754, 756, 758, 761, 764, 766, 768, 770, 774, 775, 776, 778,
+    const AUDIT_PROTOCOLS: [i32; 18] = [
+        47, 110, 340, 404, 498, 754, 756, 758, 761, 764, 766, 768, 770, 774, 775, 776, 778, 779,
     ];
 
     let mut total_arena_bed_blocks: usize = 0;

@@ -3670,7 +3670,7 @@ impl VersionTranslator {
             // 1.21.11–26.2 (774..=776) added STAB at 7;
             // 26.3+ (>= 777) inserted CHANGE_DESTROY_DIRECTION at 1, shifting old >=1 up by +1 (STAB at 8).
             // Reject negative / >255 VarInts (preventing `256 as u8 == 0` truncation aliasing),
-            // drop unknown in-range u8 statuses on unmapped future protocols (> 778), and forward
+            // drop unknown in-range u8 statuses on unmapped future protocols (> 779), and forward
             // unknown in-range u8 statuses (e.g. 9) on known protocols so BadPackets flags them.
             let status = if ver.protocol >= 777 {
                 match raw_status {
@@ -6485,6 +6485,7 @@ mod tests {
         ProtocolVersion::V1_21_11,
         ProtocolVersion::V26_1,
         ProtocolVersion::V26_4,
+        ProtocolVersion::V26_4_1,
     ];
 
     #[test]
@@ -6586,23 +6587,25 @@ mod tests {
             assert!(r.is_empty(), "trailing bytes for {ver}");
         }
 
-        // 778+ (26.4+): appends 16-byte session_id UUID + 1-byte connection options bitmask
+        // 778+ (26.4 / 26.4.1+): appends 16-byte session_id UUID + 1-byte connection options bitmask
         // (`0x00` uncompressed, `0x02` when deferred compression was negotiated).
-        for (comp, expected_opts) in [(false, 0x00u8), (true, 0x02u8)] {
-            let mut tr = VersionTranslator::new(ProtocolVersion::V26_4);
-            tr.set_compression_enabled(comp);
-            let (_, p) = tr.encode_login_success(uuid, "Notch", &props);
-            let mut r = PacketReader::new(&p);
-            assert_eq!(r.read_uuid().unwrap(), uuid);
-            assert_eq!(r.read_string().unwrap(), "Notch");
-            assert_eq!(r.read_varint().unwrap(), 1);
-            r.read_string().unwrap();
-            r.read_string().unwrap();
-            assert!(r.read_bool().unwrap());
-            r.read_string().unwrap();
-            assert_eq!(r.read_uuid().unwrap(), uuid); // session_id
-            assert_eq!(r.read_u8().unwrap(), expected_opts); // options
-            assert!(r.is_empty(), "trailing bytes for 26.4 (comp={comp})");
+        for ver in [ProtocolVersion::V26_4, ProtocolVersion::V26_4_1] {
+            for (comp, expected_opts) in [(false, 0x00u8), (true, 0x02u8)] {
+                let mut tr = VersionTranslator::new(ver);
+                tr.set_compression_enabled(comp);
+                let (_, p) = tr.encode_login_success(uuid, "Notch", &props);
+                let mut r = PacketReader::new(&p);
+                assert_eq!(r.read_uuid().unwrap(), uuid);
+                assert_eq!(r.read_string().unwrap(), "Notch");
+                assert_eq!(r.read_varint().unwrap(), 1);
+                r.read_string().unwrap();
+                r.read_string().unwrap();
+                assert!(r.read_bool().unwrap());
+                r.read_string().unwrap();
+                assert_eq!(r.read_uuid().unwrap(), uuid); // session_id
+                assert_eq!(r.read_u8().unwrap(), expected_opts); // options
+                assert!(r.is_empty(), "trailing bytes for {ver} (comp={comp})");
+            }
         }
     }
 
@@ -12864,9 +12867,13 @@ mod tests {
             assert!(r.is_empty());
         }
 
-        // PlayerDigging status 9 on 26.4 (778) is forwarded for BadPackets;
-        // on future protocols (> 778) it is dropped cleanly while keeping sequence tracking.
-        for (ver, expect_none) in [(ProtocolVersion::V26_4, false), (future, true)] {
+        // PlayerDigging status 9 on 26.4 (778) and 26.4.1 (779) is forwarded for BadPackets;
+        // on future protocols (> 779) it is dropped cleanly while keeping sequence tracking.
+        for (ver, expect_none) in [
+            (ProtocolVersion::V26_4, false),
+            (ProtocolVersion::V26_4_1, false),
+            (future, true),
+        ] {
             let mut tr = VersionTranslator::new(ver);
             let sb = ver.serverbound_ids();
             let mut dw = PacketWriter::new();

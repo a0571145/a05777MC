@@ -1,7 +1,7 @@
 //! Comprehensive Fly / Step / NoFall vanilla Minecraft physics audit suite.
 //!
 //! Uses a faithful vanilla `EntityPlayerSP` physics simulator (`VanillaClientSim`) across
-//! 12 protocol versions (`47`=1.8.9 through `778`=26.4) to verify:
+//! 13 protocol versions (`47`=1.8.9 through `779`=26.4.1) to verify:
 //! 1. Zero false positives for all legitimate vanilla movement mechanics and fixed regressions.
 //! 2. Zero false positives across randomized vanilla trajectories (fuzz sweep across all 12 versions).
 //! 3. Strict true-positive detection of real Fly / HighJump / Glide / Jesus / Hover / Abuse cheats.
@@ -20,8 +20,8 @@ const WORLD: &str = "audit_world";
 /// Exact vanilla Minecraft `(double) 0.98F` vertical air drag multiplier.
 const MC_GRAVITY_DRAG: f64 = 0.9800000190734863;
 
-/// All 12 target Minecraft protocol versions from 1.8.9 through 26.4.
-const ALL_PROTOCOLS: [i32; 12] = [
+/// All 13 target Minecraft protocol versions from 1.8.9 through 26.4.1.
+const ALL_PROTOCOLS: [i32; 13] = [
     47,  // 1.8.9
     110, // 1.9.4
     210, // 1.10.2
@@ -34,6 +34,7 @@ const ALL_PROTOCOLS: [i32; 12] = [
     765, // 1.20.4
     769, // 1.21.4
     778, // 26.4
+    779, // 26.4.1
 ];
 
 // ============================================================================

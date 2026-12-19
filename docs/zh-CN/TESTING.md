@@ -77,7 +77,7 @@ cargo test -p a05777mc-integration-tests
 
 `a05777mc-integration-tests` 通过 [mock_client.rs](../../crates/a05777mc-integration-tests/src/mock_client.rs) 与 [multiversion_codec.rs](../../crates/a05777mc-integration-tests/src/multiversion_codec.rs) 在本地环回 TCP 端口上完整跑通登录、配置和游玩流程：
 
-- **编解码等价自检**（`src/multiversion_codec.rs`）：抽取 9 个代表版本（1.8.9 至 26.4），验证服务端 `VersionTranslator` 与独立客户端编解码器双向一致。
+- **编解码等价自检**（`src/multiversion_codec.rs`）：抽取 10 个代表版本（1.8.9 至 26.4.1），验证服务端 `VersionTranslator` 与独立客户端编解码器双向一致。
 - **基础协议栈**（`tests/e2e_tests.rs`）：覆盖 Ping、直连登录、BungeeCord 转发与子通道、多玩家可见性、动态 `cdylib` 加载与 Anvil `.mca` 存盘。
 - **跨版本混连**（`tests/multiversion_e2e.rs`）：9 版本并发 Ping/Login/Configuration/Play、跨版本聊天与实体同步、代理转发与协议区间策略。
 - **反作弊与防误报回归**（`anticheat_e2e.rs`、`anticheat_comprehensive_e2e.rs`、`fly_false_positive_audit_e2e.rs`）：真实 TCP 复现违规拦截与踢出、`/ac` 指令联调，以及跑酷和常规移动的防误报回归。
@@ -94,7 +94,7 @@ cargo test -p a05777mc-integration-tests
    cp server.toml.example server.toml
    cargo run -p a05777mc-server -- --config server.toml
    ```
-2. 用任意 Java 版客户端（1.8.9、1.12.2、1.16.5、1.20.4、1.21.4 直至 26.4）连接 `127.0.0.1:25565`。
+2. 用任意 Java 版客户端（1.8.9、1.12.2、1.16.5、1.20.4、1.21.4 直至 26.4.1）连接 `127.0.0.1:25565`。
 3. 进服后可顺手验收几项核心路径：
    - 离线模式自动拉取同名正版皮肤，执行 `/skin Notch` 和 `/skin clear` 观察无切世界的实时换肤。
    - 在 `bw_lobby` 检查 `a05777MC` Tab 标头、7 个实时人数 NPC、指南针模式选择器，并沿东主路试跳 11 阶螺旋跑酷到 `y = 75` 观景台。

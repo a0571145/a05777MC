@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/ARCHITECTURE.md)
 
-a05777MC is split into 16 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4+` clients at the socket edge.
+a05777MC is split into 16 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
 
 ## 1. Workspace Structure (16 Crates)
 
@@ -142,7 +142,7 @@ Each connection owns a `VersionTranslator` ([crates/a05777mc-protocol/src/multiv
 
 ```mermaid
 flowchart LR
-    Client["Minecraft Client (1.8.9 - 26.4+ / Proto 47..778+)"] <-->|"target wire format (flattened IDs / 24-section chunks / Network NBT)"| Trans["VersionTranslator + Config Phase"]
+    Client["Minecraft Client (1.8.9 - 26.4.1+ / Proto 47..779+)"] <-->|"target wire format (flattened IDs / 24-section chunks / Network NBT)"| Trans["VersionTranslator + Config Phase"]
     Trans <-->|"canonical Protocol 47 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
     Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
     Core <-->|"multi-world / events / services"| Plugins["Plugins (BedWars / Lobby / Skins / Addons)"]

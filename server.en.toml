@@ -1,5 +1,5 @@
 # a05777MC Ready-to-Run English Server Configuration
-# Supports Minecraft 1.8.9 - 26.4+ (Protocol 47..=778+)
+# Supports Minecraft 1.8.9 - 26.4.1+ (Protocol 47..=779+)
 
 # Server UI and log language: "en" (English) or "zh" (Simplified Chinese, default).
 # Can also be overridden on the command line via `--lang en` / `--lang zh`.
@@ -13,7 +13,7 @@ bind_address = "0.0.0.0:25565"
 max_players = 100
 
 # Multiplayer server list MOTD (supports legacy § color & formatting codes).
-motd = "§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4+)"
+motd = "§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"
 
 # Enable Mojang online-mode session verification and AES/CFB8 stream encryption.
 # Defaults to `false` for instant local/LAN play; set to `true` for Mojang online-mode.
@@ -130,14 +130,14 @@ max_chunks_per_tick = 8
 entity_activation_range = 32.0
 
 [multiversion]
-# Enable the core multi-version protocol translation engine (Minecraft 1.8.9 through 26.4+).
+# Enable the core multi-version protocol translation engine (Minecraft 1.8.9 through 26.4.1+).
 enabled = true
 
 # Minimum accepted client protocol version (47 = Minecraft 1.8.9).
 min_protocol = 47
 
-# Maximum explicitly modeled client protocol version (778 = Minecraft 26.4).
-max_protocol = 778
+# Maximum explicitly modeled client protocol version (779 = Minecraft 26.4.1).
+max_protocol = 779
 
 # Allow future protocol versions above max_protocol via the latest-generation translator.
 allow_future_protocols = true

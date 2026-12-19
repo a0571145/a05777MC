@@ -1,5 +1,5 @@
 //! Authoritative Mojang registry, block-state, item, and data-component lookup tables
-//! compiled across all 27 distinct Minecraft Java Edition epochs (`1.13` / `393` ..= `26.4+` / `778+`).
+//! compiled across all 27 distinct Minecraft Java Edition epochs (`1.13` / `393` ..= `26.4.1+` / `779+`).
 //!
 //! Do not edit by hand; regenerate via `emit_rust_tables.py`.
 
@@ -95,7 +95,7 @@ pub enum Epoch {
     V26_2 = 24,
     /// Minecraft 26.3 (protocols 777..=777).
     V26_3 = 25,
-    /// Minecraft 26.4 (protocols 778..=778).
+    /// Minecraft 26.4 / 26.4.1 (protocols 778..=779).
     V26_4 = 26,
 }
 

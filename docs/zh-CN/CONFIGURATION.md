@@ -14,7 +14,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | :--- | :--- | :--- | :--- |
 | `language` | `ServerLanguage` | `"zh"` | 界面、指令、插件消息、反作弊警报与日志语言，支持 `"zh"` / `"en"` 及 `zh-CN`/`en-US` 等常见别名，可用 `--lang` 覆盖。 |
 
-切换到英文模式后，若 `motd` 仍为默认中文标语会自动改为 `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4+)"`，且未指定 `--lobby-config` 时自动加载 [config/lobby.en.toml](../../config/lobby.en.toml)。
+切换到英文模式后，若 `motd` 仍为默认中文标语会自动改为 `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"`，且未指定 `--lobby-config` 时自动加载 [config/lobby.en.toml](../../config/lobby.en.toml)。
 
 ### 1.1 `[network]` 网络与认证设置
 
@@ -22,7 +22,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | :--- | :--- | :--- | :--- |
 | `bind_address` | `String` | `"0.0.0.0:25565"` | TCP 监听地址；运行在 BungeeCord 后端时建议绑 `"127.0.0.1:25566"`。 |
 | `max_players` | `u32` | `100` | Server List Ping 展示及登录校验的最大在线人数。 |
-| `motd` | `String` | `"§a§la05777MC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | 服务器列表标语，支持 `§` 颜色与格式代码。 |
+| `motd` | `String` | `"§a§la05777MC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4.1+)"` | 服务器列表标语，支持 `§` 颜色与格式代码。 |
 | `online_mode` | `bool` | `true` | 开启后通过内置 `MojangSessionVerifier` 执行 Mojang 会话校验与 AES-128/CFB8 加密；本地离线测试或代理后端需设为 `false`。 |
 | `prevent_proxy_connections` | `bool` | `false` | 开启 `online_mode` 时是否向 `hasJoined` 请求附带玩家 IP，对应原版 `prevent-proxy-connections`。 |
 | `session_server_url` | `Option<String>` | `None` | 自定义 Yggdrasil `hasJoined` 接口地址，留空默认使用 Mojang 官方地址。 |
@@ -78,9 +78,9 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `true` | 开启 1.8.9–26.4+ 跨版本协议翻译；关闭后仅接受 Protocol 47。 |
+| `enabled` | `bool` | `true` | 开启 1.8.9–26.4.1+ 跨版本协议翻译；关闭后仅接受 Protocol 47。 |
 | `min_protocol` | `i32` | `47` | 允许接入的最低协议号。 |
-| `max_protocol` | `i32` | `778` | 显式支持的最高协议号，对应 26.4。 |
+| `max_protocol` | `i32` | `779` | 显式支持的最高协议号，对应 26.4.1。 |
 | `allow_future_protocols` | `bool` | `true` | 高于 `max_protocol` 的客户端是否沿用最新纪元转换器向前兼容。 |
 | `legacy_pvp_1_8` | `bool` | `true` | 向 1.9+ 客户端注入 `generic.attack_speed = 1024.0` 关闭攻击冷却。 |
 

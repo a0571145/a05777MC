@@ -88,7 +88,7 @@ On a cache miss or expiry, login never blocks on HTTP. `PlayerJoinEvent` enqueue
 
 Updating a player's skin for *other* viewers only takes `RemovePlayer` / `DestroyEntities` followed by `AddPlayer` / `SpawnPlayer`. Updating the player's *own* first-person arm and third-person model is harder on older clients: `1.8.9`–`1.15.2` silently ignores a `Respawn` packet whose dimension matches the player's current dimension.
 
-To work around that, `ServerHandle::set_player_skin` sends a brief dimension hop (`Respawn` to another dimension and immediately back) on `1.8.9`–`1.15.2`, then restores exact position, inventory, XP, health, and potion effects. Clients on `1.16`–`26.4+` take a same-dimension `Respawn` paired with `ChangeGameState(13)` instead. Everything happens at the packet layer, so neither `PlayerWorldChangeEvent` nor `PlayerRespawnEvent` fires.
+To work around that, `ServerHandle::set_player_skin` sends a brief dimension hop (`Respawn` to another dimension and immediately back) on `1.8.9`–`1.15.2`, then restores exact position, inventory, XP, health, and potion effects. Clients on `1.16`–`26.4.1+` take a same-dimension `Respawn` paired with `ChangeGameState(13)` instead. Everything happens at the packet layer, so neither `PlayerWorldChangeEvent` nor `PlayerRespawnEvent` fires.
 
 ### 4.3 `/skin` Command (Aliases `/sr`, `/skins`)
 

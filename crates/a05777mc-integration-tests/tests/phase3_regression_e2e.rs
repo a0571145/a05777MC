@@ -213,7 +213,7 @@ fn bedwars_server_config(plugins_dir: &Path) -> ServerConfig {
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: false,
         legacy_pvp_1_8: true,
     };
@@ -255,7 +255,7 @@ async fn protocol_and_multiversion_regressions_e2e() -> anyhow::Result<()> {
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: false,
         legacy_pvp_1_8: true,
     };

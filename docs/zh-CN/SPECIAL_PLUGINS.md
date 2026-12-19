@@ -92,7 +92,7 @@ a05777 = [
 在 `PlayerPreLoginEvent` 阶段按“自定义 `/skin` 绑定 → 同名正版皮肤 → 可选 `default_skin`”查内存与磁盘缓存；命中时直接在发送 `LoginSuccess` 前把 `textures` 写入档案，进服第一帧即显示正确皮肤。未命中或过期时不会阻塞登录线程，而是在 `PlayerJoinEvent` 后交给有界后台工作池处理（同名请求自动合并，并带递增序号防乱序覆盖），拉取完成后落盘并实时刷新。
 
 **全版本实时自刷新**
-给周围玩家换肤只需重发 `RemovePlayer`/`DestroyEntities` 与 `AddPlayer`/`SpawnPlayer`，但刷新玩家本人视角在 1.8.9–1.15.2 上要麻烦得多——老客户端收到同维度 `Respawn` 会忽略皮肤重载。核心层 `ServerHandle::set_player_skin` 在 1.8.9–1.15.2 会发一次切到异维度再立刻切回原维度的双 `Respawn`，随即恢复精确坐标、背包、经验、血量与药水；1.16–26.4+ 则走同维度 `Respawn` 搭配 `ChangeGameState(13)`。整个过程只在发包层完成，不会误触发 `PlayerWorldChangeEvent` 或 `PlayerRespawnEvent`。
+给周围玩家换肤只需重发 `RemovePlayer`/`DestroyEntities` 与 `AddPlayer`/`SpawnPlayer`，但刷新玩家本人视角在 1.8.9–1.15.2 上要麻烦得多——老客户端收到同维度 `Respawn` 会忽略皮肤重载。核心层 `ServerHandle::set_player_skin` 在 1.8.9–1.15.2 会发一次切到异维度再立刻切回原维度的双 `Respawn`，随即恢复精确坐标、背包、经验、血量与药水；1.16–26.4.1+ 则走同维度 `Respawn` 搭配 `ChangeGameState(13)`。整个过程只在发包层完成，不会误触发 `PlayerWorldChangeEvent` 或 `PlayerRespawnEvent`。
 
 ### 4.2 `/skin` 指令
 

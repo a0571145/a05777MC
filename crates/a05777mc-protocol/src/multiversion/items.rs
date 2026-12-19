@@ -4519,9 +4519,9 @@ mod tests {
         }
     }
 
-    const ALL_TEST_PROTOCOLS: [i32; 23] = [
+    const ALL_TEST_PROTOCOLS: [i32; 24] = [
         47, 107, 316, 340, 393, 404, 477, 735, 754, 763, 764, 765, 766, 767, 768, 769, 770, 773,
-        774, 775, 776, 777, 778,
+        774, 775, 776, 777, 778, 779,
     ];
 
     #[test]
@@ -4942,7 +4942,7 @@ mod tests {
             ),
         );
 
-        for proto in [766, 767, 768, 769, 770, 773, 774, 775, 776, 777, 778] {
+        for proto in [766, 767, 768, 769, 770, 773, 774, 775, 776, 777, 778, 779] {
             let ver = ProtocolVersion { protocol: proto };
             let comps = encode_1_20_5_components(&all_hidden_sword, ver);
 

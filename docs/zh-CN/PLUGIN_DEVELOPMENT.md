@@ -285,7 +285,7 @@ ctx.scheduler.cancel(once_id);
 | 持久容器与实体骑乘 | 写入或打开世界箱子与个人末影箱、跨版本玩家骑乘与下马：`deposit_to_chest`、`open_ender_chest`、`set_passenger`、`eject_passenger` |
 | 战斗、药水与视听特效 | 血量与伤害、速度击退、隐身、药水、音效、粒子与爆炸：`damage_player`、`apply_velocity`、`add_potion_effect`、`play_sound_world`、`spawn_explosion` |
 | 计分板与 Tablist | 侧边栏更新、Tab 队伍排序前缀与移除、页眉页脚：`set_sidebar_scoreboard`、`set_tablist_team`、`remove_tablist_team_entry`、`set_tablist_header_footer` |
-| 实时皮肤刷新 | 全版本 1.8.9–26.4+ 同步刷新观察者与本人皮肤，不触发重进或切世界事件：`set_player_skin`、`clear_player_skin`、`get_player_skin` |
+| 实时皮肤刷新 | 全版本 1.8.9–26.4.1+ 同步刷新观察者与本人皮肤，不触发重进或切世界事件：`set_player_skin`、`clear_player_skin`、`get_player_skin` |
 | 虚拟实体 | 轻量维护 NPC、多行全息字、掉落物与召唤生物：`spawn_npc`、`update_npc_look`、`spawn_hologram`、`spawn_dropped_item`、`spawn_mob` |
 | 跨版本、反作弊与运行状态 | 查询客户端协议号、反作弊击退与临时豁免、每服独立语言设置与生命周期控制：`player_protocol_version`、`anticheat_exempt_ticks`、`language()`、`tps`、`request_shutdown` |
 

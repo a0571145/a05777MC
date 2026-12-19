@@ -335,7 +335,7 @@ async fn multiversion_bungeecord_and_protocol_policy_e2e() -> anyhow::Result<()>
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: true,
         legacy_pvp_1_8: true,
     };
@@ -525,7 +525,7 @@ async fn multiversion_all_32_critical_eras_config_join_and_gameplay_e2e() -> any
     let addr = server.local_addr();
     let handle = server.server_handle();
 
-    assert_eq!(ALL_CRITICAL_ERA_VERSIONS.len(), 32);
+    assert_eq!(ALL_CRITICAL_ERA_VERSIONS.len(), 33);
 
     for (idx, &ver) in ALL_CRITICAL_ERA_VERSIONS.iter().enumerate() {
         // 1. Live Status Ping
@@ -825,6 +825,7 @@ async fn multiversion_known_packs_empty_inline_nbt_fallback_e2e() -> anyhow::Res
         ProtocolVersion::V26_2,    // 776
         ProtocolVersion::V26_3,    // 777
         ProtocolVersion::V26_4,    // 778
+        ProtocolVersion::V26_4_1,  // 779
     ];
 
     for (idx, &ver) in versions.iter().enumerate() {
@@ -1112,10 +1113,11 @@ async fn multiversion_modern_pvp_block_ack_time_and_velocity_e2e() -> anyhow::Re
     Ok(())
 }
 
-/// Full end-to-end verification of Minecraft `26.4 (778)` `online_mode = true` Login encryption
-/// (X25519 + HKDF-SHA256 + HmacSHA256 + `ApplyOptions`/`OptionsApplied` + separate-key/IV
-/// AES-128-CFB8) combined with deferred Zlib compression (`compression_threshold = 256`),
-/// `MojangSessionVerifier` (`prevent_proxy_connections = true`), Configuration, and live Play!
+/// Full end-to-end verification of Minecraft `26.4 (778)` and `26.4.1 (779)` `online_mode = true`
+/// Login encryption (X25519 + HKDF-SHA256 + HmacSHA256 + `ApplyOptions`/`OptionsApplied` +
+/// separate-key/IV AES-128-CFB8) combined with deferred Zlib compression (`compression_threshold = 256`),
+/// `MojangSessionVerifier` (`prevent_proxy_connections = true`), Configuration (`SelectKnownPacks`),
+/// and live Play!
 #[tokio::test]
 async fn multiversion_26_4_online_mode_encrypted_and_compressed_e2e() -> anyhow::Result<()> {
     use a05777mc_server::auth::MojangSessionVerifier;
@@ -1123,42 +1125,67 @@ async fn multiversion_26_4_online_mode_encrypted_and_compressed_e2e() -> anyhow:
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
+    let cases = [
+        (
+            ProtocolVersion::V26_4,
+            "Online264",
+            "0123456789abcdef0123456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdef",
+            [0x99u8; 32],
+            "26.4",
+        ),
+        (
+            ProtocolVersion::V26_4_1,
+            "Online2641",
+            "fedcba9876543210fedcba9876543210",
+            "fedcba98-7654-3210-fedc-ba9876543210",
+            [0x77u8; 32],
+            "26.4.1",
+        ),
+    ];
+
     let mock_http = TcpListener::bind("127.0.0.1:0")?;
     let mock_addr = mock_http.local_addr()?;
-    let expected_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let expected_auth: Arc<Mutex<Option<(String, String, String)>>> = Arc::new(Mutex::new(None));
     let expected_auth_bg = Arc::clone(&expected_auth);
 
     let http_thread = std::thread::spawn(move || {
-        if let Ok((mut s, _)) = mock_http.accept() {
-            let mut reader = BufReader::new(s.try_clone().unwrap());
-            let mut req_line = String::new();
-            let _ = reader.read_line(&mut req_line);
-            loop {
-                let mut h = String::new();
-                if reader.read_line(&mut h).unwrap_or(0) <= 2 {
-                    break;
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = mock_http.accept() {
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) <= 2 {
+                        break;
+                    }
                 }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let expected = expected_auth_bg.lock().unwrap().clone();
+                let (status, body) = match expected {
+                    Some((uname, uuid_nodash, digest))
+                        if !digest.is_empty()
+                            && path.contains(&format!("username={uname}"))
+                            && path.contains(&format!("serverId={digest}"))
+                            && path.contains("ip=127.0.0.1") =>
+                    {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"id":"{uuid_nodash}","name":"{uname}","properties":[{{"name":"textures","value":"dGV4MjY0","signature":"c2lnMjY0"}}]}}"#
+                            ),
+                        )
+                    }
+                    _ => ("204 No Content", String::new()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
             }
-            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let expected = expected_auth_bg.lock().unwrap().clone().unwrap_or_default();
-            let (status, body) = if path.contains("username=Online264")
-                && !expected.is_empty()
-                && path.contains(&format!("serverId={expected}"))
-                && path.contains("ip=127.0.0.1")
-            {
-                (
-                    "200 OK",
-                    r#"{"id":"0123456789abcdef0123456789abcdef","name":"Online264","properties":[{"name":"textures","value":"dGV4MjY0","signature":"c2lnMjY0"}]}"#,
-                )
-            } else {
-                ("204 No Content", "")
-            };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = s.write_all(resp.as_bytes());
-            let _ = s.flush();
         }
     });
 
@@ -1183,61 +1210,80 @@ async fn multiversion_26_4_online_mode_encrypted_and_compressed_e2e() -> anyhow:
     let addr = server.local_addr();
     let handle = server.server_handle();
 
-    let expected_auth_client = Arc::clone(&expected_auth);
-    let mut c264 = MockMcClient::connect_and_login_v26_4_online(
-        addr,
-        ProtocolVersion::V26_4,
-        "Online264",
-        [0x99u8; 32],
-        move |digest| {
-            assert_eq!(digest.len(), 40);
-            *expected_auth_client.lock().unwrap() = Some(digest.to_string());
-        },
-    )
-    .await?;
+    for (ver, username, uuid_nodash, uuid_dashed, client_priv, expected_pack_ver) in cases {
+        let expected_auth_client = Arc::clone(&expected_auth);
+        let uname_owned = username.to_string();
+        let uuid_owned = uuid_nodash.to_string();
+        let mut client = MockMcClient::connect_and_login_v26_4_online(
+            addr,
+            ver,
+            username,
+            client_priv,
+            move |digest| {
+                assert_eq!(digest.len(), 40);
+                *expected_auth_client.lock().unwrap() =
+                    Some((uname_owned.clone(), uuid_owned.clone(), digest.to_string()));
+            },
+        )
+        .await?;
 
-    assert_eq!(
-        c264.uuid(),
-        Some(uuid::Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdef")?)
-    );
-    assert_eq!(c264.login_properties().len(), 1);
-    assert_eq!(c264.login_properties()[0].name, "textures");
+        assert_eq!(client.uuid(), Some(uuid::Uuid::parse_str(uuid_dashed)?));
+        assert_eq!(client.login_properties().len(), 1);
+        assert_eq!(client.login_properties()[0].name, "textures");
 
-    // Verify encrypted + compressed Play state: JoinGame, ChunkData, PlayerPositionAndLook, and Chat echo!
-    let mut saw_join = false;
-    let mut saw_chunk = false;
-    let mut saw_pos = false;
-    c264.recv_until(Duration::from_secs(5), true, |pkt| {
-        match pkt {
-            PlayClientbound::JoinGame { .. } => saw_join = true,
-            PlayClientbound::ChunkData { .. } => saw_chunk = true,
-            PlayClientbound::PlayerPositionAndLook { .. } => saw_pos = true,
-            _ => {}
-        }
-        (saw_join && saw_chunk && saw_pos).then_some(())
-    })
-    .await?;
+        // Confirm Configuration advertised the exact versioned vanilla `minecraft:core` known pack
+        let advertised_core = client.config_packets().iter().any(|p| {
+            matches!(
+                p,
+                ConfigClientbound::ClientboundKnownPacks { packs }
+                    if packs.iter().any(|kp| kp.namespace == "minecraft"
+                        && kp.id == "core"
+                        && kp.version == expected_pack_ver)
+            )
+        });
+        assert!(
+            advertised_core,
+            "{ver} must advertise minecraft:core={expected_pack_ver} in ClientboundKnownPacks"
+        );
 
-    // Send encrypted + compressed ChatMessage and confirm echo back over the encrypted + compressed stream!
-    c264.send_chat("Encrypted 26.4 hello!").await?;
-    c264.recv_until(Duration::from_secs(3), true, |pkt| match pkt {
-        PlayClientbound::ChatMessage { message, .. }
-            if message.to_plain_text().contains("Encrypted 26.4 hello!") =>
-        {
-            Some(())
-        }
-        _ => None,
-    })
-    .await?;
+        // Verify encrypted + compressed Play state: JoinGame, ChunkData, PlayerPositionAndLook, and Chat echo!
+        let mut saw_join = false;
+        let mut saw_chunk = false;
+        let mut saw_pos = false;
+        client
+            .recv_until(Duration::from_secs(5), true, |pkt| {
+                match pkt {
+                    PlayClientbound::JoinGame { .. } => saw_join = true,
+                    PlayClientbound::ChunkData { .. } => saw_chunk = true,
+                    PlayClientbound::PlayerPositionAndLook { .. } => saw_pos = true,
+                    _ => {}
+                }
+                (saw_join && saw_chunk && saw_pos).then_some(())
+            })
+            .await?;
 
-    // Confirm server tracked the player with protocol 778 and verified UUID
-    let snap = handle
-        .get_player(c264.uuid().unwrap())
-        .expect("Online264 must be registered on server");
-    assert_eq!(snap.protocol_version, 778);
-    assert_eq!(snap.username, "Online264");
+        let msg = format!("Encrypted {} hello!", ver.name());
+        client.send_chat(&msg).await?;
+        client
+            .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+                PlayClientbound::ChatMessage { message, .. }
+                    if message.to_plain_text().contains(&msg) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await?;
 
-    c264.disconnect().await?;
+        let snap = handle
+            .get_player(client.uuid().unwrap())
+            .unwrap_or_else(|| panic!("{username} must be registered on server"));
+        assert_eq!(snap.protocol_version, ver.protocol);
+        assert_eq!(snap.username, username);
+
+        client.disconnect().await?;
+    }
+
     http_thread.join().unwrap();
     server.shutdown();
     server.wait_stopped().await;

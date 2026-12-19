@@ -54,7 +54,7 @@ cargo test -p a05777mc-integration-tests
 | :--- | :--- |
 | `a05777mc-types` | `Position` 26/12/26 bit-packing, chat components (including `1.21.5+` HoverEvent), offline UUIDs, `BlockState`/`GameMode`, config validation, `NpcSpec`/`HologramSpec`, BungeeCord CIDR rules. |
 | `a05777mc-nbt` | All 11 NBT tags, Modified UTF-8, Gzip/Zlib, SNBT, recursion depth limits, malformed payloads. |
-| `a05777mc-protocol` | Protocol 47 codecs, Zlib/AES-128/CFB8, zip-bomb guards, BungeeCord handshakes/subchannels, all 30 protocol eras (`1.8.9`–`26.4+`, including mounts, dismounts, block entities, Data Components), and `1.20.2+` Configuration phase. |
+| `a05777mc-protocol` | Protocol 47 codecs, Zlib/AES-128/CFB8, zip-bomb guards, BungeeCord handshakes/subchannels, all 31 protocol eras (`1.8.9`–`26.4.1+`, including mounts, dismounts, block entities, Data Components), and `1.20.2+` Configuration phase. |
 | `a05777mc-world` | 1.8.9 non-interleaved chunks, sky/block lighting, `.mca` region locking, `Schematic` import, `WorldManager` isolation, `bw_lobby` East Parkour jump reachability, plus `tests/assets_integrity.rs` (verifying `bw_lobby` + 7 NPCs, all 71 `.mca` arena worlds against all 139 arena TOMLs, and addon configs). |
 | `a05777mc-anticheat` | Positive/negative unit tests for all 14 checks, 1000 ms AABB rewind, DDA raycasts, knockback grace, tool break times, plus `tests/fly_physics_audit.rs` (false-positive regressions for slabs, stairs, bed bounces, slime, ladders, knockback, and East Parkour). |
 | `a05777mc-plugin` | `EventBus` priority/re-entrancy, cross-DSO `ServiceRegistry`, commands and wildcards, `TaskScheduler`, `BungeeApi`, ABI fingerprinting, panic isolation, `DrainGate`, and `MockServerHandle`. |
@@ -67,18 +67,18 @@ cargo test -p a05777mc-integration-tests
 | `a05777mc-owner-announcer` | [config/owner_announcer.toml](../config/owner_announcer.toml), UUID priority, offline spoof guard, case-insensitive banners, static and `.so` loading. |
 | `a05777mc-skins` | `config/skins.toml`, Mojang/Ashcon parsing, HTTP 429 fallback and 64 KiB cap, PreLogin cache injection, deduplicated async fetches, `/skin` cooldowns/permissions/reload, `.so` loading. |
 | `a05777mc-server` | `MojangSessionVerifier` + RSA/SHA-1 auth, BungeeCord policy, multi-version handshake/Config phase, multi-world and virtual entities, built-in commands and `/ac`, PvP/bows/potions/fall damage, container clicks, cross-version `set_player_skin`, Tablist cleanup. |
-| `a05777mc-integration-tests` | Multi-version codec parity (`1.8.9` through `26.4`) plus real-TCP E2E tests over loopback sockets using [mock_client.rs](../crates/a05777mc-integration-tests/src/mock_client.rs) and [multiversion_codec.rs](../crates/a05777mc-integration-tests/src/multiversion_codec.rs). |
+| `a05777mc-integration-tests` | Multi-version codec parity (`1.8.9` through `26.4.1`) plus real-TCP E2E tests over loopback sockets using [mock_client.rs](../crates/a05777mc-integration-tests/src/mock_client.rs) and [multiversion_codec.rs](../crates/a05777mc-integration-tests/src/multiversion_codec.rs). |
 
 ### Real-TCP Integration Suites (`a05777mc-integration-tests`)
 
-- **Core protocol & multi-version** (`e2e_tests.rs`, `multiversion_e2e.rs`, `legacy_1_8_9_chunks_and_visibility_e2e.rs`) — Status ping, direct login, 9-version concurrent play (`1.8.9` through `26.4`), cross-version visibility and chat, BungeeCord forwarding, `.mca` persistence, and `cdylib` loading.
+- **Core protocol & multi-version** (`e2e_tests.rs`, `multiversion_e2e.rs`, `legacy_1_8_9_chunks_and_visibility_e2e.rs`) — Status ping, direct login, 10-version concurrent play (`1.8.9` through `26.4.1`), cross-version visibility and chat, BungeeCord forwarding, `.mca` persistence, and `cdylib` loading.
 - **Anticheat** (`anticheat_e2e.rs`, `anticheat_comprehensive_e2e.rs`, `fly_false_positive_audit_e2e.rs`) — Real-TCP triggers for Fly/Speed/NoFall/Reach/BedFucker/BadPackets, `/ac` admin commands, and false-positive regression tests for parkour and normal movement.
 - **BedWars & lobby** (`bedwars_and_lobby_e2e.rs`, `hypixel_maps_e2e.rs`, `in_game_resources_e2e.rs`, `in_game_resources_full_e2e.rs`) — Lobby NPCs and mode selector, cross-version matches, fast startup with zero eager world loads across all 139 arena configs, `/bw list` pagination, lazy loading across all modes, and forge/generator drops.
 - **Addons, skins, localization & gameplay regressions** (`special_plugins_e2e.rs`, `skins_e2e.rs`, `bilingual_english_e2e.rs`, `phase3_regression_e2e.rs`, `bugfix_regressions_e2e.rs`, `audit_remediation_e2e.rs`, `gameplay_experience_e2e.rs`) — Rush mode, Quick Deposit, KillTitle, owner banners, `1.8.9` + `1.21.4` offline skin restore and `/skin`, full English mode (`language = "en"`) with zero stray CJK, external `.so` loading, container edge cases, combat fixes, and security regressions.
 
 ## 3. Manual Testing with Real Clients and BungeeCord
 
-### 3.1 Local Client Smoke Test (`1.8.9`–`26.4+`)
+### 3.1 Local Client Smoke Test (`1.8.9`–`26.4.1+`)
 
 1. Copy the template config. For local offline-client testing, set `online_mode = false` under `[network]` (leave `true` for Mojang accounts):
    ```bash
@@ -86,7 +86,7 @@ cargo test -p a05777mc-integration-tests
    cargo run -p a05777mc-server -- --config server.toml
    ```
    Running from the repo root auto-enables all 7 built-in plugins and spawns players in `bw_lobby`. Use `--no-*` flags (see [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags)) to turn off individual plugins.
-2. Connect to `127.0.0.1:25565` from any Java client (`1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, up to `26.4`).
+2. Connect to `127.0.0.1:25565` from any Java client (`1.8.9`, `1.12.2`, `1.16.5`, `1.20.4`, `1.21.4`, up to `26.4.1`).
 3. Quick manual checks:
    - Offline logins fetch matching premium skins automatically; test `/skin Notch` and `/skin clear` to confirm live refresh without a world change.
    - Join as `a05777` or `kk9x` to verify `OwnerAnnouncerPlugin` banners and `KillTitlePlugin` prefixes.

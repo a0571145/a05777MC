@@ -14,7 +14,7 @@ Copy [server.toml.example](../server.toml.example) (Simplified Chinese default) 
 | :--- | :--- | :--- | :--- |
 | `language` | `ServerLanguage` | `"zh"` | Server UI, commands, BedWars/lobby/addon text, anticheat alerts, and log language (`"zh"` or `"en"`; accepts aliases `zh-CN`/`zh_CN`/`cn`/`chinese` and `en-US`/`en_US`/`english`). Overridable with `--lang <zh\|en>`. |
 
-When `language = "en"` (or `--lang en`), the CLI automatically replaces an untouched default Chinese MOTD with `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4+)"` and switches the default `--lobby-config` path from `config/lobby.toml` to [config/lobby.en.toml](../config/lobby.en.toml).
+When `language = "en"` (or `--lang en`), the CLI automatically replaces an untouched default Chinese MOTD with `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"` and switches the default `--lobby-config` path from `config/lobby.toml` to [config/lobby.en.toml](../config/lobby.en.toml).
 
 ### 1.1 `[network]` (`NetworkConfig`)
 
@@ -22,7 +22,7 @@ When `language = "en"` (or `--lang en`), the CLI automatically replaces an untou
 | :--- | :--- | :--- | :--- |
 | `bind_address` | `String` | `"0.0.0.0:25565"` | TCP listen address (`IP:port`). Behind BungeeCord, bind `"127.0.0.1:25566"` or a private interface. |
 | `max_players` | `u32` | `100` | Concurrent player cap shown in Server List Ping and enforced on login. |
-| `motd` | `String` | `"§a§la05777MC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"` | Server list MOTD supporting `§` formatting codes (auto-switches to English default when `language = "en"`). |
+| `motd` | `String` | `"§a§la05777MC §7\| §f全版本起床战争服务器 §e(1.8.9 - 26.4.1+)"` | Server list MOTD supporting `§` formatting codes (auto-switches to English default when `language = "en"`). |
 | `online_mode` | `bool` | `true` | Enables AES-128/CFB8 encryption and `MojangSessionVerifier` (`hasJoined`). Set `false` for offline testing or behind BungeeCord. |
 | `prevent_proxy_connections` | `bool` | `false` | When `online_mode = true`, appends `&ip=<client_ip>` to Mojang `hasJoined` queries. |
 | `session_server_url` | `Option<String>` | `None` | Optional custom Yggdrasil `hasJoined` URL (`http://` or `https://`). Defaults to `https://sessionserver.mojang.com/session/minecraft/hasJoined`. |
@@ -78,9 +78,9 @@ When `language = "en"` (or `--lang en`), the CLI automatically replaces an untou
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `true` | Enables built-in multi-version translation (`1.8.9`–`26.4+`). Set `false` for Protocol `47` only. |
+| `enabled` | `bool` | `true` | Enables built-in multi-version translation (`1.8.9`–`26.4.1+`). Set `false` for Protocol `47` only. |
 | `min_protocol` | `i32` | `47` | Lowest accepted protocol number (`47` = 1.8.9). |
-| `max_protocol` | `i32` | `778` | Highest explicitly known protocol number (`778` = 26.4). |
+| `max_protocol` | `i32` | `779` | Highest explicitly known protocol number (`779` = 26.4.1). |
 | `allow_future_protocols` | `bool` | `true` | Forward-map clients above `max_protocol` onto the latest protocol era. |
 | `legacy_pvp_1_8` | `bool` | `true` | Sends `generic.attack_speed = 1024.0` to `1.9+` clients on `JoinGame` to disable swing cooldowns. |
 

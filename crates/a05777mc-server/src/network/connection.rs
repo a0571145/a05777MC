@@ -412,12 +412,12 @@ pub fn resolve_login_protocol_localized(
     .ok_or_else(|| {
         if lang.is_en() {
             format!(
-                "§cUnsupported client version (protocol {protocol_version}). Supported versions: Minecraft 1.8.9 - 26.4+ (protocol {}..={}).",
+                "§cUnsupported client version (protocol {protocol_version}). Supported versions: Minecraft 1.8.9 - 26.4.1+ (protocol {}..={}).",
                 cfg.min_protocol, cfg.max_protocol
             )
         } else {
             format!(
-                "§c不支持的客户端版本（协议号 {protocol_version}），服务器支持 Minecraft 1.8.9 - 26.4+（协议 {}..={}）。",
+                "§c不支持的客户端版本（协议号 {protocol_version}），服务器支持 Minecraft 1.8.9 - 26.4.1+（协议 {}..={}）。",
                 cfg.min_protocol, cfg.max_protocol
             )
         }
@@ -642,7 +642,8 @@ async fn run_configuration_phase(
     let mut config_packets: usize = 0;
 
     // Stage 1: buffer minecraft:brand + (on >= 766) ClientboundKnownPacks and flush ONCE.
-    for (cfg_id, cfg_payload) in build_pre_known_packs_config_packets(version, "a05777MC 1.8.9-26.4")
+    for (cfg_id, cfg_payload) in
+        build_pre_known_packs_config_packets(version, "a05777MC 1.8.9-26.4.1")
     {
         if cfg_id >= 0 {
             stream.buffer_raw_packet(cfg_id, &cfg_payload)?;
@@ -1267,8 +1268,8 @@ fn buffer_play_join_post_chunks(
                 "§e§la05777MC §fMulti-Version Server",
             )),
             footer: ChatComponent::from_legacy_str(lang.tr(
-                "§7支持 Minecraft 1.8.9 - 26.4+ • 祝你游戏愉快！",
-                "§7Minecraft 1.8.9 - 26.4+ • Have Fun!",
+                "§7支持 Minecraft 1.8.9 - 26.4.1+ • 祝你游戏愉快！",
+                "§7Minecraft 1.8.9 - 26.4.1+ • Have Fun!",
             )),
         },
     )?;
@@ -3386,7 +3387,11 @@ mod tests {
             resolve_login_protocol(&enabled, 778).unwrap(),
             ProtocolVersion::V26_4
         );
-        // Future protocol > 778 allowed when allow_future_protocols=true
+        assert_eq!(
+            resolve_login_protocol(&enabled, 779).unwrap(),
+            ProtocolVersion::V26_4_1
+        );
+        // Future protocol > 779 allowed when allow_future_protocols=true
         assert!(resolve_login_protocol(&enabled, 810).is_ok());
         // Pre-1.8.9 rejected
         let err_old = resolve_login_protocol(&enabled, 5).unwrap_err();
@@ -3401,6 +3406,7 @@ mod tests {
         };
         assert!(resolve_login_protocol(&strict_future_off, 769).is_ok());
         assert!(resolve_login_protocol(&strict_future_off, 778).is_err());
+        assert!(resolve_login_protocol(&strict_future_off, 779).is_err());
         assert!(resolve_login_protocol(&strict_future_off, 900).is_err());
 
         let disabled = MultiVersionConfig {
@@ -3431,7 +3437,7 @@ mod tests {
             .unwrap();
         let addr = running.local_addr();
 
-        // 1. Status ping with -1 falls back to max_protocol (778 / "26.4"), not 47 / "1.8.9"
+        // 1. Status ping with -1 falls back to max_protocol (779 / "26.4.1"), not 47 / "1.8.9"
         {
             let tcp = TcpStream::connect(addr).await.unwrap();
             let mut stream = MinecraftStream::new(tcp);
@@ -3452,7 +3458,7 @@ mod tests {
             };
             let parsed = StatusResponse::from_json(&json_response).unwrap();
             assert_eq!(parsed.version.protocol, ProtocolVersion::LATEST_KNOWN_PROTOCOL);
-            assert_eq!(parsed.version.name, "26.4");
+            assert_eq!(parsed.version.name, "26.4.1");
             assert_eq!(parsed.enforces_secure_chat, None);
         }
 

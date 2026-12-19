@@ -1,5 +1,5 @@
 //! Minecraft Java Edition protocol version registry and feature-flag helpers
-//! spanning `1.8.9` (Protocol 47) through `26.4` (Protocol 778+) with forward compatibility.
+//! spanning `1.8.9` (Protocol 47) through `26.4.1` (Protocol 779+) with forward compatibility.
 
 use crate::multiversion::packet_ids::{
     clientbound_ids_for, clientbound_ids_ref, serverbound_ids_for, serverbound_ids_ref,
@@ -43,7 +43,7 @@ pub enum ProtocolEra {
     V26_4,
 }
 
-/// Supported Minecraft Java Edition protocol version (`47` = 1.8.9 through `778+` = 26.4+).
+/// Supported Minecraft Java Edition protocol version (`47` = 1.8.9 through `779+` = 26.4.1+).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ProtocolVersion {
     pub protocol: i32,
@@ -101,11 +101,12 @@ impl ProtocolVersion {
     pub const V26_2: Self = Self { protocol: 776 };
     pub const V26_3: Self = Self { protocol: 777 };
     pub const V26_4: Self = Self { protocol: 778 };
+    pub const V26_4_1: Self = Self { protocol: 779 };
 
-    /// Highest explicitly cataloged protocol number (`26.4`).
-    pub const LATEST_KNOWN_PROTOCOL: i32 = 778;
+    /// Highest explicitly cataloged protocol number (`26.4.1`).
+    pub const LATEST_KNOWN_PROTOCOL: i32 = 779;
 
-    /// Returns `true` if `protocol` is an exact known Minecraft release protocol in `47..=778`.
+    /// Returns `true` if `protocol` is an exact known Minecraft release protocol in `47..=779`.
     pub const fn is_known_protocol(protocol: i32) -> bool {
         matches!(
             protocol,
@@ -159,12 +160,13 @@ impl ProtocolVersion {
                 | 776
                 | 777
                 | 778
+                | 779
         )
     }
 
     /// Resolves a protocol number into a [`ProtocolVersion`].
     ///
-    /// Accepts all known releases (`47..=778`) and future release protocols (`> 778`) mapped
+    /// Accepts all known releases (`47..=779`) and future release protocols (`> 779`) mapped
     /// via the latest era. Rejects pre-1.8 protocols (`< 47`), unrecognized snapshot gaps, and
     /// modern Minecraft snapshot protocols (`(protocol & 0x4000_0000) != 0`).
     pub const fn from_protocol(protocol: i32) -> Option<Self> {
@@ -261,7 +263,8 @@ impl ProtocolVersion {
             776 => "26.2",
             777 => "26.3",
             778 => "26.4",
-            p if p > Self::LATEST_KNOWN_PROTOCOL => "26.4+",
+            779 => "26.4.1",
+            p if p > Self::LATEST_KNOWN_PROTOCOL => "26.4.1+",
             _ => "1.8.9+",
         }
     }
@@ -282,6 +285,7 @@ impl ProtocolVersion {
             776 => &["26.2"],
             777 => &["26.3"],
             778 => &["26.4"],
+            779 => &["26.4.1"],
             _ => &[],
         }
     }
@@ -328,7 +332,7 @@ impl ProtocolVersion {
         self.protocol == 47
     }
 
-    /// Returns `true` if this protocol is newer than the latest explicitly cataloged version (`778`).
+    /// Returns `true` if this protocol is newer than the latest explicitly cataloged version (`779`).
     pub const fn is_future_protocol(self) -> bool {
         self.protocol > Self::LATEST_KNOWN_PROTOCOL
     }
@@ -518,17 +522,29 @@ mod tests {
             None
         );
 
-        // With max_protocol >= LATEST_KNOWN_PROTOCOL, allow_future_protocols unlocks > 778.
+        // With max_protocol >= LATEST_KNOWN_PROTOCOL (779), 779 is V26_4_1 and allow_future_protocols unlocks > 779.
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(779, 47, 778, true).map(|v| v.protocol),
-            Some(779)
+            ProtocolVersion::from_protocol_with_policy(779, 47, 779, true),
+            Some(ProtocolVersion::V26_4_1)
         );
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(790, 47, 778, true).map(|v| v.protocol),
+            ProtocolVersion::from_protocol_with_policy(779, 47, 779, false),
+            Some(ProtocolVersion::V26_4_1)
+        );
+        assert_eq!(
+            ProtocolVersion::from_protocol_with_policy(779, 47, 778, true),
+            None
+        );
+        assert_eq!(
+            ProtocolVersion::from_protocol_with_policy(780, 47, 779, true).map(|v| v.protocol),
+            Some(780)
+        );
+        assert_eq!(
+            ProtocolVersion::from_protocol_with_policy(790, 47, 779, true).map(|v| v.protocol),
             Some(790)
         );
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(779, 47, 778, false),
+            ProtocolVersion::from_protocol_with_policy(780, 47, 779, false),
             None
         );
 
@@ -539,29 +555,29 @@ mod tests {
         );
         assert_eq!(ProtocolVersion::V1_9_1.name(), "1.9.1");
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(108, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(108, 47, 779, true),
             Some(ProtocolVersion::V1_9_1)
         );
 
         // Snapshot gaps (48..=106, 350, 700) must be rejected.
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(47, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(47, 47, 779, true),
             Some(ProtocolVersion::V1_8_9)
         );
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(50, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(50, 47, 779, true),
             None
         );
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(106, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(106, 47, 779, true),
             None
         );
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(350, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(350, 47, 779, true),
             None
         );
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(700, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(700, 47, 779, true),
             None
         );
 
@@ -569,7 +585,7 @@ mod tests {
         let snap = 0x4000_0100;
         assert_eq!(ProtocolVersion::from_protocol(snap), None);
         assert_eq!(
-            ProtocolVersion::from_protocol_with_policy(snap, 47, 778, true),
+            ProtocolVersion::from_protocol_with_policy(snap, 47, 779, true),
             None
         );
     }
@@ -588,6 +604,9 @@ mod tests {
         assert_eq!(ProtocolVersion::V26_2.era(), ProtocolEra::V26_2);
         assert_eq!(ProtocolVersion::V26_3.era(), ProtocolEra::V26_3);
         assert_eq!(ProtocolVersion::V26_4.era(), ProtocolEra::V26_4);
+        assert_eq!(ProtocolVersion::V26_4_1.era(), ProtocolEra::V26_4);
+        assert_eq!(ProtocolVersion::V26_4_1.name(), "26.4.1");
+        assert_eq!(ProtocolVersion { protocol: 780 }.name(), "26.4.1+");
 
         assert_eq!(ProtocolVersion::V1_20_6.known_pack_versions(), &["1.20.6", "1.20.5"]);
         assert_eq!(
@@ -595,6 +614,8 @@ mod tests {
             &["26.1.2", "26.1.1", "26.1"]
         );
         assert_eq!(ProtocolVersion::V26_3.known_pack_versions(), &["26.3"]);
+        assert_eq!(ProtocolVersion::V26_4.known_pack_versions(), &["26.4"]);
+        assert_eq!(ProtocolVersion::V26_4_1.known_pack_versions(), &["26.4.1"]);
         assert_eq!(ProtocolVersion::V1_20_4.known_pack_versions(), &[] as &[&str]);
 
         assert!(!ProtocolVersion::V1_20.uses_0_based_mob_effects());
@@ -611,14 +632,19 @@ mod tests {
         assert!(ProtocolVersion::V26_3.uses_26_3_varint_gamemode());
         assert!(!ProtocolVersion::V26_3.uses_26_4_deferred_connection_options());
         assert!(ProtocolVersion::V26_4.uses_26_4_deferred_connection_options());
+        assert!(ProtocolVersion::V26_4_1.uses_26_4_deferred_connection_options());
         assert!(!ProtocolVersion::V26_3.uses_26_4_spawn_info_format());
         assert!(ProtocolVersion::V26_4.uses_26_4_spawn_info_format());
+        assert!(ProtocolVersion::V26_4_1.uses_26_4_spawn_info_format());
         assert!(!ProtocolVersion::V26_3.uses_26_4_entity_movement());
         assert!(ProtocolVersion::V26_4.uses_26_4_entity_movement());
+        assert!(ProtocolVersion::V26_4_1.uses_26_4_entity_movement());
         assert!(!ProtocolVersion::V26_3.uses_26_4_explosion_format());
         assert!(ProtocolVersion::V26_4.uses_26_4_explosion_format());
+        assert!(ProtocolVersion::V26_4_1.uses_26_4_explosion_format());
         assert!(!ProtocolVersion::V26_3.uses_26_4_tooltip_display_split_lines());
         assert!(ProtocolVersion::V26_4.uses_26_4_tooltip_display_split_lines());
+        assert!(ProtocolVersion::V26_4_1.uses_26_4_tooltip_display_split_lines());
     }
 
     #[test]

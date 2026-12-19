@@ -1738,7 +1738,7 @@ fn expected_component_ids(proto: i32) -> ExpectedComponentIds {
             dyed_color: 44,
             potion_contents: 51,
         },
-        778 => ExpectedComponentIds {
+        778 | 779 => ExpectedComponentIds {
             custom_data: 0,
             damage: 3,
             unbreakable: 4,
@@ -1890,18 +1890,18 @@ fn expected_wire_item_id(proto: i32, item_name: &str) -> i32 {
         (775, "potion") => 1122,
         (775, "leather_helmet") => 955,
 
-        (778, "compass") => 1175,
-        (778, "nether_star") => 1416,
-        (778, "eye_of_ender") => 1302,
-        (778, "red_bed") => 1257,
-        (778, "light_blue_bed") => 1246,
-        (778, "yellow_bed") => 1247,
-        (778, "lime_dye") => 1228,
-        (778, "gray_dye") => 1230,
-        (778, "feather") => 1086,
-        (778, "iron_golem_spawn_egg") => 1342,
-        (778, "potion") => 1295,
-        (778, "leather_helmet") => 1091,
+        (778 | 779, "compass") => 1175,
+        (778 | 779, "nether_star") => 1416,
+        (778 | 779, "eye_of_ender") => 1302,
+        (778 | 779, "red_bed") => 1257,
+        (778 | 779, "light_blue_bed") => 1246,
+        (778 | 779, "yellow_bed") => 1247,
+        (778 | 779, "lime_dye") => 1228,
+        (778 | 779, "gray_dye") => 1230,
+        (778 | 779, "feather") => 1086,
+        (778 | 779, "iron_golem_spawn_egg") => 1342,
+        (778 | 779, "potion") => 1295,
+        (778 | 779, "leather_helmet") => 1091,
 
         other => panic!("unexpected (proto, item) lookup: {other:?}"),
     }
@@ -2250,9 +2250,9 @@ fn assert_nbt_text_no_italic_and_explicit_color(nbt: &RawNbt, ctx: &str) {
 
 #[test]
 fn independent_raw_wire_slot_and_component_verification() -> anyhow::Result<()> {
-    // All 12 requested protocols + 498 (1.14.4) to verify the exact 1.14 JSON Lore boundary too!
-    let protocols: [i32; 13] = [
-        47, 316, 340, 404, 498, 754, 765, 766, 769, 770, 774, 775, 778,
+    // All 13 requested protocols + 498 (1.14.4) to verify the exact 1.14 JSON Lore boundary too!
+    let protocols: [i32; 14] = [
+        47, 316, 340, 404, 498, 754, 765, 766, 769, 770, 774, 775, 778, 779,
     ];
 
     // Real Lobby + BedWars Shop + Upgrades + Dyed Armor + Custom Potion ItemStacks

@@ -2,7 +2,7 @@
 
 [English](../ARCHITECTURE.md) | **简体中文**
 
-a05777MC（工作区 Cargo Crate 统一采用 `a05777mc-*` 命名）基于 Rust 和 Tokio 异步运行时构建。整个核心围绕一个直接的工程取舍展开：**内部状态模型统一锁定在 Minecraft 1.8.9（Protocol 47）**，把 1.8.9 到 26.4+ 的协议演进全部封装在连接边界的翻译层里。
+a05777MC（工作区 Cargo Crate 统一采用 `a05777mc-*` 命名）基于 Rust 和 Tokio 异步运行时构建。整个核心围绕一个直接的工程取舍展开：**内部状态模型统一锁定在 Minecraft 1.8.9（Protocol 47）**，把 1.8.9 到 26.4.1+ 的协议演进全部封装在连接边界的翻译层里。
 
 这样做省掉了大量跨版本维护成本——世界区块、方块元数据、反作弊碰撞盒、插件事件和起床战争引擎都只面对同一套 1.8.9 结构，新旧客户端经过 `VersionTranslator` 后对上层完全透明。
 
@@ -129,7 +129,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    Client["Minecraft 客户端 (1.8.9 - 26.4+ / Proto 47..778+)"] <-->|"目标版本线格式 (扁平ID / 24段区块 / Network NBT)"| Trans["VersionTranslator + Config 阶段"]
+    Client["Minecraft 客户端 (1.8.9 - 26.4.1+ / Proto 47..779+)"] <-->|"目标版本线格式 (扁平ID / 24段区块 / Network NBT)"| Trans["VersionTranslator + Config 阶段"]
     Trans <-->|"规范 Protocol 47 结构 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
     Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
     Core <-->|"多世界 / 事件 / 服务"| Plugins["插件层 (BedWars / Lobby / Skins / Addons)"]

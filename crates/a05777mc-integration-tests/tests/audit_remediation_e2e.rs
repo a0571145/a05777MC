@@ -62,7 +62,7 @@ fn multiversion_server_config(anticheat_enabled: bool) -> ServerConfig {
     cfg.multiversion = MultiVersionConfig {
         enabled: true,
         min_protocol: 47,
-        max_protocol: 778,
+        max_protocol: 779,
         allow_future_protocols: false,
         legacy_pvp_1_8: true,
     };

@@ -11,11 +11,11 @@ use std::net::IpAddr;
 use std::path::Path;
 
 /// Default Simplified Chinese server MOTD.
-pub const DEFAULT_MOTD_ZH: &str = "§a§la05777MC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)";
+pub const DEFAULT_MOTD_ZH: &str = "§a§la05777MC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4.1+)";
 
 /// Default English server MOTD.
 pub const DEFAULT_MOTD_EN: &str =
-    "§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4+)";
+    "§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)";
 
 /// Errors returned while loading or saving [`ServerConfig`].
 #[derive(Debug, thiserror::Error)]
@@ -511,10 +511,10 @@ fn default_min_protocol() -> i32 {
 }
 
 fn default_max_protocol() -> i32 {
-    778
+    779
 }
 
-/// Multi-version protocol translation settings (1.8.9 through 26.4+).
+/// Multi-version protocol translation settings (1.8.9 through 26.4.1+).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MultiVersionConfig {
@@ -535,7 +535,7 @@ impl Default for MultiVersionConfig {
         Self {
             enabled: true,
             min_protocol: 47,
-            max_protocol: 778,
+            max_protocol: 779,
             allow_future_protocols: true,
             legacy_pvp_1_8: true,
         }
@@ -824,7 +824,7 @@ generate-structures=true
         let cfg = ServerConfig::default();
         assert!(cfg.multiversion.enabled);
         assert_eq!(cfg.multiversion.min_protocol, 47);
-        assert_eq!(cfg.multiversion.max_protocol, 778);
+        assert_eq!(cfg.multiversion.max_protocol, 779);
         assert!(cfg.multiversion.allow_future_protocols);
         assert!(cfg.multiversion.legacy_pvp_1_8);
 

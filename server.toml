@@ -1,4 +1,4 @@
-# a05777MC 服务端开箱即用配置文件（支持 Minecraft 1.8.9 - 26.4+ / 协议 47..=778+）
+# a05777MC 服务端开箱即用配置文件（支持 Minecraft 1.8.9 - 26.4.1+ / 协议 47..=779+）
 
 # 服务端语言设置：可选 "zh"（简体中文，默认）或 "en"（英文），也可通过启动参数 `--lang en` 覆盖。
 # language = "zh"
@@ -11,7 +11,7 @@ bind_address = "0.0.0.0:25565"
 max_players = 100
 
 # 多人游戏列表显示的服务端标语 MOTD（支持 § 传统颜色与格式代码）。
-motd = "§a§la05777MC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4+)"
+motd = "§a§la05777MC §7| §f全版本起床战争服务器 §e(1.8.9 - 26.4.1+)"
 
 # 是否启用 Mojang 正版会话验证与 AES/CFB8 流量加密。
 # 默认设为 `false` 方便开箱直接离线/局域网游玩；如需正版验证请改为 `true`。
@@ -128,14 +128,14 @@ max_chunks_per_tick = 8
 entity_activation_range = 32.0
 
 [multiversion]
-# 是否启用核心层多版本协议转换引擎（支持 1.8.9 至 26.4+）。
+# 是否启用核心层多版本协议转换引擎（支持 1.8.9 至 26.4.1+）。
 enabled = true
 
 # 允许连接的最低客户端协议版本号（47 = Minecraft 1.8.9）。
 min_protocol = 47
 
-# 显式建模支持的最高客户端协议版本号（778 = Minecraft 26.4）。
-max_protocol = 778
+# 显式建模支持的最高客户端协议版本号（779 = Minecraft 26.4.1）。
+max_protocol = 779
 
 # 是否允许高于 max_protocol 的未来版本客户端通过最新世代转换器接入。
 allow_future_protocols = true

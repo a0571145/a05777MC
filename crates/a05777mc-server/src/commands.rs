@@ -368,14 +368,14 @@ impl CommandHandler for VersionCommand {
 
         ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
             format!(
-                "§ba05777MC v{} — Minecraft {MC_VERSION_1_8_9} - 26.4+ (Core {PROTOCOL_VERSION_1_8_9}, Supported {}..={}){client_info}",
+                "§ba05777MC v{} — Minecraft {MC_VERSION_1_8_9} - 26.4.1+ (Core {PROTOCOL_VERSION_1_8_9}, Supported {}..={}){client_info}",
                 env!("CARGO_PKG_VERSION"),
                 cfg.multiversion.min_protocol,
                 cfg.multiversion.max_protocol
             )
         } else {
             format!(
-                "§ba05777MC v{} — 支持 Minecraft {MC_VERSION_1_8_9} - 26.4+（核心协议 {PROTOCOL_VERSION_1_8_9}，兼容协议 {}..={}）{client_info}",
+                "§ba05777MC v{} — 支持 Minecraft {MC_VERSION_1_8_9} - 26.4.1+（核心协议 {PROTOCOL_VERSION_1_8_9}，兼容协议 {}..={}）{client_info}",
                 env!("CARGO_PKG_VERSION"),
                 cfg.multiversion.min_protocol,
                 cfg.multiversion.max_protocol
@@ -2358,7 +2358,7 @@ mod tests {
             .collect();
         assert!(alice_msgs
             .iter()
-            .any(|m| m.contains("支持 Minecraft 1.8.9 - 26.4+")));
+            .any(|m| m.contains("支持 Minecraft 1.8.9 - 26.4.1+")));
         assert!(alice_msgs.iter().any(|m| m.contains("服务器实时 TPS：")));
         assert!(alice_msgs.iter().any(|m| m.contains("当前在线玩家 (1/")));
         assert!(alice_msgs

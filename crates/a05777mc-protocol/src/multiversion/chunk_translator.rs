@@ -3835,6 +3835,7 @@ mod tests {
             ProtocolVersion::V26_1,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             let out = translate_chunk_data(2, 3, true, 0x0001, &raw, ver).unwrap();
             let (_hm, sections, ..) = parse_1_18_plus_packet(&out, ver);
@@ -4036,6 +4037,7 @@ mod tests {
             ProtocolVersion::V1_21_5,
             ProtocolVersion::V26_1,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             for raw_chunk in [biomes_only.as_slice(), partial.as_slice()] {
                 let mask = if raw_chunk.len() == 256 { 0 } else { 0x0001 };

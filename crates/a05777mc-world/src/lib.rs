@@ -7,6 +7,7 @@ pub mod chunk;
 pub mod entity;
 pub mod generator;
 pub mod hypixel_importer;
+pub mod lobby_builder;
 pub mod manager;
 pub mod map_builder;
 pub mod original_maps;

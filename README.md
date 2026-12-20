@@ -2,7 +2,7 @@
 
 # a05777MC
 
-**A self-contained Rust Minecraft BedWars server: native 1.8.9 to 26.4.1+ without ViaVersion, ~60 MiB RAM for 200 players, unzip and run.**
+**A Rust Minecraft BedWars server: supports 1.8.9–26.4.1+ without ViaVersion, ~60 MiB RAM at 200 players, unzip and run.**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Release](https://img.shields.io/github/v/release/a0571145/a05777MC)](https://github.com/a0571145/a05777MC/releases/latest)
@@ -14,37 +14,37 @@
 
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
-> **Try it right now (no mods, no proxy):** Connect with any Minecraft Java Edition client from **1.8.9 to 26.4.1+** to `test.rustmc.dev`  
-> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.71`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.8 MiB / Windows 23.5 MiB)
+> **Public Test Server:** Connect directly with any Minecraft Java Edition client (**1.8.9–26.4.1+**) at `test.rustmc.dev`  
+> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.72`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.9 MiB / Windows 23.7 MiB)
 
 ---
 
-## 10-Second Quick Start
+## Quick Start
 
-No JVM, no ViaVersion, no external map pack download. Grab the `v0.0.71` bundle (includes `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` bundles under `plugins-cdylib/`, hub lobby, and 18 original BedWars maps) and launch:
+Download the `v0.0.72` archive (bundles `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` files under `plugins-cdylib/`, the hub lobby, and 18 original BedWars maps; no JVM or ViaVersion required) and run:
 
 ```bash
-# Linux x86_64 (12.8 MiB bundle)
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.71/a05777mc-v0.0.71-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.71-linux-x86_64.tar.gz && cd a05777mc-v0.0.71-linux-x86_64
+# Linux x86_64 (12.9 MiB bundle)
+curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.72/a05777mc-v0.0.72-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.72-linux-x86_64.tar.gz && cd a05777mc-v0.0.72-linux-x86_64
 ./start-en.sh    # or ./start.sh for Simplified Chinese
 ```
 
-On Windows, download [`a05777mc-v0.0.71-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.71/a05777mc-v0.0.71-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
+On Windows, download [`a05777mc-v0.0.72-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.72/a05777mc-v0.0.72-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
 
-> **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for instant local testing. Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (supports built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption).
+> **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for local testing. Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (supports built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption).
 
 ---
 
 ## Why a05777MC?
 
-Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion proxies, separate BedWars plugins, and manually sourced maps. `a05777MC` models the entire internal engine strictly around **Minecraft 1.8.9 (Protocol 47)** combat and block physics while translating newer clients at the connection edge.
+Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion proxies, separate BedWars plugins, and manually sourced maps. `a05777MC` builds its internal engine around **Minecraft 1.8.9 (Protocol 47)** combat and block physics and translates newer clients at the connection edge.
 
-| Aspect | a05777MC (`v0.0.71`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
+| Aspect | a05777MC (`v0.0.72`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
 | :--- | :--- | :--- |
 | **Memory (200 players)** | `59.24 MiB` total RSS (`~0.115 MiB/player`) | Typically `2–4 GiB` JVM heap + proxy overhead |
-| **Cross-Version Support** | Native `1.8.9–26.4.1+` (51 versions) in-process, zero proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
-| **Out-of-the-Box Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 6 default plugins | Manual plugin wiring, config tuning, and map sourcing |
+| **Cross-Version Support** | Native `1.8.9–26.4.1+` (51 versions) in-process, no proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
+| **Included Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 6 default plugins | Manual plugin wiring, config tuning, and map sourcing |
 | **Startup & Arena Reset** | `44 ms` cold boot (`11.3 MiB` idle); post-match **diff rollback** (reverts modified blocks only) | Tens of seconds JVM boot; world copy or full chunk reload |
 
 ---
@@ -57,23 +57,23 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 
 - **Edge `VersionTranslator` (Protocol `47–779+`):** 1.8.9 clients hit the native codec directly. Newer clients get automatic `1.20.2+` Configuration phase handling, 24-section chunks, anonymous Network NBT text, `1.20.5+` Data Components, and flattened block/item mapping.
 - **1.8.9 PvP Feel on Modern Clients:** Automatically sends `generic.attack_speed = 1024.0` to `1.9+` clients so swing cooldowns stay consistent across versions.
-- **Pure-Rust 26.4+ Login Crypto:** Live-verified with the official Minecraft `26.4` and `26.4.1` clients. Implements zero-C-dependency RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + separate-key/IV `AES-128-CFB8` and deferred Login compression, plus `rsa 0.10` constant-time implicit rejection for `1.8.9–26.3`.
+- **Pure-Rust 26.4+ Login Crypto:** Tested with the official Minecraft `26.4` and `26.4.1` clients. Pure-Rust RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + separate-key/IV `AES-128-CFB8` and deferred Login compression (no C crypto dependencies), plus `rsa 0.10` constant-time implicit rejection for `1.8.9–26.3`.
 
 ---
 
-## 18 Original Copyright-Clean Maps & Hub Lobby
+## 18 Original Maps & Hub Lobby
 
 <p align="center">
   <img src="docs/assets/arenas-18-overview.png" alt="All 18 original procedurally generated BedWars arenas rendered from .mca worlds" width="880" />
 </p>
 
-- **Zero Third-Party Maps:** All 18 themed Anvil `.mca` arenas (36 configs: 8 Solo, 8 Doubles, 6 Trios, 6 Quads, 4 4v4, 4 Rush) and the [bw_lobby](maps/bw_lobby) hub (7 live-count NPCs + 11-step East Parkour spiral) are deterministically generated in Rust (`cargo run --release -p a05777mc-world --bin build_maps`) under **AGPL-3.0-only**.
-- **Automated Geometry Gates:** Every generated arena passes automated checks for exact `0.0`-block symmetry, anti-reskin `3D IoU <= 0.45`, minimum walkable light `>= 8`, and 3-layer Rush bed defense verification. See [maps/SOURCES.md](maps/SOURCES.md).
+- **No Third-Party Maps:** All 18 themed Anvil `.mca` arenas (36 configs: 8 Solo, 8 Doubles, 6 Trios, 6 Quads, 4 4v4, 4 Rush) and the [bw_lobby](maps/bw_lobby) hub (7 live-count NPCs + 11-step East Parkour spiral) are deterministically generated in Rust (`cargo run --release -p a05777mc-world --bin build_maps`) under **AGPL-3.0-only**.
+- **Automated Map Checks:** Every generated arena is verified for exact `0.0`-block symmetry, anti-reskin `3D IoU <= 0.45`, minimum walkable light `>= 8`, and 3-layer Rush bed defense. See [maps/SOURCES.md](maps/SOURCES.md).
 - **Full BedWars Gameplay & Diff Rollback:** 8-category shop, persistent quick-buy, 4-tier downgradable tools, permanent armor, team upgrades, 3-slot FIFO traps, 10 tactical items, lazy world loading, automatic idle-arena unloading, and incremental block-diff rollback.
 
 ---
 
-## Real In-Game Captures & Benchmarks (`--release`)
+## Screenshots & Benchmarks (`--release`)
 
 <p align="center">
   <img src="docs/assets/real_03_bedwars_189_263.png" alt="Minecraft 26.3 and 1.8.9 clients side by side in the same original Clockwork Foundry BedWars arena" width="435" />
@@ -83,23 +83,23 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
   <img src="docs/assets/real_01_1001_players_crowd.png" alt="First-person view inside 1,001 live player entities at 20.00 TPS" width="435" />
 </p>
 
-*Real in-game captures above (recorded on `v0.0.4`, renamed to `a05777MC` in `v0.0.5+`): **1.8.9** + **26.3** clients in the same BedWars match (`9.0 MB` RAM in Windows Task Manager), and a **1,000-bot stress test** (`1,001` online in-game, `~292 MB` RAM in Task Manager, **20.00 TPS**). In clean `v0.0.51` cold-boot testing on Windows x86_64, the prebuilt binary boots in **44.0 ms** (`11.3 MiB` idle). Linux `--release` load benchmarks below:*
+*In-game screenshots above (recorded on `v0.0.4`, renamed to `a05777MC` in `v0.0.5+`): **1.8.9** + **26.3** clients in the same BedWars match (`9.0 MB` RAM in Windows Task Manager), and a **1,000-bot stress test** (`1,001` online in-game, `~292 MB` RAM in Task Manager, **20.00 TPS**). In clean `v0.0.51` cold-boot testing on Windows x86_64, the prebuilt binary boots in **44.0 ms** (`11.3 MiB` idle). Linux `--release` load benchmarks below:*
 
 | Scenario | TPS | Tick Time (Mean / P95) | Total Process RSS | Highlights |
 | :--- | :---: | :---: | :---: | :--- |
 | **200-player single lobby** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB` (`~0.115 MiB/player`) | `521k+ pkt/s`, `0.00 MiB` leak drift across waves |
 | **160-player 10-arena BedWars** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` main-tick `fsync` stalls, auto idle-arena unload |
 
-**Engineering & `v0.0.5` / `v0.0.51` / `v0.0.6` / `v0.0.7` / `v0.0.71` Hardening:**
+**Implementation Notes & Recent Releases (`v0.0.5` – `v0.0.72`):**
 - **Performance:** Per-connection Tokio tasks with bounded `<= 32 B` `OutboundPacket` queues, SIMD `zlib-rs` thread-local reusable compressors, bounded `ChunkWireCache` with empty-void fast path, reverse `tracked_by` index + 20 Hz combined movement pre-framing, spatial chunk bucketing, copy-on-write `EventBus`, and async coalescing `FileStatsStorage`.
 - **Dual-Mode Plugin SDK (`cdylib` + `rlib`):** Load `.so`/`.dylib`/`.dll` plugins or statically link `rlib`s sharing 26 system events, 17 BedWars events, 10 extension hooks, and `Arc<dyn BedwarsApi>`. Cross-DSO safety uses 128-bit schema IDs, layout checks, and build-time `A05777MC_ABI_FINGERPRINT` verification instead of `TypeId`.
-- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and real-world anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, `v0.0.7` Anticheat v2 prediction engine + Silent-Aim & zero-FP hardening, and `v0.0.71` Mojang-signed Lobby & BedWars NPC skins + 1.8.9 in-match skin visibility lifecycle fix. Verified with **1,009 / 1,009** workspace tests and **0** Clippy warnings (`-D warnings`).
+- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, `v0.0.7` Anticheat v2 prediction engine with Silent-Aim checks and false-positive fixes, `v0.0.71` Mojang-signed Lobby & BedWars NPC skins + 1.8.9 in-match skin visibility lifecycle fix, and `v0.0.72` rebuilt hub lobby map (`maps/bw_lobby`), official Chinese HTTPS download mirror, and 1.8.9–1.15.2 stale block-entity rendering fix on same-dimension cross-world transfers. Verified with **0** Clippy warnings (`-D warnings`).
 - **Built-In Prediction Anticheat (`a05777mc-anticheat` v2):** Clean-room `AGPL-3.0-only` Grim-inspired in-process engine covering 14 check families with 1:1 vanilla 3D movement prediction, zero-allocation 3D multi-box collision & occlusion, cross-version transaction ping-pong lag compensation (`ConfirmTransaction` / `CommonPing`), raycast Reach/Hitbox, mouse-sensitivity GCD aim analysis, Shannon-entropy AutoClicker, and exact tick-based FastBreak/BedFucker. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
 - **Bilingual (`en` / `zh`):** Switch all commands, menus, arena names, scoreboards, lobby NPCs, and alerts via `language = "en"` or `--lang en`.
 
 ---
 
-## Honest Limitations
+## Scope & Limitations
 
 - **Not a vanilla survival server:** `a05777MC` is intentionally scoped to 1.8.9 minigames and BedWars. Vanilla survival mechanics, redstone, and full mob AI are out of scope.
 - **BedWars-scoped prediction anticheat:** `a05777mc-anticheat` v2 is a rewritten, clean-room Grim-inspired engine covering 14 check families with 1:1 3D movement prediction, cross-version transaction ping-pong sync, raycast Reach/Hitbox, rotation GCD, and entropy AutoClicker tailored to 1.8.9 BedWars & multi-version `1.8.9–26.4.1+` clients. Non-1.8.9 survival movement mechanics (such as Elytra gliding, Riptide tridents, vehicle physics, and Wind Charges) remain intentionally out of scope, and no server-side anticheat can guarantee 100% detection against every custom bypass. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).

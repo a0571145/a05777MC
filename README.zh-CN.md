@@ -2,7 +2,7 @@
 
 # a05777MC
 
-**开箱即用的 Rust Minecraft 起床战争服务端：原生支持 1.8.9–26.4.1+ 零代理跨版本，200 人稳跑仅占约 60 MiB 内存，解压即开。**
+**用 Rust 写的 Minecraft 起床战争服务端：内置 1.8.9–26.4.1+ 跨版本支持（无需代理），实测 200 人约占 60 MiB 内存，解压即可运行。**
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPLv3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Release](https://img.shields.io/github/v/release/a0571145/a05777MC)](https://github.com/a0571145/a05777MC/releases/latest)
@@ -14,37 +14,37 @@
 
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
-> **直接进服体验（免 Mod、免代理）：** 任意 Java 版 **1.8.9–26.4.1+** 客户端直连 `test.rustmc.dev`  
-> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.71`）：** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest)（Linux 12.8 MiB / Windows 23.5 MiB）
+> **公开测试服：** 任意 Java 版 **1.8.9–26.4.1+** 客户端直连 `test.rustmc.dev`  
+> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.72`）：** 官方镜像 [dl.m.rustmc.dev](https://dl.m.rustmc.dev/v0.0.72/)（Linux 12.9 MiB / Windows 23.7 MiB）· [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) 备用
 
 ---
 
-## 10 秒开服（解压即玩）
+## 快速开始
 
-不需要装 JVM，不需要架 ViaVersion，也不需要自己到处找地图。直接下载 `v0.0.71` 预编译包（已内置 `a05777mc-server`、默认启用的 6 个玩法/大厅插件及 `plugins-cdylib/` 下全部 7 个动态库、主大厅和 18 张原创起床战争地图）：
+下载 `v0.0.72` 预编译包即可运行，无需 JVM 或 ViaVersion（包内含 `a05777mc-server`、默认启用的 6 个玩法/大厅插件、`plugins-cdylib/` 下全部 7 个动态库、主大厅和 18 张原创起床战争地图）：
 
 ```bash
-# Linux x86_64（单压缩包 12.8 MiB）
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.71/a05777mc-v0.0.71-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.71-linux-x86_64.tar.gz && cd a05777mc-v0.0.71-linux-x86_64
+# Linux x86_64（单压缩包 12.9 MiB）
+curl -LO https://dl.m.rustmc.dev/v0.0.72/a05777mc-v0.0.72-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.72-linux-x86_64.tar.gz && cd a05777mc-v0.0.72-linux-x86_64
 ./start.sh       # 默认简体中文；英文界面运行 ./start-en.sh
 ```
 
-Windows 直接下载 [`a05777mc-v0.0.71-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.71/a05777mc-v0.0.71-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
+Windows 直接下载 [`a05777mc-v0.0.72-windows-x86_64.zip`](https://dl.m.rustmc.dev/v0.0.72/a05777mc-v0.0.72-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
 
-> **提示：** 预编译包内默认配置为 `online_mode = false` 方便本地即开即测；公网开服请先将 `server.toml` 里的 `[network] online_mode` 改为 `true`（已内置 Mojang 正版会话校验，包含纯 Rust 26.4+ X25519 登录加密）。
+> **提示：** 预编译包内默认配置为 `online_mode = false` 方便本地测试；公网开服请先将 `server.toml` 里的 `[network] online_mode` 改为 `true`（已内置 Mojang 正版会话校验，包含纯 Rust 26.4+ X25519 登录加密）。
 
 ---
 
 ## 为什么做 a05777MC？
 
-大多数 1.8.9 起床战争服现在还在用老版本 Java 核心叠 ViaVersion 代理、塞一堆重型插件和第三方搬运地图。`a05777MC` 把核心物理、方块和战斗判定严格锚定在 **Minecraft 1.8.9（Protocol 47）**，把跨版本差异全部收束在连接层的边缘翻译器里。
+大多数 1.8.9 起床战争服现在还在用老版本 Java 核心叠 ViaVersion 代理、塞一堆重型插件和第三方搬运地图。`a05777MC` 内部物理、方块和战斗判定按 **Minecraft 1.8.9（Protocol 47）** 实现，跨版本差异都在连接层翻译。
 
-| 对比项 | a05777MC（`v0.0.71`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
+| 对比项 | a05777MC（`v0.0.72`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
 | :--- | :--- | :--- |
 | **200 人内存占用** | `59.24 MiB` 进程总 RSS（约 `0.115 MiB/人`） | 通常需 `2–4 GiB` JVM 堆内存 + 代理开销 |
 | **跨版本支持** | 内置 `1.8.9–26.4.1+`（51 个正式版）直连，无需代理 | 需额外部署 Velocity/Bungee + ViaVersion 全家桶 |
-| **开服准备** | 单个压缩包自带大厅 + 18 张原创无版权风险地图 + 6 个默认插件 | 手动找核心、配插件、找地图并调坐标 |
+| **开服准备** | 单个压缩包自带大厅 + 18 张原创地图 + 6 个默认插件 | 手动找核心、配插件、找地图并调坐标 |
 | **启动与赛后重置** | `44 ms` 冷启动（空载 `11.3 MiB`）；赛后 **diff 增量回滚**（只还原变动方块） | 数十秒 JVM 启动；拷贝世界或整图重载 |
 
 ---
@@ -57,52 +57,52 @@ Windows 直接下载 [`a05777mc-v0.0.71-windows-x86_64.zip`](https://github.com/
 
 - **边缘 `VersionTranslator`（Protocol `47–779+`）：** 1.8.9 客户端直接走原生编解码；新版客户端自动处理 `1.20.2+` Configuration 阶段、24 截面区块与光照包、匿名 Network NBT 文本、`1.20.5+` Data Components 以及方块/物品扁平化映射。
 - **高版本还原 1.8.9 手感：** 向 `1.9+` 客户端自动下发 `generic.attack_speed = 1024.0`，消除攻击冷却差异。
-- **纯 Rust 零外部依赖 26.4+ 登录加密：** 已通过官方 Minecraft `26.4` 与 `26.4.1` 正式客户端实机验证，纯 Rust 实现 RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + 独立密钥/IV `AES-128-CFB8` 与延迟 Login 压缩；`1.8.9–26.3` 升级至 `rsa 0.10` 并实现常时间隐式拒绝。
+- **纯 Rust 26.4+ 登录加密：** 已通过官方 Minecraft `26.4` 与 `26.4.1` 客户端实测，纯 Rust 实现 RFC 7748 `X25519` + RFC 5869 `HKDF-SHA256` + `HMAC-SHA256` + 独立密钥/IV `AES-128-CFB8` 与延迟 Login 压缩（无 C 加密库依赖）；`1.8.9–26.3` 升级至 `rsa 0.10` 并实现常时间隐式拒绝。
 
 ---
 
-## 18 张原创无版权风险地图与主大厅
+## 18 张原创地图与主大厅
 
 <p align="center">
   <img src="docs/assets/arenas-18-overview.png" alt="a05777MC 18 张纯 Rust 程序化原创起床战争竞技场 3D 总览" width="880" />
 </p>
 
-- **零第三方版权地图：** 全部 18 张主题起床战争 `.mca` 竞技场（36 份模式配置：8 单人、8 双人、6 三人、6 四人、4 4v4、4 Rush 极速）及 [bw_lobby](maps/bw_lobby) 主大厅（7 个实时人数 NPC + 东侧 11 阶螺旋跑酷）均由 Rust 确定性生成（`cargo run --release -p a05777mc-world --bin build_maps`），统一按 **AGPL-3.0-only** 开源。
-- **全自动几何与光照门禁：** 每张地图生成时自动校验 `0.0` 格精确对称性、反换皮 `3D IoU <= 0.45`、全图最低光照 `>= 8` 及 Rush 3 层自动包床检测，明细见 [maps/SOURCES.md](maps/SOURCES.md)。
+- **原创地图（不含第三方地图）：** 全部 18 张主题起床战争 `.mca` 竞技场（36 份模式配置：8 单人、8 双人、6 三人、6 四人、4 4v4、4 Rush 极速）及 [bw_lobby](maps/bw_lobby) 主大厅（7 个实时人数 NPC + 东侧 11 阶螺旋跑酷）均由 Rust 确定性生成（`cargo run --release -p a05777mc-world --bin build_maps`），统一按 **AGPL-3.0-only** 开源。
+- **自动地图检查：** 每张地图生成时自动校验 `0.0` 格精确对称性、反换皮 `3D IoU <= 0.45`、全图最低光照 `>= 8` 及 Rush 3 层自动包床检测，明细见 [maps/SOURCES.md](maps/SOURCES.md)。
 - **完整起床战争玩法与差异回滚：** 8 分类商店、持久化快捷购买、4 阶死亡可降级工具、永久护甲、团队升级、3 槽 FIFO 陷阱、10 种战术道具；世界按需懒加载、空闲竞技场自动卸载，赛后按变动表增量回滚。
 
 ---
 
-## 真机实录截图与性能基准（`--release`）
+## 实机截图与性能基准（`--release`）
 
 <p align="center">
   <img src="docs/assets/real_03_bedwars_189_263.png" alt="Minecraft 26.3 与 1.8.9 客户端同局游玩原创起床战争地图 Clockwork Foundry" width="435" />
   <img src="docs/assets/real_04_taskmgr_9mb.png" alt="Windows 任务管理器实测跨版本起床战争运行仅占 9.0 MB 内存与 0% CPU" width="435" />
   <br />
-  <img src="docs/assets/real_02_lobby_1001_tps20.png" alt="主大厅 1,001 人同时在线稳锁 20.00 TPS" width="435" />
-  <img src="docs/assets/real_01_1001_players_crowd.png" alt="第一人称置身 1,001 名在线玩家大厅，实时 TPS 20.00" width="435" />
+  <img src="docs/assets/real_02_lobby_1001_tps20.png" alt="主大厅 1,001 人同时在线，保持 20.00 TPS" width="435" />
+  <img src="docs/assets/real_01_1001_players_crowd.png" alt="1,001 名在线玩家大厅第一人称视角，实时 TPS 20.00" width="435" />
 </p>
 
-*上方均为真机游戏实录（录制于 `v0.0.4`，`v0.0.5+` 起进程与包名统一更名为 `a05777MC`）：**1.8.9** 与 **26.3** 同局起床战争（Windows 任务管理器实显 `9.0 MB` 内存），以及 **1,000 Bot 压测**（大厅 `1,001` 人在线，任务管理器约 `292 MB` 内存，**20.00 TPS**）；`v0.0.51` Windows 预编译包冷启动实测 **44.0 ms**（空载 `11.3 MiB`）。下方为 Linux `--release` 压测数据：*
+*上方实机截图录制于 `v0.0.4`（`v0.0.5+` 起进程与包名统一更名为 `a05777MC`）：**1.8.9** 与 **26.3** 同局起床战争（Windows 任务管理器实显 `9.0 MB` 内存），以及 **1,000 Bot 压测**（大厅 `1,001` 人在线，任务管理器约 `292 MB` 内存，**20.00 TPS**）；`v0.0.51` Windows 预编译包冷启动实测 **44.0 ms**（空载 `11.3 MiB`）。下方为 Linux `--release` 压测数据：*
 
 | 压测场景 | TPS | Tick 耗时（均值 / P95） | 进程总 RSS 内存 | 关键指标 |
 | :--- | :---: | :---: | :---: | :--- |
 | **200 人单大厅压测** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB`（约 `0.115 MiB/人`） | `521k+ pkt/s`，多波次 `0.00 MiB` 内存漂移 |
 | **160 人 10 局并发起床战争** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` 次主循环 `fsync` 卡顿，空闲竞技场自动卸载 |
 
-**底层工程与 `v0.0.5` / `v0.0.51` / `v0.0.6` / `v0.0.7` / `v0.0.71` 加固：**
+**实现细节与近期版本更新（`v0.0.5` – `v0.0.72`）：**
 - **高并发优化：** 每连接独立 Tokio 任务 + `<= 32 B` 紧凑 `OutboundPacket` 有界队列、SIMD `zlib-rs` 线程局部复用压缩器、带空虚空快路径的有界 `ChunkWireCache`、反向 `tracked_by` 索引 + 20 Hz 合并移动预封包、物品/箭矢空间分桶、写时复制 `EventBus` 与异步合并 `FileStatsStorage`。
 - **`cdylib` + `rlib` 双模式插件 SDK：** 支持动态加载 `.so`/`.dylib`/`.dll` 或静态链接 `rlib`，共享 26 类系统事件、17 类 BedWars 事件、10 组扩展钩子与 `Arc<dyn BedwarsApi>`；跨动态库采用 128-bit schema ID、布局校验与编译期 `A05777MC_ABI_FINGERPRINT` 指纹，避免 `TypeId` 失配。
-- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 全面重写反作弊 v2 预测引擎、静默自瞄检测与真机零误报加固，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期。工作区 **1,009 / 1,009** 项测试全部通过，Clippy（`-D warnings`）**0** 警告。
+- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 重写反作弊 v2 预测引擎、新增静默自瞄检测并修复误报，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期，`v0.0.72` 重建主大厅地图（`maps/bw_lobby`）、新增中文下载镜像 `dl.m.rustmc.dev` 并修复 1.8.9–1.15.2 同维度跨世界切换时旧世界方块实体残留渲染的问题。Clippy（`-D warnings`）**0** 警告。
 - **内置物理预测反作弊（`a05777mc-anticheat` v2）：** 净室 `AGPL-3.0-only` 实现、受 Grim 架构启发的进程内引擎，覆盖 14 类检测，内置 1:1 原版 3D 移动预测、零堆分配 3D 多盒碰撞与遮挡、跨版本 Transaction Ping-Pong 延迟补偿（`ConfirmTransaction` / `CommonPing`）、射线 Reach/Hitbox、鼠标灵敏度 GCD 瞄准分析、香农熵 AutoClicker 及精确 Tick 级 FastBreak/BedFucker，详见 [docs/zh-CN/ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
-- **完整中英双语（`zh` / `en`）：** 通过 `server.toml` 中 `language = "en"` 或 `--lang en` 一键切换全部指令、商店、竞技场、计分板、大厅 NPC 与提示。
+- **完整中英双语（`zh` / `en`）：** 通过 `server.toml` 中 `language = "en"` 或 `--lang en` 切换全部指令、商店、竞技场、计分板、大厅 NPC 与提示。
 
 ---
 
-## 已知局限（提前说清）
+## 已知局限
 
 - **不是通用原版生存服：** `a05777MC` 刻意只聚焦 1.8.9 竞技小游戏与起床战争，不打算复刻原版生存、红石与完整生物 AI。
-- **反作弊聚焦起床战争与跨版本竞技范围：** `a05777mc-anticheat` v2 已全面重写为受 Grim 启发的净室预测引擎，覆盖 14 类检测、1:1 3D 移动预测、跨版本事务延迟同步、射线 Reach/Hitbox、转角 GCD 与香农熵 AutoClicker，专为 1.8.9 起床战争与 `1.8.9–26.4.1+` 跨版本环境打磨；但非 1.8.9 原版生存移动机制（如鞘翅滑翔、激流三叉戟、载具物理、风弹等）刻意不在覆盖范围内，且任何纯服务端反作弊都不可能对所有定制绕过做到 100% 检出，详见 [docs/zh-CN/ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
+- **反作弊聚焦起床战争与跨版本竞技范围：** `a05777mc-anticheat` v2 已重写为受 Grim 启发的净室预测引擎，覆盖 14 类检测、1:1 3D 移动预测、跨版本事务延迟同步、射线 Reach/Hitbox、转角 GCD 与香农熵 AutoClicker，针对 1.8.9 起床战争与 `1.8.9–26.4.1+` 跨版本场景设计；但非 1.8.9 原版生存移动机制（如鞘翅滑翔、激流三叉戟、载具物理、风弹等）刻意不在覆盖范围内，且任何纯服务端反作弊都不可能对所有定制绕过做到 100% 检出，详见 [docs/zh-CN/ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
 
 ---
 
@@ -255,4 +255,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## 许可证
 
-a05777MC 源代码以及 `maps/` 下全部 18 张原创程序化生成起床战争世界与 `bw_lobby` 主大厅统一采用 **GNU Affero General Public License v3.0（`AGPL-3.0-only`）** 开源，零第三方版权地图资产。详见 [LICENSE](LICENSE) 与 [maps/SOURCES.md](maps/SOURCES.md)。
+a05777MC 源代码以及 `maps/` 下全部 18 张原创程序化生成起床战争世界与 `bw_lobby` 主大厅统一采用 **GNU Affero General Public License v3.0（`AGPL-3.0-only`）** 开源，不含第三方版权地图资产。详见 [LICENSE](LICENSE) 与 [maps/SOURCES.md](maps/SOURCES.md)。

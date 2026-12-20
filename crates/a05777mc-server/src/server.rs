@@ -5770,9 +5770,12 @@ impl ServerInner {
     }
 
     /// Transfers `uuid` to `world_name` at `location`. When `force_respawn` is `true`
-    /// (e.g. cross-world `PerformRespawn`), always emits a single `Respawn` + `1.20.3+`
-    /// level-chunk wait state + inventory/abilities resync even if source and destination
-    /// share the same [`Dimension`].
+    /// (e.g. cross-world `PerformRespawn`), always emits `Respawn` + `1.20.3+` level-chunk wait
+    /// state + full player state resync even if source and destination share the same
+    /// [`Dimension`]. On legacy `< 1.16` (`protocol < 735`) distinct-world same-dimension
+    /// transfers, emits a cross-dimension `Respawn(temp_dim) -> Respawn(target_dim)` bounce so
+    /// Vanilla / OptiFine / Lunar `1.8.9–1.15.2` tear down `WorldClient` + `RenderGlobal` cleanly
+    /// (preventing ghost `TileEntityBanner` / `RenderChunk` TESR leaks across worlds).
     pub(crate) fn transfer_player_world_internal(
         &self,
         uuid: Uuid,
@@ -5780,6 +5783,21 @@ impl ServerInner {
         location: Location,
         force_respawn: bool,
     ) -> bool {
+        struct WorldTransferSnapshot {
+            old_world: String,
+            old_chunks: Vec<ChunkPos>,
+            gamemode: GameMode,
+            abilities: PlayerAbilities,
+            health: f32,
+            food: i32,
+            food_saturation: f32,
+            xp_bar: f32,
+            xp_level: i32,
+            total_xp: i32,
+            held_slot: u8,
+            inv_slots: Vec<Slot>,
+        }
+
         let Some(player) = self.player(uuid) else {
             return false;
         };
@@ -5855,17 +5873,7 @@ impl ServerInner {
                     self.anticheat
                         .on_player_teleport(uuid, world_name, location);
                     self.anticheat.exempt_player_ticks(uuid, 25);
-                    let (
-                        current_old_world,
-                        old_chunks,
-                        player_gamemode,
-                        abilities,
-                        health,
-                        food,
-                        food_saturation,
-                        held_slot,
-                        inv_slots,
-                    ) = {
+                    let snap = {
                         // Canonical lock order: `world_index_lock -> player.world -> player.state`
                         let mut world_guard = player.world.write();
                         let mut st = player.state.write();
@@ -5873,44 +5881,40 @@ impl ServerInner {
                             std::mem::replace(&mut *world_guard, world_name.to_string());
                         let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
                         st.location = location;
-                        (
-                            prev_world,
-                            old,
-                            st.gamemode,
-                            st.abilities,
-                            st.health,
-                            st.food,
-                            st.food_saturation,
-                            st.inventory.held_slot(),
-                            st.inventory.slots().to_vec(),
-                        )
+                        WorldTransferSnapshot {
+                            old_world: prev_world,
+                            old_chunks: old,
+                            gamemode: st.gamemode,
+                            abilities: st.abilities,
+                            health: st.health,
+                            food: st.food,
+                            food_saturation: st.food_saturation,
+                            xp_bar: st.xp_bar,
+                            xp_level: st.xp_level,
+                            total_xp: st.total_xp,
+                            held_slot: st.inventory.held_slot(),
+                            inv_slots: st.inventory.slots().to_vec(),
+                        }
                     };
-                    self.move_player_world_index_locked(&player, &current_old_world, world_name);
+                    self.move_player_world_index_locked(&player, &snap.old_world, world_name);
                     player.teleport_seq.fetch_add(1, Ordering::Release);
-                    Some((
-                        current_old_world,
-                        old_chunks,
-                        player_gamemode,
-                        abilities,
-                        health,
-                        food,
-                        food_saturation,
-                        held_slot,
-                        inv_slots,
-                    ))
+                    Some(snap)
                 }
             };
-            let Some((
-                current_old_world,
+            let Some(WorldTransferSnapshot {
+                old_world: current_old_world,
                 old_chunks,
-                player_gamemode,
+                gamemode: player_gamemode,
                 abilities,
                 health,
                 food,
                 food_saturation,
+                xp_bar,
+                xp_level,
+                total_xp,
                 held_slot,
                 inv_slots,
-            )) = transition
+            }) = transition
             else {
                 return false;
             };
@@ -5942,18 +5946,33 @@ impl ServerInner {
                 .get_world(&current_old_world)
                 .map(|w| w.dimension())
                 .unwrap_or(old_dim);
-            let will_respawn = force_respawn || target_dim != current_old_dim;
+            let changing_world = current_old_world != world_name;
+            // On 1.8.9–1.15.2 (< 735), `NetHandlerPlayClient.handleRespawn` ONLY calls
+            // `Minecraft.loadWorld(new WorldClient(...))` + `RenderGlobal.setWorldAndLoadRenderers`
+            // when `dimension != current_dimension`. Replacing overlapping chunks across two
+            // distinct same-dimension worlds without tearing down `WorldClient` leaks
+            // `TileEntityBanner` / `RenderChunk` TESR state in Vanilla / OptiFine / Lunar 1.8.9
+            // (e.g., `bw_lobby`'s standing banners floating mid-air inside empty arena chunks!).
+            // Bounce through an opposite temporary dimension (`temp_dim -> target_dim`) so the
+            // client cleanly recreates `WorldClient` + `RenderGlobal` while preserving its
+            // `Scoreboard` (teams & objectives) and Tablist (`playerInfoMap`).
+            let legacy_cross_world_dim_bounce =
+                player.protocol_version < 735 && changing_world && target_dim == current_old_dim;
+            let will_respawn =
+                force_respawn || target_dim != current_old_dim || legacy_cross_world_dim_bounce;
             // On 1.16+ (>= 735), any `Respawn` constructs a fresh ClientLevel clearing all chunks &
             // entities. On 1.8.9–1.15.2 (< 735), `handleRespawn` ONLY recreates WorldClient when
-            // `dimension != current_dimension`.
-            let client_clears_world =
-                will_respawn && (player.protocol_version >= 735 || target_dim != current_old_dim);
+            // `dimension != current_dimension` (a true dimension change or our cross-world bounce).
+            let client_clears_world = will_respawn
+                && (player.protocol_version >= 735
+                    || target_dim != current_old_dim
+                    || legacy_cross_world_dim_bounce);
             // On legacy `< 1.14` (< 477, including 1.8.9–1.12.2), `ChunkProviderClient.loadChunk`
             // leaks `chunkListing`, leaves ghost TileEntities, and orphans entities out of
             // `newChunk.entityLists` if an already-loaded chunk is overwritten in-place without a
-            // prior unload. Unload ALL old chunks BEFORE sending new chunks on `< 1.14`; on `1.14+`
-            // (`ClientChunkCache` ring buffer), replace overlapping chunks cleanly and unload only
-            // non-overlapping old chunks not in `sent_chunks`.
+            // prior unload. Unload ALL old chunks BEFORE sending new chunks on `< 1.14` whenever
+            // the client did NOT recreate its `WorldClient`; on `1.14+` (`ClientChunkCache` ring
+            // buffer), replace overlapping chunks cleanly and unload only non-overlapping old chunks.
             let unload_all_before_load = !client_clears_world && player.protocol_version < 477;
 
             // Despawn mover from all old-world viewers and clear mover's tracked old-world entities.
@@ -5961,11 +5980,25 @@ impl ServerInner {
             self.clear_viewer_tracking(&player, &current_old_world, !client_clears_world);
 
             if will_respawn {
+                let target_difficulty = target_world.difficulty();
+                let target_level_type = target_world.level_type().to_string();
+                if legacy_cross_world_dim_bounce {
+                    let temp_dim = match target_dim {
+                        Dimension::Overworld => Dimension::Nether,
+                        Dimension::Nether | Dimension::End => Dimension::Overworld,
+                    };
+                    player.send(PlayClientbound::Respawn {
+                        dimension: temp_dim,
+                        difficulty: target_difficulty,
+                        gamemode: player_gamemode,
+                        level_type: target_level_type.clone(),
+                    });
+                }
                 player.send(PlayClientbound::Respawn {
                     dimension: target_dim,
-                    difficulty: target_world.difficulty(),
+                    difficulty: target_difficulty,
                     gamemode: player_gamemode,
-                    level_type: target_world.level_type().to_string(),
+                    level_type: target_level_type,
                 });
                 if player.protocol_version >= 765 {
                     player.send(PlayClientbound::ChangeGameState {
@@ -5974,7 +6007,7 @@ impl ServerInner {
                     });
                 }
                 player.send(PlayClientbound::ServerDifficulty {
-                    difficulty: target_world.difficulty(),
+                    difficulty: target_difficulty,
                 });
                 player.send(PlayClientbound::SpawnPosition {
                     location: target_world.spawn_location().block_pos(),
@@ -5984,6 +6017,11 @@ impl ServerInner {
                     health,
                     food,
                     food_saturation,
+                });
+                player.send(PlayClientbound::SetExperience {
+                    experience_bar: xp_bar,
+                    level: xp_level,
+                    total_experience: total_xp,
                 });
                 player.send(PlayClientbound::HeldItemChange {
                     slot: held_slot as i8,
@@ -21186,5 +21224,159 @@ mod tests {
             }
         }
         assert!(saw_readd && saw_respawn, "expected fresh AddPlayer + SpawnPlayer on re-entry");
+    }
+
+    #[tokio::test]
+    async fn legacy_same_dim_cross_world_transfer_bounces_respawn_and_resyncs_full_state() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.view_distance = 2;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        inner.worlds.register_world(
+            "arena_overworld",
+            Arc::new(World::new(
+                "arena_overworld",
+                Arc::new(EmptyGenerator::new()),
+                None,
+                Difficulty::Normal,
+                Dimension::Overworld,
+            )),
+        );
+        let start = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        let (p189, mut rx189) = insert_test_player(&inner, "Legacy189", start, GameMode::Survival);
+
+        // Configure non-default inventory, held slot, XP, health, and active potion effect
+        assert!(inner.set_player_slot(p189.profile.uuid, 38, Some(ItemStack::new(276, 1, 0))));
+        {
+            let mut st = p189.state.write();
+            st.inventory.set_held_slot(2);
+            st.xp_bar = 0.5;
+            st.xp_level = 7;
+            st.total_xp = 100;
+        }
+        inner.set_health(p189.profile.uuid, 16.0, 18);
+        inner.add_potion_effect(p189.profile.uuid, 1, 0, 200);
+        while rx189.try_recv().is_ok() {}
+
+        // 1. Distinct-world Overworld -> Overworld transfer on 1.8.9 (< 735):
+        //    MUST bounce Respawn(Nether) -> Respawn(Overworld), skip 0x21(mask=0) unloads,
+        //    and resend EVERY wiped EntityPlayerSP state packet AFTER the second Respawn!
+        assert!(inner.transfer_player_world(p189.profile.uuid, "arena_overworld", start));
+        let mut pkts = Vec::new();
+        while let Ok(pkt) = rx189.try_recv() {
+            pkts.push(pkt);
+        }
+        let respawns: Vec<Dimension> = pkts
+            .iter()
+            .filter_map(|p| match p {
+                PlayClientbound::Respawn { dimension, .. } => Some(*dimension),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            respawns,
+            vec![Dimension::Nether, Dimension::Overworld],
+            "1.8.9 distinct-world same-dimension transfer must bounce Nether -> Overworld"
+        );
+        assert!(
+            !pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::ChunkData {
+                    ground_up_continuous: true,
+                    primary_bit_mask: 0,
+                    ..
+                }
+            )),
+            "client_clears_world == true must skip redundant 0x21(mask=0) unloads"
+        );
+        let second_respawn_idx = pkts
+            .iter()
+            .rposition(|p| matches!(p, PlayClientbound::Respawn { .. }))
+            .expect("second respawn");
+        let after = &pkts[(second_respawn_idx + 1)..];
+        assert!(after.iter().any(|p| matches!(p, PlayClientbound::ServerDifficulty { .. })));
+        assert!(after.iter().any(|p| matches!(p, PlayClientbound::SpawnPosition { .. })));
+        assert!(after.iter().any(|p| matches!(p, PlayClientbound::PlayerAbilities(_))));
+        assert!(after.iter().any(|p| matches!(
+            p,
+            PlayClientbound::UpdateHealth { health, food: 18, .. } if (*health - 16.0).abs() < 1e-4
+        )));
+        assert!(after.iter().any(|p| matches!(
+            p,
+            PlayClientbound::SetExperience { experience_bar, level: 7, total_experience: 100 }
+                if (*experience_bar - 0.5).abs() < 1e-4
+        )));
+        assert!(after.iter().any(|p| matches!(p, PlayClientbound::HeldItemChange { slot: 2 })));
+        assert!(after.iter().any(|p| matches!(p, PlayClientbound::TimeUpdate { .. })));
+        assert!(after.iter().any(|p| matches!(
+            p,
+            PlayClientbound::WindowItems { window_id: 0, slots }
+                if slots.get(38).and_then(|s| s.as_ref()).is_some_and(|i| i.item_id == 276)
+        )));
+        assert!(after.iter().any(|p| matches!(
+            p,
+            PlayClientbound::EntityEffect { entity_id, effect_id: 1, .. } if *entity_id == p189.entity_id
+        )));
+        assert!(after.iter().any(|p| matches!(
+            p,
+            PlayClientbound::EntityMetadata { entity_id, .. } if *entity_id == p189.entity_id
+        )));
+        assert!(after.iter().any(|p| matches!(p, PlayClientbound::PlayerPositionAndLook { .. })));
+
+        // 2. Same-world transfer (`arena_overworld` -> `arena_overworld`, force_respawn = false)
+        //    must NOT emit a cross-dimension Respawn bounce!
+        assert!(inner.transfer_player_world(p189.profile.uuid, "arena_overworld", start));
+        let mut same_world_respawns = 0usize;
+        while let Ok(pkt) = rx189.try_recv() {
+            if matches!(pkt, PlayClientbound::Respawn { .. }) {
+                same_world_respawns += 1;
+            }
+        }
+        assert_eq!(
+            same_world_respawns, 0,
+            "same-world transfer with force_respawn=false must not emit Respawn"
+        );
+
+        // 3. Modern >= 735 (26.4.1 / protocol 776) distinct-world same-dimension transfer must NOT
+        //    emit the legacy double-Respawn bounce!
+        let modern_profile = GameProfile::offline("Modern2641");
+        let modern_eid = inner.entity_ids.allocate();
+        let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+        let mut modern_state = PlayerState::new(
+            modern_eid,
+            modern_profile.clone(),
+            start,
+            GameMode::Survival,
+            addr,
+        );
+        modern_state.view_distance = 2;
+        let (modern_player, modern_rx_raw) = ConnectedPlayer::new(
+            modern_eid,
+            modern_profile.clone(),
+            776,
+            "26.4.1".to_string(),
+            inner.default_world_name.clone(),
+            modern_state,
+        );
+        let modern_arc = Arc::new(modern_player);
+        inner.register_online_player(Arc::clone(&modern_arc), "modern2641".to_string());
+        let mut modern_rx = TestPacketReceiver::new(modern_rx_raw, 776, -1);
+
+        assert!(inner.transfer_player_world(modern_arc.profile.uuid, "arena_overworld", start));
+        let mut modern_respawns = 0usize;
+        while let Ok(pkt) = modern_rx.try_recv() {
+            if matches!(pkt, PlayClientbound::Respawn { .. }) {
+                modern_respawns += 1;
+            }
+        }
+        assert_eq!(
+            modern_respawns, 0,
+            "protocol >= 735 same-dimension transfer must keep non-Respawn path"
+        );
     }
 }

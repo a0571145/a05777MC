@@ -1,17 +1,17 @@
-# a05777MC 原创起床战争地图与大厅资产清单（18 张原创主题世界 · 36 份模式配置）
+# a05777MC 原创起床战争地图与大厅清单（18 张世界 · 36 份配置）
 
-本目录包含 `a05777MC` **100% 原创程序化构建（AGPL-3.0）** 的全部 **18 张多主题起床战争 1.8.9 `.mca` 竞技场世界**（覆盖 **Solo / Doubles / Trios / Quads / 4v4 / Rush** 全部 6 大模式，共 **36 份竞技场配置**）以及 **BedWars 主大厅（`bw_lobby`）**。
+本目录包含 `a05777MC` 程序生成的全部 18 张起床战争 1.8.9 `.mca` 竞技场世界（覆盖 Solo / Doubles / Trios / Quads / 4v4 / Rush 共 6 种模式、36 份竞技场配置）以及主大厅（`bw_lobby`），统一以 `AGPL-3.0-only` 开源。
 
-> **版权与合规声明**：活跃服务器目录 `maps/arenas/` 与 `config/bedwars/arenas/` 中 **零第三方 Hypixel 地图版权资产**；历史参考用 Hypixel 地图已全部移出活跃服并归档于本地 `.gitignore` 忽略目录 `maps/hypixel_archive/`。全部活跃世界均由 `crates/a05777mc-world/src/original_maps/` 与 `crates/a05777mc-world/src/map_builder.rs` 确定性生成并经过全自动 P0 几何/光照/对称/反换皮 3D IoU 门禁校验：
+> **地图来源与版权说明**：活跃目录 `maps/arenas/` 与 `config/bedwars/arenas/` 不包含任何第三方 Hypixel 地图资产；历史参考地图已移出活跃服并保存在本地 `.gitignore` 忽略目录 `maps/hypixel_archive/`。所有活跃世界均由 `crates/a05777mc-world/src/original_maps/` 与 `crates/a05777mc-world/src/map_builder.rs` 确定性生成，生成后会自动执行几何、光照、对称性与 3D IoU 相似度检查：
 > ```bash
 > cargo run --release -p a05777mc-world --bin build_maps
 > ```
 
 ## 主大厅世界 (`maps/bw_lobby/`)
 
-- `maps/bw_lobby/` — **起床战争主大厅 (BedWars Main Hub)**：24 区块，22 种方块，包含 7 个双语互动 NPC 展台、排行榜荣誉厅与 11 阶东侧跑酷区（支持 `--lobby-only` 单独重建）。
+- `maps/bw_lobby/` — **起床战争主大厅 (`bw_lobby`)**：52 区块，63 种方块（128,893 个非空气方块，高度范围 `y = 18..124`，总高差 106 格，含 2,472 块楼梯/台阶），由 `crates/a05777mc-world/src/lobby_builder.rs` 程序生成（支持 `--lobby-only` 单独重建）。布局包括中央广场与 7 个双语 NPC 展台、拱廊与喷泉庭院、北侧大厅主建筑与双钟楼/床剑雕像、西侧观星台与双桅浮空帆船、东侧双层瀑布与 11 阶跑酷路线、南侧门楼/集市喷泉广场/拱桥水池与观景台，以及 4 座外围浮岛（含 2 座可通行拱桥）。
 
-## 全部 18 张原创主题起床战争世界总览 (`maps/arenas/`)
+## 18 张起床战争地图总览 (`maps/arenas/`)
 
 ### A. 8 队地图（8 张世界 → 16 份单/双人 + 2 份极速 = 18 份配置）
 
@@ -34,8 +34,8 @@
 | 10 | 云端要塞 | Sky Citadel | `sky_citadel` | 4 队十字浮空城 | 41 | 22 | -13 / +24 | `sky_citadel_trios.toml`, `sky_citadel_quads.toml` |
 | 11 | 翡翠遗迹 | Emerald Ruins | `emerald_ruins` | 4 队十字神庙 | 41 | 29 | -14 / +21 | `emerald_ruins_trios.toml`, `emerald_ruins_quads.toml` |
 | 12 | 水城钟楼 | Venetian Canals | `venetian_canals` | 4 队十字运河广场 | 41 | 27 | -13 / +25 | `venetian_canals_trios.toml`, `venetian_canals_quads.toml` |
-| 13 | 晶簇秘境 | Crystal Caverns | `crystal_caverns` | 4 队十字晶洞圣殿 | 44 | 24 | -15 / +24 | `crystal_caverns_trios.toml`, `crystal_caverns_quads.toml` |
-| 14 | 琥珀堡垒 | Amber Bastion | `amber_bastion` | 4 队黑曜铸造 + 极速 | 40 | 27 | -13 / +24 | `amber_bastion_trios.toml`, `amber_bastion_quads.toml`, `rush_amber.toml` |
+| 13 | 晶簇秘境 | Crystal Caverns | `crystal_caverns` | 4 队十字晶洞 | 44 | 24 | -15 / +24 | `crystal_caverns_trios.toml`, `crystal_caverns_quads.toml` |
+| 14 | 琥珀堡垒 | Amber Bastion | `amber_bastion` | 4 队黑曜石主题 + 极速 | 40 | 27 | -13 / +24 | `amber_bastion_trios.toml`, `amber_bastion_quads.toml`, `rush_amber.toml` |
 
 ### C. 2 队 4v4 地图（4 张世界 → 4 份 4v4 + 1 份极速 = 5 份配置）
 
@@ -46,9 +46,9 @@
 | 17 | 冰川裂谷 | Glacier Rift | `glacier_rift` | 2 队 4v4 镜像对决 | 32 | 28 | -15 / +22 | `glacier_rift_4v4.toml` |
 | 18 | 绯红圣殿 | Crimson Sanctum | `crimson_sanctum` | 2 队 4v4 镜像对决 | 32 | 22 | -14 / +22 | `crimson_sanctum_4v4.toml` |
 
-## 几何与玩法质量保证
+## 地图生成检查项
 
-- **3D 雕塑地形与反换皮建筑多样性**：每座出生岛、钻石岛与中岛均具备 12–15 格分层有机岩底与 18–26 格独立主题建筑轮廓，同人数分组内严格通过 `BaseArch3D IoU ≤ 0.45`（实测 8T `0.308` / 4T `0.423` / 2T `0.211`）与 `DiaArch3D IoU ≤ 0.50`（实测 `0.345` / `0.144` / `0.214`）门禁。
-- **精确对称与高流畅竞技节奏**：成对侧搭、4 队十字与 2 队 4v4 实现 **0.0 格误差**完全旋转/镜像对称，八角均衡图全队距离差严格 **≤ 0.4 格**；8 队钻石到中岛 `21–27` 格流畅联动，4v4 基地到钻石 `25.9–29.8` 格、到中岛 `30–31.4` 格。
-- **零瑕疵安全与全图明亮光照**：零孤立 TileEntity、零浮空地基/水中立柱/浮空藤蔓/叠雪/非法花土/外溢水道/裸露岩浆；全图任意可站立表面最小光照 `≥ 8`（`0` 处全黑死角）；所有 4 张 Rush 地图均通过 `58/58` 3 层自动包床检测并预留 `2–3` 格前方出桥安全余量。
-- **双语与多版本兼容**：全部 36 份 TOML 采用 `"中文名 (English Name)"` 双语命名，英文模式下零 CJK 字符，1.8.9 计分板单行长度均严格 `≤ 40` UTF-16 字符；支持 1.8.9–26.4 全协议代际（含真实箱子、末影箱、花盆、告示牌、头颅、旗帜方块实体与跨区块床）。
+- **地形与建筑差异检查**：每座出生岛、钻石岛与中岛都有 12–15 格分层岛底和 18–26 格独立建筑轮廓；同人数分组内通过 `BaseArch3D IoU ≤ 0.45`（实测 8 队 `0.308` / 4 队 `0.423` / 2 队 `0.211`）和 `DiaArch3D IoU ≤ 0.50`（实测 `0.345` / `0.144` / `0.214`）检查，避免地图之间仅做换皮。
+- **对称性与岛屿间距**：成对侧搭、4 队十字和 2 队 4v4 实现 **0.0 格误差**的旋转/镜像对称，八角均衡图各队距离差 **≤ 0.4 格**；8 队钻石岛到中岛距离为 `21–27` 格，4v4 基地到钻石岛 `25.9–29.8` 格、到中岛 `30–31.4` 格。
+- **方块完整性与光照检查**：校验阶段会排除孤立 TileEntity、浮空地基、水中立柱、浮空藤蔓、异常叠雪、非法花土、外溢水道与裸露岩浆；全图可站立表面的最低光照 `≥ 8`（无全黑死角）；4 张 Rush 地图均通过 `58/58` 三层自动包床检查，并在出桥方向预留 `2–3` 格空间。
+- **双语与多版本兼容**：全部 36 份 TOML 采用 `"中文名 (English Name)"` 双语命名，英文模式下不含 CJK 字符，1.8.9 计分板单行长度 `≤ 40` UTF-16 字符；支持 1.8.9–26.4 全部协议版本（含箱子、末影箱、花盆、告示牌、头颅、旗帜方块实体与跨区块床）。

@@ -2,15 +2,23 @@
 //! end-to-end test suite featuring a faithful Vanilla 1.8.9 client state simulator
 //! (`ChunkProviderClient`, `Chunk.entityLists`, `playerInfoMap`, and `RenderGlobal.renderEntities`).
 
-use anyhow::Result;
+use anyhow::{bail, Result};
+use a05777mc_bedwars::BedwarsPlugin;
+use a05777mc_bedwars_api::{ArenaConfig, BedwarsApi};
 use a05777mc_integration_tests::MockMcClient;
 use a05777mc_lobby::{LobbyConfig, LobbyPlugin};
-use a05777mc_plugin::DamageCause;
-use a05777mc_protocol::{ClientStatusAction, PlayClientbound, PlayerListAction};
+use a05777mc_plugin::{AnticheatViolationEvent, DamageCause, EventPriority};
+use a05777mc_protocol::{
+    ClientStatusAction, PlayClientbound, PlayerListAction, ScoreboardObjectiveMode, TeamMode,
+};
 use a05777mc_server::{RunningServer, ServerBuilder};
-use a05777mc_types::{ChunkPos, Dimension, EntityId, GameMode, HologramSpec, Location, ServerConfig};
+use a05777mc_types::{
+    AnticheatConfig, BlockPos, ChunkPos, Dimension, EntityId, GameMode, HologramSpec, Location,
+    ServerConfig,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -77,6 +85,18 @@ struct Vanilla189ClientSim {
     current_dimension: Dimension,
     player_pos: Location,
     loaded_chunks: HashMap<(i32, i32), SimChunk189>,
+    /// Loaded TileEntities (`UpdateBlockEntity` action by position) cleared ONLY on dimension-changing `Respawn`/`JoinGame`.
+    tile_entities: HashMap<BlockPos, u8>,
+    /// Vanilla 1.8.9 `WorldClient.worldScoreboard` teams (preserved across `handleRespawn` via `setWorldScoreboard`).
+    scoreboard_teams: HashMap<String, HashSet<String>>,
+    /// Vanilla 1.8.9 `WorldClient.worldScoreboard` objectives (preserved across `handleRespawn`).
+    scoreboard_objectives: HashSet<String>,
+    /// Duplicate `TeamMode::Create` packets that would throw `IllegalArgumentException` in Vanilla 1.8.9!
+    duplicate_team_creates: Vec<String>,
+    /// Duplicate `ScoreboardObjectiveMode::Create` packets that would throw `IllegalArgumentException` in Vanilla 1.8.9!
+    duplicate_objective_creates: Vec<String>,
+    /// `TeamMode::AddPlayers` for a non-existent team.
+    missing_team_updates: Vec<String>,
     player_info_map: HashSet<Uuid>,
     entities: HashMap<EntityId, SimEntity189>,
     /// Incremented whenever `ChunkData(ground_up=true, mask!=0)` overwrites an already-loaded
@@ -112,17 +132,64 @@ impl Vanilla189ClientSim {
                 self.self_entity_id = Some(*entity_id);
                 self.current_dimension = *dimension;
                 self.loaded_chunks.clear();
+                self.tile_entities.clear();
                 self.entities.clear();
             }
             PlayClientbound::Respawn { dimension, .. } => {
                 // Vanilla 1.8.9 `NetHandlerPlayClient.handleRespawn` ONLY recreates `WorldClient`
-                // and clears loaded chunks/entities when `dimension != current_dimension`!
+                // + `RenderGlobal` (clearing loaded chunks, entities, and TileEntities while
+                // preserving `worldScoreboard`) when `dimension != current_dimension`!
                 if *dimension != self.current_dimension {
                     self.current_dimension = *dimension;
                     self.loaded_chunks.clear();
+                    self.tile_entities.clear();
                     self.entities.clear();
                 }
             }
+            PlayClientbound::UpdateBlockEntity {
+                location, action, ..
+            } => {
+                self.tile_entities.insert(*location, *action);
+            }
+            PlayClientbound::Teams { team_name, mode } => match mode {
+                TeamMode::Create { players, .. } => {
+                    if self.scoreboard_teams.contains_key(team_name) {
+                        self.duplicate_team_creates.push(team_name.clone());
+                    } else {
+                        self.scoreboard_teams
+                            .insert(team_name.clone(), players.iter().cloned().collect());
+                    }
+                }
+                TeamMode::Remove => {
+                    self.scoreboard_teams.remove(team_name);
+                }
+                TeamMode::AddPlayers(players) => {
+                    if let Some(members) = self.scoreboard_teams.get_mut(team_name) {
+                        members.extend(players.iter().cloned());
+                    } else {
+                        self.missing_team_updates.push(team_name.clone());
+                    }
+                }
+                TeamMode::RemovePlayers(players) => {
+                    if let Some(members) = self.scoreboard_teams.get_mut(team_name) {
+                        for p in players {
+                            members.remove(p);
+                        }
+                    }
+                }
+                TeamMode::UpdateInfo { .. } => {}
+            },
+            PlayClientbound::ScoreboardObjective { name, mode, .. } => match mode {
+                ScoreboardObjectiveMode::Create => {
+                    if !self.scoreboard_objectives.insert(name.clone()) {
+                        self.duplicate_objective_creates.push(name.clone());
+                    }
+                }
+                ScoreboardObjectiveMode::Remove => {
+                    self.scoreboard_objectives.remove(name);
+                }
+                ScoreboardObjectiveMode::Update => {}
+            },
             PlayClientbound::PlayerPositionAndLook {
                 x,
                 y,
@@ -958,6 +1025,423 @@ async fn legacy_1_8_9_corrupt_mca_chunk_falls_back_to_valid_loaded_empty_chunk()
     assert!(
         sim_a.is_player_rendered_visible(snap_b.entity_id),
         "B standing inside fallback chunk (1, 0) MUST still be rendered visibly to A!"
+    );
+
+    c_a.disconnect().await?;
+    c_b.disconnect().await?;
+    server.shutdown();
+    server.wait_stopped().await;
+    Ok(())
+}
+
+/// 8. Regression test for the 1.8.9 mid-air floating banner leak across `bw_lobby` -> BedWars
+///    arena (`sunspire`) transfers:
+///    - Real rebuilt `maps/bw_lobby/` contains 21 `STANDING_BANNER` TileEntities (`action = 6`),
+///      while `maps/arenas/sunspire/` contains 0 banners.
+///    - Transferring a 1.8.9 (`protocol 47`) client between distinct same-dimension Overworld
+///      worlds MUST emit cross-dimension `Respawn(Nether) -> Respawn(Overworld)` to force
+///      `Minecraft.loadWorld(new WorldClient(...))` + `RenderGlobal.setWorldAndLoadRenderers`,
+///      eliminating ghost `TileEntityBanner` / TESR leaks, skipping redundant `0x21(mask=0)`
+///      unloads, resending ALL wiped `EntityPlayerSP` state packets, preserving `_a05777mc_npcs`
+///      and sidebar scoreboard with zero duplicate `Create` crashes, spawning arena NPCs cleanly
+///      on match start, and producing **0.0 VL** from Anticheat!
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() -> Result<()> {
+    let repo = repo_root();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_path_buf();
+    let plugins_dir = root.join("plugins");
+    let bw_dir = root.join("config/bedwars");
+    let arenas_dir = bw_dir.join("arenas");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&plugins_dir)?;
+    std::fs::create_dir_all(&arenas_dir)?;
+    std::fs::create_dir_all(&data_dir)?;
+
+    let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
+    let abs_lobby = repo.join("maps/bw_lobby").display().to_string();
+    let rewritten_lobby = lobby_raw.replace(
+        "world_dir = \"maps/bw_lobby\"",
+        &format!("world_dir = \"{abs_lobby}\""),
+    );
+    if !rewritten_lobby.contains(&abs_lobby) {
+        bail!("failed to rewrite world_dir in config/lobby.toml");
+    }
+    let lobby_toml = root.join("lobby.toml");
+    std::fs::write(&lobby_toml, rewritten_lobby)?;
+
+    let bw_raw = std::fs::read_to_string(repo.join("config/bedwars/bedwars.toml"))?;
+    let rewritten_bw = bw_raw
+        .replace(
+            "arenas_dir = \"config/bedwars/arenas\"",
+            &format!("arenas_dir = \"{}\"", arenas_dir.display()),
+        )
+        .replace(
+            "stats_file = \"data/bedwars_stats.json\"",
+            &format!("stats_file = \"{}\"", data_dir.join("bedwars_stats.json").display()),
+        );
+    std::fs::write(bw_dir.join("bedwars.toml"), rewritten_bw)?;
+
+    let sunspire_raw = std::fs::read_to_string(repo.join("config/bedwars/arenas/sunspire.toml"))?;
+    let abs_sunspire = repo.join("maps/arenas/sunspire").display().to_string();
+    let rewritten_sunspire = sunspire_raw.replace(
+        "world_dir = \"maps/arenas/sunspire\"",
+        &format!("world_dir = \"{abs_sunspire}\""),
+    );
+    std::fs::write(arenas_dir.join("sunspire.toml"), &rewritten_sunspire)?;
+    let sunspire_cfg: ArenaConfig = toml::from_str(&rewritten_sunspire)?;
+
+    // view_distance = 6 covers bw_lobby banner chunks (-2..=2, -4..=1) completely
+    let mut cfg = base_189_config(6);
+    cfg.world.level_name = "world".to_string();
+    cfg.world.lobby_world = Some("bw_lobby".to_string());
+    cfg.world.maps_dir = repo.join("maps").display().to_string();
+    cfg.plugins.enabled = true;
+    cfg.plugins.directory = plugins_dir.display().to_string();
+    cfg.anticheat = AnticheatConfig::default();
+    assert!(cfg.anticheat.enabled, "anticheat must be active during transfer audit");
+
+    let server = ServerBuilder::new(cfg)
+        .without_disk_persistence()
+        .without_dynamic_plugins()
+        .with_plugin(Box::new(BedwarsPlugin::with_config_root(root.clone())))
+        .with_plugin(Box::new(LobbyPlugin::with_config_path(lobby_toml)))
+        .build()?
+        .start()?;
+    let addr = server.local_addr();
+    let handle = server.server_handle();
+    let bw_api = server
+        .services()
+        .get::<Arc<dyn BedwarsApi>>()
+        .expect("BedwarsApi registered");
+
+    type ViolationLog = Arc<Mutex<Vec<(Uuid, String, f64, String)>>>;
+    let violations: ViolationLog = Arc::new(Mutex::new(Vec::new()));
+    {
+        let viols = Arc::clone(&violations);
+        server.plugin_events().register::<AnticheatViolationEvent, _>(
+            "banner-leak-ac-audit",
+            EventPriority::Monitor,
+            move |ev| {
+                viols
+                    .lock()
+                    .unwrap()
+                    .push((ev.uuid, ev.check_name.clone(), ev.vl, ev.detail.clone()));
+            },
+        );
+    }
+
+    // 1. Connect two non-OP 1.8.9 clients directly into real rebuilt `bw_lobby`
+    let (mut c_a, mut sim_a) = login_and_sim(addr, "Banner189A").await?;
+    let (mut c_b, mut sim_b) = login_and_sim(addr, "Banner189B").await?;
+    let _ = drain_into_sim(&mut c_a, &mut sim_a, 450).await?;
+    let _ = drain_into_sim(&mut c_b, &mut sim_b, 350).await?;
+
+    let snap_a = handle.get_player_by_name("Banner189A").expect("A online");
+    let snap_b = handle.get_player_by_name("Banner189B").expect("B online");
+    assert_eq!(snap_a.world, "bw_lobby");
+    assert_eq!(snap_b.world, "bw_lobby");
+
+    // Confirm `bw_lobby` delivered ALL 21 standing Banner TileEntities (`action = 6`)
+    let lobby_banner_count = sim_a.tile_entities.values().filter(|&&a| a == 6).count();
+    assert_eq!(
+        lobby_banner_count, 21,
+        "rebuilt bw_lobby must deliver all 21 Banner UpdateBlockEntity (action=6) packets to 1.8.9"
+    );
+    assert!(
+        sim_a.scoreboard_teams.contains_key("_a05777mc_npcs"),
+        "_a05777mc_npcs team (TeamMode::Create) must be created in bw_lobby"
+    );
+    assert!(
+        !sim_a.scoreboard_teams["_a05777mc_npcs"].is_empty(),
+        "bw_lobby NPCs must be members of _a05777mc_npcs"
+    );
+    assert!(
+        sim_a.scoreboard_objectives.contains("a05777mc_sb"),
+        "bw_lobby sidebar scoreboard must be active"
+    );
+
+    // Set non-zero held hotbar slot so post-Respawn resync is strictly verified
+    c_a.send_held_item_change(2).await?;
+    c_a.send_position_and_look(0.5, 65.0, 0.5, 180.0, 0.0, true)
+        .await?;
+    let _ = drain_into_sim(&mut c_a, &mut sim_a, 150).await?;
+
+    // 2. Transfer both 1.8.9 players from `bw_lobby` (Overworld) -> `arena_sunspire` (Overworld)
+    bw_api.join_arena(snap_a.uuid, "sunspire")?;
+    bw_api.join_arena(snap_b.uuid, "sunspire")?;
+
+    let (xfer_pos, mut xfer_pkts) = c_a
+        .recv_until(Duration::from_secs(5), true, |pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::PlayerPositionAndLook { y, .. }
+                    if (*y - sunspire_cfg.waiting_lobby.y).abs() < 1.0
+            )
+            .then(|| pkt.clone())
+        })
+        .await?;
+    xfer_pkts.push(xfer_pos);
+    xfer_pkts.extend(c_a.collect_for(Duration::from_millis(350), true).await?);
+    sim_a.apply_all(&xfer_pkts);
+    let _ = drain_into_sim(&mut c_b, &mut sim_b, 400).await?;
+
+    // 2A. Exact cross-dimension Respawn(Nether) -> Respawn(Overworld) bounce!
+    let xfer_respawns: Vec<Dimension> = xfer_pkts
+        .iter()
+        .filter_map(|p| match p {
+            PlayClientbound::Respawn { dimension, .. } => Some(*dimension),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        xfer_respawns,
+        vec![Dimension::Nether, Dimension::Overworld],
+        "1.8.9 bw_lobby -> arena_sunspire transfer MUST emit cross-dimension Respawn(Nether) -> Respawn(Overworld)"
+    );
+    assert!(
+        !xfer_pkts.iter().any(|p| matches!(
+            p,
+            PlayClientbound::ChunkData {
+                ground_up_continuous: true,
+                primary_bit_mask: 0,
+                ..
+            }
+        )),
+        "client_clears_world == true must skip redundant 0x21(mask=0) unload flood"
+    );
+
+    // 2B. ZERO bw_lobby Banner UpdateBlockEntity (action = 6) packets after Respawn,
+    //     and ZERO banners left in `sim_a.tile_entities`!
+    let second_respawn_idx = xfer_pkts
+        .iter()
+        .rposition(|p| matches!(p, PlayClientbound::Respawn { .. }))
+        .expect("second respawn index");
+    let post_respawn = &xfer_pkts[(second_respawn_idx + 1)..];
+    let leaked_banners_after_respawn = post_respawn
+        .iter()
+        .filter(|p| matches!(p, PlayClientbound::UpdateBlockEntity { action: 6, .. }))
+        .count();
+    assert_eq!(
+        leaked_banners_after_respawn, 0,
+        "ZERO Banner UpdateBlockEntity (action=6) packets may arrive after Respawn in sunspire"
+    );
+    assert_eq!(
+        sim_a.tile_entities.values().filter(|&&a| a == 6).count(),
+        0,
+        "WorldClient reset must leave 0 bw_lobby banners in arena_sunspire"
+    );
+
+    // 2C. ALL wiped EntityPlayerSP / WorldClient state packets MUST arrive after the second Respawn!
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::ServerDifficulty { .. })),
+        "missing ServerDifficulty after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::SpawnPosition { .. })),
+        "missing SpawnPosition after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::PlayerAbilities(_))),
+        "missing PlayerAbilities after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::UpdateHealth { .. })),
+        "missing UpdateHealth after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::SetExperience { .. })),
+        "missing SetExperience restoration after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::HeldItemChange { slot: 2 })),
+        "missing HeldItemChange(2) restoration after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::TimeUpdate { .. })),
+        "missing TimeUpdate after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::WindowItems { window_id: 0, .. })),
+        "missing WindowItems(0) full inventory restoration after Respawn"
+    );
+    assert!(
+        post_respawn.iter().any(|p| matches!(
+            p,
+            PlayClientbound::EntityMetadata { entity_id, .. } if *entity_id == snap_a.entity_id
+        )),
+        "missing self EntityMetadata restoration after Respawn"
+    );
+    assert!(
+        post_respawn
+            .iter()
+            .any(|p| matches!(p, PlayClientbound::PlayerPositionAndLook { .. })),
+        "missing PlayerPositionAndLook after Respawn"
+    );
+    sim_a.assert_all_chunks_loaded_around(
+        sunspire_cfg.waiting_lobby.to_location().chunk_pos(),
+        6,
+        "Banner189A in sunspire waiting lobby",
+    );
+    assert_eq!(sim_a.in_place_overwrites, 0);
+    assert!(
+        sim_a.scoreboard_teams["_a05777mc_npcs"].is_empty(),
+        "old bw_lobby NPCs must be removed from _a05777mc_npcs on transfer"
+    );
+
+    // Confirm waiting lobby teleport & stand cleanly for several ticks (anticheat live!)
+    let wl = &sunspire_cfg.waiting_lobby;
+    c_a.send_position_and_look(wl.x, wl.y, wl.z, wl.yaw, wl.pitch, true)
+        .await?;
+    for _ in 0..8 {
+        let _ = drain_into_sim(&mut c_a, &mut sim_a, 52).await?;
+        c_a.send_player_on_ground(true).await?;
+    }
+
+    // 3. Force-start BedWars match -> verify arena Shop & Team Upgrades NPCs spawn visibly,
+    //    join `_a05777mc_npcs` cleanly, BedWars sidebar is active, and 0 banners leak!
+    bw_api.force_start("sunspire")?;
+    let (start_pos, mut start_pkts) = c_a
+        .recv_until(Duration::from_secs(5), true, |pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 65.0).abs() < 1.5
+            )
+            .then(|| pkt.clone())
+        })
+        .await?;
+    start_pkts.push(start_pos);
+    start_pkts.extend(c_a.collect_for(Duration::from_millis(450), true).await?);
+    sim_a.apply_all(&start_pkts);
+
+    let spawn_loc = sim_a.player_pos;
+    c_a.send_position_and_look(
+        spawn_loc.x,
+        spawn_loc.y,
+        spawn_loc.z,
+        spawn_loc.yaw,
+        spawn_loc.pitch,
+        true,
+    )
+    .await?;
+    for _ in 0..10 {
+        let _ = drain_into_sim(&mut c_a, &mut sim_a, 52).await?;
+        c_a.send_player_on_ground(true).await?;
+    }
+
+    assert_eq!(
+        sim_a.tile_entities.values().filter(|&&a| a == 6).count(),
+        0,
+        "arena_sunspire must still have 0 banners after match start"
+    );
+    let arena_npc_members = &sim_a.scoreboard_teams["_a05777mc_npcs"];
+    assert!(
+        arena_npc_members.len() >= 2,
+        "expected >= 2 arena NPCs (Item Shop + Team Upgrades) in _a05777mc_npcs, got {:?}",
+        arena_npc_members
+    );
+    let visible_arena_npcs = sim_a
+        .entities
+        .iter()
+        .filter(|(&eid, ent)| {
+            ent.is_player
+                && eid != snap_b.entity_id
+                && sim_a.is_player_rendered_visible(eid)
+                && arena_npc_members.contains(&format!("NPC_{}", eid.0))
+        })
+        .count();
+    assert!(
+        visible_arena_npcs >= 2,
+        "expected both Item Shop and Team Upgrades NPCs visibly rendered on 1.8.9, got {visible_arena_npcs}"
+    );
+    assert!(
+        sim_a.scoreboard_objectives.contains("a05777mc_sb"),
+        "BedWars sidebar scoreboard must be active after match start"
+    );
+    assert!(
+        sim_a.duplicate_team_creates.is_empty(),
+        "must never send duplicate TeamMode::Create (would crash Vanilla 1.8.9): {:?}",
+        sim_a.duplicate_team_creates
+    );
+    assert!(
+        sim_a.missing_team_updates.is_empty(),
+        "must never add players to a missing scoreboard team: {:?}",
+        sim_a.missing_team_updates
+    );
+    assert!(
+        sim_a.duplicate_objective_creates.is_empty(),
+        "must never send duplicate ScoreboardObjectiveMode::Create (would crash Vanilla 1.8.9): {:?}",
+        sim_a.duplicate_objective_creates
+    );
+
+    // 4. Leave arena back to `bw_lobby` -> verify double-Respawn bounce cleans arena & reloads
+    //    all 21 `bw_lobby` banners cleanly with 0 in-place overwrites!
+    bw_api.leave_arena(snap_a.uuid)?;
+    let (back_pos, mut back_pkts) = c_a
+        .recv_until(Duration::from_secs(5), true, |pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::PlayerPositionAndLook { x, y, z, .. }
+                    if (*x - 0.5).abs() < 1.0 && (*y - 65.0).abs() < 1.0 && (*z - 0.5).abs() < 1.0
+            )
+            .then(|| pkt.clone())
+        })
+        .await?;
+    back_pkts.push(back_pos);
+    back_pkts.extend(c_a.collect_for(Duration::from_millis(450), true).await?);
+    sim_a.apply_all(&back_pkts);
+
+    let back_respawns: Vec<Dimension> = back_pkts
+        .iter()
+        .filter_map(|p| match p {
+            PlayClientbound::Respawn { dimension, .. } => Some(*dimension),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        back_respawns,
+        vec![Dimension::Nether, Dimension::Overworld],
+        "returning arena_sunspire -> bw_lobby on 1.8.9 must also emit cross-dimension Respawn bounce"
+    );
+    assert_eq!(
+        sim_a.tile_entities.values().filter(|&&a| a == 6).count(),
+        21,
+        "returning to bw_lobby must cleanly reload all 21 bw_lobby Banner TileEntities"
+    );
+    assert_eq!(sim_a.in_place_overwrites, 0);
+    assert!(sim_a.duplicate_team_creates.is_empty());
+    assert!(sim_a.missing_team_updates.is_empty());
+    assert!(sim_a.duplicate_objective_creates.is_empty());
+
+    // Confirm return teleport & verify ZERO anticheat violations across the entire transfer lifecycle!
+    c_a.send_position_and_look(0.5, 65.0, 0.5, 180.0, 0.0, true)
+        .await?;
+    for _ in 0..8 {
+        let _ = drain_into_sim(&mut c_a, &mut sim_a, 52).await?;
+        c_a.send_player_on_ground(true).await?;
+    }
+
+    let recorded_viols = violations.lock().unwrap().clone();
+    assert!(
+        recorded_viols.is_empty(),
+        "1.8.9 bw_lobby <-> sunspire cross-dimension Respawn transfers must emit 0.0 VL, got {:?}",
+        recorded_viols
     );
 
     c_a.disconnect().await?;

@@ -443,6 +443,156 @@ pub const WINDOW_ID_ENDER_CHEST: u8 = 51;
 /// (`protocol < 761`) clients' Tablists so their skin/entity finishes loading first.
 pub(crate) const NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS: u64 = 20;
 
+/// 3D Euclidean enter radius (blocks) for spawning NPC entities to a viewer, strictly below
+/// 1.8.9's 64-block entity render distance so waiting lobbies never spawn distant arena NPCs.
+pub(crate) const NPC_TRACK_ENTER_RADIUS: f64 = 48.0;
+
+/// 3D Euclidean keep radius (blocks) for retaining already-tracked NPC entities (8-block
+/// hysteresis above [`NPC_TRACK_ENTER_RADIUS`] to avoid boundary flicker).
+pub(crate) const NPC_TRACK_KEEP_RADIUS: f64 = 56.0;
+
+/// Maximum 3D distance (blocks) at which a legacy (`< 1.19.3`) client is considered to have
+/// sighted an NPC for skin loading before firing delayed `RemovePlayer`.
+pub(crate) const NPC_LEGACY_TAB_REMOVE_MAX_DIST: f64 = 32.0;
+
+/// Minimum cosine similarity (`~47°` half-angle) between the viewer's 3D look vector and the
+/// direction to the NPC chest/head required to treat the NPC as sighted by a legacy client.
+pub(crate) const NPC_LEGACY_TAB_VIEW_MIN_DOT: f64 = 0.68;
+
+/// Pending delayed `RemovePlayer` entry for a legacy (`< 1.19.3`, `protocol < 761`) client's
+/// NPC Tablist cleanup.
+///
+/// Legacy clients look up `NetworkPlayerInfo` lazily on the first rendered frame of the NPC;
+/// entries stay held while `seen_in_view == false` and only start the 20-tick removal countdown
+/// once the viewer actually looks at the NPC with unobstructed line of sight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingNpcTabRemoval {
+    pub(crate) due_tick: u64,
+    pub(crate) uuid: Uuid,
+    pub(crate) seen_in_view: bool,
+}
+
+/// Returns `true` if `npc_loc` is within 3D tracking range of `viewer_loc`, applying
+/// enter (`48.0`) vs keep (`56.0`) hysteresis.
+pub(crate) fn npc_within_track_radius(
+    viewer_loc: Location,
+    npc_loc: Location,
+    already_tracked: bool,
+) -> bool {
+    let dx = viewer_loc.x - npc_loc.x;
+    let dy = viewer_loc.y - npc_loc.y;
+    let dz = viewer_loc.z - npc_loc.z;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return false;
+    }
+    let radius = if already_tracked {
+        NPC_TRACK_KEEP_RADIUS
+    } else {
+        NPC_TRACK_ENTER_RADIUS
+    };
+    dist_sq <= radius * radius
+}
+
+/// Cheap allocation-free 0.75-block step raycast returning `true` if any loaded intermediate
+/// block between `start` and `end` (excluding the start and end blocks) is opaque.
+fn ray_blocked_by_opaque_block(
+    world: &World,
+    start: (f64, f64, f64),
+    end: (f64, f64, f64),
+) -> bool {
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    let dz = end.2 - start.2;
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !dist.is_finite() || dist <= 0.75 {
+        return false;
+    }
+    let start_block = BlockPos::new(
+        start.0.floor() as i32,
+        start.1.floor() as i32,
+        start.2.floor() as i32,
+    );
+    let end_block = BlockPos::new(
+        end.0.floor() as i32,
+        end.1.floor() as i32,
+        end.2.floor() as i32,
+    );
+    let steps = (dist / 0.75).ceil() as u32;
+    let inv_steps = 1.0 / f64::from(steps.max(1));
+    let mut last_block = start_block;
+    for step in 1..steps {
+        let t = f64::from(step) * inv_steps;
+        let pos = BlockPos::new(
+            (start.0 + dx * t).floor() as i32,
+            (start.1 + dy * t).floor() as i32,
+            (start.2 + dz * t).floor() as i32,
+        );
+        if pos == last_block || pos == start_block || pos == end_block {
+            continue;
+        }
+        last_block = pos;
+        if let Some(state) = world.get_block_if_loaded(pos) {
+            if !a05777mc_world::block::is_transparent(state.block_id()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `npc_loc` is inside the legacy (`< 1.19.3`) client's active view frustum
+/// and not fully occluded behind opaque blocks so the client is guaranteed to resolve the NPC's
+/// `NetworkPlayerInfo` skin texture before `RemovePlayer` removes it from Tablist.
+pub(crate) fn is_npc_in_legacy_skin_view(
+    viewer_loc: Location,
+    npc_loc: Location,
+    world: Option<&World>,
+) -> bool {
+    let eye_x = viewer_loc.x;
+    let eye_y = viewer_loc.y + 1.62;
+    let eye_z = viewer_loc.z;
+    let dx = npc_loc.x - eye_x;
+    let dy = (npc_loc.y + 1.4) - eye_y;
+    let dz = npc_loc.z - eye_z;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return false;
+    }
+    if dist_sq <= 2.5 * 2.5 {
+        return true;
+    }
+    if dist_sq > NPC_LEGACY_TAB_REMOVE_MAX_DIST * NPC_LEGACY_TAB_REMOVE_MAX_DIST {
+        return false;
+    }
+
+    let yaw_rad = f64::from(viewer_loc.yaw).to_radians();
+    let pitch_rad = f64::from(viewer_loc.pitch).to_radians();
+    let cos_pitch = pitch_rad.cos();
+    let lx = -yaw_rad.sin() * cos_pitch;
+    let ly = -pitch_rad.sin();
+    let lz = yaw_rad.cos() * cos_pitch;
+
+    let dot = (dx * lx + dy * ly + dz * lz) / dist_sq.sqrt();
+    if dot < NPC_LEGACY_TAB_VIEW_MIN_DOT {
+        return false;
+    }
+
+    if let Some(w) = world {
+        let eye = (eye_x, eye_y, eye_z);
+        let body_blocked =
+            ray_blocked_by_opaque_block(w, eye, (npc_loc.x, npc_loc.y + 1.0, npc_loc.z));
+        if body_blocked {
+            let head_blocked =
+                ray_blocked_by_opaque_block(w, eye, (npc_loc.x, npc_loc.y + 1.6, npc_loc.z));
+            if head_blocked {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Per-tick coalesced container lid animation & sound broadcast state (strict leaf lock).
 #[derive(Default)]
 pub(crate) struct ContainerLidSyncState {
@@ -530,7 +680,7 @@ pub struct ConnectedPlayer {
     pub active_effects: Mutex<HashSet<i8>>,
     pub(crate) effect_states: Mutex<HashMap<i8, (i8, u64)>>,
     pub(crate) last_instant_break: Mutex<Option<(BlockPos, Instant)>>,
-    pub(crate) pending_npc_tab_removals: Mutex<Vec<(u64, Uuid)>>,
+    pub(crate) pending_npc_tab_removals: Mutex<Vec<PendingNpcTabRemoval>>,
     pub(crate) chunk_stream_lock: Mutex<()>,
     /// Per-player incremental chunk streaming queue (strict leaf lock; never locks any other mutex/rwlock).
     pub(crate) chunk_stream_queue: Arc<Mutex<ChunkStreamQueue>>,
@@ -3159,9 +3309,143 @@ impl ServerInner {
     pub(crate) fn sync_viewer_tracking(&self, viewer: &Arc<ConnectedPlayer>) {
         let _track_guard = viewer.entity_track_lock.lock();
         let world = viewer.world.read().clone();
-        let loaded = viewer.state.read().loaded_chunks.clone();
+        let (loaded, viewer_loc) = {
+            let st = viewer.state.read();
+            (st.loaded_chunks.clone(), st.location)
+        };
         self.sync_viewer_players_locked(viewer, &world, &loaded);
-        self.sync_viewer_world_entities_locked(viewer, &world, &loaded);
+        self.sync_viewer_world_entities_locked(viewer, &world, &loaded, viewer_loc);
+    }
+
+    /// Synchronizes ONLY `viewer`'s 3D-distance-scoped tracked NPCs against `viewer`'s current
+    /// `(world, location, loaded_chunks)` under `viewer.entity_track_lock`.
+    ///
+    /// Called on a lightweight staggered tick interval so players walking, bridging, or falling
+    /// within a single chunk into `<= NPC_TRACK_ENTER_RADIUS` (or moving beyond
+    /// `NPC_TRACK_KEEP_RADIUS`) promptly spawn/despawn NPCs without cloning `loaded_chunks` or
+    /// rescanning non-NPC world entities.
+    pub(crate) fn sync_viewer_npcs(&self, viewer: &ConnectedPlayer) {
+        if self.npcs.is_empty() {
+            return;
+        }
+        let _track_guard = viewer.entity_track_lock.lock();
+        let world = viewer.world.read().clone();
+        let viewer_loc = viewer.state.read().location;
+        let tracked_snap: Vec<EntityId> = viewer.tracked_npcs.lock().keys().copied().collect();
+
+        let mut keep_ids: Vec<(EntityId, ChunkPos)> = Vec::with_capacity(tracked_snap.len());
+        let mut new_npcs: Vec<NpcEntry> = Vec::new();
+        for npc in self.npcs.iter() {
+            let v = npc.value();
+            if v.spec.world != world {
+                continue;
+            }
+            let already_tracked = tracked_snap.contains(&v.entity_id);
+            if npc_within_track_radius(viewer_loc, v.spec.location, already_tracked) {
+                let chunk = v.spec.location.chunk_pos();
+                if already_tracked {
+                    keep_ids.push((v.entity_id, chunk));
+                } else {
+                    new_npcs.push(v.clone());
+                }
+            }
+        }
+
+        if !keep_ids.is_empty() || !new_npcs.is_empty() {
+            let st = viewer.state.read();
+            keep_ids.retain(|&(_, chunk)| st.loaded_chunks.contains(&chunk));
+            new_npcs.retain(|npc| st.loaded_chunks.contains(&npc.spec.location.chunk_pos()));
+        }
+
+        if *viewer.world.read() != world {
+            return;
+        }
+
+        let stale_npc_ids: Vec<EntityId> = tracked_snap
+            .into_iter()
+            .filter(|eid| !keep_ids.iter().any(|(keep_eid, _)| keep_eid == eid))
+            .collect();
+
+        if stale_npc_ids.is_empty() && new_npcs.is_empty() {
+            return;
+        }
+
+        if !stale_npc_ids.is_empty() {
+            {
+                let mut tracked_entities = viewer.tracked_world_entities.lock();
+                for eid in &stale_npc_ids {
+                    tracked_entities.remove(eid);
+                }
+            }
+            let mut removed_npc_uuids = Vec::with_capacity(stale_npc_ids.len());
+            let mut removed_npc_names = Vec::with_capacity(stale_npc_ids.len());
+            {
+                let mut tracked_npcs = viewer.tracked_npcs.lock();
+                for &eid in &stale_npc_ids {
+                    if let Some((npc_uuid, npc_name)) = tracked_npcs.remove(&eid) {
+                        removed_npc_uuids.push(npc_uuid);
+                        removed_npc_names.push(npc_name);
+                    }
+                }
+            }
+            viewer.send(PlayClientbound::DestroyEntities {
+                entity_ids: stale_npc_ids,
+            });
+            if !removed_npc_uuids.is_empty() {
+                self.cancel_legacy_npc_tab_removals(viewer, &removed_npc_uuids);
+                viewer.send(PlayClientbound::PlayerListItem(
+                    PlayerListAction::RemovePlayer(removed_npc_uuids),
+                ));
+            }
+            for npc_name in &removed_npc_names {
+                self.send_npc_team_remove(viewer, npc_name);
+            }
+        }
+
+        if !new_npcs.is_empty() {
+            {
+                let mut tracked_entities = viewer.tracked_world_entities.lock();
+                for npc in &new_npcs {
+                    tracked_entities.insert(npc.entity_id);
+                }
+            }
+            let mut npc_names = Vec::with_capacity(new_npcs.len());
+            let world_arc = if viewer.protocol_version < 761 {
+                self.worlds.get_world(&world)
+            } else {
+                None
+            };
+            let mut legacy_entries = if viewer.protocol_version < 761 {
+                Vec::with_capacity(new_npcs.len())
+            } else {
+                Vec::new()
+            };
+            {
+                let mut tracked_npcs = viewer.tracked_npcs.lock();
+                for npc in &new_npcs {
+                    tracked_npcs.insert(
+                        npc.entity_id,
+                        (npc.profile.uuid, npc.profile.name.clone()),
+                    );
+                }
+            }
+            for npc in &new_npcs {
+                npc_names.push(npc.profile.name.clone());
+                if viewer.protocol_version < 761 {
+                    let seen = is_npc_in_legacy_skin_view(
+                        viewer_loc,
+                        npc.spec.location,
+                        world_arc.as_deref(),
+                    );
+                    legacy_entries.push((npc.profile.uuid, seen));
+                }
+                for pkt in npc.spawn_packets() {
+                    viewer.send(pkt);
+                }
+            }
+            self.send_npc_team_add(viewer, npc_names);
+            self.schedule_legacy_npc_tab_removals_checked(viewer, &legacy_entries);
+        }
     }
 
     /// Synchronizes ONLY `viewer`'s tracked players against `viewer`'s current `world` and
@@ -3314,13 +3598,14 @@ impl ServerInner {
         }
     }
 
-    /// Synchronizes `viewer`'s tracked non-player world entities against `(world, loaded_chunks)`.
+    /// Synchronizes `viewer`'s tracked non-player world entities against `(world, loaded_chunks, viewer_loc)`.
     /// Caller MUST hold `viewer.entity_track_lock`.
     fn sync_viewer_world_entities_locked(
         &self,
         viewer: &ConnectedPlayer,
         world: &str,
         loaded_chunks: &HashSet<ChunkPos>,
+        viewer_loc: Location,
     ) {
         // Snapshot currently tracked IDs BEFORE iterating the 6 DashMaps to avoid holding
         // `tracked_world_entities` across DashMap shard locks.
@@ -3335,9 +3620,13 @@ impl ServerInner {
 
         for npc in self.npcs.iter() {
             let v = npc.value();
-            if v.spec.world == world && loaded_chunks.contains(&v.spec.location.chunk_pos()) {
+            let already_tracked = tracked_snapshot.contains(&v.entity_id);
+            if v.spec.world == world
+                && loaded_chunks.contains(&v.spec.location.chunk_pos())
+                && npc_within_track_radius(viewer_loc, v.spec.location, already_tracked)
+            {
                 desired_ids.insert(v.entity_id);
-                if !tracked_snapshot.contains(&v.entity_id) {
+                if !already_tracked {
                     new_npcs.push(v.clone());
                 }
             }
@@ -3432,7 +3721,16 @@ impl ServerInner {
 
         if !new_npcs.is_empty() {
             let mut npc_names = Vec::with_capacity(new_npcs.len());
-            let mut npc_uuids = Vec::with_capacity(new_npcs.len());
+            let world_arc = if viewer.protocol_version < 761 {
+                self.worlds.get_world(world)
+            } else {
+                None
+            };
+            let mut legacy_entries = if viewer.protocol_version < 761 {
+                Vec::with_capacity(new_npcs.len())
+            } else {
+                Vec::new()
+            };
             {
                 let mut tracked_npcs = viewer.tracked_npcs.lock();
                 for npc in &new_npcs {
@@ -3444,13 +3742,20 @@ impl ServerInner {
             }
             for npc in &new_npcs {
                 npc_names.push(npc.profile.name.clone());
-                npc_uuids.push(npc.profile.uuid);
+                if viewer.protocol_version < 761 {
+                    let seen = is_npc_in_legacy_skin_view(
+                        viewer_loc,
+                        npc.spec.location,
+                        world_arc.as_deref(),
+                    );
+                    legacy_entries.push((npc.profile.uuid, seen));
+                }
                 for pkt in npc.spawn_packets() {
                     viewer.send(pkt);
                 }
             }
             self.send_npc_team_add(viewer, npc_names);
-            self.schedule_legacy_npc_tab_removals(viewer, &npc_uuids);
+            self.schedule_legacy_npc_tab_removals_checked(viewer, &legacy_entries);
         }
         for pkt in new_holos {
             viewer.send(pkt);
@@ -3995,6 +4300,7 @@ impl ServerInner {
     /// Schedules a delayed `PlayerListItem(RemovePlayer)` for `npc_uuids` on legacy `< 1.19.3`
     /// (`protocol < 761`) clients so the client finishes loading the NPC entity/skin without
     /// permanently cluttering Tablist with `NPC_*` entries.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn schedule_legacy_npc_tab_removals(
         &self,
         viewer: &ConnectedPlayer,
@@ -4008,10 +4314,43 @@ impl ServerInner {
             .saturating_add(NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS);
         let mut pending = viewer.pending_npc_tab_removals.lock();
         for &uuid in npc_uuids {
-            pending.push((due_tick, uuid));
+            pending.push(PendingNpcTabRemoval {
+                due_tick,
+                uuid,
+                seen_in_view: true,
+            });
         }
         self.pending_npc_tab_removal_count
             .fetch_add(npc_uuids.len(), Ordering::Release);
+    }
+
+    /// Schedules delayed `RemovePlayer` Tablist cleanup for `< 1.19.3` clients with explicit
+    /// initial sighting state `(uuid, seen_in_view)`.
+    ///
+    /// Unseen entries stay held until [`flush_pending_npc_tab_removals_with_snapshot`] observes
+    /// the viewer actually looking at the NPC, preventing 1.8.9 from missing `getPlayerInfo()`
+    /// and falling back to Steve/Alex when NPCs spawn behind the player's camera or occluded.
+    pub(crate) fn schedule_legacy_npc_tab_removals_checked(
+        &self,
+        viewer: &ConnectedPlayer,
+        entries: &[(Uuid, bool)],
+    ) {
+        if viewer.protocol_version >= 761 || entries.is_empty() {
+            return;
+        }
+        let due_tick = self
+            .current_tick()
+            .saturating_add(NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS);
+        let mut pending = viewer.pending_npc_tab_removals.lock();
+        for &(uuid, seen_in_view) in entries {
+            pending.push(PendingNpcTabRemoval {
+                due_tick: if seen_in_view { due_tick } else { u64::MAX },
+                uuid,
+                seen_in_view,
+            });
+        }
+        self.pending_npc_tab_removal_count
+            .fetch_add(entries.len(), Ordering::Release);
     }
 
     /// Cancels any pending legacy Tablist removals for `npc_uuids` on `viewer`.
@@ -4026,7 +4365,7 @@ impl ServerInner {
         let mut pending = viewer.pending_npc_tab_removals.lock();
         if !pending.is_empty() {
             let before = pending.len();
-            pending.retain(|(_, u)| !npc_uuids.contains(u));
+            pending.retain(|entry| !npc_uuids.contains(&entry.uuid));
             let removed = before.saturating_sub(pending.len());
             if removed > 0 {
                 let _ = self.pending_npc_tab_removal_count.try_update(
@@ -4038,12 +4377,15 @@ impl ServerInner {
         }
     }
 
-    /// Spawns all NPCs, holograms, dropped items, mobs, objects, and arrows registered in `world`
-    /// whose chunk is currently loaded on `player`.
+    /// Spawns all NPCs (within 3D tracking radius), holograms, dropped items, mobs, objects, and
+    /// arrows registered in `world` whose chunk is currently loaded on `player`.
     pub fn send_world_entities_to(&self, player: &ConnectedPlayer, world: &str) {
         let _track_guard = player.entity_track_lock.lock();
-        let loaded = player.state.read().loaded_chunks.clone();
-        self.sync_viewer_world_entities_locked(player, world, &loaded);
+        let (loaded, viewer_loc) = {
+            let st = player.state.read();
+            (st.loaded_chunks.clone(), st.location)
+        };
+        self.sync_viewer_world_entities_locked(player, world, &loaded, viewer_loc);
     }
 
     /// Synchronizes any passenger currently riding `vehicle_uuid` to `vehicle_loc + (0, 1.5, 0)`,
@@ -6351,6 +6693,8 @@ impl ServerHandle for ServerInner {
         player.mark_movement_synced(&world_name, location);
         if old_chunk != location.chunk_pos() {
             crate::play::handler::sync_chunks_around_current_state_ext(self, &player, true, true);
+        } else {
+            self.sync_viewer_tracking(&player);
         }
         if player.teleport_seq.load(Ordering::Acquire) != tp_seq {
             return Ok(());
@@ -8426,19 +8770,27 @@ impl ServerHandle for ServerInner {
         let entity_id = self.allocate_entity_id();
         let entry = NpcEntry::new(entity_id, spec);
         let world = entry.spec.world.clone();
-        let chunk = entry.spec.location.chunk_pos();
+        let entry_loc = entry.spec.location;
+        let chunk = entry_loc.chunk_pos();
         let npc_name = entry.profile.name.clone();
         let npc_uuid = entry.profile.uuid;
         let packets = entry.spawn_packets();
         self.npcs.insert(entity_id, entry);
 
+        let world_arc = self.worlds.get_world(&world);
         for player in self.players_in_world(&world) {
             let _track_guard = player.entity_track_lock.lock();
             if *player.world.read() != world {
                 continue;
             }
-            let chunk_loaded = player.state.read().loaded_chunks.contains(&chunk);
-            if chunk_loaded && player.tracked_world_entities.lock().insert(entity_id) {
+            let (chunk_loaded, viewer_loc) = {
+                let st = player.state.read();
+                (st.loaded_chunks.contains(&chunk), st.location)
+            };
+            if chunk_loaded
+                && npc_within_track_radius(viewer_loc, entry_loc, false)
+                && player.tracked_world_entities.lock().insert(entity_id)
+            {
                 player
                     .tracked_npcs
                     .lock()
@@ -8447,7 +8799,11 @@ impl ServerHandle for ServerInner {
                     player.send(pkt.clone());
                 }
                 self.send_npc_team_add(&player, vec![npc_name.clone()]);
-                self.schedule_legacy_npc_tab_removals(&player, &[npc_uuid]);
+                if player.protocol_version < 761 {
+                    let seen =
+                        is_npc_in_legacy_skin_view(viewer_loc, entry_loc, world_arc.as_deref());
+                    self.schedule_legacy_npc_tab_removals_checked(&player, &[(npc_uuid, seen)]);
+                }
             }
         }
         entity_id
@@ -10087,6 +10443,18 @@ async fn run_tick_loop(server: Arc<ServerInner>) {
                         let world = player.world.read().clone();
                         if server.world_player_count(&world) > HIGH_DENSITY_PLAYER_THRESHOLD {
                             server.sync_viewer_players_for_current_state(player);
+                        }
+                    }
+                }
+
+                // 3b. Staggered intra-chunk 3D NPC tracking refresh (every 10 ticks / 0.5s per player)
+                //     so players walking, bridging, or falling within a single chunk into <= 48 blocks
+                //     promptly spawn NPCs and players moving beyond 56 blocks despawn distant NPCs.
+                if !server.npcs.is_empty() {
+                    for player in &tick_players {
+                        let phase = tick_count.wrapping_add(player.entity_id.0.max(0) as u64);
+                        if phase.is_multiple_of(10) {
+                            server.sync_viewer_npcs(player);
                         }
                     }
                 }
@@ -12586,10 +12954,68 @@ fn flush_pending_npc_tab_removals_with_snapshot(
     players: &[Arc<ConnectedPlayer>],
 ) {
     let mut flushed_count = 0usize;
+    let mut unseen_uuids: Vec<Uuid> = Vec::new();
     for player in players {
         if player.protocol_version >= 761 {
             continue;
         }
+        // Step 1: Quick leaf-lock peek — skip idle players and capture currently unseen UUIDs
+        // BEFORE releasing `pending_npc_tab_removals` so strict leaf lock ordering is preserved.
+        unseen_uuids.clear();
+        let is_empty = {
+            let pending = player.pending_npc_tab_removals.lock();
+            if pending.is_empty() {
+                true
+            } else {
+                for entry in pending.iter() {
+                    if !entry.seen_in_view && !unseen_uuids.contains(&entry.uuid) {
+                        unseen_uuids.push(entry.uuid);
+                    }
+                }
+                false
+            }
+        };
+        if is_empty {
+            continue;
+        }
+
+        struct LegacyNpcSightContext {
+            viewer_loc: Location,
+            world: Option<Arc<World>>,
+            tracked_npc_locs: HashMap<Uuid, Location>,
+        }
+
+        // Step 2: Only when unseen entries exist, snapshot viewer pose, world, and tracked NPC
+        // locations (releasing `tracked_npcs` before touching `pending_npc_tab_removals`).
+        let sight_ctx: Option<LegacyNpcSightContext> = if !unseen_uuids.is_empty() {
+            let viewer_world = player.world.read().clone();
+            let viewer_loc = player.state.read().location;
+            let world = server.worlds.get_world(&viewer_world);
+            let tracked_eids: Vec<(EntityId, Uuid)> = player
+                .tracked_npcs
+                .lock()
+                .iter()
+                .map(|(&eid, &(uuid, _))| (eid, uuid))
+                .collect();
+            let mut tracked_npc_locs = HashMap::with_capacity(tracked_eids.len());
+            for (eid, uuid) in tracked_eids {
+                if let Some(entry) = server.npcs.get(&eid) {
+                    if entry.spec.world == viewer_world {
+                        tracked_npc_locs.insert(uuid, entry.spec.location);
+                    }
+                }
+            }
+            Some(LegacyNpcSightContext {
+                viewer_loc,
+                world,
+                tracked_npc_locs,
+            })
+        } else {
+            None
+        };
+
+        // Step 3: Re-acquire leaf lock `pending_npc_tab_removals`, promote sighted entries to a
+        // 20-tick countdown, and drain entries whose `due_tick` has elapsed.
         let due_uuids: Vec<Uuid> = {
             let mut pending = player.pending_npc_tab_removals.lock();
             if pending.is_empty() {
@@ -12597,11 +13023,39 @@ fn flush_pending_npc_tab_removals_with_snapshot(
             }
             let before_len = pending.len();
             let mut due = Vec::new();
-            let mut seen = HashSet::new();
-            pending.retain(|&(due_tick, uuid)| {
-                if current_tick >= due_tick {
-                    if seen.insert(uuid) {
-                        due.push(uuid);
+            let mut seen_due = HashSet::new();
+            pending.retain_mut(|entry| {
+                if !entry.seen_in_view {
+                    if let Some(ref ctx) = sight_ctx {
+                        if !unseen_uuids.contains(&entry.uuid) {
+                            // Concurrently scheduled after Step 1; evaluate on the next tick.
+                            return true;
+                        }
+                        if let Some(&npc_loc) = ctx.tracked_npc_locs.get(&entry.uuid) {
+                            if is_npc_in_legacy_skin_view(
+                                ctx.viewer_loc,
+                                npc_loc,
+                                ctx.world.as_deref(),
+                            ) {
+                                entry.seen_in_view = true;
+                                entry.due_tick = current_tick
+                                    .saturating_add(NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS);
+                            } else {
+                                return true;
+                            }
+                        } else {
+                            // NPC is no longer tracked or was despawned — flush immediately.
+                            entry.seen_in_view = true;
+                            entry.due_tick = current_tick;
+                        }
+                    } else {
+                        // Concurrently scheduled after Step 1; evaluate on the next tick.
+                        return true;
+                    }
+                }
+                if entry.seen_in_view && current_tick >= entry.due_tick {
+                    if seen_due.insert(entry.uuid) {
+                        due.push(entry.uuid);
                     }
                     false
                 } else {
@@ -20433,5 +20887,304 @@ mod tests {
         assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
         inner.despawn_entity(&world_name, mob_eid);
         assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
+    }
+
+    #[test]
+    fn npc_3d_track_radius_hysteresis_and_waiting_lobby_cutoff() {
+        let origin = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+
+        // Exact enter radius (48.0) and hysteresis band (48.0..=56.0)
+        let at_48 = Location::new(48.5, 65.0, 0.5, 0.0, 0.0, true);
+        assert!(npc_within_track_radius(origin, at_48, false));
+        assert!(npc_within_track_radius(origin, at_48, true));
+
+        let at_48_1 = Location::new(48.6, 65.0, 0.5, 0.0, 0.0, true);
+        assert!(!npc_within_track_radius(origin, at_48_1, false));
+        assert!(npc_within_track_radius(origin, at_48_1, true));
+
+        let at_56 = Location::new(56.5, 65.0, 0.5, 0.0, 0.0, true);
+        assert!(!npc_within_track_radius(origin, at_56, false));
+        assert!(npc_within_track_radius(origin, at_56, true));
+
+        let at_56_1 = Location::new(56.6, 65.0, 0.5, 0.0, 0.0, true);
+        assert!(!npc_within_track_radius(origin, at_56_1, false));
+        assert!(!npc_within_track_radius(origin, at_56_1, true));
+
+        // 3D vertical waiting lobby cutoff: waiting_lobby (0.5, 116.0, 0.5) to BedWars NPCs (y=65)
+        let waiting_lobby = Location::new(0.5, 116.0, 0.5, 0.0, 0.0, true);
+        let vertical_71 = Location::new(50.5, 65.0, 0.5, 0.0, 0.0, true); // sqrt(50^2 + 51^2) = 71.4
+        let sunspire_red_shop = Location::new(-24.5, 65.0, -67.5, 68.2, 0.0, true); // 88.6 blocks
+        assert!(!npc_within_track_radius(waiting_lobby, vertical_71, false));
+        assert!(!npc_within_track_radius(
+            waiting_lobby,
+            sunspire_red_shop,
+            false
+        ));
+        // Even straight underneath at dy = 51 blocks (> 48.0 enter) is rejected!
+        let directly_below = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        assert!(!npc_within_track_radius(
+            waiting_lobby,
+            directly_below,
+            false
+        ));
+    }
+
+    #[test]
+    fn legacy_npc_skin_view_frustum_and_occlusion_checks() {
+        // 1. All 7 bw_lobby NPCs (0 deg .. 42.3 deg from spawn yaw=180) pass immediately!
+        let lobby_spawn = Location::new(0.5, 65.0, 0.5, 180.0, 0.0, true);
+        let lobby_npcs = [
+            Location::new(0.5, 65.0, -5.5, 0.0, 0.0, true),    // bw_rush (0 deg)
+            Location::new(-1.5, 66.0, -13.5, -8.0, 0.0, true), // bw_quads
+            Location::new(2.5, 66.0, -13.5, 8.0, 0.0, true),   // bw_quick_join
+            Location::new(-5.5, 66.0, -12.5, -23.0, 0.0, true),
+            Location::new(6.5, 66.0, -12.5, 23.0, 0.0, true),
+            Location::new(-9.5, 66.0, -10.5, -42.0, 0.0, true), // bw_solo (~42.3 deg)
+            Location::new(10.5, 66.0, -10.5, 42.0, 0.0, true),  // bw_shop (~42.3 deg)
+        ];
+        for npc_loc in lobby_npcs {
+            assert!(
+                is_npc_in_legacy_skin_view(lobby_spawn, npc_loc, None),
+                "expected bw_lobby NPC at {npc_loc:?} to be immediately sighted from lobby spawn"
+            );
+        }
+
+        // 2. BedWars Sunspire team.spawn -> shop_npc / upgrade_npc sit 101.3 deg behind camera -> false!
+        let red_spawn = Location::new(-29.5, 65.0, -66.5, 0.0, 0.0, true);
+        let red_shop = Location::new(-24.5, 65.0, -67.5, 68.2, 0.0, true);
+        let red_upgrade = Location::new(-34.5, 65.0, -67.5, -68.2, 0.0, true);
+        assert!(!is_npc_in_legacy_skin_view(red_spawn, red_shop, None));
+        assert!(!is_npc_in_legacy_skin_view(red_spawn, red_upgrade, None));
+
+        // Looking straight at red_shop (dx=+5, dz=-1 -> yaw = atan2(-5, -1) ≈ -101.3 deg) -> true!
+        let facing_shop = Location::new(-29.5, 65.0, -66.5, -101.3, 0.0, true);
+        assert!(is_npc_in_legacy_skin_view(facing_shop, red_shop, None));
+        assert!(!is_npc_in_legacy_skin_view(facing_shop, red_upgrade, None));
+
+        // Looking straight down while speedbridging -> false!
+        let bridging_down = Location::new(-29.5, 65.0, -66.5, -101.3, 78.0, true);
+        assert!(!is_npc_in_legacy_skin_view(bridging_down, red_shop, None));
+
+        // Beyond 32.0 blocks even when facing directly -> false!
+        let far_npc = Location::new(0.5, 65.0, 35.5, 0.0, 0.0, true);
+        assert!(!is_npc_in_legacy_skin_view(
+            Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+            far_npc,
+            None
+        ));
+
+        // Point-blank (<= 2.5 blocks) passes even when facing away (covers co-located spawn/tests)
+        let close_behind = Location::new(0.5, 65.0, -1.5, 0.0, 0.0, true);
+        assert!(is_npc_in_legacy_skin_view(
+            Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+            close_behind,
+            None
+        ));
+
+        // 3. Opaque stone wall occlusion vs transparent glass / half-wall
+        let world = World::new(
+            "los_test_world",
+            Arc::new(EmptyGenerator::new()),
+            None,
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let _ = world.get_block(BlockPos::new(0, 65, 0));
+        let viewer = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true); // looking +Z
+        let npc = Location::new(0.5, 65.0, 6.5, 180.0, 0.0, true);
+        assert!(is_npc_in_legacy_skin_view(viewer, npc, Some(&world)));
+
+        // Solid 2-block-tall stone wall at z = 3 blocks BOTH body (y+1.0) and head (y+1.6) rays!
+        world.set_block(
+            BlockPos::new(0, 66, 3),
+            BlockState::new(a05777mc_world::block::STONE, 0),
+        );
+        world.set_block(
+            BlockPos::new(0, 67, 3),
+            BlockState::new(a05777mc_world::block::STONE, 0),
+        );
+        assert!(
+            !is_npc_in_legacy_skin_view(viewer, npc, Some(&world)),
+            "solid stone wall occluding both body and head must suppress premature RemovePlayer"
+        );
+
+        // Replacing wall with transparent GLASS restores line of sight
+        world.set_block(
+            BlockPos::new(0, 66, 3),
+            BlockState::new(a05777mc_world::block::GLASS, 0),
+        );
+        world.set_block(
+            BlockPos::new(0, 67, 3),
+            BlockState::new(a05777mc_world::block::GLASS, 0),
+        );
+        assert!(is_npc_in_legacy_skin_view(viewer, npc, Some(&world)));
+    }
+
+    #[tokio::test]
+    async fn legacy_npc_tab_removal_waits_for_sighting_and_3d_tracking_hysteresis() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let world_name = inner.default_world_name.clone();
+
+        // Place legacy 1.8.9 player in vertical waiting_lobby (y=116) with chunk (0, 0) loaded
+        let waiting_loc = Location::new(0.5, 116.0, 0.5, 0.0, 0.0, true);
+        let (p1, mut rx1) = insert_test_player(&inner, "Sight189", waiting_loc, GameMode::Survival);
+        p1.state
+            .write()
+            .loaded_chunks
+            .insert(ChunkPos::new(0, 0));
+        p1.state
+            .write()
+            .loaded_chunks
+            .insert(ChunkPos::new(3, 0));
+        p1.state
+            .write()
+            .loaded_chunks
+            .insert(ChunkPos::new(4, 0));
+
+        // Spawn NPC directly below in the SAME loaded chunk at y=65 (dy=51 > 48.0 enter radius)
+        let npc_loc = Location::new(5.5, 65.0, -0.5, 68.2, 0.0, true);
+        let npc_id = inner.spawn_npc(NpcSpec::new("bw_shop", "Shop", world_name.clone(), npc_loc));
+        let npc_uuid = inner.npcs.get(&npc_id).unwrap().profile.uuid;
+        assert!(
+            !p1.tracked_npcs.lock().contains_key(&npc_id),
+            "NPC 51+ blocks vertically below waiting_lobby must NOT spawn prematurely"
+        );
+        assert_eq!(inner.pending_npc_tab_removal_count.load(Ordering::Acquire), 0);
+        while rx1.try_recv().is_ok() {}
+
+        // Same-chunk vertical teleport down to team spawn at (0.5, 65.0, 0.5, yaw=0.0 facing +Z),
+        // leaving NPC at (5.5, 65.0, -0.5) 101.3 deg behind the player's camera!
+        let team_spawn = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        inner.teleport_player(p1.profile.uuid, team_spawn).unwrap();
+        assert!(
+            p1.tracked_npcs.lock().contains_key(&npc_id),
+            "same-chunk teleport into <= 48 blocks must immediately track NPC"
+        );
+        assert_eq!(inner.pending_npc_tab_removal_count.load(Ordering::Acquire), 1);
+
+        let mut saw_add = false;
+        let mut saw_spawn = false;
+        while let Ok(pkt) = rx1.try_recv() {
+            match pkt {
+                PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(entries))
+                    if entries.iter().any(|e| e.profile.uuid == npc_uuid) =>
+                {
+                    saw_add = true;
+                }
+                PlayClientbound::SpawnPlayer { entity_id, .. } if entity_id == npc_id => {
+                    saw_spawn = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_add && saw_spawn, "expected AddPlayer + SpawnPlayer after teleport");
+
+        // Flush ticks 1..=200 while player has NOT turned around -> ZERO RemovePlayer!
+        for tick in 1..=200 {
+            flush_pending_npc_tab_removals(&inner, tick);
+        }
+        while let Ok(pkt) = rx1.try_recv() {
+            if let PlayClientbound::PlayerListItem(PlayerListAction::RemovePlayer(uuids)) = pkt {
+                assert!(
+                    !uuids.contains(&npc_uuid),
+                    "RemovePlayer must stay held while NPC is behind 1.8.9 camera"
+                );
+            }
+        }
+        assert_eq!(inner.pending_npc_tab_removal_count.load(Ordering::Acquire), 1);
+
+        // Player turns to face the NPC (dx=+5, dz=-1 -> yaw=-101.3) at sighting_tick = 250!
+        let sighting_tick = 250u64;
+        p1.state.write().location.yaw = -101.3;
+        flush_pending_npc_tab_removals(&inner, sighting_tick);
+
+        // Ticks 251..=269 must still NOT fire RemovePlayer
+        for tick in (sighting_tick + 1)..(sighting_tick + NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS) {
+            flush_pending_npc_tab_removals(&inner, tick);
+        }
+        while let Ok(pkt) = rx1.try_recv() {
+            if let PlayClientbound::PlayerListItem(PlayerListAction::RemovePlayer(uuids)) = pkt {
+                assert!(
+                    !uuids.contains(&npc_uuid),
+                    "RemovePlayer must not fire before sighting_tick + 20"
+                );
+            }
+        }
+
+        // At exactly sighting_tick + 20 (= 270): RemovePlayer fires cleanly!
+        flush_pending_npc_tab_removals(
+            &inner,
+            sighting_tick + NPC_LEGACY_TAB_CLEANUP_DELAY_TICKS,
+        );
+        let mut saw_remove = false;
+        while let Ok(pkt) = rx1.try_recv() {
+            if let PlayClientbound::PlayerListItem(PlayerListAction::RemovePlayer(uuids)) = pkt {
+                if uuids.contains(&npc_uuid) {
+                    saw_remove = true;
+                }
+            }
+        }
+        assert!(
+            saw_remove,
+            "expected RemovePlayer at exact sighting_tick + 20"
+        );
+        assert_eq!(inner.pending_npc_tab_removal_count.load(Ordering::Acquire), 0);
+
+        // Verify sync_viewer_npcs 48/56 hysteresis:
+        // Move to 52 blocks away (between 48 and 56) -> stays tracked!
+        p1.state.write().location = Location::new(57.5, 65.0, -0.5, 0.0, 0.0, true);
+        inner.sync_viewer_npcs(&p1);
+        assert!(
+            p1.tracked_npcs.lock().contains_key(&npc_id),
+            "NPC at 52 blocks (<= 56 keep radius) must remain tracked"
+        );
+
+        // Move to 57 blocks away (> 56 keep radius) -> despawned!
+        p1.state.write().location = Location::new(62.5, 65.0, -0.5, 0.0, 0.0, true);
+        inner.sync_viewer_npcs(&p1);
+        assert!(
+            !p1.tracked_npcs.lock().contains_key(&npc_id),
+            "NPC at 57 blocks (> 56 keep radius) must be despawned"
+        );
+
+        // Move back to 50 blocks (> 48 enter radius) -> NOT yet re-tracked!
+        p1.state.write().location = Location::new(55.5, 65.0, -0.5, 0.0, 0.0, true);
+        inner.sync_viewer_npcs(&p1);
+        assert!(
+            !p1.tracked_npcs.lock().contains_key(&npc_id),
+            "NPC at 50 blocks (> 48 enter radius) must not re-enter yet"
+        );
+
+        // Move to 45 blocks (<= 48 enter radius) -> cleanly re-tracked with fresh AddPlayer+SpawnPlayer!
+        while rx1.try_recv().is_ok() {}
+        p1.state.write().location = Location::new(50.5, 65.0, -0.5, 0.0, 0.0, true);
+        inner.sync_viewer_npcs(&p1);
+        assert!(
+            p1.tracked_npcs.lock().contains_key(&npc_id),
+            "NPC at 45 blocks (<= 48 enter radius) must re-spawn cleanly"
+        );
+        let mut saw_readd = false;
+        let mut saw_respawn = false;
+        while let Ok(pkt) = rx1.try_recv() {
+            match pkt {
+                PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(entries))
+                    if entries.iter().any(|e| e.profile.uuid == npc_uuid) =>
+                {
+                    saw_readd = true;
+                }
+                PlayClientbound::SpawnPlayer { entity_id, .. } if entity_id == npc_id => {
+                    saw_respawn = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_readd && saw_respawn, "expected fresh AddPlayer + SpawnPlayer on re-entry");
     }
 }

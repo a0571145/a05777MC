@@ -40,11 +40,16 @@ impl NpcEntry {
         let profile_name = format!("NPC_{}", entity_id.0);
 
         let mut properties = Vec::new();
-        if let Some(ref value) = spec.skin_value {
+        if let Some(value) = spec.skin_value.as_ref().filter(|v| !v.trim().is_empty()) {
+            let signature = spec
+                .skin_signature
+                .as_ref()
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
             properties.push(ProfileProperty {
                 name: "textures".to_string(),
                 value: value.clone(),
-                signature: spec.skin_signature.clone(),
+                signature,
             });
         }
 
@@ -326,5 +331,130 @@ impl ArrowEntry {
             });
         }
         pkts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_npc_spec(id: &str) -> NpcSpec {
+        NpcSpec::new(
+            id,
+            "§e§lBedWars Solo",
+            "lobby",
+            Location::new(10.5, 64.0, -4.5, 90.0, 0.0, true),
+        )
+    }
+
+    #[test]
+    fn npc_entry_with_valid_skin_emits_textures_property_and_spawn_packets() {
+        let skin_value = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvYWJjIn19fQ==";
+        let skin_signature = "mock-mojang-signature==";
+
+        let mut spec = test_npc_spec("bw_solo");
+        spec.skin_value = Some(skin_value.to_string());
+        spec.skin_signature = Some(skin_signature.to_string());
+
+        let entry = NpcEntry::new(EntityId(42), spec);
+        assert_eq!(entry.profile.name, "NPC_42");
+
+        let expected_prop = ProfileProperty {
+            name: "textures".to_string(),
+            value: skin_value.to_string(),
+            signature: Some(skin_signature.to_string()),
+        };
+        assert_eq!(entry.profile.properties, vec![expected_prop.clone()]);
+
+        let packets = entry.spawn_packets();
+
+        match &packets[0] {
+            PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(entries)) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].profile.uuid, entry.profile.uuid);
+                assert_eq!(entries[0].profile.name, "NPC_42");
+                assert_eq!(entries[0].profile.properties, vec![expected_prop]);
+            }
+            other => panic!("expected PlayerListItem(AddPlayer), got {other:?}"),
+        }
+
+        match &packets[1] {
+            PlayClientbound::SpawnPlayer {
+                entity_id,
+                player_uuid,
+                metadata,
+                ..
+            } => {
+                assert_eq!(*entity_id, EntityId(42));
+                assert_eq!(*player_uuid, entry.profile.uuid);
+                assert_eq!(metadata.get(0), Some(&MetadataValue::Byte(0)));
+                assert_eq!(metadata.get(6), Some(&MetadataValue::Float(20.0)));
+                assert_eq!(metadata.get(10), Some(&MetadataValue::Byte(0x7F)));
+            }
+            other => panic!("expected SpawnPlayer, got {other:?}"),
+        }
+
+        match &packets[2] {
+            PlayClientbound::EntityHeadLook { entity_id, .. } => {
+                assert_eq!(*entity_id, EntityId(42));
+            }
+            other => panic!("expected EntityHeadLook, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn npc_entry_with_empty_or_whitespace_skin_value_omits_textures_property() {
+        for (eid, raw_value) in [(7, Some(String::new())), (8, Some("  \t\n ".to_string())), (9, None)] {
+            let mut spec = test_npc_spec("empty_skin");
+            spec.skin_value = raw_value;
+            spec.skin_signature = Some("unused-signature".to_string());
+
+            let entry = NpcEntry::new(EntityId(eid), spec);
+            assert_eq!(entry.profile.name, format!("NPC_{eid}"));
+            assert!(
+                entry.profile.properties.is_empty(),
+                "empty/whitespace skin_value must never emit a textures property"
+            );
+
+            let packets = entry.spawn_packets();
+            match &packets[0] {
+                PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(entries)) => {
+                    assert_eq!(entries.len(), 1);
+                    assert!(entries[0].profile.properties.is_empty());
+                }
+                other => panic!("expected PlayerListItem(AddPlayer), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn npc_entry_normalizes_empty_or_whitespace_skin_signature_to_none() {
+        let skin_value = "eyJ0ZXh0dXJlcyI6e319";
+        for (eid, raw_sig) in [
+            (10, Some(String::new())),
+            (11, Some(" \r\n\t ".to_string())),
+            (12, None),
+        ] {
+            let mut spec = test_npc_spec("unsigned_skin");
+            spec.skin_value = Some(skin_value.to_string());
+            spec.skin_signature = raw_sig;
+
+            let entry = NpcEntry::new(EntityId(eid), spec);
+            let expected_prop = ProfileProperty {
+                name: "textures".to_string(),
+                value: skin_value.to_string(),
+                signature: None,
+            };
+            assert_eq!(entry.profile.properties, vec![expected_prop.clone()]);
+
+            let packets = entry.spawn_packets();
+            match &packets[0] {
+                PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(entries)) => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].profile.properties, vec![expected_prop]);
+                }
+                other => panic!("expected PlayerListItem(AddPlayer), got {other:?}"),
+            }
+        }
     }
 }

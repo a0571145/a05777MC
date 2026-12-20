@@ -5,6 +5,7 @@
 
 pub mod commands;
 pub mod config;
+pub mod npc_skins;
 pub mod state;
 
 pub use commands::{LobbyCommand, LobbyHubCommand, NpcCommand, SetLobbyCommand};
@@ -3063,5 +3064,211 @@ mod tests {
         assert!(!rt.last_scoreboard.contains_key(&alice));
 
         manager.disable_all();
+    }
+
+    #[test]
+    fn lobby_npcs_in_zh_and_en_configs_spawn_with_assigned_mojang_signed_skins() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        let expected: [(&str, &str); 7] = [
+            ("bw_solo", "IKEv2"),
+            ("bw_doubles", "Kulomi_"),
+            ("bw_quads", "a057"),
+            ("bw_quick_join", "IKEv2"),
+            ("bw_stats", "Kulomi_"),
+            ("bw_shop", "a057"),
+            ("bw_rush", "a05777"),
+        ];
+
+        // Verify zero adjacent duplicates along the 6-NPC showcase arc.
+        let arc = &expected[..6];
+        for pair in arc.windows(2) {
+            assert_ne!(
+                pair[0].1, pair[1].1,
+                "adjacent arc NPCs '{}' and '{}' must not share skin '{}'",
+                pair[0].0, pair[1].0, pair[0].1
+            );
+        }
+
+        let configs = [
+            (
+                "config/lobby.toml",
+                LobbyConfig::load_or_default(&repo_root.join("config/lobby.toml")).unwrap(),
+                a05777mc_types::ServerLanguage::Zh,
+            ),
+            (
+                "config/lobby.en.toml",
+                LobbyConfig::load_or_default(&repo_root.join("config/lobby.en.toml")).unwrap(),
+                a05777mc_types::ServerLanguage::En,
+            ),
+            (
+                "LobbyConfig::default()",
+                LobbyConfig::default(),
+                a05777mc_types::ServerLanguage::Zh,
+            ),
+            (
+                "LobbyConfig::default_for_language(En)",
+                LobbyConfig::default_for_language(a05777mc_types::ServerLanguage::En),
+                a05777mc_types::ServerLanguage::En,
+            ),
+        ];
+
+        for (label, cfg, lang) in configs {
+            assert_eq!(cfg.npcs.len(), 7, "{label} must define all 7 NPCs");
+            for (npc, (exp_id, exp_skin)) in cfg.npcs.iter().zip(expected.iter()) {
+                assert_eq!(npc.id, *exp_id, "{label} NPC id order mismatch");
+                assert_eq!(
+                    npc.skin_name.as_deref(),
+                    Some(*exp_skin),
+                    "{label} NPC '{}' must have skin_name = '{}'",
+                    npc.id,
+                    exp_skin
+                );
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let roundtrip_path = dir.path().join("roundtrip_lobby.toml");
+            cfg.save(&roundtrip_path).unwrap();
+            let reloaded = LobbyConfig::load_or_default_for_language(&roundtrip_path, lang).unwrap();
+            assert_eq!(reloaded, cfg, "{label} must round-trip cleanly through TOML");
+
+            let server = Arc::new(MockServerHandle::with_language(lang));
+            let mut manager = PluginManager::new();
+            manager
+                .register_static(Box::new(LobbyPlugin::with_config(reloaded)))
+                .unwrap();
+            manager
+                .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+                .unwrap();
+
+            let active = server.active_npcs();
+            assert_eq!(active.len(), 7, "{label} must spawn 7 NPCs");
+            for (exp_id, exp_skin) in expected {
+                let (exp_val, exp_sig) = npc_skins::lookup_builtin_npc_skin(exp_skin)
+                    .unwrap_or_else(|| panic!("builtin skin '{exp_skin}' missing"));
+                let (_, spec) = active
+                    .iter()
+                    .find(|(_, s)| s.id == exp_id)
+                    .unwrap_or_else(|| panic!("{label} missing spawned NPC '{exp_id}'"));
+                assert_eq!(
+                    spec.skin_value.as_deref(),
+                    Some(exp_val),
+                    "{label} NPC '{exp_id}' skin_value mismatch for '{exp_skin}'"
+                );
+                assert_eq!(
+                    spec.skin_signature.as_deref(),
+                    Some(exp_sig),
+                    "{label} NPC '{exp_id}' skin_signature mismatch for '{exp_skin}'"
+                );
+            }
+            manager.disable_all();
+        }
+    }
+
+    #[test]
+    fn legacy_lobby_npc_config_resolves_default_skin_and_opt_out_or_override_works() {
+        // 1. Legacy TOML without `skin_name` still spawns all 7 NPCs with default Mojang-signed skins
+        let mut legacy_cfg = LobbyConfig::default();
+        for npc in &mut legacy_cfg.npcs {
+            npc.skin_name = None;
+            npc.skin_value = None;
+            npc.skin_signature = None;
+        }
+        let legacy_toml = toml::to_string_pretty(&legacy_cfg).unwrap();
+        assert!(
+            !legacy_toml.contains("skin_name"),
+            "serialized legacy config should omit skin_name when None"
+        );
+        let parsed_legacy: LobbyConfig = toml::from_str(&legacy_toml).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(LobbyPlugin::with_config(parsed_legacy)))
+            .unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        for (_, spec) in server.active_npcs() {
+            let expected_name = npc_skins::default_skin_name_for_lobby_npc(&spec.id)
+                .unwrap_or_else(|| panic!("missing default skin name for '{}'", spec.id));
+            let (exp_val, exp_sig) = npc_skins::lookup_builtin_npc_skin(expected_name).unwrap();
+            assert_eq!(spec.skin_value.as_deref(), Some(exp_val));
+            assert_eq!(spec.skin_signature.as_deref(), Some(exp_sig));
+        }
+        manager.disable_all();
+
+        // 2. Explicit `skin_name = "none"` / `"NONE"` / `""` opts out to (None, None)
+        assert_eq!(
+            npc_skins::resolve_lobby_npc_skin("bw_rush", Some("none"), None, None),
+            (None, None)
+        );
+        assert_eq!(
+            npc_skins::resolve_lobby_npc_skin("bw_solo", Some(" NONE "), None, None),
+            (None, None)
+        );
+        assert_eq!(
+            npc_skins::resolve_lobby_npc_skin("bw_doubles", Some("  "), None, None),
+            (None, None)
+        );
+
+        // Verify opt-out end-to-end when spawning via LobbyPlugin
+        let mut opt_out_cfg = LobbyConfig::default();
+        opt_out_cfg.npcs[0].skin_name = Some("none".to_string());
+        let server2 = Arc::new(MockServerHandle::new());
+        let mut manager2 = PluginManager::new();
+        manager2
+            .register_static(Box::new(LobbyPlugin::with_config(opt_out_cfg)))
+            .unwrap();
+        manager2
+            .enable_all(dir.path(), Arc::clone(&server2) as Arc<dyn ServerHandle>)
+            .unwrap();
+        let (_, solo_spec) = server2
+            .active_npcs()
+            .into_iter()
+            .find(|(_, s)| s.id == "bw_solo")
+            .unwrap();
+        assert_eq!(solo_spec.skin_value, None);
+        assert_eq!(solo_spec.skin_signature, None);
+        manager2.disable_all();
+
+        // 3. Case-insensitive lookup and explicit skin_value override precedence
+        assert_eq!(
+            npc_skins::lookup_builtin_npc_skin("a05777"),
+            Some(npc_skins::SKIN_A05777)
+        );
+        assert_eq!(
+            npc_skins::lookup_builtin_npc_skin("A057"),
+            Some(npc_skins::SKIN_A057)
+        );
+        assert_eq!(
+            npc_skins::lookup_builtin_npc_skin("ikev2"),
+            Some(npc_skins::SKIN_IKEV2)
+        );
+        assert_eq!(
+            npc_skins::lookup_builtin_npc_skin("KULOMI_"),
+            Some(npc_skins::SKIN_KULOMI)
+        );
+        assert_eq!(npc_skins::lookup_builtin_npc_skin("unknown_player"), None);
+        assert_eq!(
+            npc_skins::resolve_lobby_npc_skin(
+                "bw_rush",
+                Some("none"),
+                Some("custom_val"),
+                Some("custom_sig")
+            ),
+            (Some("custom_val".to_string()), Some("custom_sig".to_string()))
+        );
+        assert_eq!(
+            npc_skins::resolve_lobby_npc_skin("bw_rush", Some("none"), Some("custom_val"), Some("  ")),
+            (Some("custom_val".to_string()), None)
+        );
     }
 }

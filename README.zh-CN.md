@@ -15,22 +15,22 @@
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
 > **直接进服体验（免 Mod、免代理）：** 任意 Java 版 **1.8.9–26.4.1+** 客户端直连 `test.rustmc.dev`  
-> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.7`）：** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest)（Linux 12.7 MiB / Windows 23.5 MiB）
+> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.71`）：** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest)（Linux 12.8 MiB / Windows 23.5 MiB）
 
 ---
 
 ## 10 秒开服（解压即玩）
 
-不需要装 JVM，不需要架 ViaVersion，也不需要自己到处找地图。直接下载 `v0.0.7` 预编译包（已内置 `a05777mc-server`、默认启用的 6 个玩法/大厅插件及 `plugins-cdylib/` 下全部 7 个动态库、主大厅和 18 张原创起床战争地图）：
+不需要装 JVM，不需要架 ViaVersion，也不需要自己到处找地图。直接下载 `v0.0.71` 预编译包（已内置 `a05777mc-server`、默认启用的 6 个玩法/大厅插件及 `plugins-cdylib/` 下全部 7 个动态库、主大厅和 18 张原创起床战争地图）：
 
 ```bash
-# Linux x86_64（单压缩包 12.7 MiB）
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.7/a05777mc-v0.0.7-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.7-linux-x86_64.tar.gz && cd a05777mc-v0.0.7-linux-x86_64
+# Linux x86_64（单压缩包 12.8 MiB）
+curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.71/a05777mc-v0.0.71-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.71-linux-x86_64.tar.gz && cd a05777mc-v0.0.71-linux-x86_64
 ./start.sh       # 默认简体中文；英文界面运行 ./start-en.sh
 ```
 
-Windows 直接下载 [`a05777mc-v0.0.7-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.7/a05777mc-v0.0.7-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
+Windows 直接下载 [`a05777mc-v0.0.71-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.71/a05777mc-v0.0.71-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
 
 > **提示：** 预编译包内默认配置为 `online_mode = false` 方便本地即开即测；公网开服请先将 `server.toml` 里的 `[network] online_mode` 改为 `true`（已内置 Mojang 正版会话校验，包含纯 Rust 26.4+ X25519 登录加密）。
 
@@ -40,7 +40,7 @@ Windows 直接下载 [`a05777mc-v0.0.7-windows-x86_64.zip`](https://github.com/a
 
 大多数 1.8.9 起床战争服现在还在用老版本 Java 核心叠 ViaVersion 代理、塞一堆重型插件和第三方搬运地图。`a05777MC` 把核心物理、方块和战斗判定严格锚定在 **Minecraft 1.8.9（Protocol 47）**，把跨版本差异全部收束在连接层的边缘翻译器里。
 
-| 对比项 | a05777MC（`v0.0.7`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
+| 对比项 | a05777MC（`v0.0.71`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
 | :--- | :--- | :--- |
 | **200 人内存占用** | `59.24 MiB` 进程总 RSS（约 `0.115 MiB/人`） | 通常需 `2–4 GiB` JVM 堆内存 + 代理开销 |
 | **跨版本支持** | 内置 `1.8.9–26.4.1+`（51 个正式版）直连，无需代理 | 需额外部署 Velocity/Bungee + ViaVersion 全家桶 |
@@ -90,10 +90,10 @@ Windows 直接下载 [`a05777mc-v0.0.7-windows-x86_64.zip`](https://github.com/a
 | **200 人单大厅压测** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB`（约 `0.115 MiB/人`） | `521k+ pkt/s`，多波次 `0.00 MiB` 内存漂移 |
 | **160 人 10 局并发起床战争** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` 次主循环 `fsync` 卡顿，空闲竞技场自动卸载 |
 
-**底层工程与 `v0.0.5` / `v0.0.51` / `v0.0.6` / `v0.0.7` 加固：**
+**底层工程与 `v0.0.5` / `v0.0.51` / `v0.0.6` / `v0.0.7` / `v0.0.71` 加固：**
 - **高并发优化：** 每连接独立 Tokio 任务 + `<= 32 B` 紧凑 `OutboundPacket` 有界队列、SIMD `zlib-rs` 线程局部复用压缩器、带空虚空快路径的有界 `ChunkWireCache`、反向 `tracked_by` 索引 + 20 Hz 合并移动预封包、物品/箭矢空间分桶、写时复制 `EventBus` 与异步合并 `FileStatsStorage`。
 - **`cdylib` + `rlib` 双模式插件 SDK：** 支持动态加载 `.so`/`.dylib`/`.dll` 或静态链接 `rlib`，共享 26 类系统事件、17 类 BedWars 事件、10 组扩展钩子与 `Arc<dyn BedwarsApi>`；跨动态库采用 128-bit schema ID、布局校验与编译期 `A05777MC_ABI_FINGERPRINT` 指纹，避免 `TypeId` 失配。
-- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 全面重写反作弊 v2 预测引擎、静默自瞄检测与真机零误报加固。工作区 **995 / 995** 项测试全部通过，Clippy（`-D warnings`）**0** 警告。
+- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 全面重写反作弊 v2 预测引擎、静默自瞄检测与真机零误报加固，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期。工作区 **1,009 / 1,009** 项测试全部通过，Clippy（`-D warnings`）**0** 警告。
 - **内置物理预测反作弊（`a05777mc-anticheat` v2）：** 净室 `AGPL-3.0-only` 实现、受 Grim 架构启发的进程内引擎，覆盖 14 类检测，内置 1:1 原版 3D 移动预测、零堆分配 3D 多盒碰撞与遮挡、跨版本 Transaction Ping-Pong 延迟补偿（`ConfirmTransaction` / `CommonPing`）、射线 Reach/Hitbox、鼠标灵敏度 GCD 瞄准分析、香农熵 AutoClicker 及精确 Tick 级 FastBreak/BedFucker，详见 [docs/zh-CN/ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
 - **完整中英双语（`zh` / `en`）：** 通过 `server.toml` 中 `language = "en"` 或 `--lang en` 一键切换全部指令、商店、竞技场、计分板、大厅 NPC 与提示。
 

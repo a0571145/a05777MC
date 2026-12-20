@@ -6105,3 +6105,79 @@ fn idle_arena_unloads_world_after_120s_and_reloads_on_next_join_plus_batch_place
 
     pm.disable_all();
 }
+
+#[test]
+fn bedwars_arena_npcs_use_mojang_signed_skins_for_shop_and_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let cfg = test_arena_config("npc_skins_arena");
+    let team_count = cfg.teams.len();
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    bw.join_arena(alice, "npc_skins_arena").unwrap();
+    bw.join_arena(bob, "npc_skins_arena").unwrap();
+    bw.force_start("npc_skins_arena").unwrap();
+
+    let (a05777_value, a05777_signature) = a05777mc_bedwars::npc_skins::item_shop_skin();
+    let (a057_value, a057_signature) = a05777mc_bedwars::npc_skins::team_upgrades_skin();
+    assert_eq!(
+        a05777mc_bedwars::npc_skins::lookup_builtin_npc_skin("a05777"),
+        Some((a05777_value, a05777_signature))
+    );
+    assert_eq!(
+        a05777mc_bedwars::npc_skins::lookup_builtin_npc_skin("a057"),
+        Some((a057_value, a057_signature))
+    );
+
+    let active_npcs = mock.active_npcs();
+    assert_eq!(
+        active_npcs.len(),
+        team_count * 2,
+        "expected 1 shop NPC and 1 upgrade NPC per team"
+    );
+
+    let mut shop_count = 0usize;
+    let mut upgrade_count = 0usize;
+    for npc in active_npcs.values() {
+        assert!(npc.look_at_players, "NPC {} must look at players", npc.id);
+        if npc.id.contains(":shop:") {
+            shop_count += 1;
+            assert_eq!(
+                npc.skin_value.as_deref(),
+                Some(a05777_value),
+                "Item Shop NPC {} must use a05777 skin value",
+                npc.id
+            );
+            assert_eq!(
+                npc.skin_signature.as_deref(),
+                Some(a05777_signature),
+                "Item Shop NPC {} must use a05777 skin signature",
+                npc.id
+            );
+        } else if npc.id.contains(":upgrade:") {
+            upgrade_count += 1;
+            assert_eq!(
+                npc.skin_value.as_deref(),
+                Some(a057_value),
+                "Team Upgrades NPC {} must use a057 skin value",
+                npc.id
+            );
+            assert_eq!(
+                npc.skin_signature.as_deref(),
+                Some(a057_signature),
+                "Team Upgrades NPC {} must use a057 skin signature",
+                npc.id
+            );
+        } else {
+            panic!("unexpected BedWars NPC id: {}", npc.id);
+        }
+    }
+
+    assert_eq!(shop_count, team_count);
+    assert_eq!(upgrade_count, team_count);
+
+    pm.disable_all();
+}

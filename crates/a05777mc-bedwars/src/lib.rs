@@ -3,6 +3,7 @@
 pub mod arena;
 pub mod commands;
 pub mod manager;
+pub mod npc_skins;
 pub mod shop;
 pub mod special_items;
 pub mod stats;

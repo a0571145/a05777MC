@@ -740,12 +740,16 @@ impl ArenaRuntime {
             let upg_title = lang.tr("§b§l团队升级", "§b§lTEAM UPGRADES");
             let upg_subtitle = lang.tr("§7右键打开升级与陷阱", "§7Right-click for upgrades");
 
-            let shop_id = server.spawn_npc(NpcSpec::new(
+            let (shop_skin_val, shop_skin_sig) = crate::npc_skins::item_shop_skin();
+            let mut shop_spec = NpcSpec::new(
                 format!("bw:{}:shop:{}", self.config.id, team_cfg.color.display_name()),
                 shop_title,
                 &world,
                 shop_loc,
-            ));
+            );
+            shop_spec.skin_value = Some(shop_skin_val.to_string());
+            shop_spec.skin_signature = Some(shop_skin_sig.to_string());
+            let shop_id = server.spawn_npc(shop_spec);
             self.npc_roles
                 .insert(shop_id, (ArenaNpcRole::ItemShop, shop_loc));
             let shop_holo_loc = Location::new(shop_loc.x, shop_loc.y + 2.2, shop_loc.z, 0.0, 0.0, false);
@@ -763,7 +767,8 @@ impl ArenaRuntime {
                 self.npc_holograms.push(shop_holo_ids);
             }
 
-            let upg_id = server.spawn_npc(NpcSpec::new(
+            let (upg_skin_val, upg_skin_sig) = crate::npc_skins::team_upgrades_skin();
+            let mut upg_spec = NpcSpec::new(
                 format!(
                     "bw:{}:upgrade:{}",
                     self.config.id,
@@ -772,7 +777,10 @@ impl ArenaRuntime {
                 upg_title,
                 &world,
                 upg_loc,
-            ));
+            );
+            upg_spec.skin_value = Some(upg_skin_val.to_string());
+            upg_spec.skin_signature = Some(upg_skin_sig.to_string());
+            let upg_id = server.spawn_npc(upg_spec);
             self.npc_roles
                 .insert(upg_id, (ArenaNpcRole::TeamUpgrades, upg_loc));
             let upg_holo_loc = Location::new(upg_loc.x, upg_loc.y + 2.2, upg_loc.z, 0.0, 0.0, false);

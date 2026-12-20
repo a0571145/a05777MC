@@ -26,6 +26,7 @@ yaw = -42.0
 pitch = 0.0
 action = "join_solo"
 look_at_players = true
+skin_name = "IKEv2"
 hologram_lines = [
   "§a§lBED WARS SOLO",
   "§78 Teams • 1 Player Each",
@@ -42,6 +43,7 @@ yaw = -23.0
 pitch = 0.0
 action = "join_doubles"
 look_at_players = true
+skin_name = "Kulomi_"
 hologram_lines = [
   "§b§lBED WARS DOUBLES",
   "§78 Teams • 2 Players Each",
@@ -58,6 +60,7 @@ yaw = -8.0
 pitch = 0.0
 action = "join_quads"
 look_at_players = true
+skin_name = "a057"
 hologram_lines = [
   "§e§lBED WARS 4v4v4v4",
   "§74 Teams • 4 Players Each",
@@ -74,6 +77,7 @@ yaw = 8.0
 pitch = 0.0
 action = "quick_join"
 look_at_players = true
+skin_name = "IKEv2"
 hologram_lines = [
   "§6§lQUICK JOIN",
   "§7Join Best Available Arena",
@@ -90,6 +94,7 @@ yaw = 23.0
 pitch = 0.0
 action = "stats"
 look_at_players = true
+skin_name = "Kulomi_"
 hologram_lines = [
   "§d§lSTATS & LEADERBOARD",
   "§7Wins • Final Kills • Beds",
@@ -106,6 +111,7 @@ yaw = 42.0
 pitch = 0.0
 action = "quick_buy"
 look_at_players = true
+skin_name = "a057"
 hologram_lines = [
   "§c§lQUICK BUY & SHOP",
   "§7Customize Your Hotbar Shop",
@@ -122,6 +128,7 @@ yaw = 0.0
 pitch = 0.0
 action = "join_rush"
 look_at_players = true
+skin_name = "a05777"
 hologram_lines = [
   "§c§lBED WARS RUSH MODE",
   "§7Auto Bed-Wrap • Max Forge • Fast Bridge",

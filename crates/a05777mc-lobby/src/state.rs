@@ -274,13 +274,19 @@ impl LobbyRuntime {
                 lang,
             );
 
+            let (skin_value, skin_signature) = crate::npc_skins::resolve_lobby_npc_skin(
+                &npc_cfg.id,
+                npc_cfg.skin_name.as_deref(),
+                npc_cfg.skin_value.as_deref(),
+                npc_cfg.skin_signature.as_deref(),
+            );
             let spec = NpcSpec {
                 id: npc_cfg.id.clone(),
                 name: npc_cfg.name.clone(),
                 world: cfg.world_name.clone(),
                 location: loc,
-                skin_value: npc_cfg.skin_value.clone(),
-                skin_signature: npc_cfg.skin_signature.clone(),
+                skin_value,
+                skin_signature,
                 hologram_lines: rendered_lines.clone(),
                 look_at_players: npc_cfg.look_at_players,
             };

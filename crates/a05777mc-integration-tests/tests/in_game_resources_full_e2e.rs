@@ -1316,14 +1316,31 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
     // -----------------------------------------------------------------------
     // Subtest 8 (first, right at fresh login into bw_lobby!):
     // Legacy (< 761) NPC Tablist Cleanup (`1.8.9` receives AddPlayer then
-    // RemovePlayer within ~1.5s; `1.21.4` receives `listed == false` and NO RemovePlayer!)
+    // RemovePlayer within ~1.5s for the 7 northern NPCs within 48/32 blocks;
+    // `1.21.4` receives `listed == false` for all 8 including 8x founder statue
+    // at 66 <= 96 blocks and NO RemovePlayer!)
     // -----------------------------------------------------------------------
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 7, "expected 7 Lobby NPCs");
+    assert_eq!(active_npcs.len(), 8, "expected 8 Lobby NPCs");
     let npc_profile_names: HashSet<String> = active_npcs
         .iter()
         .map(|n| format!("NPC_{}", n.entity_id.0))
         .collect();
+    let legacy_northern_profile_names: HashSet<String> = active_npcs
+        .iter()
+        .filter(|n| n.id != "bw_founder_statue")
+        .map(|n| format!("NPC_{}", n.entity_id.0))
+        .collect();
+    assert_eq!(
+        legacy_northern_profile_names.len(),
+        7,
+        "expected 7 northern Lobby NPCs within 48/32 blocks of Spawn"
+    );
+    let statue_profile_name = active_npcs
+        .iter()
+        .find(|n| n.id == "bw_founder_statue")
+        .map(|n| format!("NPC_{}", n.entity_id.0))
+        .expect("bw_founder_statue NPC");
 
     let mut c_legacy_npc =
         MockMcClient::connect_and_login_version(addr, ProtocolVersion::V1_8_9, "NpcTab189")
@@ -1360,19 +1377,23 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
             _ => {}
         }
     }
+    assert!(
+        !legacy_added_uuids.values().any(|n| n == &statue_profile_name),
+        "1.8.9 must NOT track distant bw_founder_statue ({statue_profile_name}) at Spawn (66 > 48 blocks)"
+    );
     assert_eq!(
         legacy_added_uuids.len(),
-        npc_profile_names.len(),
-        "1.8.9 must receive AddPlayer for all 7 Lobby NPCs (got {}/{})",
+        legacy_northern_profile_names.len(),
+        "1.8.9 must receive AddPlayer for the 7 northern Lobby NPCs (got {}/{})",
         legacy_added_uuids.len(),
-        npc_profile_names.len()
+        legacy_northern_profile_names.len()
     );
     assert_eq!(
         legacy_removed.len(),
-        npc_profile_names.len(),
-        "1.8.9 must receive delayed RemovePlayer for all 7 Lobby NPCs within ~1.6s (got {}/{})",
+        legacy_northern_profile_names.len(),
+        "1.8.9 must receive delayed RemovePlayer for the 7 northern Lobby NPCs within ~1.6s (got {}/{})",
         legacy_removed.len(),
-        npc_profile_names.len()
+        legacy_northern_profile_names.len()
     );
 
     let mut modern_npc_uuids: HashSet<Uuid> = HashSet::new();
@@ -1411,7 +1432,9 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
     assert_eq!(
         modern_listed_false.len(),
         npc_profile_names.len(),
-        "1.21.4 must receive PlayerInfoUpdate(listed=false) for all 7 Lobby NPCs"
+        "1.21.4 must receive PlayerInfoUpdate(listed=false) for all 8 Lobby NPCs (got {}/{})",
+        modern_listed_false.len(),
+        npc_profile_names.len()
     );
     assert!(
         modern_removed.is_empty(),

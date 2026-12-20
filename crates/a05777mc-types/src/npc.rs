@@ -7,6 +7,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_npc_scale() -> f32 {
+    1.0
+}
+
+fn is_default_npc_scale(value: &f32) -> bool {
+    (*value - 1.0).abs() <= 1e-4
+}
+
 /// Specification for a clickable/interactive fake-player NPC with optional skin and hologram lines.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NpcSpec {
@@ -22,6 +30,12 @@ pub struct NpcSpec {
     pub hologram_lines: Vec<String>,
     #[serde(default = "default_true")]
     pub look_at_players: bool,
+    /// Visual entity scale (`0.0625..=16.0`), applied via `minecraft:scale` on 1.20.5+ (`protocol >= 766`).
+    #[serde(
+        default = "default_npc_scale",
+        skip_serializing_if = "is_default_npc_scale"
+    )]
+    pub scale: f32,
 }
 
 impl NpcSpec {
@@ -41,6 +55,7 @@ impl NpcSpec {
             skin_signature: None,
             hologram_lines: Vec::new(),
             look_at_players: true,
+            scale: 1.0,
         }
     }
 }

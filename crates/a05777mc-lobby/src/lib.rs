@@ -312,14 +312,14 @@ impl Plugin for LobbyPlugin {
                     if server.player_world(ev.uuid).as_deref() != Some(&rt.world_name()) {
                         return;
                     }
-                    if let Some((npc_id, action, npc_loc)) =
+                    if let Some((npc_id, action, npc_loc, npc_scale)) =
                         rt.resolve_npc_click_target(ev.target_entity_id, ev.npc_id.as_deref())
                     {
                         ev.cancelled = true;
                         let Some(player) = server.get_player(ev.uuid) else {
                             return;
                         };
-                        if !LobbyRuntime::is_within_npc_reach(player.location, npc_loc) {
+                        if !LobbyRuntime::is_within_npc_reach(player.location, npc_loc, npc_scale) {
                             return;
                         }
                         if !rt.try_acquire_npc_click_cooldown(ev.uuid, &npc_id) {
@@ -712,10 +712,33 @@ mod tests {
         server: &Arc<MockServerHandle>,
         bw_service: &Arc<MockBedwarsService>,
     ) {
-        // 1. All 7 Main Lobby NPCs & Holograms spawned on enable (5 join NPCs * 4 lines + 2 utility * 3 = 26)
+        // 1. All 8 Main Lobby NPCs & Holograms spawned on enable
+        // (5 join NPCs * 4 lines + 2 utility * 3 + 8x founder statue * 0 = 26)
         let active_npcs = server.active_npcs();
-        assert_eq!(active_npcs.len(), 7);
+        assert_eq!(active_npcs.len(), 8);
         assert_eq!(server.active_holograms().len(), 26);
+
+        let (_, statue_spec) = active_npcs
+            .iter()
+            .find(|(_, s)| s.id == "bw_founder_statue")
+            .expect("bw_founder_statue NPC must be spawned");
+        assert!(
+            (statue_spec.scale - 8.0).abs() <= 1e-4,
+            "bw_founder_statue must have scale 8.0, got {}",
+            statue_spec.scale
+        );
+        assert_eq!(
+            statue_spec.skin_value.as_deref(),
+            Some(npc_skins::SKIN_A05777_VALUE)
+        );
+        assert_eq!(
+            statue_spec.skin_signature.as_deref(),
+            Some(npc_skins::SKIN_A05777_SIGNATURE)
+        );
+        assert!(
+            statue_spec.hologram_lines.is_empty(),
+            "bw_founder_statue must have empty hologram_lines"
+        );
 
         let alice = uuid::Uuid::new_v4();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
@@ -819,7 +842,7 @@ mod tests {
             .values()
             .any(|line| line.contains("人正在游玩")));
 
-        // 3. Click every one of the 7 Main Lobby NPCs (first verify > 6.5 blocks is blocked)
+        // 3. Click every one of the 8 Main Lobby NPCs (first verify > 6.5 blocks is blocked)
         if let Some((far_eid, far_spec)) = active_npcs.iter().find(|(_, s)| s.id == "bw_solo") {
             let mut far_interact = PlayerInteractEntityEvent {
                 uuid: alice,
@@ -872,10 +895,23 @@ mod tests {
             .active_holograms()
             .values()
             .any(|line| line.contains("4 人正在游玩")));
-        assert!(server
-            .sent_messages()
+        let sent_msgs = server.sent_messages();
+        assert!(sent_msgs
             .iter()
             .any(|(_, c)| c.to_plain_text().contains("胜场排行榜 Top 5")));
+        assert!(
+            sent_msgs
+                .iter()
+                .any(|(u, c)| *u == alice && c.to_plain_text().contains("欢迎来到 a05777MC 起床战争大厅")),
+            "clicking bw_founder_statue must emit friendly welcome message: {sent_msgs:?}"
+        );
+        assert!(
+            !sent_msgs.iter().any(|(_, c)| {
+                let text = c.to_plain_text();
+                text.contains("Unknown lobby NPC action") || text.contains("未知的大厅 NPC 动作")
+            }),
+            "clicking lobby NPCs must never produce an unknown action error: {sent_msgs:?}"
+        );
 
         // 4. Game Selector Chest GUI open & click (Doubles + Trios + 4v4 + Rush slots)
         let mut compass_click = PlayerInteractEvent {
@@ -2154,10 +2190,10 @@ mod tests {
         let tracked = rt.active_npcs();
         let server_npcs = server.active_npcs();
         let server_holos = server.active_holograms();
-        assert_eq!(tracked.len(), 7);
+        assert_eq!(tracked.len(), 8);
         assert_eq!(
             server_npcs.len(),
-            7,
+            8,
             "concurrent spawn_all_npcs leaked ghost NPCs: {server_npcs:?}"
         );
         assert_eq!(
@@ -2219,9 +2255,9 @@ mod tests {
         for handle in reload_handles {
             handle.join().unwrap();
         }
-        assert_eq!(server.active_npcs().len(), 7);
+        assert_eq!(server.active_npcs().len(), 8);
         assert_eq!(server.active_holograms().len(), 26);
-        assert_eq!(rt.active_npcs().len(), 7);
+        assert_eq!(rt.active_npcs().len(), 8);
     }
 
     #[test]
@@ -2393,7 +2429,7 @@ mod tests {
                 .any(|(u, m)| *u == admin && m.to_plain_text().contains("world_dir")),
             "admin must be warned about world_dir mismatch when switching lobby world"
         );
-        assert_eq!(server.active_npcs().len(), 7);
+        assert_eq!(server.active_npcs().len(), 8);
         assert!(server
             .active_npcs()
             .values()
@@ -2904,7 +2940,7 @@ mod tests {
         assert_eq!(en_cfg.world_name, zh_cfg.world_name);
         assert_eq!(en_cfg.world_dir, zh_cfg.world_dir);
         assert_eq!(en_cfg.spawn, zh_cfg.spawn);
-        assert_eq!(en_cfg.npcs.len(), 7, "config/lobby.en.toml must define all 7 NPCs");
+        assert_eq!(en_cfg.npcs.len(), 8, "config/lobby.en.toml must define all 8 NPCs");
         assert_eq!(en_cfg.npcs.len(), zh_cfg.npcs.len());
         assert_eq!(en_cfg.scoreboard_title, "§e§lBED WARS LOBBY");
         assert_eq!(en_cfg.scoreboard_footer, "§etest.rustmc.dev");
@@ -2914,6 +2950,7 @@ mod tests {
         for (en_npc, zh_npc) in en_cfg.npcs.iter().zip(zh_cfg.npcs.iter()) {
             assert_eq!(en_npc.id, zh_npc.id);
             assert_eq!(en_npc.action, zh_npc.action);
+            assert_eq!(en_npc.scale, zh_npc.scale);
             assert_eq!(
                 (en_npc.x, en_npc.y, en_npc.z, en_npc.yaw, en_npc.pitch),
                 (zh_npc.x, zh_npc.y, zh_npc.z, zh_npc.yaw, zh_npc.pitch)
@@ -3075,14 +3112,15 @@ mod tests {
             .unwrap()
             .to_path_buf();
 
-        let expected: [(&str, &str); 7] = [
-            ("bw_solo", "IKEv2"),
-            ("bw_doubles", "Kulomi_"),
-            ("bw_quads", "a057"),
-            ("bw_quick_join", "IKEv2"),
-            ("bw_stats", "Kulomi_"),
-            ("bw_shop", "a057"),
-            ("bw_rush", "a05777"),
+        let expected: [(&str, &str, f32); 8] = [
+            ("bw_solo", "IKEv2", 1.0),
+            ("bw_doubles", "Kulomi_", 1.0),
+            ("bw_quads", "a057", 1.0),
+            ("bw_quick_join", "IKEv2", 1.0),
+            ("bw_stats", "Kulomi_", 1.0),
+            ("bw_shop", "a057", 1.0),
+            ("bw_rush", "a05777", 1.0),
+            ("bw_founder_statue", "a05777", 8.0),
         ];
 
         // Verify zero adjacent duplicates along the 6-NPC showcase arc.
@@ -3119,8 +3157,8 @@ mod tests {
         ];
 
         for (label, cfg, lang) in configs {
-            assert_eq!(cfg.npcs.len(), 7, "{label} must define all 7 NPCs");
-            for (npc, (exp_id, exp_skin)) in cfg.npcs.iter().zip(expected.iter()) {
+            assert_eq!(cfg.npcs.len(), 8, "{label} must define all 8 NPCs");
+            for (npc, (exp_id, exp_skin, exp_scale)) in cfg.npcs.iter().zip(expected.iter()) {
                 assert_eq!(npc.id, *exp_id, "{label} NPC id order mismatch");
                 assert_eq!(
                     npc.skin_name.as_deref(),
@@ -3128,6 +3166,12 @@ mod tests {
                     "{label} NPC '{}' must have skin_name = '{}'",
                     npc.id,
                     exp_skin
+                );
+                assert!(
+                    (npc.scale - *exp_scale).abs() <= 1e-4,
+                    "{label} NPC '{}' must have scale = {exp_scale}, got {}",
+                    npc.id,
+                    npc.scale
                 );
             }
 
@@ -3147,8 +3191,13 @@ mod tests {
                 .unwrap();
 
             let active = server.active_npcs();
-            assert_eq!(active.len(), 7, "{label} must spawn 7 NPCs");
-            for (exp_id, exp_skin) in expected {
+            assert_eq!(active.len(), 8, "{label} must spawn 8 NPCs");
+            assert_eq!(
+                server.active_holograms().len(),
+                26,
+                "{label} must keep exact 26 hologram ArmorStands"
+            );
+            for (exp_id, exp_skin, exp_scale) in expected {
                 let (exp_val, exp_sig) = npc_skins::lookup_builtin_npc_skin(exp_skin)
                     .unwrap_or_else(|| panic!("builtin skin '{exp_skin}' missing"));
                 let (_, spec) = active
@@ -3165,6 +3214,17 @@ mod tests {
                     Some(exp_sig),
                     "{label} NPC '{exp_id}' skin_signature mismatch for '{exp_skin}'"
                 );
+                assert!(
+                    (spec.scale - exp_scale).abs() <= 1e-4,
+                    "{label} NPC '{exp_id}' scale mismatch: expected {exp_scale}, got {}",
+                    spec.scale
+                );
+                if exp_id == "bw_founder_statue" {
+                    assert!(
+                        spec.hologram_lines.is_empty(),
+                        "{label} bw_founder_statue must spawn with empty hologram_lines"
+                    );
+                }
             }
             manager.disable_all();
         }
@@ -3172,7 +3232,7 @@ mod tests {
 
     #[test]
     fn legacy_lobby_npc_config_resolves_default_skin_and_opt_out_or_override_works() {
-        // 1. Legacy TOML without `skin_name` still spawns all 7 NPCs with default Mojang-signed skins
+        // 1. Legacy TOML without `skin_name` still spawns all 8 NPCs with default Mojang-signed skins
         let mut legacy_cfg = LobbyConfig::default();
         for npc in &mut legacy_cfg.npcs {
             npc.skin_name = None;
@@ -3270,5 +3330,192 @@ mod tests {
             npc_skins::resolve_lobby_npc_skin("bw_rush", Some("none"), Some("custom_val"), Some("  ")),
             (Some("custom_val".to_string()), None)
         );
+    }
+
+    #[test]
+    fn founder_statue_scale_reach_look_tracking_and_bilingual_actions() {
+        // 1. TOML serialization omits default scale=1.0 and preserves scale=8.0
+        let serialized = toml::to_string_pretty(&LobbyConfig::default()).unwrap();
+        assert_eq!(
+            serialized.matches("scale = ").count(),
+            1,
+            "only bw_founder_statue (scale = 8.0) should serialize scale field"
+        );
+        assert!(serialized.contains("scale = 8.0"));
+
+        // 2. Chinese server: extended reach, look-at tracking from scaled eye height, welcome & noop actions
+        let dir = tempfile::tempdir().unwrap();
+        let server_zh = Arc::new(MockServerHandle::with_language(
+            a05777mc_types::ServerLanguage::Zh,
+        ));
+        let plugin_zh = LobbyPlugin::with_config(LobbyConfig::default());
+        let rt_zh = plugin_zh.runtime();
+        let mut manager_zh = PluginManager::new();
+        manager_zh.register_static(Box::new(plugin_zh)).unwrap();
+        manager_zh
+            .enable_all(dir.path(), Arc::clone(&server_zh) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        assert_eq!(server_zh.active_npcs().len(), 8);
+        assert_eq!(server_zh.active_holograms().len(), 26);
+
+        let (statue_eid, statue_spec) = server_zh
+            .active_npcs()
+            .into_iter()
+            .find(|(_, s)| s.id == "bw_founder_statue")
+            .expect("bw_founder_statue must exist");
+        assert!((statue_spec.scale - 8.0).abs() <= 1e-4);
+        assert_eq!(
+            statue_spec.skin_value.as_deref(),
+            Some(npc_skins::SKIN_A05777_VALUE)
+        );
+        assert_eq!(
+            statue_spec.skin_signature.as_deref(),
+            Some(npc_skins::SKIN_A05777_SIGNATURE)
+        );
+        assert!(statue_spec.hologram_lines.is_empty());
+        assert_eq!(statue_spec.location, Location::new(0.5, 68.0, 66.5, 180.0, 0.0, true));
+
+        let alice = uuid::Uuid::new_v4();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+
+        // Place Alice 18.0 blocks away (outside 6.5 + 7.0 * 1.5 = 17.0 reach) -> click blocked
+        let mut snap = PlayerSnapshot::new(
+            EntityId(200),
+            alice,
+            "StatueVisitor",
+            Location::new(0.5, 68.0, 48.5, 0.0, 0.0, true),
+            addr,
+        );
+        snap.world = "bw_lobby".to_string();
+        server_zh.add_player(snap);
+
+        let mut too_far = PlayerInteractEntityEvent {
+            uuid: alice,
+            target_entity_id: statue_eid,
+            is_attack: false,
+            npc_id: Some("bw_founder_statue".to_string()),
+            cancelled: false,
+        };
+        manager_zh.events().fire(&mut too_far);
+        assert!(too_far.cancelled);
+        assert!(
+            server_zh.sent_messages().is_empty(),
+            "click beyond scaled reach (17.0 blocks) must NOT trigger statue action"
+        );
+
+        // Move Alice to 14.0 blocks away (past 6.5 base reach, within 17.0 scaled reach) -> welcome message!
+        server_zh
+            .teleport_player(alice, Location::new(0.5, 68.0, 52.5, 0.0, 0.0, true))
+            .unwrap();
+        let mut courtyard_click = PlayerInteractEntityEvent {
+            uuid: alice,
+            target_entity_id: statue_eid,
+            is_attack: false,
+            npc_id: Some("bw_founder_statue".to_string()),
+            cancelled: false,
+        };
+        manager_zh.events().fire(&mut courtyard_click);
+        assert!(courtyard_click.cancelled);
+        let zh_msgs: Vec<String> = server_zh
+            .sent_messages()
+            .into_iter()
+            .filter(|(u, _)| *u == alice)
+            .map(|(_, m)| m.to_plain_text())
+            .collect();
+        assert_eq!(
+            zh_msgs,
+            vec!["✦ a05777 — 欢迎来到 a05777MC 起床战争大厅！".to_string()]
+        );
+
+        // Verify "" and "none" are clean no-ops and "monument" emits the welcome message
+        server_zh.clear_recorded();
+        let bungee_zh = BungeeApi::new(Arc::clone(&server_zh) as Arc<dyn ServerHandle>);
+        rt_zh.execute_action(server_zh.as_ref(), manager_zh.services(), &bungee_zh, alice, "");
+        rt_zh.execute_action(server_zh.as_ref(), manager_zh.services(), &bungee_zh, alice, "none");
+        assert!(
+            server_zh.sent_messages().is_empty(),
+            "empty/none actions must be silent no-ops"
+        );
+        rt_zh.execute_action(server_zh.as_ref(), manager_zh.services(), &bungee_zh, alice, "monument");
+        assert_eq!(
+            server_zh.sent_messages().len(),
+            1,
+            "monument alias must emit friendly welcome message"
+        );
+
+        // Verify 8x statue look-at tracks player at 25 blocks away (within 30-block expanded radius)
+        // and gazes downward from scaled eye height (68.0 + 1.62 * 8.0 = 80.96 -> player eye 66.62)
+        server_zh
+            .teleport_player(alice, Location::new(0.5, 65.0, 41.5, 0.0, 0.0, true))
+            .unwrap();
+        rt_zh.update_npc_looks(server_zh.as_ref());
+        let updated_statue = server_zh.active_npcs()[&statue_eid].clone();
+        assert!(
+            updated_statue.location.pitch > 25.0 && updated_statue.location.pitch < 35.0,
+            "8x statue gazing down at bridge player 25 blocks away should have ~30° downward pitch, got {}",
+            updated_statue.location.pitch
+        );
+        assert!(
+            (updated_statue.location.yaw.abs() - 180.0).abs() < 1.0,
+            "8x statue should face north (~±180°) toward player at z=41.5, got {}",
+            updated_statue.location.yaw
+        );
+
+        manager_zh.disable_all();
+
+        // 3. English server: clicking bw_founder_statue emits zero-CJK English welcome message
+        let server_en = Arc::new(MockServerHandle::with_language(
+            a05777mc_types::ServerLanguage::En,
+        ));
+        let plugin_en = LobbyPlugin::with_config(LobbyConfig::default_for_language(
+            a05777mc_types::ServerLanguage::En,
+        ));
+        let mut manager_en = PluginManager::new();
+        manager_en.register_static(Box::new(plugin_en)).unwrap();
+        manager_en
+            .enable_all(dir.path(), Arc::clone(&server_en) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let (en_statue_eid, _) = server_en
+            .active_npcs()
+            .into_iter()
+            .find(|(_, s)| s.id == "bw_founder_statue")
+            .expect("English bw_founder_statue must exist");
+        let bob = uuid::Uuid::new_v4();
+        let mut bob_snap = PlayerSnapshot::new(
+            EntityId(201),
+            bob,
+            "EnglishVisitor",
+            Location::new(0.5, 68.0, 56.5, 0.0, 0.0, true),
+            addr,
+        );
+        bob_snap.world = "bw_lobby".to_string();
+        server_en.add_player(bob_snap);
+
+        let mut en_click = PlayerInteractEntityEvent {
+            uuid: bob,
+            target_entity_id: en_statue_eid,
+            is_attack: false,
+            npc_id: Some("bw_founder_statue".to_string()),
+            cancelled: false,
+        };
+        manager_en.events().fire(&mut en_click);
+        assert!(en_click.cancelled);
+        let en_msgs: Vec<String> = server_en
+            .sent_messages()
+            .into_iter()
+            .filter(|(u, _)| *u == bob)
+            .map(|(_, m)| m.to_plain_text())
+            .collect();
+        assert_eq!(
+            en_msgs,
+            vec!["✦ a05777 — Welcome to the a05777MC BedWars Lobby!".to_string()]
+        );
+        assert!(en_msgs
+            .iter()
+            .all(|m| !m.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))));
+
+        manager_en.disable_all();
     }
 }

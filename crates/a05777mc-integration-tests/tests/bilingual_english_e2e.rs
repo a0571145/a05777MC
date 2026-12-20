@@ -261,7 +261,7 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
     }
 
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 7);
+    assert_eq!(npcs.len(), 8);
     for npc in &npcs {
         assert!(!has_cjk(&npc.name), "English lobby NPC has CJK: {}", npc.name);
         for line in &npc.last_rendered_lines {

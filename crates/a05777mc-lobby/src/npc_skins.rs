@@ -52,8 +52,9 @@ pub fn lookup_builtin_npc_skin(name: &str) -> Option<(&'static str, &'static str
 /// Returns the default built-in player skin name for a standard Main Lobby NPC ID.
 ///
 /// Distribution has zero adjacent duplicates along the 6-NPC showcase arc plus the center-front
-/// showcase NPC:
+/// showcase NPC and South Floating Memorial Island founder statue:
 /// - `bw_rush` (center-front showcase): `a05777`
+/// - `bw_founder_statue` (South Floating Memorial Island 8x founder monument): `a05777`
 /// - `bw_solo` (arc #1): `IKEv2`
 /// - `bw_doubles` (arc #2): `Kulomi_`
 /// - `bw_quads` (arc #3): `a057`
@@ -62,7 +63,7 @@ pub fn lookup_builtin_npc_skin(name: &str) -> Option<(&'static str, &'static str
 /// - `bw_shop` (arc #6): `a057`
 pub fn default_skin_name_for_lobby_npc(npc_id: &str) -> Option<&'static str> {
     match npc_id {
-        "bw_rush" => Some("a05777"),
+        "bw_rush" | "bw_founder_statue" => Some("a05777"),
         "bw_solo" | "bw_quick_join" => Some("IKEv2"),
         "bw_doubles" | "bw_stats" => Some("Kulomi_"),
         "bw_quads" | "bw_shop" => Some("a057"),

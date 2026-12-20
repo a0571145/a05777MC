@@ -134,3 +134,17 @@ hologram_lines = [
   "§7自动三层包床 • 满级熔炉 • 极速搭桥",
   "§e▸ 点击开始匹配！",
 ]
+
+[[npcs]]
+id = "bw_founder_statue"
+name = "§d§la05777"
+x = 0.5
+y = 68.0
+z = 66.5
+yaw = 180.0
+pitch = 0.0
+action = "statue"
+look_at_players = true
+skin_name = "a05777"
+scale = 8.0
+hologram_lines = []

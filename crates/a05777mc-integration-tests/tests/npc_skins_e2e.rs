@@ -12,7 +12,7 @@ use a05777mc_lobby::LobbyPlugin;
 use a05777mc_protocol::multiversion::ProtocolVersion;
 use a05777mc_protocol::{PlayClientbound, PlayerListAction, PlayerListAddEntry, UseEntityAction};
 use a05777mc_server::ServerBuilder;
-use a05777mc_types::{offline_uuid, EntityId, ProfileProperty, ServerConfig, Slot};
+use a05777mc_types::{offline_uuid, EntityId, Location, ProfileProperty, ServerConfig, Slot};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -297,6 +297,27 @@ fn assert_npc_signed_skin(
     );
 }
 
+fn collect_entity_properties(
+    pkts: &[DecodedClientbound],
+    target_eid: EntityId,
+) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    for d in pkts {
+        if let PlayClientbound::EntityProperties {
+            entity_id,
+            properties,
+        } = &d.packet
+        {
+            if *entity_id == target_eid {
+                for prop in properties {
+                    out.push((prop.key.clone(), prop.value));
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn login_wait_lobby_npcs(
     addr: SocketAddr,
     ver: ProtocolVersion,
@@ -305,13 +326,21 @@ async fn login_wait_lobby_npcs(
 ) -> anyhow::Result<(MockMcClient, Vec<DecodedClientbound>)> {
     let mut client = MockMcClient::connect_and_login_version(addr, ver, name).await?;
     let mut saw_header = false;
+    let mut saw_statue_chunk = false;
     let mut seen_npcs: HashSet<EntityId> = HashSet::new();
 
     let (trigger, mut all) = client
-        .recv_until_with_meta(Duration::from_secs(5), true, |d| {
+        .recv_until_with_meta(Duration::from_secs(6), true, |d| {
             match &d.packet {
                 PlayClientbound::PlayerListHeaderAndFooter { .. } => {
                     saw_header = true;
+                }
+                PlayClientbound::ChunkData {
+                    chunk_x: 0,
+                    chunk_z: 4,
+                    ..
+                } => {
+                    saw_statue_chunk = true;
                 }
                 PlayClientbound::SpawnPlayer { entity_id, .. }
                     if expected_npc_eids.contains(entity_id) =>
@@ -320,12 +349,13 @@ async fn login_wait_lobby_npcs(
                 }
                 _ => {}
             }
-            (saw_header && seen_npcs.len() == expected_npc_eids.len()).then(|| d.clone())
+            (saw_header && saw_statue_chunk && seen_npcs.len() == expected_npc_eids.len())
+                .then(|| d.clone())
         })
         .await
         .with_context(|| {
             format!(
-                "{name} ({ver}): timed out waiting for lobby join + {} NPCs (saw {}/{})",
+                "{name} ({ver}): timed out waiting for lobby join + {} NPCs (header={saw_header}, statue_chunk={saw_statue_chunk}, saw {}/{})",
                 expected_npc_eids.len(),
                 seen_npcs.len(),
                 expected_npc_eids.len()
@@ -334,7 +364,7 @@ async fn login_wait_lobby_npcs(
     all.push(trigger);
     all.extend(
         client
-            .collect_for_with_meta(Duration::from_millis(120), true)
+            .collect_for_with_meta(Duration::from_millis(180), true)
             .await?,
     );
     Ok((client, all))
@@ -604,13 +634,16 @@ async fn click_npc_and_verify_window(
 }
 
 // ===========================================================================
-// Test 1: All 7 Lobby NPCs deliver signed Mojang skins across 1.8.9 ..= 26.4.1
+// Test 1: All 8 Lobby NPCs (including 8x a05777 founder statue) deliver signed
+// Mojang skins, version-gated `minecraft:scale`, and distance scoping across 1.8.9 ..= 26.4.1
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyhow::Result<()> {
     let env = prepare_test_env(false)?;
-    let srv_cfg = base_server_config(&env.plugins_dir, 2);
+    // view_distance = 5 loads chunk (0, 4) (bw_founder_statue at z=66.5) right from Spawn (0, 0)
+    // so >= 766 clients receive it immediately (66 <= 96) while < 766 prove strict 48-block scoping.
+    let srv_cfg = base_server_config(&env.plugins_dir, 5);
 
     let lobby_plugin = LobbyPlugin::with_config_path(env.lobby_toml.clone());
     let lobby_rt = lobby_plugin.runtime();
@@ -625,9 +658,9 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
     let handle = server.server_handle();
 
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 7, "expected 7 Lobby NPCs from config/lobby.toml");
+    assert_eq!(active_npcs.len(), 8, "expected 8 Lobby NPCs from config/lobby.toml");
 
-    const EXPECTED_LOBBY_SKINS: [(&str, &ExpectedSkin); 7] = [
+    const EXPECTED_LOBBY_SKINS: [(&str, &ExpectedSkin); 8] = [
         ("bw_rush", &SKIN_A05777),
         ("bw_solo", &SKIN_IKEV2),
         ("bw_doubles", &SKIN_KULOMI),
@@ -635,6 +668,7 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
         ("bw_quick_join", &SKIN_IKEV2),
         ("bw_stats", &SKIN_KULOMI),
         ("bw_shop", &SKIN_A057),
+        ("bw_founder_statue", &SKIN_A05777),
     ];
 
     let npc_eid_by_id: HashMap<String, EntityId> = active_npcs
@@ -648,7 +682,15 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
             npc_eid_by_id.keys().collect::<Vec<_>>()
         );
     }
-    let expected_eids: HashSet<EntityId> = npc_eid_by_id.values().copied().collect();
+    let statue_eid = npc_eid_by_id["bw_founder_statue"];
+    let statue_profile_name = format!("NPC_{}", statue_eid.0);
+    let all_eids: HashSet<EntityId> = npc_eid_by_id.values().copied().collect();
+    let northern_eids: HashSet<EntityId> = npc_eid_by_id
+        .iter()
+        .filter(|(id, _)| id.as_str() != "bw_founder_statue")
+        .map(|(_, &eid)| eid)
+        .collect();
+    assert_eq!(northern_eids.len(), 7);
 
     let test_versions = [
         (ProtocolVersion::V1_8_9, 47, "NpcLob189"),
@@ -662,7 +704,13 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
             ver.protocol, expected_proto,
             "unexpected protocol constant for {ver}"
         );
-        let (client, pkts) = login_wait_lobby_npcs(addr, ver, name, &expected_eids).await?;
+        let initial_expected_eids = if ver.protocol >= 766 {
+            &all_eids
+        } else {
+            &northern_eids
+        };
+        let (mut client, pkts) =
+            login_wait_lobby_npcs(addr, ver, name, initial_expected_eids).await?;
         let uuid = client.uuid().expect("client uuid");
         assert_eq!(
             handle.player_world(uuid).as_deref(),
@@ -688,24 +736,181 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
             );
         }
 
-        for (npc_id, expected_skin) in EXPECTED_LOBBY_SKINS {
-            let eid = npc_eid_by_id[npc_id];
-            let spawn = spawns_by_eid.get(&eid).unwrap_or_else(|| {
-                panic!("{name} ({ver}): missing SpawnPlayer for Lobby NPC '{npc_id}' (eid={})", eid.0)
-            });
-            let observed = add_players.get(&spawn.uuid).unwrap_or_else(|| {
+        if ver.protocol >= 766 {
+            // 1.21.4 (769) & 26.4.1 (779): from Spawn (66 blocks away), ALL 8 Lobby NPCs including
+            // `bw_founder_statue` arrive with signed Mojang skins, `listed == false`, and exact
+            // `minecraft:scale == 8.0` EntityProperties for the statue only.
+            for (npc_id, expected_skin) in EXPECTED_LOBBY_SKINS {
+                let eid = npc_eid_by_id[npc_id];
+                let spawn = spawns_by_eid.get(&eid).unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({ver}): missing SpawnPlayer for Lobby NPC '{npc_id}' (eid={})",
+                        eid.0
+                    )
+                });
+                let observed = add_players.get(&spawn.uuid).unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({ver}): missing AddPlayer for Lobby NPC '{npc_id}' (eid={}, uuid={})",
+                        eid.0, spawn.uuid
+                    )
+                });
+                assert_npc_signed_skin(
+                    &format!("Lobby NPC '{npc_id}'"),
+                    ver,
+                    eid,
+                    spawn.uuid,
+                    observed,
+                    expected_skin,
+                );
+
+                let props = collect_entity_properties(&pkts, eid);
+                if npc_id == "bw_founder_statue" {
+                    assert!(
+                        props.iter().any(|(k, v)| k == "minecraft:scale" && (*v - 8.0).abs() < 1e-6),
+                        "{name} ({ver}): expected EntityProperties minecraft:scale == 8.0 for bw_founder_statue (eid={}), got {props:?}",
+                        eid.0
+                    );
+                } else {
+                    assert!(
+                        !props.iter().any(|(k, _)| k.contains("scale")),
+                        "{name} ({ver}): normal scale=1.0 Lobby NPC '{npc_id}' must not emit scale EntityProperties: {props:?}"
+                    );
+                }
+            }
+        } else {
+            // 1.8.9 (47) & 1.20.4 (765): at Spawn (66 blocks > 48), `bw_founder_statue` is NOT
+            // tracked prematurely even though chunk (0, 4) is already loaded!
+            assert!(
+                !spawns_by_eid.contains_key(&statue_eid),
+                "{name} ({ver}): bw_founder_statue (eid={}) must NOT spawn prematurely at Spawn (66 > 48 blocks)",
+                statue_eid.0
+            );
+            assert!(
+                !add_players
+                    .values()
+                    .any(|p| p.entry.profile.name == statue_profile_name),
+                "{name} ({ver}): bw_founder_statue ({statue_profile_name}) must NOT send AddPlayer at Spawn"
+            );
+
+            for (npc_id, expected_skin) in EXPECTED_LOBBY_SKINS
+                .iter()
+                .filter(|(id, _)| *id != "bw_founder_statue")
+            {
+                let eid = npc_eid_by_id[*npc_id];
+                let spawn = spawns_by_eid.get(&eid).unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({ver}): missing SpawnPlayer for Lobby NPC '{npc_id}' (eid={})",
+                        eid.0
+                    )
+                });
+                let observed = add_players.get(&spawn.uuid).unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({ver}): missing AddPlayer for Lobby NPC '{npc_id}' (eid={}, uuid={})",
+                        eid.0, spawn.uuid
+                    )
+                });
+                assert_npc_signed_skin(
+                    &format!("Lobby NPC '{npc_id}'"),
+                    ver,
+                    eid,
+                    spawn.uuid,
+                    observed,
+                    expected_skin,
+                );
+            }
+
+            // Move onto the South Bridge at (0.5, 65.0, 50.0) (16.5 blocks from bw_founder_statue):
+            // client receives exact a05777 signed AddPlayer + SpawnPlayer with ZERO scale EntityProperties!
+            let south_bridge = Location::new(0.5, 65.0, 50.0, 0.0, 0.0, true);
+            handle.teleport_player(uuid, south_bridge)?;
+            let (trigger, mut bridge_pkts) = client
+                .recv_until_with_meta(Duration::from_secs(5), true, |d| {
+                    matches!(
+                        &d.packet,
+                        PlayClientbound::SpawnPlayer { entity_id, .. } if *entity_id == statue_eid
+                    )
+                    .then(|| d.clone())
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "{name} ({ver}): timed out waiting for bw_founder_statue SpawnPlayer on South Bridge"
+                    )
+                })?;
+            bridge_pkts.push(trigger);
+            bridge_pkts.extend(
+                client
+                    .collect_for_with_meta(Duration::from_millis(180), true)
+                    .await?,
+            );
+
+            let bridge_adds = collect_add_players(&bridge_pkts);
+            let statue_spawn = collect_spawn_players(&bridge_pkts)
+                .into_iter()
+                .find(|s| s.entity_id == statue_eid)
+                .unwrap_or_else(|| {
+                    panic!("{name} ({ver}): missing SpawnPlayer for bw_founder_statue on South Bridge")
+                });
+            let statue_add = bridge_adds.get(&statue_spawn.uuid).unwrap_or_else(|| {
                 panic!(
-                    "{name} ({ver}): missing AddPlayer for Lobby NPC '{npc_id}' (eid={}, uuid={})",
-                    eid.0, spawn.uuid
+                    "{name} ({ver}): missing AddPlayer for bw_founder_statue (eid={}, uuid={}) on South Bridge",
+                    statue_eid.0, statue_spawn.uuid
                 )
             });
             assert_npc_signed_skin(
-                &format!("Lobby NPC '{npc_id}'"),
+                "Lobby NPC 'bw_founder_statue'",
                 ver,
-                eid,
-                spawn.uuid,
-                observed,
-                expected_skin,
+                statue_eid,
+                statue_spawn.uuid,
+                statue_add,
+                &SKIN_A05777,
+            );
+
+            let spawn_props = collect_entity_properties(&pkts, statue_eid);
+            let bridge_props = collect_entity_properties(&bridge_pkts, statue_eid);
+            assert!(
+                spawn_props.is_empty() && bridge_props.is_empty(),
+                "{name} ({ver}): < 1.20.5 client must receive ZERO EntityProperties for bw_founder_statue (spawn={spawn_props:?}, bridge={bridge_props:?})"
+            );
+
+            // Step onto the statue pedestal (3.0 blocks away, within server 6.5-block reach) and
+            // right-click `bw_founder_statue` -> returns friendly welcome chat message!
+            let near_statue = Location::new(0.5, 68.0, 63.5, 0.0, 0.0, true);
+            handle.teleport_player(uuid, near_statue)?;
+            client
+                .recv_until(Duration::from_secs(3), true, |pkt| {
+                    matches!(
+                        pkt,
+                        PlayClientbound::PlayerPositionAndLook { z, .. }
+                            if (*z - near_statue.z).abs() < 1.0
+                    )
+                    .then_some(())
+                })
+                .await
+                .with_context(|| {
+                    format!("{name} ({ver}): waiting for statue pedestal teleport confirmation")
+                })?;
+
+            client
+                .send_use_entity(statue_eid, UseEntityAction::Interact)
+                .await?;
+            let (welcome_text, _) = client
+                .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+                    PlayClientbound::ChatMessage { message, .. } => {
+                        let text = message.to_plain_text();
+                        text.contains("a05777").then_some(text)
+                    }
+                    _ => None,
+                })
+                .await
+                .with_context(|| {
+                    format!(
+                        "{name} ({ver}): right-clicking bw_founder_statue did not return welcome chat message"
+                    )
+                })?;
+            assert!(
+                welcome_text.contains("欢迎来到 a05777MC 起床战争大厅"),
+                "{name} ({ver}): unexpected bw_founder_statue welcome message: {welcome_text:?}"
             );
         }
 

@@ -3565,6 +3565,8 @@ fn decode_entity_properties(
                 "minecraft:generic.knockback_resistance".to_string()
             } else if Some(attr_id) == generated::attribute_name_to_id(p, "armor") {
                 "minecraft:generic.armor".to_string()
+            } else if Some(attr_id) == generated::attribute_name_to_id(p, "scale") {
+                "minecraft:scale".to_string()
             } else {
                 format!("attribute:{attr_id}")
             }

@@ -2,8 +2,8 @@
 //! dropped items, and spawned mobs.
 
 use a05777mc_protocol::{
-    armor_stand_flags, entity_flags, EntityMetadata, MetadataValue, PlayClientbound,
-    PlayerListAction, PlayerListAddEntry,
+    armor_stand_flags, entity_flags, EntityMetadata, EntityProperty, MetadataValue,
+    PlayClientbound, PlayerListAction, PlayerListAddEntry,
 };
 use a05777mc_types::{
     offline_uuid, BlockPos, ChatComponent, EntityId, GameMode, GameProfile, ItemStack, Location,
@@ -80,8 +80,9 @@ impl NpcEntry {
         }
     }
 
-    /// Builds the spawn packet sequence (`PlayerListItem(AddPlayer)`, `SpawnPlayer`, `EntityHeadLook`).
-    pub fn spawn_packets(&self) -> [PlayClientbound; 3] {
+    /// Builds the spawn packet sequence (`PlayerListItem(AddPlayer)`, `SpawnPlayer`, `EntityHeadLook`,
+    /// plus `EntityProperties(minecraft:scale)` when `spec.scale != 1.0`).
+    pub fn spawn_packets(&self) -> Vec<PlayClientbound> {
         let (fx, fy, fz) = self.spec.location.fixed_point_xyz();
         let yaw_b = self.spec.location.yaw_byte();
         let pitch_b = self.spec.location.pitch_byte();
@@ -89,27 +90,38 @@ impl NpcEntry {
             .with_entity_flags(0)
             .with_health(20.0)
             .with_skin_parts(0x7F);
+        let has_scale = self.spec.scale.is_finite() && (self.spec.scale - 1.0).abs() > 1e-4;
 
-        [
-            PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(vec![
-                self.player_list_entry(),
-            ])),
-            PlayClientbound::SpawnPlayer {
+        let mut packets = Vec::with_capacity(if has_scale { 4 } else { 3 });
+        packets.push(PlayClientbound::PlayerListItem(
+            PlayerListAction::AddPlayer(vec![self.player_list_entry()]),
+        ));
+        packets.push(PlayClientbound::SpawnPlayer {
+            entity_id: self.entity_id,
+            player_uuid: self.profile.uuid,
+            x: fx,
+            y: fy,
+            z: fz,
+            yaw: yaw_b,
+            pitch: pitch_b,
+            current_item: 0,
+            metadata,
+        });
+        packets.push(PlayClientbound::EntityHeadLook {
+            entity_id: self.entity_id,
+            head_yaw: yaw_b,
+        });
+        if has_scale {
+            packets.push(PlayClientbound::EntityProperties {
                 entity_id: self.entity_id,
-                player_uuid: self.profile.uuid,
-                x: fx,
-                y: fy,
-                z: fz,
-                yaw: yaw_b,
-                pitch: pitch_b,
-                current_item: 0,
-                metadata,
-            },
-            PlayClientbound::EntityHeadLook {
-                entity_id: self.entity_id,
-                head_yaw: yaw_b,
-            },
-        ]
+                properties: vec![EntityProperty {
+                    key: "minecraft:scale".to_string(),
+                    value: f64::from(self.spec.scale.clamp(0.0625, 16.0)),
+                    modifiers: Vec::new(),
+                }],
+            });
+        }
+        packets
     }
 }
 
@@ -454,6 +466,59 @@ mod tests {
                     assert_eq!(entries[0].profile.properties, vec![expected_prop]);
                 }
                 other => panic!("expected PlayerListItem(AddPlayer), got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn npc_entry_spawn_packets_emit_clamped_scale_property_only_when_non_unit() {
+        // Default scale = 1.0 -> 3 packets (no EntityProperties).
+        let unit_entry = NpcEntry::new(EntityId(100), test_npc_spec("unit_npc"));
+        let unit_packets = unit_entry.spawn_packets();
+        assert_eq!(unit_packets.len(), 3);
+        assert!(
+            !unit_packets
+                .iter()
+                .any(|p| matches!(p, PlayClientbound::EntityProperties { .. })),
+            "scale=1.0 NPC must not emit EntityProperties"
+        );
+
+        // Non-finite scales -> 3 packets (no EntityProperties).
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut spec = test_npc_spec("nan_npc");
+            spec.scale = bad_scale;
+            let entry = NpcEntry::new(EntityId(101), spec);
+            assert_eq!(entry.spawn_packets().len(), 3);
+        }
+
+        // Scaled NPC (8.0) and out-of-range clamping (0.0625..=16.0).
+        for (eid, raw_scale, expected_value) in [
+            (200, 8.0_f32, 8.0_f64),
+            (201, 42.0_f32, 16.0_f64),
+            (202, 0.001_f32, 0.0625_f64),
+            (203, -5.0_f32, 0.0625_f64),
+        ] {
+            let mut spec = test_npc_spec("scaled_npc");
+            spec.scale = raw_scale;
+            let entry = NpcEntry::new(EntityId(eid), spec);
+            let packets = entry.spawn_packets();
+            assert_eq!(packets.len(), 4, "expected 4 packets for scale={raw_scale}");
+            match &packets[3] {
+                PlayClientbound::EntityProperties {
+                    entity_id,
+                    properties,
+                } => {
+                    assert_eq!(*entity_id, EntityId(eid));
+                    assert_eq!(
+                        properties,
+                        &vec![EntityProperty {
+                            key: "minecraft:scale".to_string(),
+                            value: expected_value,
+                            modifiers: Vec::new(),
+                        }]
+                    );
+                }
+                other => panic!("expected EntityProperties at index 3, got {other:?}"),
             }
         }
     }

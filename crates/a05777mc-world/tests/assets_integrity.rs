@@ -149,7 +149,7 @@ fn verify_bw_lobby_world_and_config() {
     assert!(cfg.protect_blocks);
     assert!(cfg.disable_pvp);
     assert!(cfg.void_y < cfg.spawn.y);
-    assert_eq!(cfg.npcs.len(), 7);
+    assert_eq!(cfg.npcs.len(), 8);
 
     let world_path = root.join(&cfg.world_dir);
     let (chunk_count, unique_ids) = inspect_world_stats(&world_path).unwrap();
@@ -185,6 +185,7 @@ fn verify_bw_lobby_world_and_config() {
         "bw_stats",
         "bw_shop",
         "bw_rush",
+        "bw_founder_statue",
     ]
     .into_iter()
     .collect();
@@ -192,12 +193,76 @@ fn verify_bw_lobby_world_and_config() {
 
     for npc in &cfg.npcs {
         assert!(!npc.name.is_empty());
-        assert!(!npc.hologram_lines.is_empty());
+        if npc.action != "statue" {
+            assert!(
+                !npc.hologram_lines.is_empty(),
+                "interactive NPC {} must have hologram lines",
+                npc.id
+            );
+        }
         assert!(!npc.action.is_empty());
         seen_ids.insert(npc.id.as_str());
         assert_standable(&world, &format!("NPC {}", npc.id), npc.x, npc.y, npc.z);
     }
     assert_eq!(seen_ids, expected_ids);
+
+    // Verify full open-sky headroom on disk for the 8× scaled founder NPC at (0.5, 68.0, 66.5)
+    for x in -4i32..=4 {
+        for y in 68i32..=90 {
+            for z in 62i32..=70 {
+                let st = world.get_block(BlockPos::new(x, y, z));
+                assert!(
+                    st.is_air(),
+                    "bw_lobby disk asset obstructed above founder pedestal at ({x}, {y}, {z}): {st:?}"
+                );
+            }
+        }
+    }
+
+    // Verify zero WOOL:11 blocks, safe chunk bounds [-4..=4], and clean Banner NBT on disk
+    let storage = a05777mc_world::AnvilStorage::new(&world_path);
+    let mut banner_count = 0usize;
+    for cpos in storage.list_existing_chunks().unwrap() {
+        assert!(
+            (-4..=3).contains(&cpos.x) && (-4..=4).contains(&cpos.z),
+            "bw_lobby disk chunk {cpos:?} out of bounds"
+        );
+        let chunk = storage.load_chunk(cpos).unwrap().unwrap();
+        for (sec_idx, maybe_sec) in chunk.sections.iter().enumerate() {
+            let Some(sec) = maybe_sec else { continue };
+            for (idx, &raw) in sec.blocks.iter().enumerate() {
+                if raw == 0 {
+                    continue;
+                }
+                let st = a05777mc_types::BlockState(raw);
+                assert!(
+                    !(st.block_id() == block::WOOL && st.metadata() == 11),
+                    "bw_lobby disk chunk {cpos:?} sec {sec_idx} idx {idx} has WOOL:11"
+                );
+                let wz = cpos.z * 16 + ((idx >> 4) & 0x0F) as i32;
+                assert!(wz <= 79, "bw_lobby disk block escaped z <= 79 (wz={wz})");
+            }
+        }
+        for be in &chunk.block_entities {
+            if be.id != "Banner" {
+                continue;
+            }
+            banner_count += 1;
+            let (_, comp) = a05777mc_nbt::from_bytes(&be.nbt)
+                .unwrap_or_else(|e| panic!("invalid disk Banner NBT at ({}, {}, {}): {e}", be.x, be.y, be.z));
+            let base = comp.get_int("Base").expect("disk Banner missing Base");
+            assert!(matches!(base, 5 | 6), "unexpected disk Banner Base {base}");
+            if let Some(a05777mc_nbt::NbtTag::List(patterns)) = comp.get("Patterns") {
+                for pat in patterns {
+                    if let a05777mc_nbt::NbtTag::Compound(pc) = pat {
+                        let code = pc.get_str("Pattern").unwrap_or("");
+                        assert!(matches!(code, "bo" | "mr"), "unexpected disk Banner pattern {code:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(banner_count > 0, "bw_lobby disk asset should contain memorial/lobby banners");
 }
 
 #[test]

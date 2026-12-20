@@ -12,6 +12,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_npc_scale() -> f32 {
+    1.0
+}
+
+fn is_default_npc_scale(v: &f32) -> bool {
+    (*v - 1.0).abs() <= 1e-4
+}
+
 fn default_world_name() -> String {
     "bw_lobby".to_string()
 }
@@ -98,6 +106,12 @@ pub struct LobbyNpcConfig {
     pub skin_value: Option<String>,
     #[serde(default)]
     pub skin_signature: Option<String>,
+    /// Visual entity scale (`0.0625..=16.0`), applied via `minecraft:scale` on 1.20.5+.
+    #[serde(
+        default = "default_npc_scale",
+        skip_serializing_if = "is_default_npc_scale"
+    )]
+    pub scale: f32,
 }
 
 impl LobbyNpcConfig {
@@ -228,6 +242,7 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("IKEv2".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_doubles".to_string(),
@@ -247,6 +262,7 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("Kulomi_".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_quads".to_string(),
@@ -266,6 +282,7 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("a057".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_quick_join".to_string(),
@@ -285,6 +302,7 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("IKEv2".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_stats".to_string(),
@@ -304,6 +322,7 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("Kulomi_".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_shop".to_string(),
@@ -323,6 +342,7 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("a057".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_rush".to_string(),
@@ -342,6 +362,23 @@ fn default_lobby_npcs() -> Vec<LobbyNpcConfig> {
             skin_name: Some("a05777".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
+        },
+        LobbyNpcConfig {
+            id: "bw_founder_statue".to_string(),
+            name: "§d§la05777".to_string(),
+            x: 0.5,
+            y: 68.0,
+            z: 66.5,
+            yaw: 180.0,
+            pitch: 0.0,
+            action: "statue".to_string(),
+            look_at_players: true,
+            hologram_lines: Vec::new(),
+            skin_name: Some("a05777".to_string()),
+            skin_value: None,
+            skin_signature: None,
+            scale: 8.0,
         },
     ]
 }
@@ -366,6 +403,7 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("IKEv2".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_doubles".to_string(),
@@ -385,6 +423,7 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("Kulomi_".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_quads".to_string(),
@@ -404,6 +443,7 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("a057".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_quick_join".to_string(),
@@ -423,6 +463,7 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("IKEv2".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_stats".to_string(),
@@ -442,6 +483,7 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("Kulomi_".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_shop".to_string(),
@@ -461,6 +503,7 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("a057".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
         },
         LobbyNpcConfig {
             id: "bw_rush".to_string(),
@@ -480,6 +523,23 @@ fn default_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
             skin_name: Some("a05777".to_string()),
             skin_value: None,
             skin_signature: None,
+            scale: 1.0,
+        },
+        LobbyNpcConfig {
+            id: "bw_founder_statue".to_string(),
+            name: "§d§la05777".to_string(),
+            x: 0.5,
+            y: 68.0,
+            z: 66.5,
+            yaw: 180.0,
+            pitch: 0.0,
+            action: "statue".to_string(),
+            look_at_players: true,
+            hologram_lines: Vec::new(),
+            skin_name: Some("a05777".to_string()),
+            skin_value: None,
+            skin_signature: None,
+            scale: 8.0,
         },
     ]
 }

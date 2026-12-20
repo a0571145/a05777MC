@@ -2,7 +2,7 @@
 //! - `a05777mc-bwaddons` (Rush Mode, Quick Deposit)
 //! - `a05777mc-killtitle` (4 tiers, rank-up broadcast + `random.levelup`, chat prefix, `Teams(RemovePlayers)`, JSON persistence)
 //! - `a05777mc-owner-announcer` (case-insensitive multi-line banners + default join suppression)
-//! - 7 Lobby NPCs + Game Selector Rush slot + `/bw join rush` & `/bw join <prefix>` + `.so` dynamic loading
+//! - 8 Lobby NPCs + Game Selector Rush slot + `/bw join rush` & `/bw join <prefix>` + `.so` dynamic loading
 
 use anyhow::Context;
 use a05777mc_bedwars::BedwarsPlugin;
@@ -777,7 +777,7 @@ async fn killtitle_and_owner_announcer_e2e() -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()> {
-    // Part A: All 7 Lobby NPCs + Game Selector Rush slot + `/bw join rush` & `/bw join frostfjord` prefix fallback
+    // Part A: All 8 Lobby NPCs + Game Selector Rush slot + `/bw join rush` & `/bw join frostfjord` prefix fallback
     let env = prepare_special_env()?;
     let mut cfg = base_server_config(&env.plugins_dir);
     cfg.anticheat.enabled = false;
@@ -801,7 +801,7 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
         .expect("BedwarsApi registered");
 
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 7, "expected all 7 Main Lobby NPCs");
+    assert_eq!(npcs.len(), 8, "expected all 8 Main Lobby NPCs");
     let rush_npc = npcs.iter().find(|n| n.id == "bw_rush").expect("bw_rush NPC");
 
     let (mut p1, _) = login_wait_ready(addr, ProtocolVersion::V1_8_9, "LobbySeven1").await?;

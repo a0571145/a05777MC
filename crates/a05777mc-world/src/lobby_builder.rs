@@ -17,11 +17,17 @@
 //! - East botanical parkour zone (`x = 13..33`) with entrance archway, sunken garden brook,
 //!   rock cliffs (`x = 34..48`), cliffside gazebo, double-tier waterfall, and watchtower (`y = 102`)
 //! - South vaulted gatehouse (`z = 19..23`), market square with fountain & stalls, reflection pond
-//!   with arched footbridge, and south overlook balcony (`z = 38..49`)
+//!   with arched footbridge, south overlook balcony (`z = 38..49`), ceremonial sky-bridge (`z = 49..58`),
+//!   and South Floating Memorial Island (`z = 56..78`) featuring the open-sky `a05777` Founder Memorial
+//!   Pedestal (`(0, 67, 66)`) and Marble Crescent Colonnade backdrop (`z = 74..76`)
 //! - Four floating satellite islets linked by 3-block arched sky-bridges (SW & SE) and
 //!   pylon-anchored chains (NW & NE), plus multi-branch oak and cherry-blossom trees
 
 use crate::block;
+use crate::lobby_statue::{
+    build_south_statue_memorial, MAX_MEMORIAL_SOUTH_Z, MEMORIAL_PEDESTAL_TOP_Y,
+    MEMORIAL_PEDESTAL_X, MEMORIAL_PEDESTAL_Z,
+};
 use crate::map_builder::{
     ParkourPad, BW_LOBBY_PARKOUR_PADS, BW_LOBBY_PARKOUR_SLIME_CUSHION, BW_LOBBY_PARKOUR_TAKEOFF,
 };
@@ -323,6 +329,9 @@ pub fn build_lobby_canvas() -> MapCanvas {
 
     // Pass 8: Sculpted Multi-Branch Organic Trees, Cliff Parapets, Street Lamps & Wildflowers
     decorate_landscape_trees_and_parapets(&mut canvas, &p);
+
+    // Pass 8B: South Overlook Gateway Obelisks, Ceremonial Sky-Bridge & `a05777` Memorial Island
+    build_south_statue_memorial(&mut canvas);
 
     // Pass 9: Authoritative stamp of every hard gameplay/NPC/EnderChest/Colonnade/Parkour anchor
     stamp_hard_invariant_anchors(&mut canvas, &p);
@@ -3178,13 +3187,14 @@ fn build_south_promenade_market_and_gardens(canvas: &mut MapCanvas, p: &Palette)
     }
     build_foaming_cliff_waterfall(canvas, p, -40, DECK_Y, -27, 24, true, -1);
 
-    // --- 6D. South Grand Sky-Overlook Balcony, Hero Sky-Compass Spire & Twin Guard Pavilions ---
+    // --- 6D. South Grand Sky-Overlook Balcony & Twin Guard Pavilions (open prow to Memorial Bridge) ---
     for x in -18i32..=18 {
         for z in 37i32..=49 {
             let r = f64::from(x * x + (z - 37) * (z - 37)).sqrt();
             if r <= 12.2 {
                 let is_rim = r >= 10.9;
-                let mat = if is_rim {
+                let in_bridge_opening = x.abs() <= 3 && z >= 45;
+                let mat = if is_rim && !in_bridge_opening {
                     p.prism_dark
                 } else if x.abs() <= 2 {
                     p.quartz
@@ -3194,57 +3204,20 @@ fn build_south_promenade_market_and_gardens(canvas: &mut MapCanvas, p: &Palette)
                     p.pol_diorite
                 };
                 canvas.set(x, DECK_Y, z, mat);
-                if is_rim {
+                if is_rim && !in_bridge_opening {
                     canvas.set(
                         x,
                         DECK_Y + 1,
                         z,
                         if (x + z).rem_euclid(3) == 0 { p.quartz_chiseled } else { p.cobble_wall },
                     );
-                    if x == 0 || x.abs() == 5 || x.abs() == 9 {
+                    if x.abs() == 5 || x.abs() == 9 {
                         canvas.set(x, DECK_Y + 2, z, p.sea_lantern);
                         canvas.set(x, DECK_Y + 3, z, p.quartz_slab);
                     }
                 }
             }
         }
-    }
-    // Hero Sky-Compass Viewing Spire & Heraldic Standard at the South Overlook Prow (0, 65..78, 45)!
-    for dx in -2i32..=2 {
-        for dz in -2i32..=2 {
-            if dx.abs() + dz.abs() > 3 {
-                continue;
-            }
-            let mat = if dx == 0 && dz == 0 {
-                p.gold
-            } else if dx.abs() == 2 || dz.abs() == 2 {
-                p.quartz_slab
-            } else {
-                p.prism_dark
-            };
-            canvas.set(dx, DECK_Y + 1, 45 + dz, mat);
-        }
-    }
-    for (dy, mat) in [
-        (2, p.quartz_chiseled),
-        (3, p.quartz_pillar_y),
-        (4, p.quartz_pillar_y),
-        (5, p.prism_dark),
-        (6, p.sea_lantern),
-        (7, p.beacon),
-        (8, p.glass_cyan),
-        (9, p.gold),
-        (10, p.iron_bars),
-        (11, p.sea_lantern),
-        (12, p.gold),
-    ] {
-        canvas.set(0, DECK_Y + dy, 45, mat);
-    }
-    // Compass armillary cross-rings at y = 71 & y = 73
-    for &(ox, oz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        canvas.set(ox, DECK_Y + 7, 45 + oz, p.gold);
-        canvas.set(ox * 2, DECK_Y + 7, 45 + oz * 2, p.quartz_slab);
-        canvas.set(ox, DECK_Y + 9, 45 + oz, p.pane_cyan);
     }
     for &px in &[-14i32, 14] {
         build_overlook_pavilion(canvas, p, px, 41);
@@ -3857,6 +3830,7 @@ fn decorate_landscape_trees_and_parapets(canvas: &mut MapCanvas, p: &Palette) {
                 || (x <= -26 && (21..=35).contains(&z))
                 || (x >= 26 && (24..=36).contains(&z))
                 || (x <= -32 && (-30..=-24).contains(&z))
+                || (x.abs() <= 4 && z >= 45)
             {
                 continue;
             }
@@ -4298,10 +4272,19 @@ fn has_unobstructed_sightline(canvas: &MapCanvas, from: (f64, f64, f64), to: (f6
 pub fn verify_lobby_invariants(canvas: &MapCanvas) {
     for (&pos, &state) in &canvas.blocks {
         assert!(
-            pos.x.abs() <= MAX_ABS_XZ && pos.z.abs() <= MAX_ABS_XZ,
-            "bw_lobby block {pos:?} exceeds strict footprint [-{MAX_ABS_XZ}..={MAX_ABS_XZ}]"
+            pos.x.abs() <= MAX_ABS_XZ && (-MAX_ABS_XZ..=MAX_MEMORIAL_SOUTH_Z).contains(&pos.z),
+            "bw_lobby block {pos:?} exceeds strict footprint x∈[-{MAX_ABS_XZ}..={MAX_ABS_XZ}], z∈[-{MAX_ABS_XZ}..={MAX_MEMORIAL_SOUTH_Z}]"
+        );
+        let cpos = pos.chunk_pos();
+        assert!(
+            (-4..=4).contains(&cpos.x) && (-4..=4).contains(&cpos.z),
+            "bw_lobby block {pos:?} in chunk {cpos:?} exceeds [-4..=4] chunk bounds"
         );
         let id = state.block_id();
+        assert!(
+            !(id == block::WOOL && state.metadata() == 11),
+            "bw_lobby must not contain blue wool (WOOL:11) at {pos:?}"
+        );
         if matches!(id, block::LEAVES | block::LEAVES2) {
             assert!(
                 (state.metadata() & 4) != 0,
@@ -4427,6 +4410,110 @@ pub fn verify_lobby_invariants(canvas: &MapCanvas) {
             "colonnade frieze mismatch at ({x}, 72, -17)"
         );
     }
+
+    // 6. South Ceremonial Sky-Bridge, Memorial Island & `a05777` Memorial Pedestal invariants
+    for z in 47i32..=61 {
+        for x in -2i32..=2 {
+            assert!(
+                is_full_standable_solid(canvas.get(x, DECK_Y, z).block_id()),
+                "south memorial bridge/approach missing solid floor at ({x}, {DECK_Y}, {z})"
+            );
+            for y in (DECK_Y + 1)..=(DECK_Y + 4) {
+                assert!(
+                    canvas.get(x, y, z).is_air(),
+                    "south memorial bridge/approach obstructed at ({x}, {y}, {z})"
+                );
+            }
+        }
+    }
+    // 360-degree walkable viewing walkways around the South Memorial Pedestal
+    for x in -5i32..=5 {
+        for z in 71i32..=74 {
+            assert!(
+                is_full_standable_solid(canvas.get(x, DECK_Y, z).block_id()),
+                "south memorial rear viewing terrace missing solid floor at ({x}, {DECK_Y}, {z})"
+            );
+            for y in (DECK_Y + 1)..=(DECK_Y + 4) {
+                assert!(
+                    canvas.get(x, y, z).is_air(),
+                    "south memorial rear viewing terrace obstructed at ({x}, {y}, {z})"
+                );
+            }
+        }
+    }
+    for &sx in &[-1i32, 1] {
+        for ax in 5i32..=7 {
+            let x = sx * ax;
+            for z in 63i32..=70 {
+                assert!(
+                    is_full_standable_solid(canvas.get(x, DECK_Y, z).block_id()),
+                    "south memorial side promenade missing solid floor at ({x}, {DECK_Y}, {z})"
+                );
+                for y in (DECK_Y + 1)..=(DECK_Y + 4) {
+                    assert!(
+                        canvas.get(x, y, z).is_air(),
+                        "south memorial side promenade obstructed at ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
+    // Central NPC pedestal surface at (0, 67, 66) (and surrounding 3×3 top stage) must be solid
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let px = MEMORIAL_PEDESTAL_X + dx;
+            let pz = MEMORIAL_PEDESTAL_Z + dz;
+            assert!(
+                is_full_standable_solid(
+                    canvas.get(px, MEMORIAL_PEDESTAL_TOP_Y, pz).block_id()
+                ),
+                "south memorial NPC pedestal top stage missing solid block at ({px}, {MEMORIAL_PEDESTAL_TOP_Y}, {pz})"
+            );
+        }
+    }
+    // Full open-sky headroom above the pedestal for both 1× and 8× scaled Player NPCs
+    for x in (MEMORIAL_PEDESTAL_X - 4)..=(MEMORIAL_PEDESTAL_X + 4) {
+        for y in (MEMORIAL_PEDESTAL_TOP_Y + 1)..=(MEMORIAL_PEDESTAL_TOP_Y + 23) {
+            for z in (MEMORIAL_PEDESTAL_Z - 4)..=(MEMORIAL_PEDESTAL_Z + 4) {
+                assert!(
+                    canvas.get(x, y, z).is_air(),
+                    "south memorial NPC open-sky headroom obstructed at ({x}, {y}, {z})"
+                );
+            }
+        }
+    }
+    // Inscribed North plaque rests solidly on its gold tablet backing block
+    assert_eq!(
+        canvas
+            .get(MEMORIAL_PEDESTAL_X, DECK_Y + 2, MEMORIAL_PEDESTAL_Z - 4)
+            .block_id(),
+        block::WALL_SIGN,
+        "south memorial wall sign missing at (0, 66, 62)"
+    );
+    assert!(
+        is_full_standable_solid(
+            canvas
+                .get(MEMORIAL_PEDESTAL_X, DECK_Y + 2, MEMORIAL_PEDESTAL_Z - 3)
+                .block_id()
+        ),
+        "south memorial wall sign backing block missing at (0, 66, 63)"
+    );
+    // Open-Sky Marble Crescent Colonnade pillars remain grounded and roof-free
+    for &(ax, z) in &[(3i32, 76i32), (6, 75), (9, 74)] {
+        for &sx in &[-1i32, 1] {
+            let px = sx * ax;
+            assert!(
+                is_full_standable_solid(canvas.get(px, DECK_Y, z).block_id()),
+                "crescent colonnade column missing solid foundation at ({px}, {DECK_Y}, {z})"
+            );
+            for y in 75i32..=90 {
+                assert!(
+                    canvas.get(px, y, z).is_air(),
+                    "crescent colonnade must stay open-sky above finials at ({px}, {y}, {z})"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4472,7 +4559,7 @@ mod tests {
             .count();
 
         assert!(min_x >= -MAX_ABS_XZ && max_x <= MAX_ABS_XZ);
-        assert!(min_z >= -MAX_ABS_XZ && max_z <= MAX_ABS_XZ);
+        assert!(min_z >= -MAX_ABS_XZ && max_z <= MAX_MEMORIAL_SOUTH_Z);
         assert!(min_y <= 22, "expected dramatic deep stalactite underside (min_y={min_y})");
         assert!(max_y >= 120, "expected soaring spire skyline (max_y={max_y})");
         assert!(

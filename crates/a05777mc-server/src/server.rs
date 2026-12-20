@@ -451,6 +451,15 @@ pub(crate) const NPC_TRACK_ENTER_RADIUS: f64 = 48.0;
 /// hysteresis above [`NPC_TRACK_ENTER_RADIUS`] to avoid boundary flicker).
 pub(crate) const NPC_TRACK_KEEP_RADIUS: f64 = 56.0;
 
+/// 3D Euclidean enter radius (blocks) for spawning scaled NPCs (`scale > 1.5`) to `1.20.5+`
+/// (`protocol >= 766`) viewers so giant lobby statues stay visible across the entire lobby.
+pub(crate) const NPC_SCALED_TRACK_ENTER_RADIUS: f64 = 96.0;
+
+/// 3D Euclidean keep radius (blocks) for retaining already-tracked scaled NPCs (`scale > 1.5`)
+/// on `1.20.5+` (`protocol >= 766`) viewers (16-block hysteresis above
+/// [`NPC_SCALED_TRACK_ENTER_RADIUS`]).
+pub(crate) const NPC_SCALED_TRACK_KEEP_RADIUS: f64 = 112.0;
+
 /// Maximum 3D distance (blocks) at which a legacy (`< 1.19.3`) client is considered to have
 /// sighted an NPC for skin loading before firing delayed `RemovePlayer`.
 pub(crate) const NPC_LEGACY_TAB_REMOVE_MAX_DIST: f64 = 32.0;
@@ -474,10 +483,27 @@ pub(crate) struct PendingNpcTabRemoval {
 
 /// Returns `true` if `npc_loc` is within 3D tracking range of `viewer_loc`, applying
 /// enter (`48.0`) vs keep (`56.0`) hysteresis.
+#[cfg(test)]
 pub(crate) fn npc_within_track_radius(
     viewer_loc: Location,
     npc_loc: Location,
     already_tracked: bool,
+) -> bool {
+    npc_within_track_radius_for_viewer(viewer_loc, npc_loc, already_tracked, 47, 1.0)
+}
+
+/// Returns `true` if `npc_loc` is within 3D tracking range of `viewer_loc` for a viewer on
+/// `viewer_protocol` viewing an NPC with `npc_scale`.
+///
+/// Scaled NPCs (`npc_scale > 1.5`) use an expanded `96.0 / 112.0` block enter/keep radius on
+/// `1.20.5+` (`protocol >= 766`) clients where `minecraft:scale` is supported; all normal
+/// (`<= 1.5`) NPCs and all `< 1.20.5` viewers retain the strict `48.0 / 56.0` block radius.
+pub(crate) fn npc_within_track_radius_for_viewer(
+    viewer_loc: Location,
+    npc_loc: Location,
+    already_tracked: bool,
+    viewer_protocol: i32,
+    npc_scale: f32,
 ) -> bool {
     let dx = viewer_loc.x - npc_loc.x;
     let dy = viewer_loc.y - npc_loc.y;
@@ -486,10 +512,12 @@ pub(crate) fn npc_within_track_radius(
     if !dist_sq.is_finite() {
         return false;
     }
-    let radius = if already_tracked {
-        NPC_TRACK_KEEP_RADIUS
-    } else {
-        NPC_TRACK_ENTER_RADIUS
+    let use_scaled_radius = viewer_protocol >= 766 && npc_scale.is_finite() && npc_scale > 1.5;
+    let radius = match (use_scaled_radius, already_tracked) {
+        (true, true) => NPC_SCALED_TRACK_KEEP_RADIUS,
+        (true, false) => NPC_SCALED_TRACK_ENTER_RADIUS,
+        (false, true) => NPC_TRACK_KEEP_RADIUS,
+        (false, false) => NPC_TRACK_ENTER_RADIUS,
     };
     dist_sq <= radius * radius
 }
@@ -3341,7 +3369,13 @@ impl ServerInner {
                 continue;
             }
             let already_tracked = tracked_snap.contains(&v.entity_id);
-            if npc_within_track_radius(viewer_loc, v.spec.location, already_tracked) {
+            if npc_within_track_radius_for_viewer(
+                viewer_loc,
+                v.spec.location,
+                already_tracked,
+                viewer.protocol_version,
+                v.spec.scale,
+            ) {
                 let chunk = v.spec.location.chunk_pos();
                 if already_tracked {
                     keep_ids.push((v.entity_id, chunk));
@@ -3623,7 +3657,13 @@ impl ServerInner {
             let already_tracked = tracked_snapshot.contains(&v.entity_id);
             if v.spec.world == world
                 && loaded_chunks.contains(&v.spec.location.chunk_pos())
-                && npc_within_track_radius(viewer_loc, v.spec.location, already_tracked)
+                && npc_within_track_radius_for_viewer(
+                    viewer_loc,
+                    v.spec.location,
+                    already_tracked,
+                    viewer.protocol_version,
+                    v.spec.scale,
+                )
             {
                 desired_ids.insert(v.entity_id);
                 if !already_tracked {
@@ -8809,6 +8849,7 @@ impl ServerHandle for ServerInner {
         let entry = NpcEntry::new(entity_id, spec);
         let world = entry.spec.world.clone();
         let entry_loc = entry.spec.location;
+        let entry_scale = entry.spec.scale;
         let chunk = entry_loc.chunk_pos();
         let npc_name = entry.profile.name.clone();
         let npc_uuid = entry.profile.uuid;
@@ -8826,7 +8867,13 @@ impl ServerHandle for ServerInner {
                 (st.loaded_chunks.contains(&chunk), st.location)
             };
             if chunk_loaded
-                && npc_within_track_radius(viewer_loc, entry_loc, false)
+                && npc_within_track_radius_for_viewer(
+                    viewer_loc,
+                    entry_loc,
+                    false,
+                    player.protocol_version,
+                    entry_scale,
+                )
                 && player.tracked_world_entities.lock().insert(entity_id)
             {
                 player
@@ -20915,6 +20962,7 @@ mod tests {
             skin_signature: None,
             hologram_lines: vec![],
             look_at_players: false,
+            scale: 1.0,
         });
         assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
         inner.despawn_npc(npc_eid);
@@ -20964,6 +21012,62 @@ mod tests {
             waiting_lobby,
             directly_below,
             false
+        ));
+    }
+
+    #[test]
+    fn scaled_npc_track_radius_expands_only_for_1_20_5_plus_viewers() {
+        let spawn = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        let statue_66 = Location::new(66.5, 65.0, 0.5, 0.0, 0.0, true);
+
+        // 66-block giant statue (scale=8.0): tracked on 26.4.1 (779) & 1.20.5 (766),
+        // NOT tracked on 1.8.9 (47) or 1.20.4 (765).
+        assert!(npc_within_track_radius_for_viewer(
+            spawn, statue_66, false, 779, 8.0
+        ));
+        assert!(npc_within_track_radius_for_viewer(
+            spawn, statue_66, true, 779, 8.0
+        ));
+        assert!(npc_within_track_radius_for_viewer(
+            spawn, statue_66, false, 766, 8.0
+        ));
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, statue_66, false, 47, 8.0
+        ));
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, statue_66, true, 47, 8.0
+        ));
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, statue_66, false, 765, 8.0
+        ));
+
+        // Normal 1.0x NPC stays strictly at 48.0 / 56.0 even on protocol 779.
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, statue_66, false, 779, 1.0
+        ));
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, statue_66, true, 779, 1.0
+        ));
+
+        // Expanded hysteresis band (96.0 enter / 112.0 keep) on modern protocol.
+        let at_96 = Location::new(96.5, 65.0, 0.5, 0.0, 0.0, true);
+        let at_96_1 = Location::new(96.6, 65.0, 0.5, 0.0, 0.0, true);
+        let at_112 = Location::new(112.5, 65.0, 0.5, 0.0, 0.0, true);
+        let at_112_1 = Location::new(112.6, 65.0, 0.5, 0.0, 0.0, true);
+        assert!(npc_within_track_radius_for_viewer(
+            spawn, at_96, false, 779, 8.0
+        ));
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, at_96_1, false, 779, 8.0
+        ));
+        assert!(npc_within_track_radius_for_viewer(
+            spawn, at_96_1, true, 779, 8.0
+        ));
+        assert!(npc_within_track_radius_for_viewer(
+            spawn, at_112, true, 779, 8.0
+        ));
+        assert!(!npc_within_track_radius_for_viewer(
+            spawn, at_112_1, true, 779, 8.0
         ));
     }
 

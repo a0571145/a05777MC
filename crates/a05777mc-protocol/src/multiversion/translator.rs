@@ -1077,6 +1077,40 @@ impl VersionTranslator {
                         return Ok(vec![(0x1C, w.into_inner())]);
                     }
                 }
+                PlayClientbound::EntityProperties {
+                    entity_id,
+                    properties,
+                } => {
+                    if properties
+                        .iter()
+                        .any(|prop| is_modern_only_scale_attribute(&prop.key))
+                    {
+                        let kept = properties
+                            .iter()
+                            .filter(|prop| !is_modern_only_scale_attribute(&prop.key))
+                            .count();
+                        if kept == 0 {
+                            return Ok(Vec::new());
+                        }
+                        let mut w = PacketWriter::new();
+                        w.write_varint(entity_id.0);
+                        w.write_i32(kept as i32);
+                        for prop in properties
+                            .iter()
+                            .filter(|prop| !is_modern_only_scale_attribute(&prop.key))
+                        {
+                            w.write_string(&prop.key);
+                            w.write_f64(prop.value);
+                            w.write_varint(prop.modifiers.len() as i32);
+                            for m in &prop.modifiers {
+                                w.write_uuid(&m.uuid);
+                                w.write_f64(m.amount);
+                                w.write_i8(m.operation);
+                            }
+                        }
+                        return Ok(vec![(0x20, w.into_inner())]);
+                    }
+                }
                 PlayClientbound::CloseWindow { window_id } => {
                     self.carried_item = None;
                     self.window_slot_cache.remove(window_id);
@@ -2191,14 +2225,24 @@ impl VersionTranslator {
                         out.push((ids.entity_properties, w.into_inner()));
                     }
                 } else {
+                    let kept = properties
+                        .iter()
+                        .filter(|prop| !is_modern_only_scale_attribute(&prop.key))
+                        .count();
+                    if kept == 0 && !properties.is_empty() {
+                        return Ok(Vec::new());
+                    }
                     let mut w = PacketWriter::new();
                     w.write_varint(entity_id.0);
                     if ver.protocol >= 755 {
-                        w.write_varint(properties.len() as i32);
+                        w.write_varint(kept as i32);
                     } else {
-                        w.write_i32(properties.len() as i32);
+                        w.write_i32(kept as i32);
                     }
-                    for prop in properties {
+                    for prop in properties
+                        .iter()
+                        .filter(|prop| !is_modern_only_scale_attribute(&prop.key))
+                    {
                         let wire_key = map_attribute_key_to_string(&prop.key, ver);
                         w.write_string(&wire_key);
                         w.write_f64(prop.value);
@@ -6422,6 +6466,14 @@ const fn dimension_registry_index(dim: Dimension) -> i32 {
         Dimension::Nether => 1,
         Dimension::End => 2,
     }
+}
+
+#[inline]
+fn is_modern_only_scale_attribute(key: &str) -> bool {
+    matches!(
+        key,
+        "scale" | "generic.scale" | "minecraft:scale" | "minecraft:generic.scale"
+    )
 }
 
 fn map_attribute_key_to_string(key: &str, ver: ProtocolVersion) -> std::borrow::Cow<'_, str> {
@@ -13261,6 +13313,115 @@ mod tests {
             let _suff = crate::multiversion::nbt_text::read_text_component(&mut r, ver).unwrap();
             assert_eq!(r.read_varint().unwrap(), 1); // Visibility::Never
             assert_eq!(r.read_varint().unwrap(), 1); // CollisionRule::Never
+        }
+    }
+
+    #[test]
+    fn scale_entity_property_drops_pre_1_20_5_and_encodes_exact_ids_on_modern() {
+        let scale_pkt = PlayClientbound::EntityProperties {
+            entity_id: EntityId(77),
+            properties: vec![crate::packets::EntityProperty {
+                key: "minecraft:scale".to_string(),
+                value: 8.0,
+                modifiers: Vec::new(),
+            }],
+        };
+
+        // Pre-1.20.5 (< 766): drop scale-only EntityProperties cleanly across all aliases.
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_16_4, // 1.16.4 / 1.16.5 (protocol 754)
+            ProtocolVersion::V1_20_4,
+        ] {
+            let mut tr = VersionTranslator::new(ver);
+            for alias in [
+                "scale",
+                "generic.scale",
+                "minecraft:scale",
+                "minecraft:generic.scale",
+            ] {
+                let pkt = PlayClientbound::EntityProperties {
+                    entity_id: EntityId(77),
+                    properties: vec![crate::packets::EntityProperty {
+                        key: alias.to_string(),
+                        value: 8.0,
+                        modifiers: Vec::new(),
+                    }],
+                };
+                let frames = tr.encode_play_clientbound(&pkt).unwrap();
+                assert!(
+                    frames.is_empty(),
+                    "expected `{alias}` EntityProperties to be dropped on {ver} (proto {}), got {frames:?}",
+                    ver.protocol
+                );
+            }
+
+            // Mixed properties: filter out scale while preserving legacy-valid attributes.
+            let mixed = PlayClientbound::EntityProperties {
+                entity_id: EntityId(77),
+                properties: vec![
+                    crate::packets::EntityProperty {
+                        key: "minecraft:scale".to_string(),
+                        value: 8.0,
+                        modifiers: Vec::new(),
+                    },
+                    crate::packets::EntityProperty {
+                        key: "generic.maxHealth".to_string(),
+                        value: 20.0,
+                        modifiers: Vec::new(),
+                    },
+                ],
+            };
+            let frames = tr.encode_play_clientbound(&mixed).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, ver.clientbound_ids().entity_properties);
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 77);
+            let count = if ver.protocol >= 755 {
+                r.read_varint().unwrap()
+            } else {
+                r.read_i32().unwrap()
+            };
+            assert_eq!(count, 1);
+            let expected_key = if ver.protocol >= 735 {
+                "minecraft:generic.max_health"
+            } else {
+                "generic.maxHealth"
+            };
+            assert_eq!(r.read_string().unwrap(), expected_key);
+            assert!((r.read_f64().unwrap() - 20.0).abs() < f64::EPSILON);
+            assert_eq!(r.read_varint().unwrap(), 0);
+            assert_eq!(r.remaining(), 0);
+        }
+
+        // 1.20.5+ (>= 766): exact packet ID & exact VarInt attribute registry ID.
+        for (ver, expected_attr_id) in [
+            (ProtocolVersion::V1_20_6, 19),  // 1.20.5 / 1.20.6 (protocol 766)
+            (ProtocolVersion::V1_21_4, 24),  // 1.21.4 (protocol 769)
+            (ProtocolVersion::V1_21_11, 25), // 1.21.11 (protocol 774)
+            (ProtocolVersion::V26_4_1, 30),  // 26.4.1 (protocol 779)
+        ] {
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&scale_pkt).unwrap();
+            assert_eq!(frames.len(), 1, "expected 1 frame on {ver}");
+            assert_eq!(
+                frames[0].0,
+                ver.clientbound_ids().entity_properties,
+                "unexpected EntityProperties packet ID on {ver}"
+            );
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 77);
+            assert_eq!(r.read_varint().unwrap(), 1);
+            assert_eq!(
+                r.read_varint().unwrap(),
+                expected_attr_id,
+                "unexpected minecraft:scale attribute ID on {ver} (proto {})",
+                ver.protocol
+            );
+            assert!((r.read_f64().unwrap() - 8.0).abs() < f64::EPSILON);
+            assert_eq!(r.read_varint().unwrap(), 0);
+            assert_eq!(r.remaining(), 0);
         }
     }
 }

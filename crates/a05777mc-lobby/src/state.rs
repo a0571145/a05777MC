@@ -41,9 +41,8 @@ pub const HOTBAR_SLOT_STATS: u8 = (SLOT_STATS - 36) as u8;
 /// 0-indexed hotbar slot (`0..=8`) holding the lobby Player Visibility dye.
 pub const HOTBAR_SLOT_VISIBILITY: u8 = (SLOT_VISIBILITY - 36) as u8;
 
-/// Maximum 3D interaction reach (in blocks) allowed for clicking a Main Lobby NPC.
+/// Base maximum 3D interaction reach (in blocks) allowed for clicking a `1×` Main Lobby NPC.
 pub const LOBBY_NPC_MAX_REACH: f64 = 6.5;
-const LOBBY_NPC_MAX_REACH_SQ: f64 = LOBBY_NPC_MAX_REACH * LOBBY_NPC_MAX_REACH;
 
 /// Per-player cooldown between lobby visibility dye toggles (`500ms` / 10 ticks).
 pub const VISIBILITY_TOGGLE_COOLDOWN: Duration = Duration::from_millis(500);
@@ -178,6 +177,7 @@ pub struct SpawnedLobbyNpc {
     pub entity_id: EntityId,
     pub action: String,
     pub location: Location,
+    pub scale: f32,
     pub look_at_players: bool,
     pub base_hologram_lines: Vec<String>,
     pub hologram_entity_ids: Vec<EntityId>,
@@ -267,12 +267,21 @@ impl LobbyRuntime {
 
         for npc_cfg in &cfg.npcs {
             let loc = npc_cfg.to_location();
-            let rendered_lines = render_npc_hologram_lines(
-                &npc_cfg.hologram_lines,
-                &npc_cfg.action,
-                bw_api.as_deref(),
-                lang,
-            );
+            let scale = if npc_cfg.scale.is_finite() {
+                npc_cfg.scale.clamp(0.0625, 16.0)
+            } else {
+                1.0
+            };
+            let rendered_lines = if npc_cfg.hologram_lines.is_empty() {
+                Vec::new()
+            } else {
+                render_npc_hologram_lines(
+                    &npc_cfg.hologram_lines,
+                    &npc_cfg.action,
+                    bw_api.as_deref(),
+                    lang,
+                )
+            };
 
             let (skin_value, skin_signature) = crate::npc_skins::resolve_lobby_npc_skin(
                 &npc_cfg.id,
@@ -289,16 +298,21 @@ impl LobbyRuntime {
                 skin_signature,
                 hologram_lines: rendered_lines.clone(),
                 look_at_players: npc_cfg.look_at_players,
+                scale,
             };
             let entity_id = server.spawn_npc(spec);
 
-            let holo_loc = Location::new(loc.x, loc.y + 2.2, loc.z, 0.0, 0.0, false);
-            let holo_ids = server.spawn_hologram(HologramSpec::new(
-                format!("lobby_holo_{}", npc_cfg.id),
-                &cfg.world_name,
-                holo_loc,
-                rendered_lines.clone(),
-            ));
+            let holo_ids = if npc_cfg.hologram_lines.is_empty() || rendered_lines.is_empty() {
+                Vec::new()
+            } else {
+                let holo_loc = Location::new(loc.x, loc.y + 2.2, loc.z, 0.0, 0.0, false);
+                server.spawn_hologram(HologramSpec::new(
+                    format!("lobby_holo_{}", npc_cfg.id),
+                    &cfg.world_name,
+                    holo_loc,
+                    rendered_lines.clone(),
+                ))
+            };
 
             spawned.push(SpawnedLobbyNpc {
                 id: npc_cfg.id.clone(),
@@ -306,6 +320,7 @@ impl LobbyRuntime {
                 entity_id,
                 action: npc_cfg.action.clone(),
                 location: loc,
+                scale,
                 look_at_players: npc_cfg.look_at_players,
                 base_hologram_lines: npc_cfg.hologram_lines.clone(),
                 hologram_entity_ids: holo_ids,
@@ -356,8 +371,10 @@ impl LobbyRuntime {
         }
     }
 
-    /// Rotates NPCs with `look_at_players == true` toward the nearest player within 10 blocks,
-    /// emitting packets only when the protocol-quantized `(yaw_byte, pitch_byte)` changes.
+    /// Rotates NPCs with `look_at_players == true` toward the nearest player within tracking
+    /// radius (`10` blocks for `1×` NPCs, expanded up to `30` blocks for scaled NPCs with
+    /// `scale > 1.5`), emitting packets only when the protocol-quantized `(yaw_byte, pitch_byte)`
+    /// changes.
     pub fn update_npc_looks(&self, server: &dyn ServerHandle) {
         let world_name = self.world_name();
         let lobby_players = server.online_players_in_world(&world_name);
@@ -370,15 +387,29 @@ impl LobbyRuntime {
             if !npc.look_at_players {
                 continue;
             }
+            let max_radius = if npc.scale > 1.5 {
+                10.0 * f64::from(npc.scale.clamp(1.0, 3.0))
+            } else {
+                10.0
+            };
+            let max_dist_sq = max_radius * max_radius;
             let mut best: Option<(f64, Location)> = None;
             for p in &lobby_players {
                 let dist_sq = npc.location.distance_squared(&p.location);
-                if dist_sq <= 100.0 && best.as_ref().is_none_or(|(b, _)| dist_sq < *b) {
+                if dist_sq <= max_dist_sq && best.as_ref().is_none_or(|(b, _)| dist_sq < *b) {
                     best = Some((dist_sq, p.location));
                 }
             }
             if let Some((_, target)) = best {
-                let (yaw, pitch) = look_angles(npc.location, target);
+                let (yaw, pitch) = if npc.scale > 1.5 {
+                    let mut npc_eye = npc.location;
+                    npc_eye.y += 1.62 * f64::from(npc.scale.clamp(1.0, 16.0));
+                    let mut player_eye = target;
+                    player_eye.y += 1.62;
+                    look_angles(npc_eye, player_eye)
+                } else {
+                    look_angles(npc.location, target)
+                };
                 let yaw_byte = angle_to_byte(yaw);
                 let pitch_byte = angle_to_byte(pitch);
                 if yaw_byte != npc.last_yaw_byte || pitch_byte != npc.last_pitch_byte {
@@ -930,6 +961,16 @@ impl LobbyRuntime {
         }
 
         match action {
+            "" | "none" => {}
+            "statue" | "monument" => {
+                let _ = server.send_message(
+                    uuid,
+                    ChatComponent::from_legacy_str(lang.tr(
+                        "§d§l✦ a05777 §7— §f欢迎来到 a05777MC 起床战争大厅！",
+                        "§d§l✦ a05777 §7— §fWelcome to the a05777MC BedWars Lobby!",
+                    )),
+                );
+            }
             "stats" => {
                 self.send_stats_and_leaderboard(server, services, uuid);
             }
@@ -1110,16 +1151,16 @@ impl LobbyRuntime {
             .map(|(action, _)| action)
     }
 
-    /// Maps an NPC `EntityId` or `npc_id` string to its `(id, action, location)`.
+    /// Maps an NPC `EntityId` or `npc_id` string to its `(id, action, location, scale)`.
     pub fn resolve_npc_click_target(
         &self,
         entity_id: EntityId,
         npc_id: Option<&str>,
-    ) -> Option<(String, String, Location)> {
+    ) -> Option<(String, String, Location, f32)> {
         let npcs = self.npcs.read();
         npcs.iter()
             .find(|n| n.entity_id == entity_id || npc_id.is_some_and(|id| id == n.id))
-            .map(|n| (n.id.clone(), n.action.clone(), n.location))
+            .map(|n| (n.id.clone(), n.action.clone(), n.location, n.scale))
     }
 
     /// Maps an NPC `EntityId` or `npc_id` string to its `(action, location)`.
@@ -1129,7 +1170,7 @@ impl LobbyRuntime {
         npc_id: Option<&str>,
     ) -> Option<(String, Location)> {
         self.resolve_npc_click_target(entity_id, npc_id)
-            .map(|(_, action, loc)| (action, loc))
+            .map(|(_, action, loc, _)| (action, loc))
     }
 
     /// Enforces [`NPC_CLICK_COOLDOWN`] per `(uuid, npc_id)`. Returns `true` when the click is
@@ -1154,11 +1195,17 @@ impl LobbyRuntime {
             .retain(|(player_uuid, _), _| *player_uuid != uuid);
     }
 
-    /// Returns `true` when `player_loc` is within [`LOBBY_NPC_MAX_REACH`] (`<= 6.5` blocks) of
-    /// `npc_loc`.
-    pub fn is_within_npc_reach(player_loc: Location, npc_loc: Location) -> bool {
+    /// Returns `true` when `player_loc` is within scaled interaction reach
+    /// (`LOBBY_NPC_MAX_REACH + (scale - 1.0).max(0.0) * 1.5` blocks) of `npc_loc`.
+    pub fn is_within_npc_reach(player_loc: Location, npc_loc: Location, scale: f32) -> bool {
+        let clamped_scale = if scale.is_finite() {
+            f64::from(scale.clamp(0.0625, 16.0))
+        } else {
+            1.0
+        };
+        let max_reach = LOBBY_NPC_MAX_REACH + (clamped_scale - 1.0).max(0.0) * 1.5;
         let dist_sq = player_loc.distance_squared(&npc_loc);
-        dist_sq.is_finite() && dist_sq <= LOBBY_NPC_MAX_REACH_SQ
+        dist_sq.is_finite() && dist_sq <= max_reach * max_reach
     }
 }
 

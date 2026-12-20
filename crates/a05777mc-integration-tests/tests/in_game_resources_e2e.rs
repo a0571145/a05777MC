@@ -24,7 +24,7 @@ use a05777mc_protocol::{
 };
 use a05777mc_server::ServerBuilder;
 use a05777mc_types::{
-    hide_flags, offline_uuid, CustomPotionEffect, ItemStack, ServerConfig, Slot,
+    hide_flags, offline_uuid, CustomPotionEffect, EntityId, ItemStack, ServerConfig, Slot,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -143,17 +143,47 @@ async fn login_wait_lobby_with_meta(
     addr: SocketAddr,
     ver: ProtocolVersion,
     name: &str,
+    expected_npc_eids: &HashSet<EntityId>,
 ) -> anyhow::Result<(MockMcClient, Vec<DecodedClientbound>)> {
     let mut client = MockMcClient::connect_and_login_version(addr, ver, name).await?;
-    let (_, initial) = client
-        .recv_until_with_meta(Duration::from_secs(5), true, |d| {
-            matches!(d.packet, PlayClientbound::PlayerListHeaderAndFooter { .. }).then_some(())
+    let mut saw_header = false;
+    let mut saw_statue_chunk = false;
+    let mut seen_npcs: HashSet<EntityId> = HashSet::new();
+    let (trigger, mut all) = client
+        .recv_until_with_meta(Duration::from_secs(6), true, |d| {
+            match &d.packet {
+                PlayClientbound::PlayerListHeaderAndFooter { .. } => {
+                    saw_header = true;
+                }
+                PlayClientbound::ChunkData {
+                    chunk_x: 0,
+                    chunk_z: 4,
+                    ..
+                } => {
+                    saw_statue_chunk = true;
+                }
+                PlayClientbound::SpawnPlayer { entity_id, .. }
+                    if expected_npc_eids.contains(entity_id) =>
+                {
+                    seen_npcs.insert(*entity_id);
+                }
+                _ => {}
+            }
+            (saw_header && saw_statue_chunk && seen_npcs.len() == expected_npc_eids.len())
+                .then(|| d.clone())
         })
-        .await?;
-    let mut all = initial;
+        .await
+        .with_context(|| {
+            format!(
+                "{name} ({ver}): timed out waiting for lobby join (header={saw_header}, statue_chunk={saw_statue_chunk}, npcs={}/{})",
+                seen_npcs.len(),
+                expected_npc_eids.len()
+            )
+        })?;
+    all.push(trigger);
     all.extend(
         client
-            .collect_for_with_meta(Duration::from_millis(350), true)
+            .collect_for_with_meta(Duration::from_millis(250), true)
             .await?,
     );
     Ok((client, all))
@@ -299,7 +329,10 @@ fn assert_custom_potion_effect(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> anyhow::Result<()> {
     let env = prepare_resource_env()?;
-    let srv_cfg = base_server_config(&env.plugins_dir);
+    let mut srv_cfg = base_server_config(&env.plugins_dir);
+    // Cover chunk (0, 4) so 1.20.5+ clients track the 8x founder statue at z=66.5 from Spawn,
+    // while < 1.20.5 clients prove 48-block distance scoping keeps it untracked even when loaded.
+    srv_cfg.world.view_distance = 4;
 
     let lobby_plugin = LobbyPlugin::with_config_path(env.lobby_toml.clone());
     let lobby_rt = lobby_plugin.runtime();
@@ -315,6 +348,16 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
     let addr = server.local_addr();
     let handle = server.server_handle();
 
+    let active_npcs = lobby_rt.active_npcs();
+    assert_eq!(active_npcs.len(), 8, "expected 8 Lobby NPCs");
+    let all_npc_eids: HashSet<EntityId> = active_npcs.iter().map(|n| n.entity_id).collect();
+    let legacy_npc_eids: HashSet<EntityId> = active_npcs
+        .iter()
+        .filter(|n| n.id != "bw_founder_statue")
+        .map(|n| n.entity_id)
+        .collect();
+    assert_eq!(legacy_npc_eids.len(), 7, "expected 7 northern Lobby NPCs");
+
     let versions = [
         (ProtocolVersion::V1_8_9, "LobV189"),
         (ProtocolVersion::V1_11_2, "LobV1112"),
@@ -326,8 +369,17 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
     ];
 
     // Connect Player A (1.8.9) first so A is already in bw_lobby holding slot 0 (Compass with NBT)
-    let (mut client_a, mut pkts_a) =
-        login_wait_lobby_with_meta(addr, versions[0].0, versions[0].1).await?;
+    let (mut client_a, mut pkts_a) = login_wait_lobby_with_meta(
+        addr,
+        versions[0].0,
+        versions[0].1,
+        if versions[0].0.protocol >= 766 {
+            &all_npc_eids
+        } else {
+            &legacy_npc_eids
+        },
+    )
+    .await?;
     let uuid_a = client_a.uuid().expect("player A uuid");
     let eid_a = handle.get_player(uuid_a).expect("player A snap").entity_id;
     assert_eq!(handle.player_world(uuid_a).as_deref(), Some("bw_lobby"));
@@ -336,7 +388,12 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
     let mut others: Vec<(ProtocolVersion, &'static str, MockMcClient, Vec<DecodedClientbound>)> =
         Vec::with_capacity(versions.len() - 1);
     for &(ver, name) in &versions[1..] {
-        let (c, pkts) = login_wait_lobby_with_meta(addr, ver, name).await?;
+        let expected_eids = if ver.protocol >= 766 {
+            &all_npc_eids
+        } else {
+            &legacy_npc_eids
+        };
+        let (c, pkts) = login_wait_lobby_with_meta(addr, ver, name, expected_eids).await?;
         let u = c.uuid().expect("client uuid");
         assert_eq!(
             handle.player_world(u).as_deref(),
@@ -356,9 +413,6 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
         Vec::with_capacity(versions.len());
     clients.push((versions[0].0, versions[0].1, client_a, pkts_a));
     clients.extend(others);
-
-    let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 7, "expected 7 Lobby NPCs");
 
     // 1. Verify ALL 7 clients received all 4 Lobby hotbar items with Chinese display_name, lore, hide_flags,
     //    AND `_a05777mc_npcs` team with nameTagVisibility == "never", AND NPC `listed == false` on >= 761.
@@ -398,7 +452,9 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
             );
         }
 
-        // Verify `_a05777mc_npcs` team with nameTagVisibility == "never" covers all 7 NPCs
+        // Verify `_a05777mc_npcs` team with nameTagVisibility == "never" covers every tracked NPC:
+        // `< 766` tracks only the 7 northern NPCs within 48 blocks at Spawn, while `>= 766` tracks
+        // all 8 including `bw_founder_statue` (`scale = 8.0`, 66 <= 96 blocks).
         let (team_vis, team_members) = collect_npc_team_members(pkts);
         assert_eq!(
             team_vis.as_deref(),
@@ -407,21 +463,27 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
         );
         for npc in &active_npcs {
             let npc_profile = format!("NPC_{}", npc.entity_id.0);
-            assert!(
+            let should_track = ver.protocol >= 766 || npc.id != "bw_founder_statue";
+            assert_eq!(
                 team_members.contains(&npc_profile),
-                "{name} ({ver}): NPC {npc_profile} missing from _a05777mc_npcs team: {team_members:?}"
+                should_track,
+                "{name} ({ver}): unexpected _a05777mc_npcs team membership for {} ({npc_profile}): {team_members:?}",
+                npc.id
             );
         }
 
-        // Verify PlayerInfoUpdate `listed == false` for NPCs and `listed == true` for real players on >= 761
+        // Verify PlayerInfoUpdate `listed == false` for tracked NPCs and `listed == true` for real players on >= 761
         if ver.uses_player_info_update() {
             let listed_map = collect_player_list_listed(pkts);
             for npc in &active_npcs {
                 let npc_profile = format!("NPC_{}", npc.entity_id.0);
+                let expected_listed =
+                    (ver.protocol >= 766 || npc.id != "bw_founder_statue").then_some(false);
                 assert_eq!(
                     listed_map.get(&npc_profile).copied(),
-                    Some(false),
-                    "{name} ({ver}): expected NPC {npc_profile} to have listed==false in PlayerInfoUpdate"
+                    expected_listed,
+                    "{name} ({ver}): unexpected PlayerInfoUpdate listed state for {} ({npc_profile})",
+                    npc.id
                 );
             }
             assert_eq!(

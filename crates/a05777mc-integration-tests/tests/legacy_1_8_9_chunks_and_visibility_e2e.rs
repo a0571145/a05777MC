@@ -1036,7 +1036,7 @@ async fn legacy_1_8_9_corrupt_mca_chunk_falls_back_to_valid_loaded_empty_chunk()
 
 /// 8. Regression test for the 1.8.9 mid-air floating banner leak across `bw_lobby` -> BedWars
 ///    arena (`sunspire`) transfers:
-///    - Real rebuilt `maps/bw_lobby/` contains 21 `STANDING_BANNER` TileEntities (`action = 6`),
+///    - Real rebuilt `maps/bw_lobby/` contains 27 `STANDING_BANNER` TileEntities (`action = 6`),
 ///      while `maps/arenas/sunspire/` contains 0 banners.
 ///    - Transferring a 1.8.9 (`protocol 47`) client between distinct same-dimension Overworld
 ///      worlds MUST emit cross-dimension `Respawn(Nether) -> Respawn(Overworld)` to force
@@ -1091,7 +1091,7 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     std::fs::write(arenas_dir.join("sunspire.toml"), &rewritten_sunspire)?;
     let sunspire_cfg: ArenaConfig = toml::from_str(&rewritten_sunspire)?;
 
-    // view_distance = 6 covers bw_lobby banner chunks (-2..=2, -4..=1) completely
+    // view_distance = 6 covers bw_lobby banner chunks (-2..=2, -4..=3) completely
     let mut cfg = base_189_config(6);
     cfg.world.level_name = "world".to_string();
     cfg.world.lobby_world = Some("bw_lobby".to_string());
@@ -1142,11 +1142,11 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     assert_eq!(snap_a.world, "bw_lobby");
     assert_eq!(snap_b.world, "bw_lobby");
 
-    // Confirm `bw_lobby` delivered ALL 21 standing Banner TileEntities (`action = 6`)
+    // Confirm `bw_lobby` delivered ALL 27 standing Banner TileEntities (`action = 6`)
     let lobby_banner_count = sim_a.tile_entities.values().filter(|&&a| a == 6).count();
     assert_eq!(
-        lobby_banner_count, 21,
-        "rebuilt bw_lobby must deliver all 21 Banner UpdateBlockEntity (action=6) packets to 1.8.9"
+        lobby_banner_count, 27,
+        "rebuilt bw_lobby must deliver all 27 Banner UpdateBlockEntity (action=6) packets to 1.8.9"
     );
     assert!(
         sim_a.scoreboard_teams.contains_key("_a05777mc_npcs"),
@@ -1391,7 +1391,7 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     );
 
     // 4. Leave arena back to `bw_lobby` -> verify double-Respawn bounce cleans arena & reloads
-    //    all 21 `bw_lobby` banners cleanly with 0 in-place overwrites!
+    //    all 27 `bw_lobby` banners cleanly with 0 in-place overwrites!
     bw_api.leave_arena(snap_a.uuid)?;
     let (back_pos, mut back_pkts) = c_a
         .recv_until(Duration::from_secs(5), true, |pkt| {
@@ -1421,8 +1421,8 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     );
     assert_eq!(
         sim_a.tile_entities.values().filter(|&&a| a == 6).count(),
-        21,
-        "returning to bw_lobby must cleanly reload all 21 bw_lobby Banner TileEntities"
+        27,
+        "returning to bw_lobby must cleanly reload all 27 bw_lobby Banner TileEntities"
     );
     assert_eq!(sim_a.in_place_overwrites, 0);
     assert!(sim_a.duplicate_team_creates.is_empty());

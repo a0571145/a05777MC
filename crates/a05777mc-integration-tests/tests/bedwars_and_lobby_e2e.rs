@@ -177,7 +177,7 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
     assert_eq!(handle.player_world(legacy_uuid).as_deref(), Some("bw_lobby"));
     assert_eq!(handle.player_world(modern_uuid).as_deref(), Some("bw_lobby"));
 
-    // 1. Verify hotbar items, Chinese sidebar scoreboard, 7 Main Lobby NPCs, and holograms arrived on both clients
+    // 1. Verify hotbar items, Chinese sidebar scoreboard, 8 Main Lobby NPCs, and holograms arrived on both clients
     for (label, pkts) in [("1.8.9", &legacy_pkts), ("1.21.4", &modern_pkts)] {
         let has_scoreboard = pkts.iter().any(|p| {
             matches!(
@@ -267,9 +267,9 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         );
     }
 
-    // Verify all 7 Chinese NPCs spawned in LobbyRuntime
+    // Verify all 8 Chinese NPCs (including 8x a05777 founder statue) spawned in LobbyRuntime
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 7, "expected 7 Main Lobby NPCs");
+    assert_eq!(npcs.len(), 8, "expected 8 Main Lobby NPCs");
     for expected_name in [
         "起床战争 · 单人",
         "起床战争 · 双人",
@@ -278,6 +278,7 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         "战绩与排行榜",
         "快捷购买与装饰",
         "极速起床",
+        "a05777",
     ] {
         assert!(
             npcs.iter().any(|n| n.name.contains(expected_name)),

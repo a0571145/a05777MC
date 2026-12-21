@@ -889,9 +889,10 @@ impl AuthState {
 
     /// Returns `true` if password authentication should be enforced for `server`.
     pub(crate) fn is_active(&self, server: &dyn ServerHandle) -> bool {
+        let srv_cfg = server.config();
         self.config
             .read()
-            .is_active_for_server(server.config().network.online_mode)
+            .is_active_for_server(srv_cfg.network.online_mode, srv_cfg.bungeecord.enabled)
     }
 
     /// Returns `true` iff authentication is inactive OR `uuid` has an active authenticated session

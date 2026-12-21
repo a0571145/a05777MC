@@ -95,6 +95,11 @@ pub struct AuthConfig {
     #[serde(default)]
     pub require_in_online_mode: bool,
 
+    /// Whether to require password authentication even when BungeeCord/Velocity proxy mode
+    /// (`bungeecord.enabled = true`) is active.
+    #[serde(default)]
+    pub require_in_bungeecord_mode: bool,
+
     /// Minimum password length in Unicode scalar values (clamped to `4..=64`).
     #[serde(default = "default_min_password_length")]
     pub min_password_length: usize,
@@ -173,6 +178,7 @@ impl Default for AuthConfig {
         Self {
             enabled: true,
             require_in_online_mode: false,
+            require_in_bungeecord_mode: false,
             min_password_length: default_min_password_length(),
             max_password_length: default_max_password_length(),
             forbid_username_as_password: true,
@@ -269,9 +275,22 @@ impl AuthConfig {
         })
     }
 
-    /// Returns `true` if authentication should be enforced for the server's online/offline mode.
-    pub fn is_active_for_server(&self, online_mode: bool) -> bool {
-        self.enabled && (!online_mode || self.require_in_online_mode)
+    /// Returns `true` if authentication should be enforced for the server's network/proxy mode.
+    ///
+    /// Automatically skips enforcement when `bungeecord_enabled` is `true` (unless
+    /// `require_in_bungeecord_mode` is set) or when `online_mode` is `true` (unless
+    /// `require_in_online_mode` is set).
+    pub fn is_active_for_server(&self, online_mode: bool, bungeecord_enabled: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if bungeecord_enabled && !self.require_in_bungeecord_mode {
+            return false;
+        }
+        if online_mode && !self.require_in_online_mode {
+            return false;
+        }
+        true
     }
 
     /// Returns the effective session TTL in seconds (`0` when sessions are disabled).
@@ -294,6 +313,7 @@ mod tests {
         let cfg = AuthConfig::default();
         assert!(cfg.enabled);
         assert!(!cfg.require_in_online_mode);
+        assert!(!cfg.require_in_bungeecord_mode);
         assert_eq!(cfg.min_password_length, 6);
         assert_eq!(cfg.max_password_length, 64);
         assert!(cfg.forbid_username_as_password);
@@ -392,6 +412,7 @@ mod tests {
         assert_eq!(cfg.auth_timeout_seconds, 120);
         assert!(cfg.enabled);
         assert!(!cfg.require_in_online_mode);
+        assert!(!cfg.require_in_bungeecord_mode);
         assert_eq!(cfg.min_password_length, 6);
         assert_eq!(cfg.pbkdf2_iterations, 120_000);
         assert_eq!(
@@ -428,17 +449,39 @@ mod tests {
 
     #[test]
     fn is_active_for_server_matrix() {
-        let mut cfg = AuthConfig::default();
-        assert!(cfg.is_active_for_server(false));
-        assert!(!cfg.is_active_for_server(true));
+        // Explicit spot checks for common deployment modes.
+        let default_cfg = AuthConfig::default();
+        assert!(default_cfg.is_active_for_server(false, false)); // Standalone offline: active
+        assert!(!default_cfg.is_active_for_server(true, false)); // Standalone online: auto-skip
+        assert!(!default_cfg.is_active_for_server(false, true)); // BungeeCord proxy: auto-skip
+        assert!(!default_cfg.is_active_for_server(true, true)); // Online + BungeeCord: auto-skip
 
-        cfg.require_in_online_mode = true;
-        assert!(cfg.is_active_for_server(false));
-        assert!(cfg.is_active_for_server(true));
-
-        cfg.enabled = false;
-        assert!(!cfg.is_active_for_server(false));
-        assert!(!cfg.is_active_for_server(true));
+        // Exhaustive 2x2x2x2x2 matrix covering enabled, online_mode/require_in_online_mode,
+        // and bungeecord_enabled/require_in_bungeecord_mode.
+        for enabled in [false, true] {
+            for require_in_online_mode in [false, true] {
+                for require_in_bungeecord_mode in [false, true] {
+                    let cfg = AuthConfig {
+                        enabled,
+                        require_in_online_mode,
+                        require_in_bungeecord_mode,
+                        ..AuthConfig::default()
+                    };
+                    for online_mode in [false, true] {
+                        for bungeecord_enabled in [false, true] {
+                            let expected = enabled
+                                && (!online_mode || require_in_online_mode)
+                                && (!bungeecord_enabled || require_in_bungeecord_mode);
+                            assert_eq!(
+                                cfg.is_active_for_server(online_mode, bungeecord_enabled),
+                                expected,
+                                "mismatch for enabled={enabled}, require_in_online_mode={require_in_online_mode}, require_in_bungeecord_mode={require_in_bungeecord_mode}, online_mode={online_mode}, bungeecord_enabled={bungeecord_enabled}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

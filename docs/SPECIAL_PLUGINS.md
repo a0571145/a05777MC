@@ -106,11 +106,11 @@ To work around that, `ServerHandle::set_player_skin` sends a brief dimension hop
 
 Implemented in [crates/a05777mc-auth/src/lib.rs](../crates/a05777mc-auth/src/lib.rs). It reads [config/auth.toml](../config/auth.toml) (all fields documented in [CONFIGURATION.md](./CONFIGURATION.md#27-configauthtoml-a05777mc-auth)) and persists accounts in `data/auth.json` using atomic temp-file replacement, Unix `0o600` permissions, and corrupt-file write protection (backing up unreadable files before locking writes).
 
-### 5.1 Online-Mode Auto-Skip and BungeeCord Note
+### 5.1 Online-Mode & BungeeCord Auto-Disable
 
 - **Online mode (`online_mode = true`)**: `a05777mc-auth` skips password prompts automatically unless `require_in_online_mode = true` in `config/auth.toml`.
-- **Offline mode (`online_mode = false`)**: Enabled by default so players register and log in before interacting with the server. Disable with `--no-auth` or `enabled = false` in `config/auth.toml`.
-- **BungeeCord / Waterfall (`--bungeecord`)**: Enabling BungeeCord mode automatically sets `network.online_mode = false`. If the upstream proxy already performs Mojang authentication, or on downstream BedWars/game servers behind an auth lobby, start with `--no-auth` or set `enabled = false` in `config/auth.toml`.
+- **Standalone offline mode (`online_mode = false`, `bungeecord.enabled = false`)**: Enabled by default so players register and log in before interacting with the server. Disable with `--no-auth` or `enabled = false` in `config/auth.toml`.
+- **BungeeCord / Waterfall / Velocity (`bungeecord.enabled = true` or `--bungeecord`)**: `a05777mc-auth` automatically disables itself by default (`require_in_bungeecord_mode = false`), so proxy-authenticated servers and downstream BedWars/game sub-servers no longer need `--no-auth`. Set `require_in_bungeecord_mode = true` in `config/auth.toml` only on a dedicated offline proxy AuthLobby server (forwarded client IPs from the proxy are used for per-IP registration limits and same-IP session resume).
 
 ### 5.2 Password Hashing, Lockdown & Session Resume
 

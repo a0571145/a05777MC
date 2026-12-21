@@ -1,8 +1,8 @@
-# BungeeCord / Waterfall Deployment & Developer Guide
+# BungeeCord / Waterfall / Velocity Deployment & Developer Guide
 
 **English** | [简体中文](zh-CN/BUNGEECORD.md)
 
-a05777MC supports BungeeCord and Waterfall IP forwarding, Mojang `textures` property forwarding, and all 14 `"BungeeCord"` plugin message subchannels (mapped to `"bungeecord:main"` automatically for `1.13+` clients).
+a05777MC supports BungeeCord, Waterfall, and Velocity (`legacy` forwarding) IP forwarding, Mojang `textures` property forwarding, and all 14 `"BungeeCord"` plugin message subchannels (mapped to `"bungeecord:main"` automatically for `1.13+` clients).
 
 > Source files:
 > - Handshake parser and plugin message codec: [bungeecord.rs](../crates/a05777mc-protocol/src/bungeecord.rs)
@@ -45,10 +45,28 @@ forward_forge_fml = false
 You can also toggle both flags from the command line:
 
 ```bash
-cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord --no-auth
+cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
 ```
 
-`network.online_mode` must stay `false` behind BungeeCord because Mojang authentication already happened on the proxy. With `bungeecord.enabled = true`, the backend extracts the client's real IP, UUID, and skin properties from the handshake's `server_address` field. Because `--bungeecord` sets `online_mode = false`, pass `--no-auth` (or set `enabled = false` in `config/auth.toml`) when the upstream proxy handles Mojang authentication or on downstream game servers behind an auth lobby.
+`network.online_mode` must stay `false` behind a proxy because Mojang authentication already happened at the proxy edge. With `bungeecord.enabled = true`, the backend extracts the client's real IP, UUID, and skin properties from the handshake's `server_address` field.
+
+The built-in `a05777mc-auth` plugin automatically disables itself when `bungeecord.enabled = true` (default `require_in_bungeecord_mode = false` in `config/auth.toml`), so proxy-authenticated servers and downstream game sub-servers no longer need `--no-auth`. Only set `require_in_bungeecord_mode = true` in `config/auth.toml` if this backend is a dedicated offline proxy AuthLobby server.
+
+### 1.3 Velocity (`legacy` Forwarding) & Verified Proxy Compatibility
+
+Velocity works out of the box when configured to use `legacy` BungeeCord forwarding in `velocity.toml`:
+
+```toml
+player-info-forwarding-mode = "legacy"
+```
+
+Verified live compatibility against real proxy builds:
+
+| Proxy | Forwarding Setting | Verified Client Versions | Notes |
+| :--- | :--- | :--- | :--- |
+| **BungeeCord** | `ip_forward: true` | `1.8.9–26.4.1` | Full IP/UUID/skin forwarding & all 14 plugin subchannels |
+| **Waterfall** | `ip_forward: true` | `1.8.9–26.2` | Verified up to Waterfall's highest supported protocol (`26.2`) |
+| **Velocity** | `player-info-forwarding-mode = "legacy"` | `1.8.9–26.4.1` | Use `legacy` forwarding mode (Velocity `modern` forwarding is not used) |
 
 ## 2. `trusted_proxies` CIDR Allowlist and Firewall Checklist
 

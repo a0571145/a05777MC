@@ -625,18 +625,26 @@ impl Plugin for AuthPlugin {
 
         *self.server.write() = Some(Arc::clone(&ctx.server));
 
-        // Warn operators when running behind BungeeCord/Velocity with auth still enabled so they
-        // remember to disable it on online-mode proxies or downstream BedWars sub-servers.
-        let server_cfg = ctx.server.config();
-        if server_cfg.bungeecord.enabled && self.state.is_active(&*ctx.server) {
-            let lang = server_cfg.language;
-            tracing::warn!(
-                "{}",
-                lang.tr(
-                    "检测到 bungeecord.enabled = true 且登录验证处于启用状态：如果前端使用正版代理，或本服为下游 BedWars 子服，请在 config/auth.toml 中设置 enabled = false 或启动时传入 --no-auth 以避免重复验证。",
-                    "bungeecord.enabled = true while password authentication is active: if running behind an online-mode proxy or as a downstream BedWars sub-server, set enabled = false in config/auth.toml or pass --no-auth to avoid duplicate login prompts.",
-                )
-            );
+        let srv_cfg = ctx.server.config();
+        if srv_cfg.bungeecord.enabled {
+            let lang = srv_cfg.language;
+            if !self.state.is_active(&*ctx.server) {
+                tracing::info!(
+                    "{}",
+                    lang.tr(
+                        "检测到 BungeeCord/Velocity 代理模式（bungeecord.enabled = true），a05777mc-auth 登录验证已自动停用；如需在独立离线登录大厅（AuthLobby）启用，请在 config/auth.toml 中设置 require_in_bungeecord_mode = true。",
+                        "BungeeCord/Velocity proxy mode detected (bungeecord.enabled = true): a05777mc-auth is automatically disabled. Set require_in_bungeecord_mode = true in config/auth.toml only on a dedicated offline AuthLobby server.",
+                    )
+                );
+            } else {
+                tracing::info!(
+                    "{}",
+                    lang.tr(
+                        "检测到 BungeeCord/Velocity 代理模式且 require_in_bungeecord_mode = true，a05777mc-auth 登录验证已启用，将使用代理转发的客户端真实 IP 进行限流与会话恢复。",
+                        "BungeeCord/Velocity proxy mode active with require_in_bungeecord_mode = true: a05777mc-auth is enabled using proxy-forwarded client IPs.",
+                    )
+                );
+            }
         }
 
         // Register cross-DSO `AuthApi` service scoped to this plugin.
@@ -748,6 +756,18 @@ mod tests {
             Self::finish(tmp, None, plugin, online_mode)
         }
 
+        fn with_config_bungeecord(
+            cfg: AuthConfig,
+            online_mode: bool,
+            bungeecord_enabled: bool,
+        ) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_path = tmp.path().join("auth.json");
+            let plugin = AuthPlugin::with_config(cfg, data_path);
+            plugin.set_sync_crypto(true);
+            Self::finish_with_mode(tmp, None, plugin, online_mode, bungeecord_enabled)
+        }
+
         fn with_config_async(cfg: AuthConfig, online_mode: bool) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let data_path = tmp.path().join("auth.json");
@@ -756,13 +776,27 @@ mod tests {
         }
 
         fn with_files(toml_content: &str, online_mode: bool) -> Self {
+            Self::with_files_bungeecord(toml_content, online_mode, false)
+        }
+
+        fn with_files_bungeecord(
+            toml_content: &str,
+            online_mode: bool,
+            bungeecord_enabled: bool,
+        ) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let config_path = tmp.path().join("auth.toml");
             let data_path = tmp.path().join("auth.json");
             std::fs::write(&config_path, toml_content).unwrap();
             let plugin = AuthPlugin::with_paths(&config_path, data_path);
             plugin.set_sync_crypto(true);
-            Self::finish(tmp, Some(config_path), plugin, online_mode)
+            Self::finish_with_mode(
+                tmp,
+                Some(config_path),
+                plugin,
+                online_mode,
+                bungeecord_enabled,
+            )
         }
 
         fn finish(
@@ -771,9 +805,20 @@ mod tests {
             plugin: AuthPlugin,
             online_mode: bool,
         ) -> Self {
+            Self::finish_with_mode(tmp, config_path, plugin, online_mode, false)
+        }
+
+        fn finish_with_mode(
+            tmp: tempfile::TempDir,
+            config_path: Option<PathBuf>,
+            plugin: AuthPlugin,
+            online_mode: bool,
+            bungeecord_enabled: bool,
+        ) -> Self {
             let server = Arc::new(MockServerHandle::new());
             let mut sc = ServerConfig::default();
             sc.network.online_mode = online_mode;
+            sc.bungeecord.enabled = bungeecord_enabled;
             server.set_config(sc);
 
             let events = Arc::new(EventBus::new());
@@ -3562,5 +3607,161 @@ max_accounts_per_ip = 1
                 .contains(&(uuid, GameMode::Adventure)),
             "authenticated Creative player must be downgraded to Adventure before kick_player"
         );
+    }
+
+    #[test]
+    fn bungeecord_mode_auto_skips_and_opt_in_enforces_lockdown() {
+        let item = ItemStack::new(276, 1, 0);
+
+        // 1. Default AuthConfig (require_in_bungeecord_mode = false) with bungeecord.enabled = true
+        //    and online_mode = false -> auto-skips lockdown completely.
+        let h_skip = TestHarness::with_config_bungeecord(AuthConfig::default(), false, true);
+        let u1 = Uuid::new_v4();
+        h_skip.join_player(
+            u1,
+            "ProxyGuest",
+            [10, 0, 31, 1],
+            GameMode::Survival,
+            &[(36, item.clone())],
+        );
+
+        assert!(!h_skip.plugin.state.is_active(&*h_skip.server));
+        assert!(!h_skip.plugin.is_locked(u1));
+        assert!(h_skip.plugin.is_authenticated(u1));
+        assert!(!h_skip.plugin.state.is_restricted(u1, &*h_skip.server));
+        assert_eq!(h_skip.server.get_player_slot(u1, 36), Some(item.clone()));
+        assert!(h_skip
+            .server
+            .get_player_potion_effect(u1, EFFECT_BLINDNESS)
+            .is_none());
+        assert!(!h_skip
+            .player_messages(u1)
+            .iter()
+            .any(|m| m.contains("/register") || m.contains("/login")));
+
+        let mut skip_chat = PlayerChatEvent {
+            uuid: u1,
+            username: "ProxyGuest".to_string(),
+            message: "hello behind bungeecord".to_string(),
+            formatted: None,
+            cancelled: false,
+        };
+        h_skip.events.fire(&mut skip_chat);
+        assert!(
+            !skip_chat.cancelled,
+            "chat must be allowed immediately when auth auto-disables in BungeeCord mode"
+        );
+
+        // 2. Explicit require_in_bungeecord_mode = true -> enforces lockdown cleanly.
+        let mut enforced_cfg = fast_test_config();
+        enforced_cfg.require_in_bungeecord_mode = true;
+        let h_enforce = TestHarness::with_config_bungeecord(enforced_cfg, false, true);
+        let u2 = Uuid::new_v4();
+        h_enforce.join_player(
+            u2,
+            "AuthLobbyGuest",
+            [10, 0, 31, 2],
+            GameMode::Survival,
+            &[(36, item.clone())],
+        );
+
+        assert!(h_enforce.plugin.state.is_active(&*h_enforce.server));
+        assert!(h_enforce.plugin.is_locked(u2));
+        assert!(!h_enforce.plugin.is_authenticated(u2));
+        assert!(h_enforce.plugin.state.is_restricted(u2, &*h_enforce.server));
+        assert!(h_enforce.server.get_player_slot(u2, 36).is_none());
+        assert!(h_enforce
+            .server
+            .get_player_potion_effect(u2, EFFECT_BLINDNESS)
+            .is_some());
+
+        let mut locked_chat = PlayerChatEvent {
+            uuid: u2,
+            username: "AuthLobbyGuest".to_string(),
+            message: "blocked while locked".to_string(),
+            formatted: None,
+            cancelled: false,
+        };
+        h_enforce.events.fire(&mut locked_chat);
+        assert!(
+            locked_chat.cancelled,
+            "chat must be blocked when require_in_bungeecord_mode = true"
+        );
+
+        assert_eq!(
+            h_enforce.run_player_cmd(u2, "AuthLobbyGuest", "/register LobbyPass9! LobbyPass9!"),
+            CommandDispatchResult::Executed
+        );
+        assert!(!h_enforce.plugin.is_locked(u2));
+        assert!(h_enforce.plugin.is_authenticated(u2));
+        assert!(!h_enforce.plugin.state.is_restricted(u2, &*h_enforce.server));
+        assert_eq!(h_enforce.server.get_player_slot(u2, 36), Some(item));
+        assert!(h_enforce
+            .server
+            .get_player_potion_effect(u2, EFFECT_BLINDNESS)
+            .is_none());
+    }
+
+    #[test]
+    fn bungeecord_reload_toggling_require_in_bungeecord_mode_unlocks_locked_players() {
+        let h = TestHarness::with_files_bungeecord(
+            "enabled = true\nrequire_in_bungeecord_mode = true\npbkdf2_iterations = 10000\n",
+            false,
+            true,
+        );
+        let api = h.auth_api();
+        let uuid = Uuid::new_v4();
+        let item = ItemStack::new(278, 1, 0);
+
+        h.join_player(
+            uuid,
+            "ProxyLocked",
+            [10, 0, 32, 1],
+            GameMode::Creative,
+            &[(36, item.clone())],
+        );
+        assert!(h.plugin.state.is_active(&*h.server));
+        assert!(api.is_locked(uuid));
+        assert!(!api.is_authenticated(uuid));
+        assert!(h.plugin.state.is_restricted(uuid, &*h.server));
+        assert!(h.server.get_player_slot(uuid, 36).is_none());
+        assert_eq!(h.server.get_player(uuid).unwrap().gamemode, GameMode::Adventure);
+        assert!(h
+            .server
+            .get_player_potion_effect(uuid, EFFECT_BLINDNESS)
+            .is_some());
+
+        // Toggle require_in_bungeecord_mode from true -> false and run `/auth reload`.
+        std::fs::write(
+            h.config_path.as_ref().unwrap(),
+            "enabled = true\nrequire_in_bungeecord_mode = false\npbkdf2_iterations = 10000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            h.run_console_cmd("/auth reload"),
+            CommandDispatchResult::Executed
+        );
+
+        assert!(!h.plugin.config().require_in_bungeecord_mode);
+        assert!(!h.plugin.state.is_active(&*h.server));
+        assert!(!api.is_locked(uuid));
+        assert!(api.is_authenticated(uuid));
+        assert!(!h.plugin.state.is_restricted(uuid, &*h.server));
+        assert_eq!(h.server.get_player_slot(uuid, 36), Some(item));
+        assert_eq!(h.server.get_player(uuid).unwrap().gamemode, GameMode::Creative);
+        assert!(h
+            .server
+            .get_player_potion_effect(uuid, EFFECT_BLINDNESS)
+            .is_none());
+
+        let mut chat = PlayerChatEvent {
+            uuid,
+            username: "ProxyLocked".to_string(),
+            message: "unlocked after reload".to_string(),
+            formatted: None,
+            cancelled: false,
+        };
+        h.events.fire(&mut chat);
+        assert!(!chat.cancelled);
     }
 }

@@ -79,7 +79,7 @@ cargo test -p a05777mc-integration-tests
 - **Core protocol & multi-version** (`e2e_tests.rs`, `multiversion_e2e.rs`, `legacy_1_8_9_chunks_and_visibility_e2e.rs`) — Status ping, direct login, 10-version concurrent play (`1.8.9` through `26.4.1`), cross-version visibility and chat, BungeeCord forwarding, `.mca` persistence, and `cdylib` loading.
 - **Anticheat** (`anticheat_e2e.rs`, `anticheat_comprehensive_e2e.rs`, `fly_false_positive_audit_e2e.rs`) — Real-TCP triggers for Fly/Speed/NoFall/Reach/BedFucker/BadPackets, `/ac` admin commands, and false-positive regression tests for parkour and normal movement.
 - **BedWars & lobby** (`bedwars_and_lobby_e2e.rs`, `hypixel_maps_e2e.rs`, `in_game_resources_e2e.rs`, `in_game_resources_full_e2e.rs`) — Lobby NPCs and mode selector, cross-version matches, fast startup with zero eager world loads across all 139 arena configs, `/bw list` pagination, lazy loading across all modes, and forge/generator drops.
-- **Offline auth** (`auth_e2e.rs`) — 10 real-TCP tests covering pre-login lockdown, `/register`/`/login`/`/l` + lobby coexistence, same-IP session resume and restart persistence, brute-force lockouts/exact-case enforcement/IP registration cap, timeout kicks and `/auth` admin commands, modern client `ChatCommand` and online-mode auto-skip, `OwnerAnnouncerPlugin` anti-spoof deferral via `PlayerAuthSuccessEvent`, BungeeCord forwarded IP + English locale, multi-version rapid reconnect + non-blocking crypto pool, and dynamic `.so` loading.
+- **Offline auth** (`auth_e2e.rs`) — 10 real-TCP tests covering pre-login lockdown, `/register`/`/login`/`/l` + lobby coexistence, same-IP session resume and restart persistence, brute-force lockouts/exact-case enforcement/IP registration cap, timeout kicks and `/auth` admin commands, modern client `ChatCommand` and online-mode auto-skip, `OwnerAnnouncerPlugin` anti-spoof deferral via `PlayerAuthSuccessEvent`, BungeeCord auto-disable + explicit AuthLobby forwarded IP + English locale, multi-version rapid reconnect + non-blocking crypto pool, and dynamic `.so` loading.
 - **Addons, skins, localization & gameplay regressions** (`special_plugins_e2e.rs`, `skins_e2e.rs`, `bilingual_english_e2e.rs`, `phase3_regression_e2e.rs`, `bugfix_regressions_e2e.rs`, `audit_remediation_e2e.rs`, `gameplay_experience_e2e.rs`) — Rush mode, Quick Deposit, KillTitle, owner banners, `1.8.9` + `1.21.4` offline skin restore and `/skin`, full English mode (`language = "en"`) with zero stray CJK, external `.so` loading, container edge cases, combat fixes, and security regressions.
 
 ## 3. Manual Testing with Real Clients and BungeeCord
@@ -103,11 +103,11 @@ cargo test -p a05777mc-integration-tests
 
 To test loading all 8 plugins strictly as release `cdylib` files from `plugins/`, follow [README.md](../README.md#2-building-and-loading-all-8-dynamic-plugins).
 
-### 3.2 Manual BungeeCord / Waterfall Test
+### 3.2 Manual BungeeCord / Waterfall / Velocity Test
 
-1. Start the backend on `127.0.0.1:25566` with BungeeCord mode on:
+1. Start the backend on `127.0.0.1:25566` with BungeeCord mode on (`a05777mc-auth` disables automatically unless `require_in_bungeecord_mode = true` in `config/auth.toml`):
    ```bash
    cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
    ```
-2. In BungeeCord/Waterfall `config.yml`, set `ip_forward: true` (`online_mode: true` for Mojang accounts, or `false` for local offline tests) and point a server entry to `127.0.0.1:25566`.
-3. Connect to the proxy (default port `25577`) on `1.8.9` or `1.20.4+` and verify `/bungee servers`, `/bcinfo`, `/hub <server>`, or a lobby NPC with `action = "bungee:<server>"`.
+2. In BungeeCord/Waterfall `config.yml`, set `ip_forward: true` (`online_mode: true` for Mojang accounts, or `false` for local offline tests) and point a server entry to `127.0.0.1:25566` (for Velocity, set `player-info-forwarding-mode = "legacy"` in `velocity.toml`).
+3. Connect to the proxy (default port `25577`) on `1.8.9` through `26.4.1` and verify `/bungee servers`, `/bcinfo`, `/hub <server>`, or a lobby NPC with `action = "bungee:<server>"`.

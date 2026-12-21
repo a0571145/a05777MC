@@ -34,7 +34,7 @@ When `language = "en"` (or `--lang en`), the CLI automatically replaces an untou
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `false` | Parses `\0`-delimited BungeeCord/Waterfall forwarding handshakes (requires `network.online_mode = false`). |
+| `enabled` | `bool` | `false` | Parses `\0`-delimited BungeeCord / Waterfall / Velocity (`legacy`) forwarding handshakes (requires `network.online_mode = false`). |
 | `trusted_proxies` | `Vec<String>` | `["127.0.0.1/32", "::1/128"]` | Allowed proxy CIDRs or single IPs. Connections from other IPs are rejected before Play. |
 | `forward_forge_fml` | `bool` | `false` | Accept Forge/FML (`\0FML\0`) markers inside forwarded handshakes. |
 
@@ -216,12 +216,13 @@ Settings in [config/skins.toml](../config/skins.toml) (`SkinsConfig`); cached te
 
 ### 2.7 `config/auth.toml` (`a05777mc-auth`)
 
-Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`); accounts and sessions persist to `data/auth.json` with atomic replacement and Unix `0o600` permissions. In online mode (`online_mode = true`), the plugin skips authentication automatically unless `require_in_online_mode = true`. Behind BungeeCord (`--bungeecord`, which forces `online_mode = false`), set `enabled = false` or launch with `--no-auth` if an upstream proxy handles authentication or on downstream game nodes.
+Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`, 21 fields); accounts and sessions persist to `data/auth.json` with atomic replacement and Unix `0o600` permissions. The plugin automatically skips password login in online mode (`online_mode = true`, unless `require_in_online_mode = true`) and in BungeeCord / Velocity proxy mode (`bungeecord.enabled = true` or `--bungeecord`, unless `require_in_bungeecord_mode = true`). Downstream proxy sub-servers no longer need `--no-auth` by default; set `require_in_bungeecord_mode = true` only on a dedicated offline proxy AuthLobby server.
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` | Enable offline-mode registration and password login. |
 | `require_in_online_mode` | `bool` | `false` | Require password login even when `network.online_mode = true`. |
+| `require_in_bungeecord_mode` | `bool` | `false` | Require password login when `bungeecord.enabled = true` (or `--bungeecord`). Default `false` disables auth automatically behind proxies; set `true` only on a dedicated offline AuthLobby server. |
 | `min_password_length` | `usize` | `6` | Minimum password length in characters (clamped to `4..=64`). |
 | `max_password_length` | `usize` | `64` | Maximum password length in characters (`min_password_length..=120`, also capped at 120 UTF-16 units). |
 | `forbid_username_as_password` | `bool` | `true` | Reject passwords matching the player's username (case-insensitive). |

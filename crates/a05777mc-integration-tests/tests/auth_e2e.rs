@@ -2296,13 +2296,79 @@ async fn auth_e2e_owner_announcer_anti_spoof_and_auth_success() -> anyhow::Resul
 }
 
 // ============================================================================
-// 9. BungeeCord forwarded IP (per-IP cap + IPv4-mapped IPv6 session resume)
-//    AND English locale (`--lang en`, zero CJK characters)
+// 9. BungeeCord auto-disable (default), explicit AuthLobby forwarded IP
+//    (per-IP cap + IPv4-mapped IPv6 session resume), AND English locale
+//    (`--lang en`, zero CJK characters)
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auth_e2e_bungeecord_forwarded_ip_and_english_locale() -> anyhow::Result<()> {
-    // --- Part A: BungeeCord forwarded IP & IPv4-mapped IPv6 canonicalization ---
+    // --- Part A0: Auto-Disable in BungeeCord Mode (default `require_in_bungeecord_mode = false`) ---
+    let dir_a0 = tempfile::tempdir()?;
+    let data_path_a0 = dir_a0.path().join("auth.json");
+
+    let mut srv_cfg_a0 = base_offline_server_config();
+    srv_cfg_a0.bungeecord.enabled = true;
+    srv_cfg_a0.bungeecord.trusted_proxies = vec!["127.0.0.1/32".to_string()];
+
+    let auth_cfg_a0 = AuthConfig::default();
+    assert!(auth_cfg_a0.enabled);
+    assert!(!auth_cfg_a0.require_in_bungeecord_mode);
+
+    let server_a0 = ServerBuilder::new(srv_cfg_a0)
+        .without_disk_persistence()
+        .without_dynamic_plugins()
+        .with_plugin(Box::new(AuthPlugin::with_config(auth_cfg_a0, &data_path_a0)))
+        .build()?
+        .start()?;
+    let addr_a0 = server_a0.local_addr();
+    let handle_a0 = server_a0.server_handle();
+    let api_a0 = auth_api_from(&server_a0);
+
+    let (mut auto_cli, auto_join_pkts) =
+        login_bungeecord_and_collect_join(addr_a0, "BungeeAutoSkip", "10.0.0.99").await?;
+    let auto_uuid = auto_cli.uuid().expect("BungeeAutoSkip uuid");
+    assert_eq!(
+        handle_a0
+            .get_player(auto_uuid)
+            .expect("BungeeAutoSkip online")
+            .remote_addr
+            .ip()
+            .to_string(),
+        "10.0.0.99"
+    );
+    assert!(!api_a0.is_locked(auto_uuid));
+    assert!(api_a0.is_authenticated(auto_uuid));
+    assert!(handle_a0
+        .get_player_potion_effect(auto_uuid, EFFECT_BLINDNESS)
+        .is_none());
+    assert!(!has_effect_apply(&auto_join_pkts, EFFECT_BLINDNESS));
+    assert!(
+        !chat_lines(&auto_join_pkts)
+            .iter()
+            .any(|m| m.contains("/register") || m.contains("/login")),
+        "BungeeCord auto-disabled player must not receive register/login prompts; got: {:?}",
+        chat_lines(&auto_join_pkts)
+    );
+
+    auto_cli.send_chat("bungee auto-skip chat").await?;
+    let (echoed, _) = auto_cli
+        .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+            PlayClientbound::ChatMessage { message, .. }
+                if message.to_plain_text().contains("bungee auto-skip chat") =>
+            {
+                Some(message.to_plain_text())
+            }
+            _ => None,
+        })
+        .await?;
+    assert!(echoed.contains("BungeeAutoSkip"));
+
+    auto_cli.disconnect().await?;
+    server_a0.shutdown();
+    server_a0.wait_stopped().await;
+
+    // --- Part A1: Explicit AuthLobby (`require_in_bungeecord_mode = true`) forwarded IP & IPv4-mapped IPv6 canonicalization ---
     let dir_a = tempfile::tempdir()?;
     let data_path_a = dir_a.path().join("auth.json");
 
@@ -2311,6 +2377,7 @@ async fn auth_e2e_bungeecord_forwarded_ip_and_english_locale() -> anyhow::Result
     srv_cfg_a.bungeecord.trusted_proxies = vec!["127.0.0.1/32".to_string()];
 
     let auth_cfg_a = AuthConfig {
+        require_in_bungeecord_mode: true,
         pbkdf2_iterations: 10_000,
         max_accounts_per_ip: 1,
         session_enabled: true,
@@ -2329,9 +2396,10 @@ async fn auth_e2e_bungeecord_forwarded_ip_and_english_locale() -> anyhow::Result
     let handle_a = server_a.server_handle();
     let api_a = auth_api_from(&server_a);
 
-    // ProxyUser1 on forwarded IP 10.0.0.1 -> registers (1/1 on 10.0.0.1)
+    // ProxyUser1 on forwarded IP 10.0.0.1 -> locked on join, then registers (1/1 on 10.0.0.1)
     let (mut pu1, _) = login_bungeecord_and_collect_join(addr_a, "ProxyUser1", "10.0.0.1").await?;
     let pu1_uuid = pu1.uuid().expect("ProxyUser1 uuid");
+    assert!(api_a.is_locked(pu1_uuid));
     assert_eq!(
         handle_a
             .get_player(pu1_uuid)

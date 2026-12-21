@@ -84,7 +84,7 @@ cargo test -p a05777mc-integration-tests
 - **跨版本混连**（`tests/multiversion_e2e.rs`）：9 版本并发 Ping/Login/Configuration/Play、跨版本聊天与实体同步、代理转发与协议区间策略。
 - **反作弊与防误报回归**（`anticheat_e2e.rs`、`anticheat_comprehensive_e2e.rs`、`fly_false_positive_audit_e2e.rs`）：真实 TCP 复现违规拦截与踢出、`/ac` 指令联调，以及跑酷和常规移动的防误报回归。
 - **大厅与起床战争**（`bedwars_and_lobby_e2e.rs`、`hypixel_maps_e2e.rs`、`in_game_resources_e2e.rs`、`in_game_resources_full_e2e.rs`）：验证 7 NPC 与模式选择 GUI、跨版本完整对局、139 房间启动不急加载且 2 秒内完成配置扫描、5 类模式实景地图按需加载与资源生成器流程。
-- **离线登录验证**（`auth_e2e.rs`）：10 项真实 TCP 端到端用例，覆盖未登录锁定、`/register`/`/login`/`/l` 与主大厅共存、同 IP 会话恢复与重启持久化、防爆破锁定/用户名大小写严格校验/同 IP 注册上限、超时踢出与 `/auth` 管理指令、高版本 `ChatCommand` 与正版模式自动跳过、`OwnerAnnouncerPlugin` 延迟播报防冒充、BungeeCord 转发 IP 与英文模式、多版本极速重连与非阻塞加密池，以及外部 `.so` 动态加载。
+- **离线登录验证**（`auth_e2e.rs`）：10 项真实 TCP 端到端用例，覆盖未登录锁定、`/register`/`/login`/`/l` 与主大厅共存、同 IP 会话恢复与重启持久化、防爆破锁定/用户名大小写严格校验/同 IP 注册上限、超时踢出与 `/auth` 管理指令、高版本 `ChatCommand` 与正版模式自动跳过、`OwnerAnnouncerPlugin` 延迟播报防冒充、BungeeCord 自动停用/显式 AuthLobby 转发 IP 与英文模式、多版本极速重连与非阻塞加密池，以及外部 `.so` 动态加载。
 - **特色插件、皮肤与双语模式**（`special_plugins_e2e.rs`、`skins_e2e.rs`、`bilingual_english_e2e.rs`）：验证极速起床、快速存箱、击杀称号与服主横幅、1.8.9 与 1.21.4 双版本自动修肤和 `/skin` 实时换肤、英文模式无中文泄露以及外部 `.so` 动态加载。
 - **历史缺陷与安全回归**（`legacy_1_8_9_chunks_and_visibility_e2e.rs`、`phase3_regression_e2e.rs`、`bugfix_regressions_e2e.rs`、`audit_remediation_e2e.rs`、`gameplay_experience_e2e.rs`）：覆盖 1.8.9 区块与可见性、容器边界、战斗时序与安全审计修复项。
 
@@ -107,11 +107,11 @@ cargo test -p a05777mc-integration-tests
 
 如需以纯外部动态库模式验证全部 8 个 `.so`/`.dylib`/`.dll` 插件，按 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-8-个动态插件) 的 Release 构建与启动命令操作即可。
 
-### 3.2 挂接 BungeeCord / Waterfall 联调
+### 3.2 挂接 BungeeCord / Waterfall / Velocity 联调
 
-1. 启动后端并开启 BungeeCord 转发模式：
+1. 启动后端并开启 BungeeCord 转发模式（代理模式下 `a05777mc-auth` 会自动停用，除非在 `config/auth.toml` 显式设 `require_in_bungeecord_mode = true`）：
    ```bash
    cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
    ```
-2. 在 BungeeCord/Waterfall 的 `config.yml` 中开启 `ip_forward: true`，把后端指向 `127.0.0.1:25566`（正版联调开 `online_mode: true`，本地离线测试改 `false`）。
-3. 用 1.8.9 或 1.20.4+ 客户端连上代理端口（默认 `25577`），进服后通过 `/bungee servers`、`/bcinfo` 或配置了 `action = "bungee:<server>"` 的大厅 NPC 验证跨服。
+2. 在 BungeeCord/Waterfall 的 `config.yml` 中开启 `ip_forward: true`，把后端指向 `127.0.0.1:25566`（正版联调开 `online_mode: true`，本地离线测试改 `false`；Velocity 在 `velocity.toml` 设 `player-info-forwarding-mode = "legacy"`）。
+3. 用 `1.8.9` 至 `26.4.1` 客户端连上代理端口（默认 `25577`），进服后通过 `/bungee servers`、`/bcinfo` 或配置了 `action = "bungee:<server>"` 的大厅 NPC 验证跨服。

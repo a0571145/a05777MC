@@ -1,14 +1,17 @@
 # a05777MC AuthMe 风格账号注册与登录验证插件配置文件
 # 默认路径：config/auth.toml
 
-# 是否启用登录验证插件
-# 注意：使用 BungeeCord 代理模式（--bungeecord）时，服务器会将 online_mode 自动设为 false。
-# 如果上游代理已处理 Mojang 正版验证，或当前服务器为下游起床战争等子服，请将 enabled 设为 false 或使用 --no-auth 启动。
+# 是否启用登录验证插件（全局总开关；设为 false 或启动时传入 --no-auth 可完全关闭）
 enabled = true
 
 # 正版验证模式（online_mode = true）下是否仍强制启用密码登录验证
 # 默认 false：正版服自动跳过密码验证，离线服自动启用
 require_in_online_mode = false
+
+# BungeeCord / Velocity 代理模式（bungeecord.enabled = true 或 --bungeecord）下是否仍强制启用密码登录验证
+# 默认 false：代理模式下自动停用，避免下游游戏子服或正版代理前端出现重复登录验证；
+# 仅在专门负责离线玩家登录的独立登录大厅（AuthLobby）子服上设为 true
+require_in_bungeecord_mode = false
 
 # 密码最小长度（字符数，范围 4..=64）
 min_password_length = 6

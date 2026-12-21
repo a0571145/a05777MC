@@ -34,7 +34,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `false` | 解析 BungeeCord/Waterfall 的 `\0` 转发握手，启用时需将 `network.online_mode` 设为 `false`。 |
+| `enabled` | `bool` | `false` | 解析 BungeeCord / Waterfall / Velocity（`legacy`）的 `\0` 转发握手，启用时需将 `network.online_mode` 设为 `false`。 |
 | `trusted_proxies` | `Vec<String>` | `["127.0.0.1/32", "::1/128"]` | 允许转发真实 IP 与 UUID 的代理 CIDR 或单 IP 白名单。 |
 | `forward_forge_fml` | `bool` | `false` | 是否接受握手载荷中的 Forge/FML `\0FML\0` 标记。 |
 
@@ -212,12 +212,13 @@ participation_xp = 25
 
 ### 2.6 `config/auth.toml`（`a05777mc-auth`）
 
-对应 `AuthConfig`（[config/auth.toml](../../config/auth.toml)），账号与会话数据保存在 `data/auth.json`（临时文件原子替换 + Unix `0o600` 权限）。正版服（`online_mode = true`）下默认自动跳过密码登录；在 BungeeCord 代理后端（`--bungeecord` 会自动将 `online_mode` 设为 `false`）中，若上游代理已处理正版校验或当前为下游游戏子服，请将 `enabled` 设为 `false` 或启动时加 `--no-auth`。
+对应 `AuthConfig`（[config/auth.toml](../../config/auth.toml)，共 21 项配置），账号与会话数据保存在 `data/auth.json`（临时文件原子替换 + Unix `0o600` 权限）。正版服（`online_mode = true`，除非设 `require_in_online_mode = true`）与 BungeeCord / Velocity 代理模式（`bungeecord.enabled = true` 或 `--bungeecord`，除非设 `require_in_bungeecord_mode = true`）下均默认自动停用密码登录；下游游戏子服默认无需再加 `--no-auth`，仅在专门负责离线登录的独立代理登录大厅（AuthLobby）上将 `require_in_bungeecord_mode` 设为 `true`。
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` | 登录验证插件总开关。 |
 | `require_in_online_mode` | `bool` | `false` | 正版模式下是否仍强制要求密码登录。 |
+| `require_in_bungeecord_mode` | `bool` | `false` | BungeeCord / Velocity 代理模式（`bungeecord.enabled = true` 或 `--bungeecord`）下是否仍强制要求密码登录；默认 `false` 自动停用，仅在独立离线登录大厅（AuthLobby）子服上设为 `true`。 |
 | `min_password_length` | `usize` | `6` | 密码最小字符数（范围 `4..=64`）。 |
 | `max_password_length` | `usize` | `64` | 密码最大字符数（`min_password_length..=120`，同时受 120 UTF-16 单元限制）。 |
 | `forbid_username_as_password` | `bool` | `true` | 是否禁止将用户名（不区分大小写）用作密码。 |

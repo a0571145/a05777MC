@@ -112,11 +112,11 @@ a05777 = [
 
 实现见 [crates/a05777mc-auth/src/lib.rs](../../crates/a05777mc-auth/src/lib.rs)，默认读取 [config/auth.toml](../../config/auth.toml)（完整字段见 [CONFIGURATION.md](./CONFIGURATION.md#26-configauthtomla05777mc-auth)），账号数据保存在 `data/auth.json`，采用临时文件原子替换、Unix `0o600` 权限与损坏文件自动备份写保护。
 
-### 5.1 正版自动跳过与 BungeeCord 说明
+### 5.1 正版与 BungeeCord 代理模式自动停用
 
 - **正版模式（`online_mode = true`）**：默认自动跳过密码登录验证；仅当在 `config/auth.toml` 中显式设置 `require_in_online_mode = true` 时才在正版服强制要求密码。
-- **离线模式（`online_mode = false`）**：默认启用，玩家需注册并登录后才能操作；如需关闭可传 `--no-auth` 或在 `config/auth.toml` 设置 `enabled = false`。
-- **BungeeCord / Waterfall 代理模式（`--bungeecord`）**：开启代理转发后服务端会自动将 `online_mode` 设为 `false`。如果上游代理已负责正版校验，或当前实例是登录大厅之后的起床战争等下游子服，请启动时加上 `--no-auth` 或将 `config/auth.toml` 的 `enabled` 设为 `false`。
+- **独立离线模式（`online_mode = false` 且 `bungeecord.enabled = false`）**：默认启用，玩家需注册并登录后才能操作；如需关闭可传 `--no-auth` 或在 `config/auth.toml` 设置 `enabled = false`。
+- **BungeeCord / Waterfall / Velocity 代理模式（`bungeecord.enabled = true` 或 `--bungeecord`）**：默认自动停用（`require_in_bungeecord_mode = false`），正版代理后端与下游起床战争子服无需再额外传 `--no-auth`。仅在专门负责离线玩家登录的独立代理登录大厅（AuthLobby）子服上，于 `config/auth.toml` 中设置 `require_in_bungeecord_mode = true`（此时会自动使用代理转发的客户端真实 IP 进行同 IP 注册上限与会话免密恢复）。
 
 ### 5.2 密码哈希、未登录锁定与会话恢复
 

@@ -1,8 +1,8 @@
-# BungeeCord / Waterfall 部署与开发者指南
+# BungeeCord / Waterfall / Velocity 部署与开发者指南
 
 [English](../BUNGEECORD.md) | **简体中文**
 
-a05777MC 原生支持 BungeeCord 与 Waterfall 代理层的 IP 转发、Mojang `textures` 皮肤属性透传，以及全部 14 个 `"BungeeCord"` 插件消息子通道；面对 1.13+ 客户端时，协议层会自动将其映射为 `"bungeecord:main"`。
+a05777MC 原生支持 BungeeCord、Waterfall 与 Velocity（`legacy` 转发）代理层的 IP 转发、Mojang `textures` 皮肤属性透传，以及全部 14 个 `"BungeeCord"` 插件消息子通道；面对 1.13+ 客户端时，协议层会自动将其映射为 `"bungeecord:main"`。
 
 > 相关源码：
 > - 握手解析与插件消息编解码：[crates/a05777mc-protocol/src/bungeecord.rs](../../crates/a05777mc-protocol/src/bungeecord.rs)
@@ -45,10 +45,26 @@ forward_forge_fml = false
 也可以直接通过 CLI 启动，等价于开启 `bungeecord.enabled = true` 并关闭 `network.online_mode`：
 
 ```bash
-cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord --no-auth
+cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
 ```
 
-> 代理后端的 `network.online_mode` 必须为 `false`，因为 Mojang 加密握手已在代理层完成；开启 `bungeecord.enabled` 后，服务端会在 Handshaking 阶段从 `server_address` 中提取转发的客户端 IP、UUID 与皮肤属性。注意由于 `--bungeecord` 会将 `online_mode` 设为 `false`，若上游代理已处理正版校验或当前实例为登录大厅之后的下游游戏子服，请加上 `--no-auth`（或在 `config/auth.toml` 中将 `enabled` 设为 `false`）。
+> 代理后端的 `network.online_mode` 必须为 `false`，因为 Mojang 加密握手已在代理层完成；开启 `bungeecord.enabled` 后，服务端会在 Handshaking 阶段从 `server_address` 中提取转发的客户端 IP、UUID 与皮肤属性。内置登录插件 `a05777mc-auth` 在代理模式下默认自动停用（`config/auth.toml` 中 `require_in_bungeecord_mode = false`），正版代理后端与下游游戏子服无需再额外传 `--no-auth`；仅当该实例是专门负责离线登录的独立代理登录大厅（AuthLobby）时，再将 `require_in_bungeecord_mode` 设为 `true`。
+
+### 1.3 Velocity（`legacy` 转发）与已验证代理兼容矩阵
+
+Velocity 只需在 `velocity.toml` 中启用 `legacy` 转发即可直接对接：
+
+```toml
+player-info-forwarding-mode = "legacy"
+```
+
+以下主流代理均已完成真实进程端到端实测验证：
+
+| 代理软件 | 转发配置 | 已验证客户端版本 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **BungeeCord** | `ip_forward: true` | `1.8.9–26.4.1` | 完整 IP/UUID/皮肤属性转发与全部 14 个插件子通道 |
+| **Waterfall** | `ip_forward: true` | `1.8.9–26.2` | 已验证至 Waterfall 上游支持的最高版本（`26.2`） |
+| **Velocity** | `player-info-forwarding-mode = "legacy"` | `1.8.9–26.4.1` | 需使用 `legacy` 转发模式（不使用 Velocity `modern` 转发） |
 
 ## 2. `trusted_proxies` 白名单与防火墙清单
 

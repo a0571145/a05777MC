@@ -265,6 +265,64 @@ impl CommandHandler for ListCommand {
     }
 }
 
+/// Redacts password arguments from sensitive authentication commands before logging
+/// or formatting command strings.
+///
+/// - Direct auth commands (`/login`, `/l`, `/register`, `/reg`, `/changepassword`, `/cp`,
+///   `/unregister`, with optional namespace prefix and case-insensitive matching) have all
+///   arguments after the command token replaced with `***`.
+/// - Admin auth subcommands (`/auth register <player> <pass...>` and
+///   `/auth changepassword|cp|passwd <player> <pass...>`, also supporting optional namespace
+///   prefix and case-insensitive matching) preserve `<player>` and replace all subsequent
+///   password arguments with `***`.
+/// - Non-sensitive commands and commands without password arguments are returned unchanged.
+pub fn redact_sensitive_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let body = trimmed.trim_start_matches(|c: char| c == '/' || c.is_whitespace());
+    if body.is_empty() {
+        return raw.to_string();
+    }
+    let prefix = trimmed[..trimmed.len() - body.len()].trim_end();
+
+    let mut parts = body.split_whitespace();
+    let Some(cmd_token) = parts.next() else {
+        return raw.to_string();
+    };
+    let base_cmd = cmd_token
+        .rsplit_once(':')
+        .map_or(cmd_token, |(_, name)| name)
+        .to_ascii_lowercase();
+
+    match base_cmd.as_str() {
+        "login" | "l" | "register" | "reg" | "changepassword" | "cp" | "unregister" => {
+            if parts.next().is_some() {
+                format!("{prefix}{cmd_token} ***")
+            } else {
+                raw.to_string()
+            }
+        }
+        "auth" => {
+            let Some(sub_token) = parts.next() else {
+                return raw.to_string();
+            };
+            let sub_lower = sub_token.to_ascii_lowercase();
+            if matches!(
+                sub_lower.as_str(),
+                "register" | "reg" | "changepassword" | "cp" | "passwd"
+            ) {
+                let Some(player_token) = parts.next() else {
+                    return raw.to_string();
+                };
+                if parts.next().is_some() {
+                    return format!("{prefix}{cmd_token} {sub_token} {player_token} ***");
+                }
+            }
+            raw.to_string()
+        }
+        _ => raw.to_string(),
+    }
+}
+
 /// Returns a localized display name for built-in plugins when running in English mode,
 /// falling back to `meta.name` for third-party plugins or Chinese mode.
 pub fn localized_plugin_name(
@@ -279,6 +337,7 @@ pub fn localized_plugin_name(
             "a05777mc-killtitle" => "a05777MC Kill Titles",
             "a05777mc-owner-announcer" => "a05777MC Owner Announcer",
             "a05777mc-skins" => "a05777MC Skins",
+            "a05777mc-auth" => "a05777MC Auth",
             "example-plugin" => "a05777MC Example Plugin",
             _ => &meta.name,
         }
@@ -3374,5 +3433,254 @@ mod tests {
 
         running.shutdown();
         running.wait_stopped().await;
+    }
+
+    #[test]
+    fn redact_sensitive_command_masks_direct_auth_commands() {
+        assert_eq!(redact_sensitive_command("/login mysecret"), "/login ***");
+        assert_eq!(redact_sensitive_command("/l mysecret"), "/l ***");
+        assert_eq!(
+            redact_sensitive_command("/register pass123 pass123"),
+            "/register ***"
+        );
+        assert_eq!(redact_sensitive_command("/reg pass123 pass123"), "/reg ***");
+        assert_eq!(
+            redact_sensitive_command("/changepassword oldPass newPass"),
+            "/changepassword ***"
+        );
+        assert_eq!(redact_sensitive_command("/cp oldPass newPass"), "/cp ***");
+        assert_eq!(
+            redact_sensitive_command("/unregister mysecret"),
+            "/unregister ***"
+        );
+
+        // Missing leading slash, leading/trailing whitespace, and whitespace after '/'
+        assert_eq!(redact_sensitive_command("login mysecret"), "login ***");
+        assert_eq!(
+            redact_sensitive_command("   /login mysecret   "),
+            "/login ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("   login mysecret"),
+            "login ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/   register p1 p1"),
+            "/register ***"
+        );
+
+        // Case-insensitivity
+        assert_eq!(redact_sensitive_command("/LOGIN MySecret"), "/LOGIN ***");
+        assert_eq!(redact_sensitive_command("/Reg Pass1 Pass1"), "/Reg ***");
+        assert_eq!(
+            redact_sensitive_command("/ChangePassword Old New"),
+            "/ChangePassword ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/UnRegister Secret"),
+            "/UnRegister ***"
+        );
+
+        // Optional namespace prefix
+        assert_eq!(
+            redact_sensitive_command("/a05777mc-auth:login hunter2"),
+            "/a05777mc-auth:login ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/auth:register pass1 pass1"),
+            "/auth:register ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("a05777mc-auth:CP old new"),
+            "a05777mc-auth:CP ***"
+        );
+
+        // Multi-byte UTF-8 / special character passwords
+        assert_eq!(
+            redact_sensitive_command("/login 密码!@#$%^&*()"),
+            "/login ***"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_command_masks_admin_auth_subcommands() {
+        assert_eq!(
+            redact_sensitive_command("/auth register Steve secret123"),
+            "/auth register Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/auth register Steve secret123 extraArg"),
+            "/auth register Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("auth register Steve secret123"),
+            "auth register Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/auth changepassword Steve newPass123"),
+            "/auth changepassword Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/auth cp Steve newPass123"),
+            "/auth cp Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/auth passwd Steve newPass123"),
+            "/auth passwd Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/auth reg Steve secret123"),
+            "/auth reg Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("  /AUTH   ChangePassword   Steve   NewPass1  NewPass2 "),
+            "/AUTH ChangePassword Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/a05777mc-auth:auth passwd 玩家 秘密密码"),
+            "/a05777mc-auth:auth passwd 玩家 ***"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_command_masks_double_slash_space_slash_and_namespaced_variants() {
+        // Double-slash and multi-slash direct auth commands
+        assert_eq!(redact_sensitive_command("//login secret"), "//login ***");
+        assert_eq!(redact_sensitive_command("//l secret"), "//l ***");
+        assert_eq!(
+            redact_sensitive_command("//register p1 p1"),
+            "//register ***"
+        );
+        assert_eq!(redact_sensitive_command("//reg p1 p1"), "//reg ***");
+        assert_eq!(
+            redact_sensitive_command("//changepassword old new"),
+            "//changepassword ***"
+        );
+        assert_eq!(redact_sensitive_command("//cp old new"), "//cp ***");
+        assert_eq!(
+            redact_sensitive_command("//unregister secret"),
+            "//unregister ***"
+        );
+        assert_eq!(redact_sensitive_command("///login secret"), "///login ***");
+
+        // Space-slash and whitespace-padded slash prefixes
+        assert_eq!(
+            redact_sensitive_command("/ /register p1 p1"),
+            "/ /register ***"
+        );
+        assert_eq!(redact_sensitive_command("/ /login secret"), "/ /login ***");
+        assert_eq!(
+            redact_sensitive_command("  / /   cp old new  "),
+            "/ /cp ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/\t/login secret"),
+            "/\t/login ***"
+        );
+
+        // Double-slash and space-slash admin auth subcommands
+        assert_eq!(
+            redact_sensitive_command("//auth register Steve secret"),
+            "//auth register Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/ /auth cp Steve newpw"),
+            "/ /auth cp Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/ /auth changepassword Steve newpw extra"),
+            "/ /auth changepassword Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("//AUTH passwd Steve secret"),
+            "//AUTH passwd Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("  ///auth   reg   Steve   secret  "),
+            "///auth reg Steve ***"
+        );
+
+        // Namespaced double-slash and space-slash commands
+        assert_eq!(
+            redact_sensitive_command("/ /a05777mc-auth:login secret"),
+            "/ /a05777mc-auth:login ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("//a05777mc-auth:register p1 p1"),
+            "//a05777mc-auth:register ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("//a05777mc-auth:auth passwd Steve secret"),
+            "//a05777mc-auth:auth passwd Steve ***"
+        );
+        assert_eq!(
+            redact_sensitive_command("/ /auth:CP old new"),
+            "/ /auth:CP ***"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_command_leaves_non_sensitive_and_argless_commands_untouched() {
+        for raw in [
+            "",
+            "   ",
+            "/",
+            "  /  ",
+            "//",
+            "/ /",
+            "///",
+            "  / /  ",
+            "/login",
+            "/login   ",
+            "//login",
+            "/ /register",
+            "register",
+            "/auth",
+            "/auth register",
+            "/auth register Steve",
+            "//auth register Steve",
+            "/ /auth cp Steve",
+            "/auth changepassword Steve",
+            "/auth cp Steve",
+            "/auth passwd Steve",
+            "/auth status Steve",
+            "/auth reload",
+            "/auth unregister Steve",
+            "/help",
+            "/help login",
+            "//help login",
+            "/tell Alice hello world",
+            "/ /tell Alice hello world",
+            "  /say  hello   world  ",
+            "/minecraft:tell Alice hi",
+            "list",
+        ] {
+            assert_eq!(
+                redact_sensitive_command(raw),
+                raw,
+                "expected '{raw}' to remain untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn localized_plugin_name_supports_auth_plugin() {
+        let meta = a05777mc_plugin::PluginMetadata {
+            id: "a05777mc-auth".to_string(),
+            name: "a05777MC 离线登录认证".to_string(),
+            version: "0.1.0".to_string(),
+            authors: vec!["a05777MC".to_string()],
+            description: "Auth".to_string(),
+            dependencies: Vec::new(),
+            api_version: a05777mc_plugin::PLUGIN_API_VERSION,
+        };
+        assert_eq!(
+            localized_plugin_name(&meta, ServerLanguage::En),
+            "a05777MC Auth"
+        );
+        assert_eq!(
+            localized_plugin_name(&meta, ServerLanguage::Zh),
+            "a05777MC 离线登录认证"
+        );
     }
 }

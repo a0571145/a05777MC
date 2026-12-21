@@ -1,0 +1,65 @@
+# a05777MC AuthMe 风格账号注册与登录验证插件配置文件
+# 默认路径：config/auth.toml
+
+# 是否启用登录验证插件
+# 注意：使用 BungeeCord 代理模式（--bungeecord）时，服务器会将 online_mode 自动设为 false。
+# 如果上游代理已处理 Mojang 正版验证，或当前服务器为下游起床战争等子服，请将 enabled 设为 false 或使用 --no-auth 启动。
+enabled = true
+
+# 正版验证模式（online_mode = true）下是否仍强制启用密码登录验证
+# 默认 false：正版服自动跳过密码验证，离线服自动启用
+require_in_online_mode = false
+
+# 密码最小长度（字符数，范围 4..=64）
+min_password_length = 6
+
+# 密码最大长度（字符数，范围 min_password_length..=120，同时受 120 UTF-16 单元限制以兼容聊天数据包上限）
+max_password_length = 64
+
+# 是否禁止将用户名（不区分大小写）作为密码
+forbid_username_as_password = true
+
+# 是否禁止常见弱口令（如 123456、password、qwerty 等）
+forbid_common_weak_passwords = true
+
+# 未完成登录/注册时的超时踢出时间（秒，范围 10..=600）
+auth_timeout_seconds = 60
+
+# 未登录期间发送提示信息的间隔时间（秒，范围 2..=60）
+reminder_interval_seconds = 5
+
+# 连续输错密码达到此次数后触发临时锁定（范围 1..=50）
+max_failed_attempts = 5
+
+# 触发防爆破锁定后的冷却时长（秒，范围 10..=86400）
+lockout_seconds = 300
+
+# 同一 IP 允许注册的最大账号数（0 表示不限制，范围 0..=1000）
+max_accounts_per_ip = 3
+
+# 是否启用同 IP 重连自动恢复会话功能
+session_enabled = true
+
+# 会话免密有效期（秒，默认 600 秒即 10 分钟，0 表示关闭会话持久化，范围 0..=86400）
+session_timeout_seconds = 600
+
+# 是否强制严格校验已注册用户名的大小写（如已注册 Steve 则拦截 steve 登录）
+enforce_exact_username_case = true
+
+# 未登录期间是否对玩家施加失明效果
+apply_blindness = true
+
+# 未登录期间是否向客户端隐藏背包内容
+hide_inventory = true
+
+# 未登录期间是否保护玩家免受伤害并禁止攻击他人
+protect_unauthenticated_damage = true
+
+# 未登录前允许执行的指令列表（不含前导斜杠，不区分大小写）
+allowed_unauth_commands = ["login", "l", "register", "reg"]
+
+# 新密码哈希使用的 PBKDF2-HMAC-SHA256 迭代次数（范围 10000..=1000000）
+pbkdf2_iterations = 120000
+
+# 本地账号库最多保存的账号数量（范围 100..=1000000）
+max_stored_accounts = 100000

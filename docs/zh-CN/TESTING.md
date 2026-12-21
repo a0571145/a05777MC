@@ -4,13 +4,13 @@
 
 ## 1. 全量测试与 Clippy 检查
 
-跑 `cargo test --workspace` 前有一件事容易漏：涉及动态库加载的测试会直接从 `target/debug/` 读取编译好的 7 个插件共享库。如果没先编这 7 个 `cdylib` 目标，动态加载用例会因为找不到 `.so`/`.dylib`/`.dll` 而失败：
+跑 `cargo test --workspace` 前有一件事容易漏：涉及动态库加载的测试会直接从 `target/debug/` 读取编译好的 8 个插件共享库。如果没先编这 8 个 `cdylib` 目标，动态加载用例会因为找不到 `.so`/`.dylib`/`.dll` 而失败：
 
 ```bash
-# 定义全部 7 个双模式插件包名（数组写法兼容 bash 与 zsh）
-PLUGINS=(-p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins)
+# 定义全部 8 个双模式插件包名（数组写法兼容 bash 与 zsh）
+PLUGINS=(-p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth)
 
-# 1. 先编译全部 7 个插件共享库到 target/debug/
+# 1. 先编译全部 8 个插件共享库到 target/debug/
 cargo build --lib "${PLUGINS[@]}"
 
 # 2. 运行工作区全部单元、资产与真实 TCP 端到端测试
@@ -34,7 +34,7 @@ cargo test -p a05777mc-world --test assets_integrity
 # 内置反作弊单元测试与物理防误报回归
 cargo test -p a05777mc-anticheat
 
-# 插件 SDK、BedWars API 与全部 7 个官方插件
+# 插件 SDK、BedWars API 与全部 8 个官方插件
 cargo test -p a05777mc-plugin -p a05777mc-bedwars-api "${PLUGINS[@]}"
 
 # 服务端核心单元测试
@@ -42,6 +42,7 @@ cargo test -p a05777mc-server
 
 # 单独跑某个真实 TCP 端到端套件
 cargo test -p a05777mc-integration-tests --test skins_e2e
+cargo test -p a05777mc-integration-tests --test auth_e2e
 cargo test -p a05777mc-integration-tests --test hypixel_maps_e2e
 cargo test -p a05777mc-integration-tests --test special_plugins_e2e
 cargo test -p a05777mc-integration-tests --test bilingual_english_e2e
@@ -52,7 +53,7 @@ cargo test -p a05777mc-integration-tests
 
 ## 2. 测试覆盖矩阵
 
-### 2.1 工作区 16 个 Crate 覆盖重点
+### 2.1 工作区 17 个 Crate 覆盖重点
 
 | Crate | 覆盖重点 |
 | :--- | :--- |
@@ -70,7 +71,8 @@ cargo test -p a05777mc-integration-tests
 | `a05777mc-killtitle` | 4 阶击杀门槛、双语称号前缀、晋升播报、BedWars 与原版死亡去重、Tablist 排序与延迟重同步、聊天防重、后台 JSON 落盘与动态 `.so` 加载 |
 | `a05777mc-owner-announcer` | `config/owner_announcer.toml` 校验、UUID 优先与离线防冒充、大小写不敏感匹配与静态/动态加载 |
 | `a05777mc-skins` | `config/skins.toml` 解析、Mojang/Ashcon 回退与 64 KiB 限制、PreLogin 缓存注入与后台去重拉取、`/skin` 双语指令/冷却/热重载与动态 `.so` 加载 |
-| `a05777mc-server` | `MojangSessionVerifier` 与 fail-closed 策略、BungeeCord 转发、跨版本握手与 Configuration、多世界与虚拟实体、全内置指令、PvP 与摔伤、容器点击、`set_player_skin` 全版本刷新 |
+| `a05777mc-auth` | `config/auth.toml` 解析、PBKDF2-HMAC-SHA256 哈希与密码校验、`0o600` 原子 `data/auth.json` 与损坏备份保护、未登录锁定、同 IP 会话恢复、防爆破锁定、`/register`/`/login`/`/changepassword`/`/logout`/`/unregister`/`/auth`、`AuthApi` 与 `PlayerAuthSuccessEvent`、动态 `.so` 加载 |
+| `a05777mc-server` | `MojangSessionVerifier` 与 fail-closed 策略、BungeeCord 转发、跨版本握手与 Configuration、多世界与虚拟实体、全内置指令、登录指令日志脱敏、PvP 与摔伤、容器点击、`set_player_skin` 全版本刷新 |
 | `a05777mc-integration-tests` | 跨版本编解码等价自检及真实本地回环 TCP 端到端回归套件 |
 
 ### 2.2 真实 TCP 端到端测试套件
@@ -82,6 +84,7 @@ cargo test -p a05777mc-integration-tests
 - **跨版本混连**（`tests/multiversion_e2e.rs`）：9 版本并发 Ping/Login/Configuration/Play、跨版本聊天与实体同步、代理转发与协议区间策略。
 - **反作弊与防误报回归**（`anticheat_e2e.rs`、`anticheat_comprehensive_e2e.rs`、`fly_false_positive_audit_e2e.rs`）：真实 TCP 复现违规拦截与踢出、`/ac` 指令联调，以及跑酷和常规移动的防误报回归。
 - **大厅与起床战争**（`bedwars_and_lobby_e2e.rs`、`hypixel_maps_e2e.rs`、`in_game_resources_e2e.rs`、`in_game_resources_full_e2e.rs`）：验证 7 NPC 与模式选择 GUI、跨版本完整对局、139 房间启动不急加载且 2 秒内完成配置扫描、5 类模式实景地图按需加载与资源生成器流程。
+- **离线登录验证**（`auth_e2e.rs`）：10 项真实 TCP 端到端用例，覆盖未登录锁定、`/register`/`/login`/`/l` 与主大厅共存、同 IP 会话恢复与重启持久化、防爆破锁定/用户名大小写严格校验/同 IP 注册上限、超时踢出与 `/auth` 管理指令、高版本 `ChatCommand` 与正版模式自动跳过、`OwnerAnnouncerPlugin` 延迟播报防冒充、BungeeCord 转发 IP 与英文模式、多版本极速重连与非阻塞加密池，以及外部 `.so` 动态加载。
 - **特色插件、皮肤与双语模式**（`special_plugins_e2e.rs`、`skins_e2e.rs`、`bilingual_english_e2e.rs`）：验证极速起床、快速存箱、击杀称号与服主横幅、1.8.9 与 1.21.4 双版本自动修肤和 `/skin` 实时换肤、英文模式无中文泄露以及外部 `.so` 动态加载。
 - **历史缺陷与安全回归**（`legacy_1_8_9_chunks_and_visibility_e2e.rs`、`phase3_regression_e2e.rs`、`bugfix_regressions_e2e.rs`、`audit_remediation_e2e.rs`、`gameplay_experience_e2e.rs`）：覆盖 1.8.9 区块与可见性、容器边界、战斗时序与安全审计修复项。
 
@@ -96,12 +99,13 @@ cargo test -p a05777mc-integration-tests
    ```
 2. 用任意 Java 版客户端（1.8.9、1.12.2、1.16.5、1.20.4、1.21.4 直至 26.4.1）连接 `127.0.0.1:25565`。
 3. 进服后可顺手验收几项核心路径：
+   - 离线模式下验证 `a05777mc-auth` 在 `/register <密码> <密码>` 前锁定移动与聊天，重连后验证同 IP 免密会话恢复（需要跳过时可加 `--no-auth`）。
    - 离线模式自动拉取同名正版皮肤，执行 `/skin Notch` 和 `/skin clear` 观察无切世界的实时换肤。
    - 在 `bw_lobby` 检查 `a05777MC` Tab 标头、7 个实时人数 NPC、指南针模式选择器，并沿东主路试跳 11 阶螺旋跑酷到 `y = 75` 观景台。
    - 用 `/bw list` 分页浏览 139 个房间，通过 `/bw join rush` 或 `/bw join airshow` 进入房间并 `/bw forcestart` 开局。
    - 控制台执行 `op <玩家>` 后，用 `/ac status`、`/ac alerts`、`/ac violations <玩家>` 核对反作弊状态。
 
-如需以纯外部动态库模式验证全部 7 个 `.so`/`.dylib`/`.dll` 插件，按 [README.zh-CN.md](../../README.zh-CN.md#4-编译并加载全部-7-个动态插件) 的 Release 构建与启动命令操作即可。
+如需以纯外部动态库模式验证全部 8 个 `.so`/`.dylib`/`.dll` 插件，按 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-8-个动态插件) 的 Release 构建与启动命令操作即可。
 
 ### 3.2 挂接 BungeeCord / Waterfall 联调
 

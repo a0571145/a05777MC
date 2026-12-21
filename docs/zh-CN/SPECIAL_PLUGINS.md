@@ -2,12 +2,13 @@
 
 [English](../SPECIAL_PLUGINS.md) | **简体中文**
 
-除了主大厅 `a05777mc-lobby` 和起床战争核心 `a05777mc-bedwars`，工作区还内置了 4 个独立的玩法与运营插件。它们默认由 `a05777mc-server` 静态注册兜底，同时支持编译为 `.so`/`.dylib`/`.dll` 放入 `plugins/` 覆盖运行：
+除了主大厅 `a05777mc-lobby` 和起床战争核心 `a05777mc-bedwars`，工作区还内置了 5 个独立的玩法与运营插件。它们默认由 `a05777mc-server` 静态注册兜底，同时支持编译为 `.so`/`.dylib`/`.dll` 放入 `plugins/` 覆盖运行：
 
 1. [`a05777mc-bwaddons`](../../crates/a05777mc-bwaddons/src/lib.rs) — 起床战争玩法扩展：快速存箱与极速起床。
 2. [`a05777mc-killtitle`](../../crates/a05777mc-killtitle/src/lib.rs) — 持久化累计击杀称号、聊天前缀与 Tablist 排序。
 3. [`a05777mc-owner-announcer`](../../crates/a05777mc-owner-announcer/src/lib.rs) — 服主与特邀玩家进服全服横幅。
 4. [`a05777mc-skins`](../../crates/a05777mc-skins/src/lib.rs) — 离线正版皮肤修复与实时 `/skin` 换肤。
+5. [`a05777mc-auth`](../../crates/a05777mc-auth/src/lib.rs) — AuthMe 风格离线账号注册、PBKDF2-HMAC-SHA256 密码登录、同 IP 会话恢复与未登录锁定。
 
 > 熟悉传统 Java 版 `bwaddons` 的服主可能会问 QQ 群播报去哪了。移植时我们刻意砍掉了 QQ 机器人通知，只保留与局内玩法直接相关的快速存箱和极速起床——游戏主进程没必要耦合外部 IM 协议和容易阻塞的第三方回调，群通知交给外部日志采集或独立小工具更稳妥。
 
@@ -107,16 +108,52 @@ a05777 = [
 | `/skin clear <目标玩家>` | `a05777mc.skins.admin` | 清除指定玩家的自定义绑定并实时刷新。 |
 | `/skin reload` | `a05777mc.skins.admin` | 热重载 `config/skins.toml`。 |
 
-## 5. CLI 控制与动态库部署
+## 5. 离线登录验证与未登录锁定（`a05777mc-auth`）
 
-这 4 个插件的禁用开关与路径覆盖参数（`--no-bwaddons`、`--bwaddons-config`、`--no-killtitle`、`--killtitle-data`、`--no-owner-announcer`、`--owner-announcer-config`、`--no-skins`、`--skins-config`、`--skins-data`）统一收录在 [CONFIGURATION.md](./CONFIGURATION.md#3-cli-启动参数完整列表)。若 `plugins/` 目录下已放入同 ID 的 `.so`/`.dylib`/`.dll`，服务端会自动跳过对应内置兜底实例。
+实现见 [crates/a05777mc-auth/src/lib.rs](../../crates/a05777mc-auth/src/lib.rs)，默认读取 [config/auth.toml](../../config/auth.toml)（完整字段见 [CONFIGURATION.md](./CONFIGURATION.md#26-configauthtomla05777mc-auth)），账号数据保存在 `data/auth.json`，采用临时文件原子替换、Unix `0o600` 权限与损坏文件自动备份写保护。
 
-单独将这 4 个插件编译为外部动态库放入 `plugins/`：
+### 5.1 正版自动跳过与 BungeeCord 说明
+
+- **正版模式（`online_mode = true`）**：默认自动跳过密码登录验证；仅当在 `config/auth.toml` 中显式设置 `require_in_online_mode = true` 时才在正版服强制要求密码。
+- **离线模式（`online_mode = false`）**：默认启用，玩家需注册并登录后才能操作；如需关闭可传 `--no-auth` 或在 `config/auth.toml` 设置 `enabled = false`。
+- **BungeeCord / Waterfall 代理模式（`--bungeecord`）**：开启代理转发后服务端会自动将 `online_mode` 设为 `false`。如果上游代理已负责正版校验，或当前实例是登录大厅之后的起床战争等下游子服，请启动时加上 `--no-auth` 或将 `config/auth.toml` 的 `enabled` 设为 `false`。
+
+### 5.2 密码哈希、未登录锁定与会话恢复
+
+- **异步 PBKDF2-HMAC-SHA256 哈希**：使用 16 字节随机盐、32 字节派生密钥与默认 `120,000` 次迭代（格式 `$pbkdf2-sha256$i=<iterations>$<salt>$<dk>`），计算和常量时间比对都在有界 OS 加密工作池中执行，不阻塞 20 TPS 主循环，敏感内存使用后自动清零。服务端日志会自动对 `/register`、`/login`、`/changepassword`、`/unregister` 与 `/auth` 的密码参数做 `***` 脱敏。
+- **未登录锁定**：未完成验证前拦截移动、聊天、白名单外的指令（默认放行 `login`、`l`、`register`、`reg`）、破坏/放置方块、背包点击、丢弃/拾取物品、PvP 伤害及加入起床竞技场；按配置施加失明效果、隐藏背包、开启免伤保护，超过 `auth_timeout_seconds`（默认 `60` 秒）仍未登录则自动踢出。
+- **防爆破与防冒充**：连续输错达到 `max_failed_attempts`（默认 `5` 次）后临时锁定 `lockout_seconds`（默认 `300` 秒）；限制同 IP 注册上限（`max_accounts_per_ip = 3`）、拦截用户名作密码与常见弱口令；`enforce_exact_username_case = true` 在 `PlayerPreLoginEvent` 阶段阻止大小写变体冒名顶替。
+- **同 IP 会话恢复**：开启 `session_enabled = true` 后，同一 IP 在 `session_timeout_seconds`（默认 `600` 秒）内重连可免密恢复登录态，直到超时或玩家执行 `/logout`。
+
+### 5.3 跨插件 `AuthApi` 与 `PlayerAuthSuccessEvent`
+
+插件在 `ServiceRegistry` 注册跨 `cdylib` 的 `Arc<dyn AuthApi>`（`is_authenticated`、`is_locked`、`is_registered`），并在登录、注册或会话恢复成功时派发 `PlayerAuthSuccessEvent { uuid, username, resumed_session }`：
+
+- `a05777mc-owner-announcer` 会推迟离线服主进服横幅，待 `PlayerAuthSuccessEvent` 触发后再播报，防止改名冒充。
+- `a05777mc-skins` 对尚未解锁的玩家推迟实时换肤刷新，待验证通过后再下发。
+- `a05777mc-lobby`、`a05777mc-bedwars` 与 `a05777mc-bwaddons` 会检查 `AuthApi::is_locked`，防止未登录玩家进入竞技场或触发扩展交互。
+
+### 5.4 登录验证指令
+
+| 指令 | 别名 | 权限要求 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `/register <密码> <确认密码>` | `reg` | 无 | 注册新账号并自动解锁当前会话。 |
+| `/login <密码>` | `l` | 无 | 使用已注册密码登录账号。 |
+| `/changepassword <旧密码> <新密码>` | `cp` | 无 | 登录后修改当前账号密码。 |
+| `/logout` | — | 无 | 清除当前会话免密状态并重新锁定玩家。 |
+| `/unregister <当前密码>` | — | 无 | 校验当前密码后注销自身账号。 |
+| `/auth <register\|changepassword\|unregister\|forcelogin\|info\|reload>` | — | `a05777mc.auth.admin` | 管理员维护账号、强制在线玩家登录、查询注册/会话状态或热重载 `config/auth.toml`。 |
+
+## 6. CLI 控制与动态库部署
+
+这 5 个插件的禁用开关与路径覆盖参数（`--no-bwaddons`、`--bwaddons-config`、`--no-killtitle`、`--killtitle-data`、`--no-owner-announcer`、`--owner-announcer-config`、`--no-skins`、`--skins-config`、`--skins-data`、`--no-auth`、`--auth-config`、`--auth-data`）统一收录在 [CONFIGURATION.md](./CONFIGURATION.md#3-cli-启动参数完整列表)。若 `plugins/` 目录下已放入同 ID 的 `.so`/`.dylib`/`.dll`，服务端会自动跳过对应内置兜底实例。
+
+单独将这 5 个插件编译为外部动态库放入 `plugins/`：
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
 ```
 
 外部动态库默认沿用上述相对配置和数据路径，且必须与宿主机使用相同的 `rustc` 版本、构建配置与 SDK 编译，ABI 要求见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。

@@ -10,9 +10,10 @@ use a05777mc_bedwars_api::{
     BedwarsPlayerLeaveArenaEvent, ForgeRatesOverride, TeamColor,
 };
 use a05777mc_plugin::{
-    BlockBreakEvent, BlockPlaceEvent, Cancellable, CommandContext, CommandHandler, CommandSender,
-    CommandSpec, EventPriority, PlayerDamageEvent, PlayerDeathEvent, PlayerInteractEntityEvent,
-    PlayerInteractEvent, PlayerQuitEvent, PluginContext, ServerHandle, TaskId, TaskScheduler,
+    AuthApi, BlockBreakEvent, BlockPlaceEvent, Cancellable, CommandContext, CommandHandler,
+    CommandSender, CommandSpec, EventPriority, PlayerDamageEvent, PlayerDeathEvent,
+    PlayerInteractEntityEvent, PlayerInteractEvent, PlayerQuitEvent, PluginContext, ServerHandle,
+    TaskId, TaskScheduler,
 };
 use a05777mc_types::{
     BlockPos, BlockState, ChatComponent, GameMode, ItemStack, Location, ServerLanguage,
@@ -592,12 +593,19 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
     let cfg_place = config.clone();
     let bw_place = Arc::clone(&bw);
     let srv_place = Arc::clone(&ctx.server);
+    let services_place = Arc::clone(&ctx.services);
     let fb_place = Arc::clone(&fast_bridge);
     let ab_place = Arc::clone(&active_bridges);
     let sched_place = Arc::clone(&ctx.scheduler);
     let plugin_id = ctx.plugin_id.clone();
     ctx.register_listener::<BlockPlaceEvent, _>(EventPriority::Monitor, move |ev| {
         if ev.is_cancelled() || cfg_place.fast_bridge_max_blocks == 0 {
+            return;
+        }
+        if services_place
+            .get::<Arc<dyn AuthApi>>()
+            .is_some_and(|a| a.is_locked(ev.uuid))
+        {
             return;
         }
         // Fast-path: skip non-Fast-Bridge players immediately before any BedwarsApi/arena lock calls.
@@ -667,9 +675,17 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
             }
         };
 
+        let services_tick = Arc::clone(&services_place);
         let bridge_state_tick = Arc::clone(&bridge_state);
         let tid = sched_place.run_timer(plugin_id.clone(), period, period, move |srv| {
             if bridge_state_tick.lock().1 {
+                cancel_self();
+                return;
+            }
+            if services_tick
+                .get::<Arc<dyn AuthApi>>()
+                .is_some_and(|a| a.is_locked(player_uuid))
+            {
                 cancel_self();
                 return;
             }
@@ -777,9 +793,12 @@ pub fn register(ctx: &PluginContext, config: &BwAddonsConfig, bw: Arc<dyn Bedwar
                 (true, None)
             } else {
                 // Re-check player is still actively playing in the same arena with fast bridge on
-                // so a concurrent quit/leave before registration cannot leak an `active_bridges` entry.
-                let still_eligible = active_playing_player(&*bw_place, &*srv_place, player_uuid)
-                    .is_some_and(|(cur_arena, _)| cur_arena == arena_id)
+                // so a concurrent quit/leave/lock before registration cannot leak an `active_bridges` entry.
+                let still_eligible = !services_place
+                    .get::<Arc<dyn AuthApi>>()
+                    .is_some_and(|a| a.is_locked(player_uuid))
+                    && active_playing_player(&*bw_place, &*srv_place, player_uuid)
+                        .is_some_and(|(cur_arena, _)| cur_arena == arena_id)
                     && fb_place
                         .get(&player_uuid)
                         .is_some_and(|a| *a == arena_id);
@@ -945,5 +964,234 @@ mod tests {
             placer,
             &mock
         ));
+    }
+
+    #[test]
+    fn fast_bridge_timer_silently_cancels_when_player_becomes_auth_locked() {
+        use a05777mc_bedwars_api::{
+            ArenaConfig, ArenaId, ArenaSnapshot, ArenaState, BedwarsMode, BedwarsPlayerStats,
+            CosmeticHook, CustomTrapHandler, GamePhase, LeaderboardEntry, LeaderboardMetric,
+            PartyHook, PlaceholderProvider, ScoreboardProvider, ShopCategoryProvider, ShopItemDef,
+            SpecialItemHandler, StatsStorageBackend, TeamUpgradeHandler,
+        };
+        use a05777mc_plugin::{
+            BungeeApi, DefaultPermissionManager, EventBus, PermissionProvider, PluginContext,
+            ServiceRegistry,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        struct ToggleAuth {
+            locked: AtomicBool,
+        }
+
+        impl AuthApi for ToggleAuth {
+            fn is_authenticated(&self, _uuid: Uuid) -> bool {
+                !self.locked.load(Ordering::SeqCst)
+            }
+
+            fn is_locked(&self, _uuid: Uuid) -> bool {
+                self.locked.load(Ordering::SeqCst)
+            }
+
+            fn is_registered(&self, _username: &str) -> bool {
+                true
+            }
+        }
+
+        struct StubBedwarsApi {
+            player: Uuid,
+            arena_id: String,
+            world: String,
+        }
+
+        impl BedwarsApi for StubBedwarsApi {
+            fn join_arena(&self, _: Uuid, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn join_mode(&self, _: Uuid, _: BedwarsMode) -> anyhow::Result<ArenaId> {
+                Ok(self.arena_id.clone())
+            }
+            fn quick_join(&self, _: Uuid) -> anyhow::Result<ArenaId> {
+                Ok(self.arena_id.clone())
+            }
+            fn leave_arena(&self, _: Uuid) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn rejoin_arena(&self, _: Uuid) -> anyhow::Result<ArenaId> {
+                Ok(self.arena_id.clone())
+            }
+            fn spectate_arena(&self, _: Uuid, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn force_start(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn force_stop(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn arenas(&self) -> Vec<ArenaSnapshot> {
+                self.get_arena(&self.arena_id).into_iter().collect()
+            }
+            fn get_arena(&self, arena_id: &str) -> Option<ArenaSnapshot> {
+                (arena_id == self.arena_id).then(|| ArenaSnapshot {
+                    id: self.arena_id.clone(),
+                    display_name: "Rush Lock Test".to_string(),
+                    mode: BedwarsMode::Solo,
+                    state: ArenaState::Playing,
+                    phase: GamePhase::DiamondII,
+                    phase_remaining_secs: 300,
+                    countdown_secs: None,
+                    player_count: 2,
+                    max_players: 8,
+                    spectator_count: 0,
+                    teams: Vec::new(),
+                })
+            }
+            fn online_in_mode(&self, _: BedwarsMode) -> usize {
+                2
+            }
+            fn total_playing(&self) -> usize {
+                2
+            }
+            fn player_arena(&self, player_uuid: Uuid) -> Option<ArenaId> {
+                (player_uuid == self.player).then(|| self.arena_id.clone())
+            }
+            fn player_team(&self, player_uuid: Uuid) -> Option<TeamColor> {
+                (player_uuid == self.player).then_some(TeamColor::Red)
+            }
+            fn get_stats(&self, _: Uuid) -> Option<BedwarsPlayerStats> {
+                None
+            }
+            fn top_leaderboard(&self, _: LeaderboardMetric, _: usize) -> Vec<LeaderboardEntry> {
+                Vec::new()
+            }
+            fn open_item_shop(&self, _: Uuid) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn open_upgrades_shop(&self, _: Uuid) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn open_quick_buy_editor(&self, _: Uuid) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn register_shop_item(&self, _: ShopItemDef) {}
+            fn register_shop_category(&self, _: Arc<dyn ShopCategoryProvider>) {}
+            fn register_team_upgrade(&self, _: Arc<dyn TeamUpgradeHandler>) {}
+            fn register_trap_handler(&self, _: Arc<dyn CustomTrapHandler>) {}
+            fn register_special_item_handler(&self, _: Arc<dyn SpecialItemHandler>) {}
+            fn register_cosmetic_hook(&self, _: Arc<dyn CosmeticHook>) {}
+            fn register_scoreboard_provider(&self, _: Arc<dyn ScoreboardProvider>) {}
+            fn register_placeholder_provider(&self, _: Arc<dyn PlaceholderProvider>) {}
+            fn set_party_hook(&self, _: Arc<dyn PartyHook>) {}
+            fn set_stats_storage(&self, _: Arc<dyn StatsStorageBackend>) {}
+            fn register_arena(&self, _: ArenaConfig) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reload_arenas(&self) -> anyhow::Result<usize> {
+                Ok(0)
+            }
+            fn arena_world(&self, arena_id: &str) -> Option<String> {
+                (arena_id == self.arena_id).then(|| self.world.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockServerHandle::new());
+        let srv_dyn: Arc<dyn ServerHandle> = Arc::clone(&mock) as Arc<dyn ServerHandle>;
+        let events = Arc::new(EventBus::new());
+        let commands = Arc::new(a05777mc_plugin::CommandRegistry::new());
+        let permissions: Arc<dyn PermissionProvider> = Arc::new(DefaultPermissionManager::new());
+        let scheduler = Arc::new(TaskScheduler::new());
+        let services = Arc::new(ServiceRegistry::new());
+        let bungee = BungeeApi::new(Arc::clone(&srv_dyn));
+
+        let p1 = Uuid::new_v4();
+        let auth = Arc::new(ToggleAuth {
+            locked: AtomicBool::new(false),
+        });
+        services.register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+        let bw: Arc<dyn BedwarsApi> = Arc::new(StubBedwarsApi {
+            player: p1,
+            arena_id: "rush_lock_test".to_string(),
+            world: "rush_lock_world".to_string(),
+        });
+
+        let ctx = PluginContext {
+            plugin_id: "a05777mc-bwaddons".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            events: Arc::clone(&events),
+            commands,
+            permissions,
+            scheduler: Arc::clone(&scheduler),
+            server: Arc::clone(&srv_dyn),
+            services: Arc::clone(&services),
+            bungee,
+        };
+
+        let mut addons_cfg = BwAddonsConfig::default();
+        addons_cfg.rush.push("rush_lock_test".to_string());
+        addons_cfg.fast_bridge_max_blocks = 5;
+        addons_cfg.fast_bridge_period_ticks = 1;
+        register(&ctx, &addons_cfg, bw);
+
+        mock.load_world("rush_lock_world", std::path::Path::new("maps/test"), "flat")
+            .unwrap();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 25565));
+        let mut snap = PlayerSnapshot::new(
+            EntityId(1),
+            p1,
+            "Bridger",
+            Location::new(-5.5, 66.0, 0.5, 0.0, 0.0, true),
+            addr,
+        );
+        snap.world = "rush_lock_world".to_string();
+        mock.add_player(snap);
+        mock.set_player_slot(p1, 36, Some(ItemStack::new(35, 16, 14)));
+
+        // Enable Fast Bridge via left-click air with wool.
+        let mut toggle = PlayerInteractEvent {
+            uuid: p1,
+            clicked_block: None,
+            face: None,
+            item: Some(ItemStack::new(35, 16, 14)),
+            is_right_click: false,
+            cancelled: false,
+        };
+        events.fire(&mut toggle);
+
+        // Place initial wool block at (0, 65, 0) against (-1, 65, 0) to start Fast Bridge along +X.
+        mock.set_block_in("rush_lock_world", BlockPos::new(-1, 65, 0), BlockState::new(1, 0));
+        mock.set_block_in("rush_lock_world", BlockPos::new(0, 65, 0), BlockState::new(35, 14));
+        let mut place = BlockPlaceEvent {
+            uuid: p1,
+            pos: BlockPos::new(0, 65, 0),
+            placed_against: BlockPos::new(-1, 65, 0),
+            new_state: BlockState::new(35, 14),
+            cancelled: false,
+        };
+        events.fire(&mut place);
+
+        // First tick while unlocked extends to (1, 65, 0).
+        scheduler.tick(1, &*srv_dyn);
+        assert_eq!(
+            mock.get_block_in("rush_lock_world", BlockPos::new(1, 65, 0)),
+            BlockState::new(35, 14)
+        );
+
+        // Player now becomes auth-locked (and has inventory wiped by AuthPlugin).
+        mock.clear_inventory(p1);
+        mock.clear_recorded();
+        auth.locked.store(true, Ordering::SeqCst);
+
+        // Subsequent ticks must silently cancel the timer: zero blocks placed and zero ActionBars!
+        for tick in 2..=6 {
+            scheduler.tick(tick, &*srv_dyn);
+        }
+        assert!(mock.get_block_in("rush_lock_world", BlockPos::new(2, 65, 0)).is_air());
+        assert!(
+            mock.sent_action_bars().is_empty(),
+            "locked player's Fast Bridge tick must not overwrite Auth login ActionBar"
+        );
     }
 }

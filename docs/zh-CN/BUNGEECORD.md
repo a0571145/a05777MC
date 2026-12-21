@@ -45,10 +45,10 @@ forward_forge_fml = false
 也可以直接通过 CLI 启动，等价于开启 `bungeecord.enabled = true` 并关闭 `network.online_mode`：
 
 ```bash
-cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
+cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord --no-auth
 ```
 
-> 代理后端的 `network.online_mode` 必须为 `false`，因为 Mojang 加密握手已在代理层完成；开启 `bungeecord.enabled` 后，服务端会在 Handshaking 阶段从 `server_address` 中提取转发的客户端 IP、UUID 与皮肤属性。
+> 代理后端的 `network.online_mode` 必须为 `false`，因为 Mojang 加密握手已在代理层完成；开启 `bungeecord.enabled` 后，服务端会在 Handshaking 阶段从 `server_address` 中提取转发的客户端 IP、UUID 与皮肤属性。注意由于 `--bungeecord` 会将 `online_mode` 设为 `false`，若上游代理已处理正版校验或当前实例为登录大厅之后的下游游戏子服，请加上 `--no-auth`（或在 `config/auth.toml` 中将 `enabled` 设为 `false`）。
 
 ## 2. `trusted_proxies` 白名单与防火墙清单
 

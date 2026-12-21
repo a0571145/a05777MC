@@ -15,24 +15,24 @@
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
 > **Public Test Server:** Connect directly with any Minecraft Java Edition client (**1.8.9–26.4.1+**) at `test.rustmc.dev`  
-> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.72`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 12.9 MiB / Windows 23.7 MiB)
+> **Website:** [rustmc.dev](https://rustmc.dev) · **Prebuilt Bundles (`v0.0.73`):** [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) (Linux 13.9 MiB / Windows 25.8 MiB)
 
 ---
 
 ## Quick Start
 
-Download the `v0.0.72` archive (bundles `a05777mc-server`, 6 built-in gameplay/lobby plugins + 7 optional `.so`/`.dll` files under `plugins-cdylib/`, the hub lobby, and 18 original BedWars maps; no JVM or ViaVersion required) and run:
+Download the `v0.0.73` archive (bundles `a05777mc-server`, 7 default-enabled built-in plugins + 8 optional `.so`/`.dll` files under `plugins-cdylib/`, the hub lobby, and 18 original BedWars maps; no JVM or ViaVersion required) and run:
 
 ```bash
-# Linux x86_64 (12.9 MiB bundle)
-curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.72/a05777mc-v0.0.72-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.72-linux-x86_64.tar.gz && cd a05777mc-v0.0.72-linux-x86_64
+# Linux x86_64 (13.9 MiB bundle)
+curl -LO https://github.com/a0571145/a05777MC/releases/download/v0.0.73/a05777mc-v0.0.73-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.73-linux-x86_64.tar.gz && cd a05777mc-v0.0.73-linux-x86_64
 ./start-en.sh    # or ./start.sh for Simplified Chinese
 ```
 
-On Windows, download [`a05777mc-v0.0.72-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.72/a05777mc-v0.0.72-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
+On Windows, download [`a05777mc-v0.0.73-windows-x86_64.zip`](https://github.com/a0571145/a05777MC/releases/download/v0.0.73/a05777mc-v0.0.73-windows-x86_64.zip), extract it, and run `start-en.bat` (or `start.bat` for Chinese).
 
-> **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for local testing. Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (supports built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption).
+> **Note:** The prebuilt bundle ships with `online_mode = false` in `server.en.toml` for local testing. In offline mode, the built-in `a05777mc-auth` plugin is active by default (`/register` and `/login`, configured in `config/auth.toml`, or disable with `--no-auth`). Before exposing a server to the public internet, set `online_mode = true` under `[network]` in `server.toml` / `server.en.toml` (built-in Mojang session verification including pure-Rust 26.4+ X25519 login encryption; `a05777mc-auth` skips automatically in online mode).
 
 ---
 
@@ -40,11 +40,11 @@ On Windows, download [`a05777mc-v0.0.72-windows-x86_64.zip`](https://github.com/
 
 Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion proxies, separate BedWars plugins, and manually sourced maps. `a05777MC` builds its internal engine around **Minecraft 1.8.9 (Protocol 47)** combat and block physics and translates newer clients at the connection edge.
 
-| Aspect | a05777MC (`v0.0.72`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
+| Aspect | a05777MC (`v0.0.73`, Rust + Tokio) | Typical Paper / Spigot 1.8.8 + ViaVersion + BW Stack |
 | :--- | :--- | :--- |
 | **Memory (200 players)** | `59.24 MiB` total RSS (`~0.115 MiB/player`) | Typically `2–4 GiB` JVM heap + proxy overhead |
 | **Cross-Version Support** | Native `1.8.9–26.4.1+` (51 versions) in-process, no proxy | Requires Velocity/Bungee + ViaVersion + ViaBackwards |
-| **Included Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 6 default plugins | Manual plugin wiring, config tuning, and map sourcing |
+| **Included Content** | Single zip: Hub Lobby + 18 original BedWars maps (36 configs) + 7 default plugins (incl. Auth & Skins) | Manual plugin wiring, config tuning, and map sourcing |
 | **Startup & Arena Reset** | `44 ms` cold boot (`11.3 MiB` idle); post-match **diff rollback** (reverts modified blocks only) | Tens of seconds JVM boot; world copy or full chunk reload |
 
 ---
@@ -90,10 +90,11 @@ Most 1.8.9 minigame servers still run old Java forks stacked with ViaVersion pro
 | **200-player single lobby** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB` (`~0.115 MiB/player`) | `521k+ pkt/s`, `0.00 MiB` leak drift across waves |
 | **160-player 10-arena BedWars** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` main-tick `fsync` stalls, auto idle-arena unload |
 
-**Implementation Notes & Recent Releases (`v0.0.5` – `v0.0.72`):**
+**Implementation Notes & Recent Releases (`v0.0.5` – `v0.0.73`):**
 - **Performance:** Per-connection Tokio tasks with bounded `<= 32 B` `OutboundPacket` queues, SIMD `zlib-rs` thread-local reusable compressors, bounded `ChunkWireCache` with empty-void fast path, reverse `tracked_by` index + 20 Hz combined movement pre-framing, spatial chunk bucketing, copy-on-write `EventBus`, and async coalescing `FileStatsStorage`.
-- **Dual-Mode Plugin SDK (`cdylib` + `rlib`):** Load `.so`/`.dylib`/`.dll` plugins or statically link `rlib`s sharing 26 system events, 17 BedWars events, 10 extension hooks, and `Arc<dyn BedwarsApi>`. Cross-DSO safety uses 128-bit schema IDs, layout checks, and build-time `A05777MC_ABI_FINGERPRINT` verification instead of `TypeId`.
-- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, `v0.0.7` Anticheat v2 prediction engine with Silent-Aim checks and false-positive fixes, `v0.0.71` Mojang-signed Lobby & BedWars NPC skins + 1.8.9 in-match skin visibility lifecycle fix, and `v0.0.72` rebuilt hub lobby map (`maps/bw_lobby`), official Chinese HTTPS download mirror, and 1.8.9–1.15.2 stale block-entity rendering fix on same-dimension cross-world transfers. Verified with **0** Clippy warnings (`-D warnings`).
+- **Dual-Mode Plugin SDK (`cdylib` + `rlib`):** Load `.so`/`.dylib`/`.dll` plugins or statically link `rlib`s sharing 27 system events, 17 BedWars events, 10 extension hooks, `Arc<dyn BedwarsApi>`, and `Arc<dyn AuthApi>`. Cross-DSO safety uses 128-bit schema IDs, layout checks, and build-time `A05777MC_ABI_FINGERPRINT` verification instead of `TypeId`.
+- **Built-In Offline Auth (`a05777mc-auth`):** AuthMe-style account registration and login enabled by default in offline mode and automatically skipped when `online_mode = true` (configurable in `config/auth.toml`, disable with `--no-auth`). Uses non-blocking PBKDF2-HMAC-SHA256 hashing (`120,000` default iterations), same-IP session resume, pre-login lockdown, brute-force lockouts, `0o600` atomic JSON storage, and log password redaction.
+- **Security & Stability:** Per-IP unauthenticated connection caps, handshake/login deadlines, pre-decode Play PPS limits, shared packet-wide `NbtBudget`, `v0.0.51` fixes for empty-void chunk split-brain and anticheat false positives, `v0.0.6` native Minecraft `26.4.1` (Protocol `779`) support, `v0.0.7` Anticheat v2 prediction engine with Silent-Aim checks and false-positive fixes, `v0.0.71` Mojang-signed Lobby & BedWars NPC skins + 1.8.9 in-match skin visibility lifecycle fix, `v0.0.72` rebuilt hub lobby map (`maps/bw_lobby`), official Chinese HTTPS download mirror, and 1.8.9–1.15.2 stale block-entity rendering fix on same-dimension cross-world transfers, and `v0.0.73` built-in `a05777mc-auth` plugin with cross-plugin `AuthApi`/`PlayerAuthSuccessEvent` integration. Verified with **0** Clippy warnings (`-D warnings`).
 - **Built-In Prediction Anticheat (`a05777mc-anticheat` v2):** Clean-room `AGPL-3.0-only` Grim-inspired in-process engine covering 14 check families with 1:1 vanilla 3D movement prediction, zero-allocation 3D multi-box collision & occlusion, cross-version transaction ping-pong lag compensation (`ConfirmTransaction` / `CommonPing`), raycast Reach/Hitbox, mouse-sensitivity GCD aim analysis, Shannon-entropy AutoClicker, and exact tick-based FastBreak/BedFucker. See [docs/ANTICHEAT.md](docs/ANTICHEAT.md).
 - **Bilingual (`en` / `zh`):** Switch all commands, menus, arena names, scoreboards, lobby NPCs, and alerts via `language = "en"` or `--lang en`.
 
@@ -123,9 +124,9 @@ cp server.toml.example server.toml
 cargo run -p a05777mc-server -- --config server.toml --lang en
 ```
 
-If `--config` points to a missing file, the server writes defaults there automatically (`language = "zh"`, `online_mode = true`). When started from the repository root, `a05777mc-server` registers all 7 built-in fallback plugins automatically if `config/` and [maps/bw_lobby](maps/bw_lobby) exist. Dropping a `.so`, `.dylib`, or `.dll` with the same plugin ID into `plugins/` overrides the built-in copy.
+If `--config` points to a missing file, the server writes defaults there automatically (`language = "zh"`, `online_mode = true`). When started from the repository root, `a05777mc-server` registers all 7 default-enabled built-in plugins automatically if `config/` and [maps/bw_lobby](maps/bw_lobby) exist (`a05777mc-example-plugin` is opt-in via `--with-example-plugin`, for 8 built-in plugins total). Dropping a `.so`, `.dylib`, or `.dll` with the same plugin ID into `plugins/` overrides the built-in copy.
 
-Common CLI flags (all 22 flags are listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#3-cli-flags)):
+Common CLI flags (all 27 flags are listed in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#3-cli-flags)):
 
 | Flag | Default | Purpose |
 | :--- | :--- | :--- |
@@ -133,28 +134,28 @@ Common CLI flags (all 22 flags are listed in [docs/CONFIGURATION.md](docs/CONFIG
 | `--lang <zh\|en>` | config value | Override server UI and log language (`zh` or `en`). |
 | `--bind <ADDR>` | config value | Override TCP listen address, e.g. `127.0.0.1:25566`. |
 | `--bungeecord` | `false` | Enable BungeeCord forwarding and force `network.online_mode = false`. |
-| `--no-bedwars`, `--no-lobby` | `false` | Boot a plain world without BedWars or lobby plugins (all 7 built-ins have `--no-*` flags). |
+| `--no-bedwars`, `--no-lobby`, `--no-auth` | `false` | Disable individual built-in plugins (all 8 built-ins have `--no-*` flags). |
 | `--log-level <LEVEL>` | `info` | Filter logs (`error`, `warn`, `info`, `debug`, `trace`). |
 
-### 2. Building and Loading All 7 Dynamic Plugins
+### 2. Building and Loading All 8 Dynamic Plugins
 
 ```bash
 # Produces .so on Linux, .dylib on macOS, .dll on Windows
-cargo build --release --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo build --release --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 
 mkdir -p plugins
-cp target/release/liba05777mc_{example_plugin,bedwars,lobby,bwaddons,killtitle,owner_announcer,skins}.so plugins/
+cp target/release/liba05777mc_{example_plugin,bedwars,lobby,bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
 
 # Disable built-in fallbacks to verify loading purely from plugins/
-cargo run -p a05777mc-server -- --no-example-plugin --no-bedwars --no-bwaddons --no-lobby --no-killtitle --no-owner-announcer --no-skins
+cargo run -p a05777mc-server -- --no-example-plugin --no-bedwars --no-bwaddons --no-lobby --no-killtitle --no-owner-announcer --no-skins --no-auth
 ```
 
 ### 3. Tests and Clippy
 
-Dynamic-loading tests expect debug shared libraries in `target/debug/`, so build the 7 plugin libraries before running the full test suite:
+Dynamic-loading tests expect debug shared libraries in `target/debug/`, so build the 8 plugin libraries before running the full test suite:
 
 ```bash
-cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -167,15 +168,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 1. Enable `ip_forward: true` and `online_mode: true` in BungeeCord's `config.yml`.
 2. Start the backend bound to loopback or a private IP with BungeeCord mode enabled (supports `\0` / `\0FML\0` handshakes, `trusted_proxies` CIDR allowlist, and all 14 subchannels):
    ```bash
-   ./a05777mc-server --bind 127.0.0.1:25566 --bungeecord
+   ./a05777mc-server --bind 127.0.0.1:25566 --bungeecord --no-auth
    # Optional: split hub and arena nodes with --no-bedwars or --no-lobby
+   # Pass --no-auth (or set enabled = false in config/auth.toml) when the proxy handles Mojang auth or on downstream nodes
    ```
 3. Keep `bungeecord.trusted_proxies` restricted to your proxy IP and block public access to the backend port with a firewall. Never expose an `online_mode = false` backend to the internet. See [docs/BUNGEECORD.md](docs/BUNGEECORD.md).
 
 </details>
 
 <details>
-<summary><strong>Workspace Architecture (16 Crates)</strong></summary>
+<summary><strong>Workspace Architecture (17 Crates)</strong></summary>
 
 All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a05777mc_*` for exported plugin FFI symbols).
 
@@ -195,13 +197,14 @@ All workspace crates, binaries, and plugins use the `a05777mc-*` prefix (with `a
 | `a05777mc-killtitle` | Persistent 4-tier kill titles (`rlib` + `cdylib`) with chat prefixes and Tablist sorting. | [crates/a05777mc-killtitle](crates/a05777mc-killtitle) |
 | `a05777mc-owner-announcer` | Config-driven join banners for server owners and featured players (`rlib` + `cdylib`). | [crates/a05777mc-owner-announcer](crates/a05777mc-owner-announcer) |
 | `a05777mc-skins` | Offline skin restoration and live `/skin` switcher (`rlib` + `cdylib`) using pure-Rust TLS. | [crates/a05777mc-skins](crates/a05777mc-skins) |
+| `a05777mc-auth` | Offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown (`rlib` + `cdylib`). | [crates/a05777mc-auth](crates/a05777mc-auth) |
 | `a05777mc-server` | Async server core, 20 TPS tick loop, `MojangSessionVerifier`, virtual entities, and CLI binary. | [crates/a05777mc-server](crates/a05777mc-server) |
 | `a05777mc-integration-tests` | Real-TCP end-to-end tests using a multi-version `MockMcClient`. | [crates/a05777mc-integration-tests](crates/a05777mc-integration-tests) |
 
 </details>
 
 <details>
-<summary><strong>Commands Reference (19 Core + 7 Plugin Commands)</strong></summary>
+<summary><strong>Commands Reference (19 Core + 13 Plugin Commands)</strong></summary>
 
 ### Core Server Commands (19)
 
@@ -229,17 +232,23 @@ Defined in [crates/a05777mc-server/src/commands.rs](crates/a05777mc-server/src/c
 | `/bungee` | — | `/bungee <connect <server> [player] \| servers \| server \| count <server>>` | `a05777mc.command.bungee` | Send BungeeCord plugin messages. |
 | `/ac` | `anticheat` | `/ac <status \| alerts \| violations <player> \| exempt <player> [on\|off] \| reset <player> \| toggle <check> \| reload>` | `a05777mc.anticheat.admin` | Inspect anticheat state, manage VL/exemptions, and reload config. |
 
-### Built-In Plugin Commands (7)
+### Built-In Plugin Commands (13)
 
 | Command | Aliases | Plugin | Permission | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `/bw` | `bedwars` | `a05777mc-bedwars` | none / `a05777mc.bedwars.admin` | BedWars commands: `join`, `leave`, `rejoin`, `stats`, `quickbuy`, `shop`, `upgrades`, `shout`, `list`, `forcestart`, `forcestop`, `admin`. See [docs/BEDWARS.md](docs/BEDWARS.md). |
-| `/lobby` | `l` | `a05777mc-lobby` | none | Leave any arena, return to the lobby, and reset hotbar + scoreboard. Also registers `/hub`. |
+| `/lobby` | — | `a05777mc-lobby` | none | Leave any arena, return to the lobby, and reset hotbar + scoreboard. Also registers `/hub`. |
 | `/npc` | — | `a05777mc-lobby` | `a05777mc.lobby.admin` | Manage lobby NPCs: `/npc <list \| reload \| tp <id>>`. |
 | `/setlobby` | — | `a05777mc-lobby` | `a05777mc.lobby.admin` | Save current coordinates to [config/lobby.toml](config/lobby.toml) as the lobby spawn. |
 | `/bcinfo` | `bungeeinfo` | `a05777mc-example-plugin` | `a05777mc.command.bungee` | Query the current BungeeCord server name and server list. |
 | `/welcome` | — | `a05777mc-example-plugin` | none | Send a formatted chat message with click-suggest and hover text. |
 | `/skin` | `sr`, `skins` | `a05777mc-skins` | none / `a05777mc.skins.admin` | Skin switching: `/skin <name \| update \| clear [player] \| set <player> <skin> \| reload>`. |
+| `/register` | `reg` | `a05777mc-auth` | none | Register an offline-mode account: `/register <password> <confirm>`. |
+| `/login` | `l` | `a05777mc-auth` | none | Log in to a registered account: `/login <password>`. |
+| `/changepassword` | `cp` | `a05777mc-auth` | none | Change your account password: `/changepassword <oldPassword> <newPassword>`. |
+| `/logout` | — | `a05777mc-auth` | none | End your active login session and re-lock the current player. |
+| `/unregister` | — | `a05777mc-auth` | none | Delete your own registered account: `/unregister <currentPassword>`. |
+| `/auth` | — | `a05777mc-auth` | `a05777mc.auth.admin` | Admin account management: `/auth <register \| changepassword \| unregister \| forcelogin \| info \| reload>`. |
 
 </details>
 

@@ -45,10 +45,10 @@ forward_forge_fml = false
 You can also toggle both flags from the command line:
 
 ```bash
-cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord
+cargo run -p a05777mc-server -- --bind 127.0.0.1:25566 --bungeecord --no-auth
 ```
 
-`network.online_mode` must stay `false` behind BungeeCord because Mojang authentication already happened on the proxy. With `bungeecord.enabled = true`, the backend extracts the client's real IP, UUID, and skin properties from the handshake's `server_address` field.
+`network.online_mode` must stay `false` behind BungeeCord because Mojang authentication already happened on the proxy. With `bungeecord.enabled = true`, the backend extracts the client's real IP, UUID, and skin properties from the handshake's `server_address` field. Because `--bungeecord` sets `online_mode = false`, pass `--no-auth` (or set `enabled = false` in `config/auth.toml`) when the upstream proxy handles Mojang authentication or on downstream game servers behind an auth lobby.
 
 ## 2. `trusted_proxies` CIDR Allowlist and Firewall Checklist
 

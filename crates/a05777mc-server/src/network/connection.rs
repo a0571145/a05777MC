@@ -117,7 +117,44 @@ impl PlayPpsLimiter {
     }
 }
 
-struct LoginReservation {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginAcquireError {
+    Disconnecting,
+    Rejected(String),
+}
+
+/// RAII barrier held for the duration of [`PlayerSessionGuard::cleanup`] after unregistering
+/// a disconnecting player from `server.players`. Prevents any fast-reconnecting client with
+/// the same UUID or username from passing [`LoginReservation::acquire`] until `PlayerQuitEvent`
+/// and quit cleanup complete (even on panic unwind).
+pub(crate) struct QuittingGuard {
+    server: Arc<ServerInner>,
+    uuid: Uuid,
+    name_lower: String,
+}
+
+impl QuittingGuard {
+    /// Registers `(uuid, name_lower)` in the quitting sets while the caller holds `server.login_lock`.
+    pub(crate) fn enter_locked(server: Arc<ServerInner>, uuid: Uuid, name_lower: String) -> Self {
+        server.quitting_uuids.lock().insert(uuid);
+        server.quitting_names.lock().insert(name_lower.clone());
+        Self {
+            server,
+            uuid,
+            name_lower,
+        }
+    }
+}
+
+impl Drop for QuittingGuard {
+    fn drop(&mut self) {
+        let _guard = self.server.login_lock.lock();
+        self.server.quitting_uuids.lock().remove(&self.uuid);
+        self.server.quitting_names.lock().remove(&self.name_lower);
+    }
+}
+
+pub(crate) struct LoginReservation {
     server: Arc<ServerInner>,
     uuid: Option<Uuid>,
     name_lower: Option<String>,
@@ -135,42 +172,50 @@ const fn generic_disconnect_msg(lang: ServerLanguage) -> &'static str {
 }
 
 impl LoginReservation {
-    fn acquire(
+    pub(crate) fn acquire(
         server: &Arc<ServerInner>,
         uuid: Uuid,
         name_lower: String,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LoginAcquireError> {
         let lang = server.config.language;
         let _guard = server.login_lock.lock();
         if server.is_shutting_down() {
-            return Err(shutdown_disconnect_msg(lang).to_string());
+            return Err(LoginAcquireError::Rejected(
+                shutdown_disconnect_msg(lang).to_string(),
+            ));
         }
         if let Some(reason) = server.banned_uuids.get(&uuid) {
-            return Err(reason.value().clone());
+            return Err(LoginAcquireError::Rejected(reason.value().clone()));
         }
         if let Some(reason) = server.banned_names.get(&name_lower) {
-            return Err(reason.value().clone());
+            return Err(LoginAcquireError::Rejected(reason.value().clone()));
+        }
+        if server.quitting_uuids.lock().contains(&uuid)
+            || server.quitting_names.lock().contains(&name_lower)
+        {
+            return Err(LoginAcquireError::Disconnecting);
         }
         if server.players.contains_key(&uuid)
             || server.players_by_name.contains_key(&name_lower)
             || server.pending_uuids.contains(&uuid)
             || server.pending_names.contains(&name_lower)
         {
-            return Err(lang
-                .tr(
+            return Err(LoginAcquireError::Rejected(
+                lang.tr(
                     "§c该玩家已在服务器中在线。",
                     "§cYou are already logged in on this server.",
                 )
-                .to_string());
+                .to_string(),
+            ));
         }
         let max_players = server.config.network.max_players as usize;
         let current = server.online_player_count() + server.pending_uuids.len();
         if current >= max_players {
-            return Err(if lang.is_en() {
+            return Err(LoginAcquireError::Rejected(if lang.is_en() {
                 format!("§cThe server is full ({current} / {max_players})!")
             } else {
                 format!("§c服务器人数已满（{current} / {max_players}）！")
-            });
+            }));
         }
         server.pending_uuids.insert(uuid);
         server.pending_names.insert(name_lower.clone());
@@ -254,26 +299,34 @@ impl PlayerSessionGuard {
         let entity_id = self.player.entity_id;
         let profile_name = self.player.profile.name.clone();
 
-        let removed_current = {
+        let name_lower = profile_name.to_ascii_lowercase();
+        let quitting_guard = {
             let _login_guard = self.server.login_lock.lock();
             let was_removed = self
                 .server
-                .unregister_online_player(uuid, entity_id, &profile_name.to_ascii_lowercase())
+                .unregister_online_player(uuid, entity_id, &name_lower)
                 .is_some();
             if was_removed {
                 // Purge per-UUID anticheat and session sets while still holding `login_lock` so a
                 // fast reconnect with the same UUID cannot reserve+join and have its fresh state
-                // wiped by the dying old connection.
+                // wiped by the dying old connection, and enter the quitting barrier so
+                // `PlayerQuitEvent` strictly happens-before any reconnect's `PlayerJoinEvent`.
                 self.server.anticheat.on_player_quit(uuid);
                 self.server.alerts_muted.remove(&uuid);
                 self.server.manual_exempt.remove(&uuid);
                 self.server
                     .hidden_players
                     .retain(|&(viewer, target)| viewer != uuid && target != uuid);
+                Some(QuittingGuard::enter_locked(
+                    Arc::clone(&self.server),
+                    uuid,
+                    name_lower,
+                ))
+            } else {
+                None
             }
-            was_removed
         };
-        if removed_current {
+        if quitting_guard.is_some() {
             self.server.clear_player_chunk_stream(&self.player);
             if self.player.chunk_resync_due.lock().take().is_some() {
                 let _ = self.server.pending_chunk_resync_count.try_update(
@@ -348,6 +401,7 @@ impl PlayerSessionGuard {
                 self.server.broadcast(msg);
             }
         }
+        drop(quitting_guard);
     }
 }
 
@@ -2385,16 +2439,51 @@ async fn handle_login_and_play(
     }
     let profile = pre_login.profile;
 
-    // Atomic duplicate, ban, shutdown, and max-player check/reservation (prevents login TOCTOU races).
-    let login_reservation = match LoginReservation::acquire(
-        &server,
-        profile.uuid,
-        profile.name.to_ascii_lowercase(),
-    ) {
-        Ok(res) => res,
-        Err(reason) => {
-            send_login_disconnect(&mut stream, &translator, &reason).await;
-            return Ok(());
+    // Atomic duplicate, ban, shutdown, quitting-barrier, and max-player check/reservation
+    // (prevents login TOCTOU races and guarantees PlayerQuitEvent(Conn 1) happens-before
+    // PlayerJoinEvent(Conn 2)).
+    let name_lower = profile.name.to_ascii_lowercase();
+    let login_reservation = {
+        const MAX_DISCONNECT_WAIT_RETRIES: usize = 40;
+        let mut retries = 0usize;
+        loop {
+            match LoginReservation::acquire(&server, profile.uuid, name_lower.clone()) {
+                Ok(res) => break res,
+                Err(LoginAcquireError::Disconnecting) => {
+                    if retries >= MAX_DISCONNECT_WAIT_RETRIES {
+                        send_login_disconnect(
+                            &mut stream,
+                            &translator,
+                            lang.tr(
+                                "§c上一会话仍在断开清理中，请稍后重试。",
+                                "§cYour previous session is still disconnecting. Please retry shortly.",
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    retries += 1;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                send_login_disconnect(
+                                    &mut stream,
+                                    &translator,
+                                    shutdown_disconnect_msg(lang),
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+                Err(LoginAcquireError::Rejected(reason)) => {
+                    send_login_disconnect(&mut stream, &translator, &reason).await;
+                    return Ok(());
+                }
+            }
         }
     };
 
@@ -7195,6 +7284,108 @@ mod tests {
             "TxEvent::HeldSlot + paired KeepAlive pongs must produce 0 violations: {:?}",
             inner.anticheat.get_violations(uuid)
         );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn quitting_guard_blocks_login_reservation_until_dropped_and_spans_quit_event() {
+        use crate::server::ServerBuilder;
+        use a05777mc_plugin::{EventPriority, PlayerQuitEvent};
+        use a05777mc_types::ServerConfig;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+
+        // 1. Direct QuittingGuard test: blocks both same-UUID and same-name acquires until dropped.
+        let profile = GameProfile::offline("FastRejoinUser");
+        let uuid = profile.uuid;
+        let name_lower = profile.name.to_ascii_lowercase();
+        let guard = {
+            let _lock = inner.login_lock.lock();
+            QuittingGuard::enter_locked(Arc::clone(&inner), uuid, name_lower.clone())
+        };
+        assert_eq!(
+            LoginReservation::acquire(&inner, uuid, name_lower.clone()).err(),
+            Some(LoginAcquireError::Disconnecting),
+            "acquire with same UUID+name must return Disconnecting while QuittingGuard is active"
+        );
+        assert_eq!(
+            LoginReservation::acquire(&inner, uuid, "othername".to_string()).err(),
+            Some(LoginAcquireError::Disconnecting),
+            "acquire with same UUID must return Disconnecting while QuittingGuard is active"
+        );
+        assert_eq!(
+            LoginReservation::acquire(&inner, Uuid::new_v4(), name_lower.clone()).err(),
+            Some(LoginAcquireError::Disconnecting),
+            "acquire with same name must return Disconnecting while QuittingGuard is active"
+        );
+        drop(guard);
+
+        let res = LoginReservation::acquire(&inner, uuid, name_lower.clone())
+            .expect("acquire must succeed immediately after QuittingGuard drops");
+
+        // 2. End-to-end PlayerSessionGuard::cleanup() barrier: while PlayerQuitEvent is executing,
+        //    LoginReservation::acquire must return Disconnecting, and immediately succeed after.
+        let eid = inner.entity_ids.allocate();
+        let state = PlayerState::new(
+            eid,
+            profile.clone(),
+            a05777mc_types::Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true),
+            a05777mc_types::GameMode::Survival,
+            "127.0.0.1:25565".parse().unwrap(),
+        );
+        let (player_raw, _rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            47,
+            "1.8.9".to_string(),
+            inner.default_world_name.clone(),
+            state,
+        );
+        let player = Arc::new(player_raw);
+        res.promote(Arc::clone(&player), &profile.name)
+            .expect("promote should register player");
+
+        let quit_saw_disconnecting = Arc::new(AtomicBool::new(false));
+        let quit_saw_flag = Arc::clone(&quit_saw_disconnecting);
+        let inner_cb = Arc::clone(&inner);
+        let name_cb = name_lower.clone();
+        inner.events.register::<PlayerQuitEvent, _>(
+            "quitting-barrier-test",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == uuid {
+                    let acquire_res =
+                        LoginReservation::acquire(&inner_cb, uuid, name_cb.clone());
+                    if matches!(acquire_res, Err(LoginAcquireError::Disconnecting)) {
+                        quit_saw_flag.store(true, AtomicOrdering::Release);
+                    }
+                }
+            },
+        );
+
+        let mut session_guard = PlayerSessionGuard::new(Arc::clone(&inner), player);
+        session_guard.cleanup();
+
+        assert!(
+            quit_saw_disconnecting.load(AtomicOrdering::Acquire),
+            "LoginReservation::acquire must return Disconnecting while PlayerQuitEvent is running"
+        );
+        let post_cleanup = LoginReservation::acquire(&inner, uuid, name_lower)
+            .expect("LoginReservation::acquire must succeed immediately after cleanup finishes");
+        drop(post_cleanup);
 
         running.shutdown();
         running.wait_stopped().await;

@@ -1348,6 +1348,12 @@ pub struct ServerInner {
     pub world_players: DashMap<String, WorldPlayerMap>,
     pub pending_uuids: DashSet<Uuid>,
     pub pending_names: DashSet<String>,
+    /// UUIDs and lowercased usernames currently executing `PlayerSessionGuard::cleanup`
+    /// (`PlayerQuitEvent` + quit broadcast) after unregistering from `players`.
+    /// Guarded strictly under `login_lock` so `PlayerQuitEvent(Conn 1)` strictly happens-before
+    /// `LoginReservation::acquire(Conn 2)` and `PlayerJoinEvent(Conn 2)`.
+    pub(crate) quitting_uuids: Mutex<HashSet<Uuid>>,
+    pub(crate) quitting_names: Mutex<HashSet<String>>,
     pub banned_uuids: DashMap<Uuid, String>,
     pub banned_names: DashMap<String, String>,
     pub(crate) unauth_conns_by_ip: DashMap<IpAddr, usize>,
@@ -6307,23 +6313,7 @@ impl ServerInner {
                 return true;
             }
 
-            let (
-                live_world,
-                old_chunks,
-                loc,
-                gamemode,
-                abilities,
-                health,
-                food,
-                food_saturation,
-                xp_bar,
-                xp_level,
-                total_xp,
-                held_slot,
-                inv_slots,
-                view_distance,
-                live_entry,
-            ) = {
+            let (live_world, old_chunks, loc, gamemode, view_distance, live_entry) = {
                 let w = player.world.read();
                 let mut st = player.state.write();
                 let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
@@ -6338,15 +6328,6 @@ impl ServerInner {
                     old,
                     st.location,
                     st.gamemode,
-                    st.abilities,
-                    st.health,
-                    st.food,
-                    st.food_saturation,
-                    st.xp_bar,
-                    st.xp_level,
-                    st.total_xp,
-                    st.inventory.held_slot(),
-                    st.inventory.slots().to_vec(),
                     st.view_distance,
                     live_entry,
                 )
@@ -6455,24 +6436,59 @@ impl ServerInner {
                 }
             }
 
+            // Re-read live player state right after Respawn so concurrent inventory/gamemode
+            // changes (e.g., AuthPlugin unlock or lockdown) are never overwritten by stale snapshots.
+            let (
+                live_gamemode,
+                live_abilities,
+                live_health,
+                live_food,
+                live_food_saturation,
+                live_xp_bar,
+                live_xp_level,
+                live_total_xp,
+                live_held_slot,
+                live_inv_slots,
+            ) = {
+                let st = player.state.read();
+                (
+                    st.gamemode,
+                    st.abilities,
+                    st.health,
+                    st.food,
+                    st.food_saturation,
+                    st.xp_bar,
+                    st.xp_level,
+                    st.total_xp,
+                    st.inventory.held_slot(),
+                    st.inventory.slots().to_vec(),
+                )
+            };
+
             // Restore full player HUD, world info, inventory, potion effects, and metadata.
             player.send(PlayClientbound::ServerDifficulty { difficulty });
             player.send(PlayClientbound::SpawnPosition {
                 location: world_arc.spawn_location().block_pos(),
             });
-            player.send(PlayClientbound::PlayerAbilities(abilities));
+            if live_gamemode != gamemode {
+                player.send(PlayClientbound::ChangeGameState {
+                    reason: 3,
+                    value: live_gamemode.as_u8() as f32,
+                });
+            }
+            player.send(PlayClientbound::PlayerAbilities(live_abilities));
             player.send(PlayClientbound::UpdateHealth {
-                health,
-                food,
-                food_saturation,
+                health: live_health,
+                food: live_food,
+                food_saturation: live_food_saturation,
             });
             player.send(PlayClientbound::SetExperience {
-                experience_bar: xp_bar,
-                level: xp_level,
-                total_experience: total_xp,
+                experience_bar: live_xp_bar,
+                level: live_xp_level,
+                total_experience: live_total_xp,
             });
             player.send(PlayClientbound::HeldItemChange {
-                slot: held_slot as i8,
+                slot: live_held_slot as i8,
             });
             player.send(PlayClientbound::TimeUpdate {
                 world_age: world_arc.world_age(),
@@ -6480,7 +6496,7 @@ impl ServerInner {
             });
             player.send(PlayClientbound::WindowItems {
                 window_id: 0,
-                slots: inv_slots,
+                slots: live_inv_slots,
             });
 
             let now_tick = self.current_tick();
@@ -6656,6 +6672,15 @@ impl ServerHandle for ServerInner {
                     anyhow::anyhow!("玩家 {uuid} 当前不在线")
                 }
             })?;
+        if title.is_none()
+            && subtitle.is_none()
+            && fade_in == 0
+            && stay == 0
+            && fade_out == 0
+        {
+            player.send(PlayClientbound::Title(TitleAction::Reset));
+            return Ok(());
+        }
         player.send(PlayClientbound::Title(TitleAction::SetTimes {
             fade_in,
             stay,
@@ -7768,8 +7793,17 @@ impl ServerHandle for ServerInner {
                 *player.gui_window_slots.lock() = None;
                 player.gui_seq.fetch_add(1, Ordering::Release);
             }
+            let had_cursor = player.cursor_item.lock().is_some();
             self.return_cursor_item(&player);
-            player.send(PlayClientbound::CloseWindow { window_id });
+            if window_id == 0 {
+                if cur != 0 {
+                    player.send(PlayClientbound::CloseWindow { window_id: cur });
+                } else if had_cursor {
+                    player.send(PlayClientbound::CloseWindow { window_id: 0 });
+                }
+            } else {
+                player.send(PlayClientbound::CloseWindow { window_id });
+            }
         }
     }
 
@@ -9894,6 +9928,8 @@ impl ServerBuilder {
             world_players: DashMap::new(),
             pending_uuids: DashSet::new(),
             pending_names: DashSet::new(),
+            quitting_uuids: Mutex::new(HashSet::new()),
+            quitting_names: Mutex::new(HashSet::new()),
             banned_uuids,
             banned_names,
             unauth_conns_by_ip: DashMap::new(),
@@ -21377,6 +21413,112 @@ mod tests {
         assert_eq!(
             modern_respawns, 0,
             "protocol >= 735 same-dimension transfer must keep non-Respawn path"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_window_zero_avoids_spurious_packet_and_closes_active_container() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let loc = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        let (player, mut rx) = insert_test_player(&inner, "CloseWinUser", loc, GameMode::Survival);
+        let uuid = player.profile.uuid;
+        while rx.try_recv().is_ok() {}
+
+        // 1. open_window_id == 0 and no cursor item -> close_window(uuid, 0) emits 0 CloseWindow packets.
+        assert_eq!(player.open_window_id.load(Ordering::Acquire), 0);
+        assert!(player.cursor_item.lock().is_none());
+        inner.close_window(uuid, 0);
+        let mut close_pkts = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            if let PlayClientbound::CloseWindow { window_id } = pkt {
+                close_pkts.push(window_id);
+            }
+        }
+        assert!(
+            close_pkts.is_empty(),
+            "close_window(uuid, 0) with open_window_id == 0 and no cursor must emit 0 CloseWindow packets, got {close_pkts:?}"
+        );
+
+        // 2. open_window_id == 5 -> close_window(uuid, 0) emits CloseWindow { window_id: 5 } and resets open_window_id to 0.
+        player.open_window_id.store(5, Ordering::Release);
+        inner.close_window(uuid, 0);
+        assert_eq!(player.open_window_id.load(Ordering::Acquire), 0);
+        while let Ok(pkt) = rx.try_recv() {
+            if let PlayClientbound::CloseWindow { window_id } = pkt {
+                close_pkts.push(window_id);
+            }
+        }
+        assert_eq!(
+            close_pkts,
+            vec![5],
+            "close_window(uuid, 0) with open_window_id == 5 must close window_id 5"
+        );
+        close_pkts.clear();
+
+        // 3. open_window_id == 0 with a cursor item -> returns cursor item and emits CloseWindow { window_id: 0 }.
+        *player.cursor_item.lock() = Some(ItemStack::new(1, 1, 0));
+        inner.close_window(uuid, 0);
+        assert!(player.cursor_item.lock().is_none());
+        while let Ok(pkt) = rx.try_recv() {
+            if let PlayClientbound::CloseWindow { window_id } = pkt {
+                close_pkts.push(window_id);
+            }
+        }
+        assert_eq!(
+            close_pkts,
+            vec![0],
+            "close_window(uuid, 0) with cursor item must emit CloseWindow {{ window_id: 0 }}"
+        );
+        close_pkts.clear();
+
+        // 4. Explicit non-zero window_id preserves existing CloseWindow { window_id } behavior.
+        player.open_window_id.store(7, Ordering::Release);
+        inner.close_window(uuid, 7);
+        assert_eq!(player.open_window_id.load(Ordering::Acquire), 0);
+        while let Ok(pkt) = rx.try_recv() {
+            if let PlayClientbound::CloseWindow { window_id } = pkt {
+                close_pkts.push(window_id);
+            }
+        }
+        assert_eq!(close_pkts, vec![7]);
+    }
+
+    #[tokio::test]
+    async fn send_title_zero_none_emits_title_reset() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let loc = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true);
+        let (player, mut rx) = insert_test_player(&inner, "TitleResetUser", loc, GameMode::Survival);
+        let uuid = player.profile.uuid;
+        while rx.try_recv().is_ok() {}
+
+        inner.send_title(uuid, None, None, 0, 0, 0).unwrap();
+        let mut pkts = Vec::new();
+        while let Ok(pkt) = rx.try_recv() {
+            pkts.push(pkt);
+        }
+        assert_eq!(
+            pkts.len(),
+            1,
+            "send_title(uuid, None, None, 0, 0, 0) must emit exactly 1 packet, got {pkts:?}"
+        );
+        assert!(
+            matches!(pkts[0], PlayClientbound::Title(TitleAction::Reset)),
+            "expected PlayClientbound::Title(TitleAction::Reset), got {:?}",
+            pkts[0]
         );
     }
 }

@@ -3,8 +3,8 @@
 
 use parking_lot::{Mutex, RwLock};
 use a05777mc_plugin::{
-    declare_plugin, EventPriority, PlayerJoinEvent, Plugin, PluginContext, PluginMetadata,
-    PLUGIN_API_VERSION,
+    declare_plugin, AuthApi, EventPriority, PlayerAuthSuccessEvent, PlayerJoinEvent,
+    PlayerQuitEvent, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION,
 };
 use a05777mc_types::ChatComponent;
 use serde::{Deserialize, Serialize};
@@ -186,12 +186,18 @@ impl OwnerAnnouncerConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PendingBroadcast {
+    lines: Vec<String>,
+    requires_auth: bool,
+}
+
 /// Plugin broadcasting custom join banners for configured owners and VIPs.
 pub struct OwnerAnnouncerPlugin {
     config_path: Option<PathBuf>,
     allow_data_dir_fallback: bool,
     config: Arc<RwLock<OwnerAnnouncerConfig>>,
-    pending_broadcasts: Arc<Mutex<HashMap<Uuid, Vec<String>>>>,
+    pending_broadcasts: Arc<Mutex<HashMap<Uuid, PendingBroadcast>>>,
 }
 
 impl Default for OwnerAnnouncerPlugin {
@@ -285,40 +291,96 @@ impl Plugin for OwnerAnnouncerPlugin {
         {
             let config = Arc::clone(&self.config);
             let server = Arc::clone(&ctx.server);
+            let services = Arc::clone(&ctx.services);
             let pending = Arc::clone(&self.pending_broadcasts);
             ctx.register_listener::<PlayerJoinEvent, _>(EventPriority::High, move |ev| {
                 if server.get_player(ev.uuid).is_some_and(|p| p.invisible) {
                     return;
                 }
-                let lines = {
+                let entry = {
                     let guard = config.read();
-                    guard
-                        .lookup_player(ev.uuid, &ev.username, online_mode)
-                        .map(|s| s.to_vec())
+                    if let Some(lines) = guard.lookup_player(ev.uuid, &ev.username, online_mode) {
+                        Some(PendingBroadcast {
+                            lines: lines.to_vec(),
+                            requires_auth: false,
+                        })
+                    } else if !online_mode
+                        && !guard.allow_offline_username_match
+                        && services.get::<Arc<dyn AuthApi>>().is_some()
+                    {
+                        guard.lookup(&ev.username).map(|lines| PendingBroadcast {
+                            lines: lines.to_vec(),
+                            requires_auth: true,
+                        })
+                    } else {
+                        None
+                    }
                 };
-                if let Some(lines) = lines {
+                if let Some(entry) = entry {
                     ev.join_message = None;
-                    pending.lock().insert(ev.uuid, lines);
+                    pending.lock().insert(ev.uuid, entry);
+                } else {
+                    pending.lock().remove(&ev.uuid);
                 }
             });
         }
 
-        // Phase 2 (Monitor): broadcast after Highest-priority vanish/override plugins have decided.
+        // Phase 2 (Monitor): broadcast after Highest-priority vanish/override/auth plugins have decided.
         {
             let server = Arc::clone(&ctx.server);
+            let services = Arc::clone(&ctx.services);
             let pending = Arc::clone(&self.pending_broadcasts);
             ctx.register_listener::<PlayerJoinEvent, _>(EventPriority::Monitor, move |ev| {
-                let Some(lines) = pending.lock().remove(&ev.uuid) else {
+                if !pending.lock().contains_key(&ev.uuid) {
                     return;
-                };
+                }
                 if ev.join_message.is_some()
                     || server.get_player(ev.uuid).is_some_and(|p| p.invisible)
                 {
+                    pending.lock().remove(&ev.uuid);
                     return;
                 }
-                for line in lines {
+                let auth = services.get::<Arc<dyn AuthApi>>();
+                if auth.as_ref().is_some_and(|a| a.is_locked(ev.uuid)) {
+                    // Defer banner until `PlayerAuthSuccessEvent` fires.
+                    return;
+                }
+                let Some(entry) = pending.lock().remove(&ev.uuid) else {
+                    return;
+                };
+                if entry.requires_auth
+                    && !auth.as_ref().is_some_and(|a| a.is_authenticated(ev.uuid))
+                {
+                    return;
+                }
+                for line in entry.lines {
                     server.broadcast(ChatComponent::from_legacy_str(&line));
                 }
+            });
+        }
+
+        // Phase 3 (Normal): broadcast deferred owner banner right after authentication succeeds.
+        {
+            let server = Arc::clone(&ctx.server);
+            let pending = Arc::clone(&self.pending_broadcasts);
+            ctx.register_listener::<PlayerAuthSuccessEvent, _>(EventPriority::Normal, move |ev| {
+                let Some(entry) = pending.lock().remove(&ev.uuid) else {
+                    return;
+                };
+                if !server.get_player(ev.uuid).is_some_and(|p| !p.invisible) {
+                    return;
+                }
+                for line in entry.lines {
+                    server.broadcast(ChatComponent::from_legacy_str(&line));
+                }
+            });
+        }
+
+        // Phase 4 (Normal): drop any deferred banner if the player disconnects before logging in.
+        {
+            let pending = Arc::clone(&self.pending_broadcasts);
+            ctx.register_listener::<PlayerQuitEvent, _>(EventPriority::Normal, move |ev| {
+                pending.lock().remove(&ev.uuid);
             });
         }
 
@@ -1004,5 +1066,276 @@ a05777 = ["§c不应在离线模式按用户名触发"]
         assert_owner_join_behavior(&mut manager, &server);
         manager.disable_all();
         assert_eq!(manager.events().total_listeners(), 0);
+    }
+
+    struct MockAuthApi {
+        locked: Mutex<std::collections::HashSet<Uuid>>,
+        authed: Mutex<std::collections::HashSet<Uuid>>,
+    }
+
+    impl MockAuthApi {
+        fn new() -> Self {
+            Self {
+                locked: Mutex::new(std::collections::HashSet::new()),
+                authed: Mutex::new(std::collections::HashSet::new()),
+            }
+        }
+
+        fn set_locked(&self, uuid: Uuid) {
+            self.authed.lock().remove(&uuid);
+            self.locked.lock().insert(uuid);
+        }
+
+        fn set_authenticated(&self, uuid: Uuid) {
+            self.locked.lock().remove(&uuid);
+            self.authed.lock().insert(uuid);
+        }
+    }
+
+    impl AuthApi for MockAuthApi {
+        fn is_authenticated(&self, uuid: Uuid) -> bool {
+            self.authed.lock().contains(&uuid)
+        }
+
+        fn is_locked(&self, uuid: Uuid) -> bool {
+            self.locked.lock().contains(&uuid)
+        }
+
+        fn is_registered(&self, _username: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn offline_spoofer_does_not_broadcast_while_locked_and_quit_drops_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut srv_cfg = ServerConfig::default();
+        srv_cfg.network.online_mode = false;
+        server.set_config(srv_cfg);
+
+        let uuid_owner = Uuid::new_v4();
+        let name_spoofer = Uuid::new_v4();
+        let unauthed_unlocked = Uuid::new_v4();
+
+        for (eid, uuid, name) in [
+            (1, uuid_owner, "UuidSpoofer"),
+            (2, name_spoofer, "a05777"),
+            (3, unauthed_unlocked, "kk9x"),
+        ] {
+            server.add_player(PlayerSnapshot::new(
+                EntityId(eid),
+                uuid,
+                name,
+                Location::default(),
+                sock(),
+            ));
+        }
+
+        let mut cfg = OwnerAnnouncerConfig::sample_default();
+        cfg.announcements_by_uuid
+            .insert(uuid_owner, vec!["§6UUID 服主进服".to_string()]);
+        assert!(!cfg.allow_offline_username_match);
+
+        let plugin = OwnerAnnouncerPlugin::with_config(cfg);
+        let pending_ref = Arc::clone(&plugin.pending_broadcasts);
+
+        let mut manager = PluginManager::new();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let auth = Arc::new(MockAuthApi::new());
+        auth.set_locked(uuid_owner);
+        auth.set_locked(name_spoofer);
+        // `unauthed_unlocked` is neither locked nor authenticated (edge case).
+        manager
+            .services()
+            .register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+        // 1. Offline spoofer matching announcements_by_uuid stays silent while locked.
+        let mut ev_uuid = PlayerJoinEvent {
+            uuid: uuid_owner,
+            username: "UuidSpoofer".to_string(),
+            join_message: Some(ChatComponent::text("UuidSpoofer joined")),
+        };
+        manager.events().fire(&mut ev_uuid);
+        assert!(ev_uuid.join_message.is_none());
+        assert!(server.broadcasts().is_empty());
+        assert!(pending_ref.lock().contains_key(&uuid_owner));
+
+        // 2. Offline spoofer matching username announcements stays silent while locked.
+        let mut ev_name = PlayerJoinEvent {
+            uuid: name_spoofer,
+            username: "a05777".to_string(),
+            join_message: Some(ChatComponent::text("a05777 joined")),
+        };
+        manager.events().fire(&mut ev_name);
+        assert!(ev_name.join_message.is_none());
+        assert!(server.broadcasts().is_empty());
+        assert!(pending_ref.lock().contains_key(&name_spoofer));
+
+        // 3. Offline username match with requires_auth=true when !is_locked && !is_authenticated drops silently.
+        let mut ev_unauthed = PlayerJoinEvent {
+            uuid: unauthed_unlocked,
+            username: "kk9x".to_string(),
+            join_message: Some(ChatComponent::text("kk9x joined")),
+        };
+        manager.events().fire(&mut ev_unauthed);
+        assert!(ev_unauthed.join_message.is_none());
+        assert!(server.broadcasts().is_empty());
+        assert!(!pending_ref.lock().contains_key(&unauthed_unlocked));
+
+        // 4. Disconnecting locked spoofers cleans up pending_broadcasts so they never broadcast.
+        for (uuid, name) in [(uuid_owner, "UuidSpoofer"), (name_spoofer, "a05777")] {
+            manager.events().fire(&mut PlayerQuitEvent {
+                uuid,
+                username: name.to_string(),
+                quit_message: None,
+            });
+            assert!(!pending_ref.lock().contains_key(&uuid));
+            // Even a stray auth success event afterwards must not broadcast anything.
+            manager.events().fire(&mut PlayerAuthSuccessEvent {
+                uuid,
+                username: name.to_string(),
+                resumed_session: false,
+            });
+        }
+        assert!(pending_ref.lock().is_empty());
+        assert!(server.broadcasts().is_empty());
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn authenticated_owner_broadcasts_upon_auth_success_for_uuid_and_offline_username() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut srv_cfg = ServerConfig::default();
+        srv_cfg.network.online_mode = false;
+        server.set_config(srv_cfg);
+
+        let uuid_owner = Uuid::new_v4();
+        let offline_owner = Uuid::new_v4();
+        let resumed_owner = Uuid::new_v4();
+        let vanished_owner = Uuid::new_v4();
+
+        for (eid, uuid, name) in [
+            (1, uuid_owner, "RealUuidOwner"),
+            (2, offline_owner, "a05777"),
+            (3, resumed_owner, "a057"),
+            (4, vanished_owner, "ikev2"),
+        ] {
+            server.add_player(PlayerSnapshot::new(
+                EntityId(eid),
+                uuid,
+                name,
+                Location::default(),
+                sock(),
+            ));
+        }
+
+        let mut cfg = OwnerAnnouncerConfig::sample_default();
+        cfg.announcements_by_uuid
+            .insert(uuid_owner, vec!["§6UUID 真服主已验证登录！".to_string()]);
+        assert!(!cfg.allow_offline_username_match);
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(OwnerAnnouncerPlugin::with_config(cfg)))
+            .unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let auth = Arc::new(MockAuthApi::new());
+        auth.set_locked(uuid_owner);
+        auth.set_locked(offline_owner);
+        auth.set_authenticated(resumed_owner);
+        auth.set_locked(vanished_owner);
+        manager
+            .services()
+            .register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+        // 1. UUID-matched owner joins locked -> deferred -> broadcasts on PlayerAuthSuccessEvent.
+        let mut ev1 = PlayerJoinEvent {
+            uuid: uuid_owner,
+            username: "RealUuidOwner".to_string(),
+            join_message: Some(ChatComponent::text("RealUuidOwner joined")),
+        };
+        manager.events().fire(&mut ev1);
+        assert!(ev1.join_message.is_none());
+        assert!(server.broadcasts().is_empty());
+
+        auth.set_authenticated(uuid_owner);
+        manager.events().fire(&mut PlayerAuthSuccessEvent {
+            uuid: uuid_owner,
+            username: "RealUuidOwner".to_string(),
+            resumed_session: false,
+        });
+        assert_eq!(server.broadcasts().len(), 1);
+        assert_eq!(
+            server.broadcasts()[0].to_plain_text(),
+            "UUID 真服主已验证登录！"
+        );
+
+        // 2. Offline username-matched owner ("a05777") joins locked -> broadcasts after /login!
+        let mut ev2 = PlayerJoinEvent {
+            uuid: offline_owner,
+            username: "a05777".to_string(),
+            join_message: Some(ChatComponent::text("a05777 joined")),
+        };
+        manager.events().fire(&mut ev2);
+        assert!(ev2.join_message.is_none());
+        assert_eq!(server.broadcasts().len(), 1);
+
+        auth.set_authenticated(offline_owner);
+        manager.events().fire(&mut PlayerAuthSuccessEvent {
+            uuid: offline_owner,
+            username: "a05777".to_string(),
+            resumed_session: false,
+        });
+        assert_eq!(server.broadcasts().len(), 4);
+        assert_eq!(
+            server.broadcasts()[2].to_plain_text(),
+            "★ 腐竹降临 ★ 服主 \"a05777\" 已进入服务器！"
+        );
+
+        // 3. Auto-resumed session (`!is_locked && is_authenticated`) broadcasts directly at Monitor.
+        let mut ev3 = PlayerJoinEvent {
+            uuid: resumed_owner,
+            username: "a057".to_string(),
+            join_message: Some(ChatComponent::text("a057 joined")),
+        };
+        manager.events().fire(&mut ev3);
+        assert!(ev3.join_message.is_none());
+        assert_eq!(server.broadcasts().len(), 5);
+        assert_eq!(server.broadcasts()[4].to_plain_text(), "a057来开外纪了");
+        // Subsequent PlayerAuthSuccessEvent does not duplicate the broadcast.
+        manager.events().fire(&mut PlayerAuthSuccessEvent {
+            uuid: resumed_owner,
+            username: "a057".to_string(),
+            resumed_session: true,
+        });
+        assert_eq!(server.broadcasts().len(), 5);
+
+        // 4. Owner who became vanished before auth completion does NOT broadcast.
+        let mut ev4 = PlayerJoinEvent {
+            uuid: vanished_owner,
+            username: "ikev2".to_string(),
+            join_message: Some(ChatComponent::text("ikev2 joined")),
+        };
+        manager.events().fire(&mut ev4);
+        server.set_invisible(vanished_owner, true);
+        auth.set_authenticated(vanished_owner);
+        manager.events().fire(&mut PlayerAuthSuccessEvent {
+            uuid: vanished_owner,
+            username: "ikev2".to_string(),
+            resumed_session: false,
+        });
+        assert_eq!(server.broadcasts().len(), 5);
+
+        manager.disable_all();
     }
 }

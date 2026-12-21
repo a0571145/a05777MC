@@ -96,6 +96,7 @@ impl Plugin for BedwarsPlugin {
             Arc::clone(&ctx.server),
         ));
         manager.set_config_root(root);
+        manager.set_services(Arc::clone(&ctx.services));
         let loaded_arenas = manager.load_from_disk()?;
 
         // Register `Arc<dyn BedwarsApi>` in the cross-`cdylib` ServiceRegistry

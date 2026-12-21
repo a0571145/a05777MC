@@ -2,6 +2,7 @@
 //! tick scheduler, cross-`cdylib` service registry, BungeeCord messaging API, and static/dynamic
 //! `cdylib` plugin loading.
 
+pub mod auth_api;
 pub mod bungee_api;
 pub mod command;
 pub mod event;
@@ -12,6 +13,7 @@ pub mod scheduler;
 pub mod server_api;
 pub mod services;
 
+pub use auth_api::{AuthApi, AUTH_API_SCHEMA_ID};
 pub use bungee_api::{
     parse_bungee_response, read_utf, write_utf, BungeeApi, BungeeResponse, BUNGEECORD_CHANNEL,
 };
@@ -22,12 +24,12 @@ pub use command::{
 pub use event::{
     AnticheatPunishEvent, AnticheatViolationEvent, BlockBreakEvent, BlockPlaceEvent, Cancellable,
     DamageCause, EntityDismountEvent, Event, EventBus, EventPriority, InventoryClickEvent,
-    InventoryCloseEvent, ListenerId, PlayerChatEvent, PlayerCommandPreprocessEvent,
-    PlayerDamageEvent, PlayerDeathEvent, PlayerDropItemEvent, PlayerInteractEntityEvent,
-    PlayerInteractEvent, PlayerItemConsumeEvent, PlayerJoinEvent, PlayerMoveEvent,
-    PlayerPickupItemEvent, PlayerPreLoginEvent, PlayerQuitEvent, PlayerRespawnEvent,
-    PlayerShootBowEvent, PlayerWorldChangeEvent, PluginMessageEvent, ServerPingEvent,
-    ServerTickEvent,
+    InventoryCloseEvent, ListenerId, PlayerAuthSuccessEvent, PlayerChatEvent,
+    PlayerCommandPreprocessEvent, PlayerDamageEvent, PlayerDeathEvent, PlayerDropItemEvent,
+    PlayerInteractEntityEvent, PlayerInteractEvent, PlayerItemConsumeEvent, PlayerJoinEvent,
+    PlayerMoveEvent, PlayerPickupItemEvent, PlayerPreLoginEvent, PlayerQuitEvent,
+    PlayerRespawnEvent, PlayerShootBowEvent, PlayerWorldChangeEvent, PluginMessageEvent,
+    ServerPingEvent, ServerTickEvent,
 };
 pub use loader::{
     resolve_dependencies, resolve_dependencies_with_order, PluginAbiSlice, PluginManager,

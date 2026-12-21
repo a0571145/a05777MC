@@ -139,7 +139,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-仓库内置的全部 7 个官方插件均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#4-编译并加载全部-7-个动态插件)。
+仓库内置的全部 8 个官方插件均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-8-个动态插件)。
 
 ### 2.2 静态插件
 
@@ -157,7 +157,7 @@ manager.register_static(Box::new(MyPlugin::default()))?;
 
 监听器按 `Lowest` → `Low` → `Normal`（默认）→ `High` → `Highest` → `Monitor` 依次执行，同优先级按注册顺序触发。`Monitor` 仅用于只读观测最终结果，不要在其中修改状态或取消事件。实现 `Cancellable` 的事件可通过 `ev.is_cancelled()` 与 `ev.set_cancelled(true)` 拦截；`EventBus::fire` 在调用回调前会释放内部读锁，允许回调内嵌套派发或注册监听器。
 
-### 3.2 全部 26 类内置系统事件
+### 3.2 全部 27 类内置系统事件
 
 | 事件结构体 | 可取消 | 主要字段 |
 | :--- | :--- | :--- |
@@ -187,6 +187,7 @@ manager.register_static(Box::new(MyPlugin::default()))?;
 | `EntityDismountEvent` | 是 | `passenger_uuid`, `vehicle_uuid`, `cancelled` |
 | `AnticheatViolationEvent` | 是 | `uuid`, `username`, `check_name`, `vl`, `max_vl`, `detail`, `cancelled` |
 | `AnticheatPunishEvent` | 是 | `uuid`, `username`, `check_name`, `vl`, `action`, `cancelled` |
+| `PlayerAuthSuccessEvent` | 否 | `uuid`, `username`, `resumed_session` |
 
 > `DamageCause` 包含 `Melee`、`Projectile`、`Explosion`、`Void`、`Fall`、`Fire`、`Mob`、`Custom`。除此之外，`a05777mc-bedwars-api` 还通过同一条总线派发 17 类 BedWars 专属事件，见 [BEDWARS_API.md](./BEDWARS_API.md)。
 

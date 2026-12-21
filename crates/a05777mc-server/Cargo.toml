@@ -19,6 +19,7 @@ a05777mc-lobby.workspace = true
 a05777mc-killtitle.workspace = true
 a05777mc-owner-announcer.workspace = true
 a05777mc-skins.workspace = true
+a05777mc-auth.workspace = true
 
 tokio.workspace = true
 bytes.workspace = true

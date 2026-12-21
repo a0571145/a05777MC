@@ -16,6 +16,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "a05777mc-auth"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "base64",
+ "dashmap",
+ "hmac",
+ "parking_lot",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "a05777mc-bedwars"
 version = "0.1.0"
 dependencies = [
@@ -79,6 +103,7 @@ name = "a05777mc-integration-tests"
 version = "0.1.0"
 dependencies = [
  "a05777mc-anticheat",
+ "a05777mc-auth",
  "a05777mc-bedwars",
  "a05777mc-bedwars-api",
  "a05777mc-bwaddons",
@@ -195,6 +220,7 @@ name = "a05777mc-server"
 version = "0.1.0"
 dependencies = [
  "a05777mc-anticheat",
+ "a05777mc-auth",
  "a05777mc-bedwars",
  "a05777mc-bwaddons",
  "a05777mc-example-plugin",

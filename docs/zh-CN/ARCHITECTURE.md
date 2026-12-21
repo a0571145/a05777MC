@@ -8,15 +8,15 @@ a05777MC（工作区 Cargo Crate 统一采用 `a05777mc-*` 命名）基于 Rust 
 
 ## 1. 工作区分层与依赖关系
 
-工作区共包含 16 个 Crate，逐一职责清单见 [README.zh-CN.md](../../README.zh-CN.md#工作区结构)。按依赖方向从底向上分为四层。
+工作区共包含 17 个 Crate，逐一职责清单见 [README.zh-CN.md](../../README.zh-CN.md#工作区架构17-个-crate)。按依赖方向从底向上分为四层。
 
 **基础与协议世界层**由 `a05777mc-types`、`a05777mc-nbt`、`a05777mc-protocol` 和 `a05777mc-world` 组成。前两个提供基础值类型、配置结构体与二进制 NBT；`a05777mc-protocol` 负责 Protocol 47 线协议、跨版本 `VersionTranslator` 及 BungeeCord 协议；`a05777mc-world` 承担 1.8.9 区块序列化、光照、多世界隔离、Anvil `.mca` 读写与地图导入。
 
 **服务端核心与内置反作弊**包含 `a05777mc-anticheat` 与 `a05777mc-server`。`a05777mc-anticheat` 直接查询 `a05777mc-world` 方块数据做基础检测；`a05777mc-server` 组合异步网络、20 TPS 主循环、`MojangSessionVerifier`、反作弊桥接、虚拟实体注册表以及 CLI 入口。
 
-**插件 SDK 与官方插件层**以 `a05777mc-plugin` 和 `a05777mc-bedwars-api` 为契约核心，前者定义跨 `cdylib` 的 `Plugin`、`EventBus`、`ServiceRegistry` 和 `ServerHandle`，后者抽离起床战争对外接口以避免扩展依赖引擎本体。7 个官方双模式插件默认静态注册兜底，也能编成动态库外部加载。
+**插件 SDK 与官方插件层**以 `a05777mc-plugin` 和 `a05777mc-bedwars-api` 为契约核心，前者定义跨 `cdylib` 的 `Plugin`、`EventBus`、`ServiceRegistry`、`AuthApi` 和 `ServerHandle`，后者抽离起床战争对外接口以避免扩展依赖引擎本体。8 个官方双模式插件支持静态注册兜底（其中 7 个默认启用、示例插件按需开启），也能编成动态库外部加载。
 
-**端到端测试层**为 `a05777mc-integration-tests`，通过多版本 `MockMcClient` 对真实本地 TCP 端口运行协议、反作弊、玩法、双语与动态库回归。
+**端到端测试层**为 `a05777mc-integration-tests`，通过多版本 `MockMcClient` 对真实本地 TCP 端口运行协议、反作弊、玩法、登录验证、双语与动态库回归。
 
 ```mermaid
 flowchart TD
@@ -34,6 +34,7 @@ flowchart TD
     killtitle["a05777mc-killtitle"]
     owner["a05777mc-owner-announcer"]
     skins["a05777mc-skins"]
+    auth["a05777mc-auth"]
     server["a05777mc-server"]
     tests["a05777mc-integration-tests"]
 
@@ -65,6 +66,9 @@ flowchart TD
     owner --> plugin
     skins --> types
     skins --> plugin
+    auth --> types
+    auth --> plugin
+    auth --> bwapi
 
     server --> types
     server --> nbt
@@ -79,6 +83,7 @@ flowchart TD
     server --> killtitle
     server --> owner
     server --> skins
+    server --> auth
 
     tests --> types
     tests --> protocol
@@ -94,6 +99,7 @@ flowchart TD
     tests -. "dev-dependencies" .-> killtitle
     tests -. "dev-dependencies" .-> owner
     tests -. "dev-dependencies" .-> skins
+    tests -. "dev-dependencies" .-> auth
 ```
 
 ## 2. Tokio 异步网络与 20 TPS 主循环
@@ -132,7 +138,7 @@ flowchart LR
     Client["Minecraft 客户端 (1.8.9 - 26.4.1+ / Proto 47..779+)"] <-->|"目标版本线格式 (扁平ID / 24段区块 / Network NBT)"| Trans["VersionTranslator + Config 阶段"]
     Trans <-->|"规范 Protocol 47 结构 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
     Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
-    Core <-->|"多世界 / 事件 / 服务"| Plugins["插件层 (BedWars / Lobby / Skins / Addons)"]
+    Core <-->|"多世界 / 事件 / 服务"| Plugins["插件层 (BedWars / Lobby / Skins / Auth / Addons)"]
 ```
 
 单条连接从建连到进入游戏的生命周期分为四个阶段，实现见 [crates/a05777mc-server/src/network/connection.rs](../../crates/a05777mc-server/src/network/connection.rs)。
@@ -145,7 +151,7 @@ flowchart LR
 
 进入登录态后，连接层结合 `[multiversion]` 范围确定 `ProtocolVersion` 并构造 `VersionTranslator`。开启 BungeeCord 时校验来源 IP 是否命中 `trusted_proxies` CIDR 白名单；直连且 `online_mode = true` 时执行 RSA-1024 与 AES-128/CFB8 加密握手，并交由 `SessionVerifier` 验证会话。
 
-CLI 启动默认装配内置的 [`MojangSessionVerifier`](../../crates/a05777mc-server/src/auth.rs)，通过纯 Rust TLS 请求 Mojang `hasJoined` 接口，支持 `prevent_proxy_connections` 和自定义 `session_server_url`。若以库方式调用 `ServerBuilder` 开启 `online_mode = true` 却未显式注入验证器，服务端会默认 fail-closed 拒绝未验证登录。校验通过后再检查在线人数上限、派发 `PlayerPreLoginEvent`（`a05777mc-skins` 命中缓存时在此阶段直接注入皮肤）、按需开启 Zlib 压缩并发送 `LoginSuccess`。
+CLI 启动默认装配内置的 [`MojangSessionVerifier`](../../crates/a05777mc-server/src/auth.rs)，通过纯 Rust TLS 请求 Mojang `hasJoined` 接口，支持 `prevent_proxy_connections` 和自定义 `session_server_url`。若以库方式调用 `ServerBuilder` 开启 `online_mode = true` 却未显式注入验证器，服务端会默认 fail-closed 拒绝未验证登录。校验通过后再检查在线人数上限、派发 `PlayerPreLoginEvent`（离线模式下 `a05777mc-auth` 在此阶段执行防爆破锁定与用户名大小写校验，`a05777mc-skins` 命中缓存时直接注入皮肤）、按需开启 Zlib 压缩并发送 `LoginSuccess`。
 
 ### 3.3 1.20.2+ Configuration 阶段
 
@@ -173,7 +179,7 @@ Protocol 764 及以上版本在收到 `LoginAcknowledged` 后进入配置态，�
 
 ### 5.2 跨动态库总线与卸载安全
 
-宿主机与外部 `.so`/`.dylib`/`.dll` 之间可能因 Cargo feature unification 算出不同的 `TypeId`，因此 `EventBus` 与 `ServiceRegistry` 改用类型名、内存布局与 ABI 指纹做跨库解析，支持共享全部 26 类系统事件、17 类 BedWars 事件及 `Arc<dyn BedwarsApi>`。动态库加载时的 ABI 指纹校验以及卸载阶段将 `libloading::Library` 保留在 `PINNED_LIBRARIES` 中不调用 `dlclose` 的原因，完整见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
+宿主机与外部 `.so`/`.dylib`/`.dll` 之间可能因 Cargo feature unification 算出不同的 `TypeId`，因此 `EventBus` 与 `ServiceRegistry` 改用类型名、内存布局与 ABI 指纹做跨库解析，支持共享全部 27 类系统事件、17 类 BedWars 事件、`Arc<dyn BedwarsApi>` 及 `Arc<dyn AuthApi>`。动态库加载时的 ABI 指纹校验以及卸载阶段将 `libloading::Library` 保留在 `PINNED_LIBRARIES` 中不调用 `dlclose` 的原因，完整见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
 
 ## 6. 并发模型与 Anvil `.mca` 持久化
 

@@ -1,15 +1,17 @@
-//! Lobby plugin commands: `/lobby` (`/hub`, `/l`), `/npc`, and `/setlobby`.
+//! Lobby plugin commands: `/lobby` (`/hub`), `/npc`, and `/setlobby`.
 
 use crate::config::{LobbyConfig, LobbySpawnConfig};
 use crate::state::LobbyRuntime;
 use a05777mc_bedwars_api::BedwarsApi;
-use a05777mc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec, ServerHandle};
+use a05777mc_plugin::{
+    AuthApi, CommandContext, CommandHandler, CommandSender, CommandSpec, ServerHandle,
+};
 use a05777mc_types::{ChatColor, ChatComponent};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
 
-/// `/lobby` (alias `/l`): leaves any active BedWars arena and returns to hub spawn.
+/// `/lobby`: leaves any active BedWars arena and returns to hub spawn.
 pub struct LobbyCommand {
     pub runtime: Arc<LobbyRuntime>,
 }
@@ -27,6 +29,13 @@ impl LobbyCommand {
             );
             return Ok(());
         };
+        if ctx
+            .services
+            .get::<Arc<dyn AuthApi>>()
+            .is_some_and(|a| a.is_locked(uuid))
+        {
+            return Ok(());
+        }
 
         let lobby_world = self.runtime.world_name();
         let was_in_lobby = ctx.server.player_world(uuid).as_deref() == Some(lobby_world.as_str());
@@ -76,7 +85,7 @@ impl CommandHandler for LobbyCommand {
         let lang = self.runtime.language();
         CommandSpec {
             name: "lobby".to_string(),
-            aliases: vec!["l".to_string()],
+            aliases: Vec::new(),
             description: lang
                 .tr("返回起床战争主大厅", "Return to the BedWars Main Lobby")
                 .to_string(),
@@ -526,5 +535,126 @@ fn cleanup_old_lobby_world(
         for pid in &old_world_players {
             hidden.remove(pid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LobbyPlugin;
+    use a05777mc_plugin::testing::MockServerHandle;
+    use a05777mc_plugin::{
+        BungeeApi, CommandDispatchResult, DefaultPermissionManager, PermissionProvider,
+        PlayerSnapshot, PluginManager,
+    };
+    use a05777mc_types::{EntityId, Location};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use uuid::Uuid;
+
+    struct ToggleAuthApi {
+        locked: AtomicBool,
+    }
+
+    impl AuthApi for ToggleAuthApi {
+        fn is_authenticated(&self, _uuid: Uuid) -> bool {
+            !self.locked.load(Ordering::SeqCst)
+        }
+
+        fn is_locked(&self, _uuid: Uuid) -> bool {
+            self.locked.load(Ordering::SeqCst)
+        }
+
+        fn is_registered(&self, _username: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn lobby_does_not_claim_l_alias_and_ignores_auth_locked_players() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let srv_dyn: Arc<dyn ServerHandle> = Arc::clone(&server) as Arc<dyn ServerHandle>;
+        let perms: Arc<dyn PermissionProvider> = Arc::new(DefaultPermissionManager::new());
+        let bungee = BungeeApi::new(Arc::clone(&srv_dyn));
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(LobbyPlugin::with_config(LobbyConfig::default())))
+            .unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&srv_dyn))
+            .unwrap();
+
+        let auth = Arc::new(ToggleAuthApi {
+            locked: AtomicBool::new(true),
+        });
+        manager
+            .services()
+            .register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+        let uuid = Uuid::new_v4();
+        let start_loc = Location::new(42.0, 90.0, -17.0, 0.0, 0.0, true);
+        server.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            uuid,
+            "LockedUser",
+            start_loc,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565),
+        ));
+        let sender = CommandSender::Player {
+            uuid,
+            name: "LockedUser".to_string(),
+        };
+
+        // `/l` must NOT be claimed by LobbyCommand (reserved for AuthPlugin `/login`).
+        assert_eq!(
+            manager.commands().dispatch_with_services(
+                sender.clone(),
+                "/l secret",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms),
+                bungee.clone(),
+                Arc::clone(manager.services()),
+            ),
+            CommandDispatchResult::UnknownCommand("l".to_string())
+        );
+
+        // `/lobby` and `/hub` must silently no-op while AuthApi::is_locked == true.
+        server.clear_recorded();
+        for cmd in ["/lobby", "/hub"] {
+            assert_eq!(
+                manager.commands().dispatch_with_services(
+                    sender.clone(),
+                    cmd,
+                    Arc::clone(&srv_dyn),
+                    Arc::clone(&perms),
+                    bungee.clone(),
+                    Arc::clone(manager.services()),
+                ),
+                CommandDispatchResult::Executed
+            );
+            assert_eq!(server.get_player(uuid).unwrap().location, start_loc);
+            assert!(server.get_player_slot(uuid, crate::SLOT_GAME_SELECTOR).is_none());
+            assert!(server.sent_messages().is_empty());
+        }
+
+        // Once unlocked, `/lobby` teleports & equips hotbar normally.
+        auth.locked.store(false, Ordering::SeqCst);
+        assert_eq!(
+            manager.commands().dispatch_with_services(
+                sender,
+                "/lobby",
+                Arc::clone(&srv_dyn),
+                Arc::clone(&perms),
+                bungee,
+                Arc::clone(manager.services()),
+            ),
+            CommandDispatchResult::Executed
+        );
+        assert!(server.get_player_slot(uuid, crate::SLOT_GAME_SELECTOR).is_some());
+        assert!(!server.sent_messages().is_empty());
+
+        manager.disable_all();
     }
 }

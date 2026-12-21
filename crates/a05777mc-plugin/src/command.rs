@@ -489,6 +489,58 @@ impl CommandRegistryBackend for HostCommandRegistryBackend {
                 }
             }
 
+            let is_new_or_different_plugin_primary = state
+                .commands
+                .get(&primary)
+                .is_none_or(|existing| existing.plugin_id != plugin_id_owned);
+            if is_new_or_different_plugin_primary {
+                if let Some(prev_primary) = state.aliases.get(&primary) {
+                    if prev_primary != &primary {
+                        let prev_plugin = state
+                            .commands
+                            .get(prev_primary)
+                            .map_or("<unknown>", |entry| entry.plugin_id.as_str());
+                        tracing::warn!(
+                            alias = %primary,
+                            previous_command = %prev_primary,
+                            previous_plugin = %prev_plugin,
+                            new_command = %primary,
+                            new_plugin = %plugin_id_owned,
+                            "command primary name collides with existing command alias"
+                        );
+                    }
+                }
+            }
+
+            for alias in &spec.aliases {
+                if let Some(existing) = state.commands.get(alias) {
+                    tracing::warn!(
+                        alias = %alias,
+                        previous_command = %existing.spec.name,
+                        previous_plugin = %existing.plugin_id,
+                        new_command = %primary,
+                        new_plugin = %plugin_id_owned,
+                        "command alias collides with existing primary command (primary command takes precedence)"
+                    );
+                }
+                if let Some(prev_primary) = state.aliases.get(alias) {
+                    if prev_primary != &primary {
+                        let prev_plugin = state
+                            .commands
+                            .get(prev_primary)
+                            .map_or("<unknown>", |entry| entry.plugin_id.as_str());
+                        tracing::warn!(
+                            alias = %alias,
+                            previous_command = %prev_primary,
+                            previous_plugin = %prev_plugin,
+                            new_command = %primary,
+                            new_plugin = %plugin_id_owned,
+                            "command alias collides with existing command alias"
+                        );
+                    }
+                }
+            }
+
             let plugin_in_flight = Arc::clone(
                 state
                     .plugin_in_flight
@@ -969,5 +1021,171 @@ mod tests {
 
         // Dropping ErasedCommandHandler runs DropBombCmd::drop inside drop_erased without unwinding.
         drop(erased);
+    }
+
+    #[test]
+    fn alias_collisions_emit_tracing_warn_and_same_primary_reregister_is_silent() {
+        use std::fmt::Write as _;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Default)]
+        struct FieldRecorder(String);
+
+        impl Visit for FieldRecorder {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, "{}={:?} ", field.name(), value);
+            }
+
+            fn record_str(&mut self, field: &Field, value: &str) {
+                let _ = write!(self.0, "{}={} ", field.name(), value);
+            }
+        }
+
+        struct WarnCollector {
+            warnings: Arc<parking_lot::Mutex<Vec<String>>>,
+        }
+
+        impl Subscriber for WarnCollector {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= Level::WARN
+            }
+
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                if *event.metadata().level() == Level::WARN {
+                    let mut recorder = FieldRecorder::default();
+                    event.record(&mut recorder);
+                    self.warnings.lock().push(recorder.0);
+                }
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+
+        struct NamedCmd {
+            name: &'static str,
+            aliases: &'static [&'static str],
+        }
+
+        impl CommandHandler for NamedCmd {
+            fn spec(&self) -> CommandSpec {
+                CommandSpec {
+                    name: self.name.to_string(),
+                    aliases: self.aliases.iter().map(|s| (*s).to_string()).collect(),
+                    description: String::new(),
+                    usage: String::new(),
+                    permission: None,
+                }
+            }
+
+            fn execute(&self, _ctx: &CommandContext) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let warnings = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let subscriber = WarnCollector {
+            warnings: Arc::clone(&warnings),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let reg = CommandRegistry::new();
+
+            // Initial registration produces no warnings.
+            reg.register(
+                "a05777mc-lobby",
+                Arc::new(NamedCmd {
+                    name: "lobby",
+                    aliases: &["l", "hub"],
+                }),
+            );
+            assert!(warnings.lock().is_empty());
+
+            // Same plugin re-registering its own primary + aliases produces no warnings.
+            reg.register(
+                "a05777mc-lobby",
+                Arc::new(NamedCmd {
+                    name: "lobby",
+                    aliases: &["l", "hub"],
+                }),
+            );
+            assert!(warnings.lock().is_empty());
+
+            // 1. Alias-vs-alias collision from a different primary command emits warn.
+            reg.register(
+                "a05777mc-auth",
+                Arc::new(NamedCmd {
+                    name: "login",
+                    aliases: &["l"],
+                }),
+            );
+            {
+                let mut logs = warnings.lock();
+                assert_eq!(logs.len(), 1, "expected 1 alias collision warning: {logs:?}");
+                assert!(logs[0].contains("alias=l "));
+                assert!(logs[0].contains("previous_command=lobby "));
+                assert!(logs[0].contains("previous_plugin=a05777mc-lobby "));
+                assert!(logs[0].contains("new_command=login "));
+                assert!(logs[0].contains("new_plugin=a05777mc-auth "));
+                logs.clear();
+            }
+
+            // 2. Alias-vs-primary collision (new alias matches existing primary name).
+            reg.register(
+                "other-plugin",
+                Arc::new(NamedCmd {
+                    name: "go",
+                    aliases: &["lobby"],
+                }),
+            );
+            {
+                let mut logs = warnings.lock();
+                assert_eq!(
+                    logs.len(),
+                    1,
+                    "expected 1 alias-vs-primary collision warning: {logs:?}"
+                );
+                assert!(logs[0].contains("alias=lobby "));
+                assert!(logs[0].contains("previous_command=lobby "));
+                assert!(logs[0].contains("previous_plugin=a05777mc-lobby "));
+                assert!(logs[0].contains("new_command=go "));
+                assert!(logs[0].contains("new_plugin=other-plugin "));
+                logs.clear();
+            }
+
+            // 3. Primary-vs-alias collision (new primary name matches existing alias).
+            reg.register(
+                "hub-plugin",
+                Arc::new(NamedCmd {
+                    name: "hub",
+                    aliases: &[],
+                }),
+            );
+            {
+                let mut logs = warnings.lock();
+                assert_eq!(
+                    logs.len(),
+                    1,
+                    "expected 1 primary-vs-alias collision warning: {logs:?}"
+                );
+                assert!(logs[0].contains("alias=hub "));
+                assert!(logs[0].contains("previous_command=lobby "));
+                assert!(logs[0].contains("previous_plugin=a05777mc-lobby "));
+                assert!(logs[0].contains("new_command=hub "));
+                assert!(logs[0].contains("new_plugin=hub-plugin "));
+                logs.clear();
+            }
+        });
     }
 }

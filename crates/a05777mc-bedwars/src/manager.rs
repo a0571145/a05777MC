@@ -24,7 +24,9 @@ use a05777mc_bedwars_api::{
     PartyHook, PlaceholderProvider, ScoreboardProvider, ShopCategoryProvider, ShopItemDef,
     SpecialItemHandler, SpecialItemKind, StatsStorageBackend, TeamColor, TeamUpgradeHandler,
 };
-use a05777mc_plugin::{Cancellable, DamageCause, EventBus, ServerHandle};
+use a05777mc_plugin::{
+    AuthApi, Cancellable, DamageCause, EventBus, ServerHandle, ServiceRegistry,
+};
 use a05777mc_types::{
     BlockPos, BlockState, ChatComponent, Direction, EntityId, ItemStack, Location, ServerLanguage,
 };
@@ -52,7 +54,7 @@ struct PlayerArenaEntry {
 /// 1. `arenas` — only held long enough to look up/clone `Arc<Mutex<ArenaRuntime>>` or insert/remove.
 /// 2. `arena_arc: Mutex<ArenaRuntime>` — per-arena runtime state lock.
 /// 3. Leaf `RwLock`s (`snapshot_cache`, `player_index`, `reconnect_index`, `player_transfer_seq`,
-///    `hooks`, `global`, `config_root`, `lobby_quick_buy_views`, `disk_loaded_arenas`) — updated
+///    `hooks`, `global`, `config_root`, `services`, `lobby_quick_buy_views`, `disk_loaded_arenas`) — updated
 ///    immediately while still holding `arena_arc.lock()` so stale out-of-order cache updates can
 ///    never corrupt indexes, and never nested with one another or calling back into levels 0–2.
 /// - Re-entrant calls (`ServerHandle::transfer_player_world`, `ServerHandle::damage_player`,
@@ -72,6 +74,7 @@ pub struct BedwarsManager {
     file_stats: Arc<FileStatsStorage>,
     events: Arc<EventBus>,
     server: Arc<dyn ServerHandle>,
+    services: RwLock<Option<Arc<ServiceRegistry>>>,
     config_root: RwLock<PathBuf>,
     lobby_quick_buy_views: RwLock<HashMap<Uuid, OpenShopView>>,
     tick_subcounter: AtomicU64,
@@ -101,11 +104,27 @@ impl BedwarsManager {
             file_stats,
             events,
             server,
+            services: RwLock::new(None),
             config_root: RwLock::new(PathBuf::from(".")),
             lobby_quick_buy_views: RwLock::new(HashMap::new()),
             tick_subcounter: AtomicU64::new(0),
             arena_phase_counter: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the shared [`ServiceRegistry`] so arena entry points can enforce cross-plugin
+    /// guards such as [`AuthApi::is_locked`].
+    pub fn set_services(&self, services: Arc<ServiceRegistry>) {
+        *self.services.write() = Some(services);
+    }
+
+    fn is_auth_locked(&self, player_uuid: Uuid) -> bool {
+        let Some(services) = self.services.read().clone() else {
+            return false;
+        };
+        services
+            .get::<Arc<dyn AuthApi>>()
+            .is_some_and(|auth| auth.is_locked(player_uuid))
     }
 
     #[inline]
@@ -1814,6 +1833,15 @@ impl BedwarsManager {
 impl BedwarsApi for BedwarsManager {
     fn join_arena(&self, player_uuid: Uuid, arena_id: &str) -> anyhow::Result<()> {
         let lang = self.language();
+        if self.is_auth_locked(player_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再加入起床战争房间",
+                    "Please log in before joining a BedWars arena.",
+                )
+            );
+        }
         if self.server.get_player(player_uuid).is_none() {
             if lang.is_en() {
                 bail!("Player is offline and cannot join arena '{arena_id}'");
@@ -1862,7 +1890,15 @@ impl BedwarsApi for BedwarsManager {
         let (prev_effects, join_res) = {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
-            if self.server.get_player(player_uuid).is_none() {
+            if self.is_auth_locked(player_uuid) {
+                (
+                    None,
+                    Err(anyhow::anyhow!(lang.tr(
+                        "请先完成登录验证后再加入起床战争房间",
+                        "Please log in before joining a BedWars arena.",
+                    ))),
+                )
+            } else if self.server.get_player(player_uuid).is_none() {
                 (
                     None,
                     Err(if lang.is_en() {
@@ -1950,6 +1986,15 @@ impl BedwarsApi for BedwarsManager {
 
     fn rejoin_arena(&self, player_uuid: Uuid) -> anyhow::Result<ArenaId> {
         let lang = self.language();
+        if self.is_auth_locked(player_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再重连起床战争对局",
+                    "Please log in before rejoining a BedWars match.",
+                )
+            );
+        }
         if self.server.get_player(player_uuid).is_none() {
             bail!(
                 "{}",
@@ -1996,7 +2041,15 @@ impl BedwarsApi for BedwarsManager {
         let (prev_effects, rejoin_res) = {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
-            if self.server.get_player(player_uuid).is_none() {
+            if self.is_auth_locked(player_uuid) {
+                (
+                    None,
+                    Err(anyhow::anyhow!(lang.tr(
+                        "请先完成登录验证后再重连起床战争对局",
+                        "Please log in before rejoining a BedWars match.",
+                    ))),
+                )
+            } else if self.server.get_player(player_uuid).is_none() {
                 (
                     None,
                     Err(if lang.is_en() {
@@ -2040,6 +2093,15 @@ impl BedwarsApi for BedwarsManager {
 
     fn spectate_arena(&self, player_uuid: Uuid, arena_id: &str) -> anyhow::Result<()> {
         let lang = self.language();
+        if self.is_auth_locked(player_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再观战起床战争房间",
+                    "Please log in before spectating a BedWars arena.",
+                )
+            );
+        }
         if self.server.get_player(player_uuid).is_none() {
             if lang.is_en() {
                 bail!("Player is offline and cannot spectate arena '{arena_id}'");
@@ -2542,5 +2604,164 @@ impl BedwarsApi for BedwarsManager {
     fn is_protected_placement(&self, arena_id: &str, pos: BlockPos) -> bool {
         self.get_arena_arc(arena_id)
             .is_some_and(|arc| arc.lock().is_protected_placement(pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BedwarsPlugin;
+    use a05777mc_bedwars_api::{
+        GeneratorPointConfig, LocConfig, TeamArenaConfig, Vec3Config,
+    };
+    use a05777mc_plugin::testing::MockServerHandle;
+    use a05777mc_plugin::{PlayerQuitEvent, PlayerSnapshot, PluginManager};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::AtomicBool;
+
+    struct ToggleAuthApi {
+        locked: AtomicBool,
+    }
+
+    impl AuthApi for ToggleAuthApi {
+        fn is_authenticated(&self, _uuid: Uuid) -> bool {
+            !self.locked.load(Ordering::SeqCst)
+        }
+
+        fn is_locked(&self, _uuid: Uuid) -> bool {
+            self.locked.load(Ordering::SeqCst)
+        }
+
+        fn is_registered(&self, _username: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn auth_locked_player_cannot_join_rejoin_or_spectate_arena() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockServerHandle::new());
+        let srv_dyn: Arc<dyn ServerHandle> = Arc::clone(&mock) as Arc<dyn ServerHandle>;
+
+        let mut manager = PluginManager::new();
+        manager
+            .register_static(Box::new(BedwarsPlugin::with_config_root(dir.path())))
+            .unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&srv_dyn))
+            .unwrap();
+
+        let auth = Arc::new(ToggleAuthApi {
+            locked: AtomicBool::new(false),
+        });
+        manager
+            .services()
+            .register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+        let arena_cfg = ArenaConfig {
+            id: "solo_auth_guard".to_string(),
+            display_name: "Auth Guard".to_string(),
+            mode: BedwarsMode::Solo,
+            min_players: 2,
+            max_players: 8,
+            team_size: 1,
+            world_name: "bw_auth_guard".to_string(),
+            world_dir: "maps/test".to_string(),
+            waiting_lobby: LocConfig::new(0.5, 115.0, 0.5, 0.0, 0.0),
+            spectator_spawn: Some(LocConfig::new(0.5, 90.0, 0.5, 0.0, 0.0)),
+            bounds_min: Vec3Config::new(-100, 10, -100),
+            bounds_max: Vec3Config::new(100, 200, 100),
+            void_y: 35.0,
+            enabled: true,
+            teams: vec![
+                TeamArenaConfig {
+                    color: TeamColor::Red,
+                    spawn: LocConfig::new(-20.5, 65.0, 0.5, 0.0, 0.0),
+                    bed_foot: Vec3Config::new(-15, 65, 0),
+                    bed_head: Vec3Config::new(-14, 65, 0),
+                    forge: LocConfig::new(-26.5, 65.0, 0.5, 0.0, 0.0),
+                    shop_npc: LocConfig::new(-20.5, 65.0, -3.5, 0.0, 0.0),
+                    upgrade_npc: LocConfig::new(-20.5, 65.0, 4.5, 0.0, 0.0),
+                },
+                TeamArenaConfig {
+                    color: TeamColor::Blue,
+                    spawn: LocConfig::new(20.5, 65.0, 0.5, 180.0, 0.0),
+                    bed_foot: Vec3Config::new(15, 65, 0),
+                    bed_head: Vec3Config::new(14, 65, 0),
+                    forge: LocConfig::new(26.5, 65.0, 0.5, 0.0, 0.0),
+                    shop_npc: LocConfig::new(20.5, 65.0, -3.5, 0.0, 0.0),
+                    upgrade_npc: LocConfig::new(20.5, 65.0, 4.5, 0.0, 0.0),
+                },
+            ],
+            diamond_generators: vec![GeneratorPointConfig {
+                x: 0.5,
+                y: 66.0,
+                z: -25.5,
+                tier_override: None,
+            }],
+            emerald_generators: vec![GeneratorPointConfig {
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                tier_override: None,
+            }],
+        };
+        mock.load_world("bw_auth_guard", Path::new("maps/test"), "flat")
+            .unwrap();
+
+        let bw = manager
+            .services()
+            .get::<Arc<dyn BedwarsApi>>()
+            .expect("BedwarsApi registered");
+        bw.register_arena(arena_cfg).unwrap();
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let p3 = Uuid::new_v4();
+        for (eid, uuid, name) in [(1, p1, "LockedJoiner"), (2, p2, "PlayerTwo"), (3, p3, "Spec")] {
+            mock.add_player(PlayerSnapshot::new(
+                EntityId(eid),
+                uuid,
+                name,
+                Location::default(),
+                addr,
+            ));
+        }
+
+        // 1. Locked player is rejected by join_arena / join_mode / quick_join / join_by_prefix.
+        auth.locked.store(true, Ordering::SeqCst);
+        assert!(bw.join_arena(p1, "solo_auth_guard").is_err());
+        assert!(bw.join_mode(p1, BedwarsMode::Solo).is_err());
+        assert!(bw.quick_join(p1).is_err());
+        assert!(bw.join_by_prefix(p1, "solo").is_err());
+        assert!(bw.player_arena(p1).is_none());
+
+        // 2. Unlock, start match with p1 + p2, disconnect p1 so reconnect slot exists.
+        auth.locked.store(false, Ordering::SeqCst);
+        bw.join_arena(p1, "solo_auth_guard").unwrap();
+        bw.join_arena(p2, "solo_auth_guard").unwrap();
+        bw.force_start("solo_auth_guard").unwrap();
+
+        manager.events().fire(&mut PlayerQuitEvent {
+            uuid: p1,
+            username: "LockedJoiner".to_string(),
+            quit_message: None,
+        });
+        assert!(bw.player_arena(p1).is_none());
+
+        // 3. Reconnect while locked -> rejoin_arena and spectate_arena must BOTH reject!
+        auth.locked.store(true, Ordering::SeqCst);
+        assert!(bw.rejoin_arena(p1).is_err());
+        assert!(bw.spectate_arena(p3, "solo_auth_guard").is_err());
+        assert!(bw.player_arena(p1).is_none());
+        assert!(bw.player_arena(p3).is_none());
+
+        // 4. Unlock -> rejoin_arena succeeds cleanly!
+        auth.locked.store(false, Ordering::SeqCst);
+        assert_eq!(bw.rejoin_arena(p1).unwrap(), "solo_auth_guard");
+        assert_eq!(bw.player_arena(p1).as_deref(), Some("solo_auth_guard"));
+
+        manager.disable_all();
     }
 }

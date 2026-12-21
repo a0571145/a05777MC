@@ -2,12 +2,13 @@
 
 **English** | [简体中文](zh-CN/SPECIAL_PLUGINS.md)
 
-Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs), the workspace includes four standalone plugins. `a05777mc-server` registers them as built-in fallbacks by default, and all four declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
+Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs), the workspace includes five standalone plugins. `a05777mc-server` registers them as built-in fallbacks by default, and all five declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
 
 1. [`a05777mc-bwaddons`](../crates/a05777mc-bwaddons/src/lib.rs) (`id = "a05777mc-bwaddons"`) — Quick Deposit and Rush BedWars mode.
 2. [`a05777mc-killtitle`](../crates/a05777mc-killtitle/src/lib.rs) (`id = "a05777mc-killtitle"`) — Persistent 4-tier kill titles, chat prefixes, Tablist sorting, and rank-up broadcasts.
 3. [`a05777mc-owner-announcer`](../crates/a05777mc-owner-announcer/src/lib.rs) (`id = "a05777mc-owner-announcer"`) — Config-driven join banners for server owners and featured players.
 4. [`a05777mc-skins`](../crates/a05777mc-skins/src/lib.rs) (`id = "a05777mc-skins"`) — SkinsRestorer-style offline skin restoration and live `/skin` switching using pure-Rust TLS.
+5. [`a05777mc-auth`](../crates/a05777mc-auth/src/lib.rs) (`id = "a05777mc-auth"`) — AuthMe-style offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown.
 
 > **Why `a05777mc-bwaddons` omits QQ bot notifications**: Unlike traditional Java `bwaddons` ports, this crate keeps only in-match mechanics and intentionally drops QQ group webhooks. Keeping external IM protocols and blocking HTTP callbacks out of the game server avoids stall risks; run an external log consumer if you want group notifications.
 
@@ -101,16 +102,52 @@ To work around that, `ServerHandle::set_player_skin` sends a brief dimension hop
 | `/skin clear <target>` | `a05777mc.skins.admin` | Clear another player's custom binding and refresh live. |
 | `/skin reload` | `a05777mc.skins.admin` | Hot-reload `config/skins.toml`. |
 
-## 5. CLI Flags and Standalone Dynamic Libraries
+## 5. Offline Authentication & Pre-Login Lockdown (`a05777mc-auth`)
 
-All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`) and config/data path flags are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+Implemented in [crates/a05777mc-auth/src/lib.rs](../crates/a05777mc-auth/src/lib.rs). It reads [config/auth.toml](../config/auth.toml) (all fields documented in [CONFIGURATION.md](./CONFIGURATION.md#27-configauthtoml-a05777mc-auth)) and persists accounts in `data/auth.json` using atomic temp-file replacement, Unix `0o600` permissions, and corrupt-file write protection (backing up unreadable files before locking writes).
 
-To build these four plugins as standalone shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
+### 5.1 Online-Mode Auto-Skip and BungeeCord Note
+
+- **Online mode (`online_mode = true`)**: `a05777mc-auth` skips password prompts automatically unless `require_in_online_mode = true` in `config/auth.toml`.
+- **Offline mode (`online_mode = false`)**: Enabled by default so players register and log in before interacting with the server. Disable with `--no-auth` or `enabled = false` in `config/auth.toml`.
+- **BungeeCord / Waterfall (`--bungeecord`)**: Enabling BungeeCord mode automatically sets `network.online_mode = false`. If the upstream proxy already performs Mojang authentication, or on downstream BedWars/game servers behind an auth lobby, start with `--no-auth` or set `enabled = false` in `config/auth.toml`.
+
+### 5.2 Password Hashing, Lockdown & Session Resume
+
+- **PBKDF2-HMAC-SHA256 on a worker pool**: Passwords are hashed with a 16-byte random salt, 32-byte derived key, and `120,000` default iterations (`$pbkdf2-sha256$i=<iterations>$<salt>$<dk>`). Hashing and constant-time verification run on a bounded OS worker pool so PBKDF2 never stalls the 20 TPS tick loop; temporary buffers are zeroized after use. Password arguments for `/register`, `/login`, `/changepassword`, `/unregister`, and `/auth` are redacted (`***`) in server logs.
+- **Pre-login lockdown**: Unauthenticated players cannot move away from spawn, chat, run commands outside `allowed_unauth_commands` (`["login", "l", "register", "reg"]`), break/place blocks, click inventory slots, drop/pick up items, deal/take damage (when `protect_unauthenticated_damage = true`), or join BedWars arenas. Blindness (`apply_blindness`) and hidden inventory (`hide_inventory`) apply until login succeeds, and players who fail to authenticate within `auth_timeout_seconds` (`60` s) are kicked.
+- **Brute-force and spoofing guards**: Configurable `max_failed_attempts` (`5`) and `lockout_seconds` (`300` s), per-IP registration limit (`max_accounts_per_ip = 3`), weak-password and username-as-password checks, and `enforce_exact_username_case = true` to reject case-variant impersonation at `PlayerPreLoginEvent`.
+- **Same-IP session resume**: When `session_enabled = true`, reconnecting from the same IP within `session_timeout_seconds` (`600` s) restores authentication automatically until timeout or `/logout`.
+
+### 5.3 Cross-Plugin `AuthApi` & `PlayerAuthSuccessEvent`
+
+`AuthPlugin` registers `Arc<dyn AuthApi>` (`is_authenticated`, `is_locked`, `is_registered`) in `ServiceRegistry` and fires `PlayerAuthSuccessEvent { uuid, username, resumed_session }` on authentication or session resume. Other built-in plugins integrate with it automatically:
+
+- `a05777mc-owner-announcer` defers owner join banners until `PlayerAuthSuccessEvent` fires (preventing offline username spoofing).
+- `a05777mc-skins` defers live skin refresh for locked players until `PlayerAuthSuccessEvent`.
+- `a05777mc-lobby`, `a05777mc-bedwars`, and `a05777mc-bwaddons` check `AuthApi::is_locked` before running lobby/arena actions.
+
+### 5.4 Auth Commands
+
+| Command | Aliases | Permission | Description |
+| :--- | :--- | :--- | :--- |
+| `/register <password> <confirm>` | `reg` | none | Register a new offline-mode account and unlock the session. |
+| `/login <password>` | `l` | none | Authenticate with an existing account password. |
+| `/changepassword <oldPassword> <newPassword>` | `cp` | none | Change the current account's password (requires active login). |
+| `/logout` | — | none | Clear the saved session and re-lock the current player. |
+| `/unregister <currentPassword>` | — | none | Verify current password and delete the caller's account. |
+| `/auth <register\|changepassword\|unregister\|forcelogin\|info\|reload>` | — | `a05777mc.auth.admin` | Administer accounts, force-login an online player, inspect registration/session info, or hot-reload `config/auth.toml`. |
+
+## 6. CLI Flags and Standalone Dynamic Libraries
+
+All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`) and config/data path flags (`--auth-config`, `--auth-data`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+
+To build these five plugins as standalone shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
 ```
 
-Shared libraries use the same default relative paths (`config/bwaddons.toml`, `data/kill_titles.json`, `config/owner_announcer.toml`, `config/skins.toml`, `data/skins_cache.json`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).
+Shared libraries use the same default relative paths (`config/bwaddons.toml`, `data/kill_titles.json`, `config/owner_announcer.toml`, `config/skins.toml`, `data/skins_cache.json`, `config/auth.toml`, `data/auth.json`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).

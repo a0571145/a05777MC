@@ -15,24 +15,24 @@
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
 > **公开测试服：** 任意 Java 版 **1.8.9–26.4.1+** 客户端直连 `test.rustmc.dev`  
-> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.72`）：** 官方镜像 [dl.m.rustmc.dev](https://dl.m.rustmc.dev/v0.0.72/)（Linux 12.9 MiB / Windows 23.7 MiB）· [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) 备用
+> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.73`）：** 官方镜像 [dl.m.rustmc.dev](https://dl.m.rustmc.dev/v0.0.73/)（Linux 13.9 MiB / Windows 25.8 MiB）· [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) 备用
 
 ---
 
 ## 快速开始
 
-下载 `v0.0.72` 预编译包即可运行，无需 JVM 或 ViaVersion（包内含 `a05777mc-server`、默认启用的 6 个玩法/大厅插件、`plugins-cdylib/` 下全部 7 个动态库、主大厅和 18 张原创起床战争地图）：
+下载 `v0.0.73` 预编译包即可运行，无需 JVM 或 ViaVersion（包内含 `a05777mc-server`、默认启用的 7 个玩法/大厅/登录插件、`plugins-cdylib/` 下全部 8 个动态库、主大厅和 18 张原创起床战争地图）：
 
 ```bash
-# Linux x86_64（单压缩包 12.9 MiB）
-curl -LO https://dl.m.rustmc.dev/v0.0.72/a05777mc-v0.0.72-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.72-linux-x86_64.tar.gz && cd a05777mc-v0.0.72-linux-x86_64
+# Linux x86_64（单压缩包 13.9 MiB）
+curl -LO https://dl.m.rustmc.dev/v0.0.73/a05777mc-v0.0.73-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.73-linux-x86_64.tar.gz && cd a05777mc-v0.0.73-linux-x86_64
 ./start.sh       # 默认简体中文；英文界面运行 ./start-en.sh
 ```
 
-Windows 直接下载 [`a05777mc-v0.0.72-windows-x86_64.zip`](https://dl.m.rustmc.dev/v0.0.72/a05777mc-v0.0.72-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
+Windows 直接下载 [`a05777mc-v0.0.73-windows-x86_64.zip`](https://dl.m.rustmc.dev/v0.0.73/a05777mc-v0.0.73-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
 
-> **提示：** 预编译包内默认配置为 `online_mode = false` 方便本地测试；公网开服请先将 `server.toml` 里的 `[network] online_mode` 改为 `true`（已内置 Mojang 正版会话校验，包含纯 Rust 26.4+ X25519 登录加密）。
+> **提示：** 预编译包内默认配置为 `online_mode = false` 方便本地测试，离线模式下内置登录插件 `a05777mc-auth` 默认启用（支持 `/register` 与 `/login`，可在 `config/auth.toml` 调整或通过 `--no-auth` 关闭）。公网开服如使用正版校验，请将 `server.toml` 里的 `[network] online_mode` 改为 `true`（已内置 Mojang 正版会话校验与纯 Rust 26.4+ X25519 登录加密；正版模式下 `a05777mc-auth` 会自动跳过）。
 
 ---
 
@@ -40,11 +40,11 @@ Windows 直接下载 [`a05777mc-v0.0.72-windows-x86_64.zip`](https://dl.m.rustmc
 
 大多数 1.8.9 起床战争服现在还在用老版本 Java 核心叠 ViaVersion 代理、塞一堆重型插件和第三方搬运地图。`a05777MC` 内部物理、方块和战斗判定按 **Minecraft 1.8.9（Protocol 47）** 实现，跨版本差异都在连接层翻译。
 
-| 对比项 | a05777MC（`v0.0.72`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
+| 对比项 | a05777MC（`v0.0.73`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
 | :--- | :--- | :--- |
 | **200 人内存占用** | `59.24 MiB` 进程总 RSS（约 `0.115 MiB/人`） | 通常需 `2–4 GiB` JVM 堆内存 + 代理开销 |
 | **跨版本支持** | 内置 `1.8.9–26.4.1+`（51 个正式版）直连，无需代理 | 需额外部署 Velocity/Bungee + ViaVersion 全家桶 |
-| **开服准备** | 单个压缩包自带大厅 + 18 张原创地图 + 6 个默认插件 | 手动找核心、配插件、找地图并调坐标 |
+| **开服准备** | 单个压缩包自带大厅 + 18 张原创地图 + 7 个默认插件（含登录与皮肤） | 手动找核心、配插件、找地图并调坐标 |
 | **启动与赛后重置** | `44 ms` 冷启动（空载 `11.3 MiB`）；赛后 **diff 增量回滚**（只还原变动方块） | 数十秒 JVM 启动；拷贝世界或整图重载 |
 
 ---
@@ -90,10 +90,11 @@ Windows 直接下载 [`a05777mc-v0.0.72-windows-x86_64.zip`](https://dl.m.rustmc
 | **200 人单大厅压测** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB`（约 `0.115 MiB/人`） | `521k+ pkt/s`，多波次 `0.00 MiB` 内存漂移 |
 | **160 人 10 局并发起床战争** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` 次主循环 `fsync` 卡顿，空闲竞技场自动卸载 |
 
-**实现细节与近期版本更新（`v0.0.5` – `v0.0.72`）：**
+**实现细节与近期版本更新（`v0.0.5` – `v0.0.73`）：**
 - **高并发优化：** 每连接独立 Tokio 任务 + `<= 32 B` 紧凑 `OutboundPacket` 有界队列、SIMD `zlib-rs` 线程局部复用压缩器、带空虚空快路径的有界 `ChunkWireCache`、反向 `tracked_by` 索引 + 20 Hz 合并移动预封包、物品/箭矢空间分桶、写时复制 `EventBus` 与异步合并 `FileStatsStorage`。
-- **`cdylib` + `rlib` 双模式插件 SDK：** 支持动态加载 `.so`/`.dylib`/`.dll` 或静态链接 `rlib`，共享 26 类系统事件、17 类 BedWars 事件、10 组扩展钩子与 `Arc<dyn BedwarsApi>`；跨动态库采用 128-bit schema ID、布局校验与编译期 `A05777MC_ABI_FINGERPRINT` 指纹，避免 `TypeId` 失配。
-- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 重写反作弊 v2 预测引擎、新增静默自瞄检测并修复误报，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期，`v0.0.72` 重建主大厅地图（`maps/bw_lobby`）、新增中文下载镜像 `dl.m.rustmc.dev` 并修复 1.8.9–1.15.2 同维度跨世界切换时旧世界方块实体残留渲染的问题。Clippy（`-D warnings`）**0** 警告。
+- **`cdylib` + `rlib` 双模式插件 SDK：** 支持动态加载 `.so`/`.dylib`/`.dll` 或静态链接 `rlib`，共享 27 类系统事件、17 类 BedWars 事件、10 组扩展钩子、`Arc<dyn BedwarsApi>` 与 `Arc<dyn AuthApi>`；跨动态库采用 128-bit schema ID、布局校验与编译期 `A05777MC_ABI_FINGERPRINT` 指纹，避免 `TypeId` 失配。
+- **内置离线登录验证（`a05777mc-auth`）：** AuthMe 风格账号注册与密码登录插件，离线模式默认启用、正版模式（`online_mode = true`）自动跳过（配置位于 `config/auth.toml`，可用 `--no-auth` 关闭）；内置独立线程池 PBKDF2-HMAC-SHA256 哈希（默认 `120,000` 次迭代）、同 IP 会话免密恢复、未登录全方位锁定、防爆破锁定、`0o600` 原子写盘与日志密码自动脱敏。
+- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 重写反作弊 v2 预测引擎、新增静默自瞄检测并修复误报，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期，`v0.0.72` 重建主大厅地图（`maps/bw_lobby`）、新增中文下载镜像 `dl.m.rustmc.dev` 并修复 1.8.9–1.15.2 同维度跨世界切换时旧世界方块实体残留渲染的问题，`v0.0.73` 新增内置登录验证插件 `a05777mc-auth` 及跨插件 `AuthApi` / `PlayerAuthSuccessEvent` 联动。Clippy（`-D warnings`）**0** 警告。
 - **内置物理预测反作弊（`a05777mc-anticheat` v2）：** 净室 `AGPL-3.0-only` 实现、受 Grim 架构启发的进程内引擎，覆盖 14 类检测，内置 1:1 原版 3D 移动预测、零堆分配 3D 多盒碰撞与遮挡、跨版本 Transaction Ping-Pong 延迟补偿（`ConfirmTransaction` / `CommonPing`）、射线 Reach/Hitbox、鼠标灵敏度 GCD 瞄准分析、香农熵 AutoClicker 及精确 Tick 级 FastBreak/BedFucker，详见 [docs/zh-CN/ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
 - **完整中英双语（`zh` / `en`）：** 通过 `server.toml` 中 `language = "en"` 或 `--lang en` 切换全部指令、商店、竞技场、计分板、大厅 NPC 与提示。
 
@@ -125,9 +126,9 @@ cargo run -p a05777mc-server -- --config server.en.toml
 cargo run -p a05777mc-server -- --config server.toml --lang en
 ```
 
-在仓库根目录直接运行时，只要 `config/` 与 [maps/bw_lobby](maps/bw_lobby) 存在，`a05777mc-server` 会自动注册全部 7 个内置兜底插件；若 `plugins/` 目录存在同 ID 的 `.so`/`.dylib`/`.dll`，会优先加载外部动态库。
+在仓库根目录直接运行时，只要 `config/` 与 [maps/bw_lobby](maps/bw_lobby) 存在，`a05777mc-server` 会自动注册默认启用的 7 个内置兜底插件（另含可通过 `--with-example-plugin` 按需启用的示例插件，共 8 个内置插件）；若 `plugins/` 目录存在同 ID 的 `.so`/`.dylib`/`.dll`，会优先加载外部动态库。
 
-常用 CLI 参数（全部 22 项见 [配置参考指南](docs/zh-CN/CONFIGURATION.md#3-cli-启动参数完整列表)）：
+常用 CLI 参数（全部 27 项见 [配置参考指南](docs/zh-CN/CONFIGURATION.md#3-cli-启动参数完整列表)）：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -136,26 +137,26 @@ cargo run -p a05777mc-server -- --config server.toml --lang en
 | `--bind <ADDR>` | 配置文件值 | 覆盖 TCP 监听地址，如 `0.0.0.0:25565`。 |
 | `--bungeecord` | `false` | 开启 BungeeCord 转发并自动关闭 `online_mode`。 |
 | `--log-level <LEVEL>` | `info` | 日志过滤级别（`error`/`warn`/`info`/`debug`/`trace`）。 |
-| `--no-bedwars` / `--no-lobby` | `false` | 禁用对应内置插件（全部 7 个内置插件均提供 `--no-*` 开关）。 |
+| `--no-bedwars` / `--no-lobby` / `--no-auth` | `false` | 禁用对应内置插件（全部 8 个内置插件均提供 `--no-*` 开关）。 |
 
-### 2. 编译并加载全部 7 个动态插件
+### 2. 编译并加载全部 8 个动态插件
 
 ```bash
-cargo build --release --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo build --release --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 
 mkdir -p plugins
-cp target/release/liba05777mc_{example_plugin,bedwars,lobby,bwaddons,killtitle,owner_announcer,skins}.so plugins/
+cp target/release/liba05777mc_{example_plugin,bedwars,lobby,bwaddons,killtitle,owner_announcer,skins,auth}.so plugins/
 
 # 关闭全部内置兜底插件，验证纯外部动态库加载
-cargo run -p a05777mc-server -- --no-example-plugin --no-bedwars --no-bwaddons --no-lobby --no-killtitle --no-owner-announcer --no-skins
+cargo run -p a05777mc-server -- --no-example-plugin --no-bedwars --no-bwaddons --no-lobby --no-killtitle --no-owner-announcer --no-skins --no-auth
 ```
 
 ### 3. 运行测试与 Clippy
 
-动态库加载测试会从 `target/debug/` 读取共享库，全量测试前需先编译 7 个插件库：
+动态库加载测试会从 `target/debug/` 读取共享库，全量测试前需先编译 8 个插件库：
 
 ```bash
-cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins
+cargo build --lib -p a05777mc-example-plugin -p a05777mc-bedwars -p a05777mc-lobby -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -168,15 +169,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 1. 在 BungeeCord 的 `config.yml` 中开启 `ip_forward: true` 与 `online_mode: true`。
 2. 在后端仅监听回环或内网地址并启用 BungeeCord 转发（支持 3/4 段及 `\0FML\0` 握手、`trusted_proxies` CIDR 白名单与全部 14 个 `"BungeeCord"` 子通道）：
    ```bash
-   ./a05777mc-server --bind 127.0.0.1:25566 --bungeecord
+   ./a05777mc-server --bind 127.0.0.1:25566 --bungeecord --no-auth
    # 可配合 --no-bedwars 或 --no-lobby 拆分大厅服与游戏节点
+   # 若上游代理已完成正版校验或当前为下游游戏节点，请附加 --no-auth（或在 config/auth.toml 设 enabled = false）
    ```
 3. 生产环境切勿将 `online_mode = false` 的后端端口暴露到公网，务必通过防火墙只放行代理主机。详见 [BUNGEECORD.md](docs/zh-CN/BUNGEECORD.md)。
 
 </details>
 
 <details>
-<summary><strong>工作区架构（16 个 Crate）</strong></summary>
+<summary><strong>工作区架构（17 个 Crate）</strong></summary>
 
 仓库内所有工作区 Cargo Crate、可执行文件与内置插件均统一使用 `a05777mc-*` 前缀（导出的插件 FFI 符号使用 `a05777mc_*` 前缀）。
 
@@ -196,13 +198,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 | `a05777mc-killtitle` | 持久化击杀称号插件，`rlib` + `cdylib` 双模式，含 4 阶双语称号、聊天前缀与 Tablist 排序。 | [crates/a05777mc-killtitle](crates/a05777mc-killtitle) |
 | `a05777mc-owner-announcer` | 服主与特邀玩家进服横幅播报插件，`rlib` + `cdylib` 双模式，文案由配置自定义。 | [crates/a05777mc-owner-announcer](crates/a05777mc-owner-announcer) |
 | `a05777mc-skins` | 离线正版皮肤修复与实时 `/skin` 换肤插件，`rlib` + `cdylib` 双模式，纯 Rust TLS 与双语提示。 | [crates/a05777mc-skins](crates/a05777mc-skins) |
+| `a05777mc-auth` | 离线登录验证插件，`rlib` + `cdylib` 双模式，支持 PBKDF2-HMAC-SHA256 注册/登录、同 IP 会话恢复与未登录锁定。 | [crates/a05777mc-auth](crates/a05777mc-auth) |
 | `a05777mc-server` | 异步服务端核心、`MojangSessionVerifier`、20 TPS 主循环、反作弊桥接、虚拟实体与 CLI 入口。 | [crates/a05777mc-server](crates/a05777mc-server) |
 | `a05777mc-integration-tests` | 基于多版本 `MockMcClient` 的真实 TCP 端到端测试套件。 | [crates/a05777mc-integration-tests](crates/a05777mc-integration-tests) |
 
 </details>
 
 <details>
-<summary><strong>指令参考（19 条核心指令 + 7 条插件指令）</strong></summary>
+<summary><strong>指令参考（19 条核心指令 + 13 条插件指令）</strong></summary>
 
 ### 服务端核心指令（19）
 
@@ -230,17 +233,23 @@ cargo clippy --workspace --all-targets -- -D warnings
 | `/bungee` | — | `/bungee <connect <server> [player] \| servers \| server \| count <server>>` | `a05777mc.command.bungee` | 借由在线玩家连接发送 BungeeCord 代理插件消息。 |
 | `/ac` | `anticheat` | `/ac <status \| alerts \| violations <player> \| exempt <player> [on\|off] \| reset <player> \| toggle <check> \| reload>` | `a05777mc.anticheat.admin` | 查看反作弊状态、开关实时警报、查删 VL、豁免与热重载配置。 |
 
-### 内置插件指令（7）
+### 内置插件指令（13）
 
 | 指令 | 别名 | 所属插件 | 权限节点 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `/bw` | `bedwars` | `a05777mc-bedwars` | 玩家子命令无 / 管理需 `a05777mc.bedwars.admin` | 起床战争指令：`join`、`leave`、`rejoin`、`stats`、`quickbuy`、`shop`、`upgrades`、`shout`、`list`、`forcestart`、`forcestop`、`admin`，详见 [BEDWARS.md](docs/zh-CN/BEDWARS.md)。 |
-| `/lobby` | `l` | `a05777mc-lobby` | 无 | 退出当前竞技场并返回主大厅，重置快捷栏与计分板；同插件另单独注册了 `/hub` 主指令。 |
+| `/lobby` | — | `a05777mc-lobby` | 无 | 退出当前竞技场并返回主大厅，重置快捷栏与计分板；同插件另单独注册了 `/hub` 主指令。 |
 | `/npc` | — | `a05777mc-lobby` | `a05777mc.lobby.admin` | 大厅 NPC 管理：`/npc <list \| reload \| tp <id>>`。 |
 | `/setlobby` | — | `a05777mc-lobby` | `a05777mc.lobby.admin` | 将执行者当前世界与坐标写回大厅配置文件（中文 `config/lobby.toml`，英文 `config/lobby.en.toml`）。 |
 | `/bcinfo` | `bungeeinfo` | `a05777mc-example-plugin` | `a05777mc.command.bungee` | 查询 BungeeCord 当前子服名与代理服务器列表。 |
 | `/welcome` | — | `a05777mc-example-plugin` | 无 | 发送带点击建议与悬停提示的富文本消息。 |
 | `/skin` | `sr`, `skins` | `a05777mc-skins` | 玩家子命令无 / 管理需 `a05777mc.skins.admin` | 皮肤修复与换肤：`/skin <玩家名 \| update \| clear [玩家] \| set <玩家> <皮肤名> \| reload>`。 |
+| `/register` | `reg` | `a05777mc-auth` | 无 | 注册离线登录账号：`/register <密码> <确认密码>`。 |
+| `/login` | `l` | `a05777mc-auth` | 无 | 输入密码登录已注册账号：`/login <密码>`。 |
+| `/changepassword` | `cp` | `a05777mc-auth` | 无 | 修改当前账号密码：`/changepassword <旧密码> <新密码>`。 |
+| `/logout` | — | `a05777mc-auth` | 无 | 退出当前登录会话并重新锁定玩家。 |
+| `/unregister` | — | `a05777mc-auth` | 无 | 注销当前已注册账号：`/unregister <当前密码>`。 |
+| `/auth` | — | `a05777mc-auth` | `a05777mc.auth.admin` | 管理员账号维护：`/auth <register \| changepassword \| unregister \| forcelogin \| info \| reload>`。 |
 
 </details>
 

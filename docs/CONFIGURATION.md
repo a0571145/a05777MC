@@ -214,9 +214,36 @@ Settings in [config/skins.toml](../config/skins.toml) (`SkinsConfig`); cached te
 | `fallback_api_enabled` | `bool` | `true` | Fall back to Ashcon when Mojang returns HTTP 429 or times out. |
 | `default_skin` | `String` | `""` | Optional fallback username when no matching premium skin exists (empty disables). |
 
+### 2.7 `config/auth.toml` (`a05777mc-auth`)
+
+Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`); accounts and sessions persist to `data/auth.json` with atomic replacement and Unix `0o600` permissions. In online mode (`online_mode = true`), the plugin skips authentication automatically unless `require_in_online_mode = true`. Behind BungeeCord (`--bungeecord`, which forces `online_mode = false`), set `enabled = false` or launch with `--no-auth` if an upstream proxy handles authentication or on downstream game nodes.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | Enable offline-mode registration and password login. |
+| `require_in_online_mode` | `bool` | `false` | Require password login even when `network.online_mode = true`. |
+| `min_password_length` | `usize` | `6` | Minimum password length in characters (clamped to `4..=64`). |
+| `max_password_length` | `usize` | `64` | Maximum password length in characters (`min_password_length..=120`, also capped at 120 UTF-16 units). |
+| `forbid_username_as_password` | `bool` | `true` | Reject passwords matching the player's username (case-insensitive). |
+| `forbid_common_weak_passwords` | `bool` | `true` | Reject common weak passwords (`123456`, `password`, `qwerty`, etc.). |
+| `auth_timeout_seconds` | `u64` | `60` | Kick unauthenticated players after this many seconds (`10..=600`). |
+| `reminder_interval_seconds` | `u64` | `5` | Interval between login/register reminders in seconds (`2..=60`). |
+| `max_failed_attempts` | `u32` | `5` | Consecutive wrong passwords before temporary lockout (`1..=50`). |
+| `lockout_seconds` | `u64` | `300` | Temporary brute-force lockout duration in seconds (`10..=86400`). |
+| `max_accounts_per_ip` | `usize` | `3` | Maximum accounts registered from one IP (`0` = unlimited, `0..=1000`). |
+| `session_enabled` | `bool` | `true` | Auto-resume login when reconnecting from the same IP. |
+| `session_timeout_seconds` | `u64` | `600` | Same-IP session resume window in seconds (`0` disables persistence, `0..=86400`). |
+| `enforce_exact_username_case` | `bool` | `true` | Reject logins whose username casing differs from the registered account. |
+| `apply_blindness` | `bool` | `true` | Apply blindness effect while unauthenticated. |
+| `hide_inventory` | `bool` | `true` | Hide client inventory slots while unauthenticated. |
+| `protect_unauthenticated_damage` | `bool` | `true` | Prevent unauthenticated players from taking or dealing damage. |
+| `allowed_unauth_commands` | `Vec<String>` | `["login", "l", "register", "reg"]` | Commands permitted before login (without leading `/`, case-insensitive). |
+| `pbkdf2_iterations` | `u32` | `120000` | PBKDF2-HMAC-SHA256 iteration count for new hashes (`10000..=1000000`). |
+| `max_stored_accounts` | `usize` | `100000` | Maximum accounts stored in `data/auth.json` (`100..=1000000`). |
+
 ## 3. CLI Flags
 
-All 22 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
+All 27 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -227,7 +254,9 @@ All 22 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--world-gen <TYPE>` | config value | Override default world generator (`flat`, `void`, `empty`, `default`). |
 | `--world-dir <PATH>` | config value | Override default world Anvil storage directory. |
 | `--plugins-dir <DIR>` | config value | Override external `cdylib` plugins directory. |
+| `--data-dir <PATH>` | `data` | Persistent server data directory (`ops.json`, `banned-players.json`). |
 | `--log-level <LEVEL>` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`). |
+| `--with-example-plugin` | `false` | Enable built-in fallback `ExamplePlugin` (disabled by default in production). |
 | `--no-example-plugin` | `false` | Disable built-in fallback `ExamplePlugin`. |
 | `--no-bedwars` | `false` | Disable built-in fallback `BedwarsPlugin`. |
 | `--no-bwaddons` | `false` | Disable built-in fallback `BwAddonsPlugin`. |
@@ -235,6 +264,7 @@ All 22 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--no-killtitle` | `false` | Disable built-in fallback `KillTitlePlugin`. |
 | `--no-owner-announcer` | `false` | Disable built-in fallback `OwnerAnnouncerPlugin`. |
 | `--no-skins` | `false` | Disable built-in fallback `SkinsPlugin`. |
+| `--no-auth` | `false` | Disable built-in fallback `AuthPlugin`. |
 | `--bedwars-config <PATH>` | `config/bedwars/bedwars.toml` | BedWars global config path (also locates `config/bedwars/`). |
 | `--bwaddons-config <PATH>` | `config/bwaddons.toml` | `BwAddonsPlugin` config path. |
 | `--lobby-config <PATH>` | `config/lobby.toml` | Hub lobby config path (auto-selects `config/lobby.en.toml` in `language = "en"` mode if left at default). |
@@ -242,6 +272,8 @@ All 22 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--owner-announcer-config <PATH>` | `config/owner_announcer.toml` | `OwnerAnnouncerPlugin` config path. |
 | `--skins-config <PATH>` | `config/skins.toml` | `SkinsPlugin` config path. |
 | `--skins-data <PATH>` | `data/skins_cache.json` | JSON cache and binding storage path for `SkinsPlugin`. |
+| `--auth-config <PATH>` | `config/auth.toml` | `AuthPlugin` config path. |
+| `--auth-data <PATH>` | `data/auth.json` | JSON account storage path for `AuthPlugin`. |
 
 ## 4. Migrating from Vanilla `server.properties`
 

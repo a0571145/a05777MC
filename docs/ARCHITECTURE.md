@@ -2,9 +2,9 @@
 
 **English** | [简体中文](zh-CN/ARCHITECTURE.md)
 
-a05777MC is split into 16 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
+a05777MC is split into 17 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
 
-## 1. Workspace Structure (16 Crates)
+## 1. Workspace Structure (17 Crates)
 
 ### 1.1 Crate Responsibilities
 
@@ -14,7 +14,7 @@ a05777MC is split into 16 Cargo crates (`a05777mc-*`) built on Rust and Tokio. A
 | `a05777mc-nbt` | [Cargo.toml](../crates/a05777mc-nbt/Cargo.toml) | Binary NBT reader/writer (Modified UTF-8, Gzip/Zlib, max depth 512) and SNBT formatting. |
 | `a05777mc-protocol` | [Cargo.toml](../crates/a05777mc-protocol/Cargo.toml) | Protocol 47 codecs, framing (`PacketCodec`, `MinecraftStream`), `VersionTranslator`, Configuration phase, Network NBT, and BungeeCord framing. |
 | `a05777mc-world` | [Cargo.toml](../crates/a05777mc-world/Cargo.toml) | Block registry, chunk sections, lighting, `WorldManager`, `ArenaChangeTracker`, `AnvilStorage`, `Schematic`, `hypixel_importer`, and `map_builder`. |
-| `a05777mc-plugin` | [Cargo.toml](../crates/a05777mc-plugin/Cargo.toml) | Plugin SDK: `Plugin`, `PluginManager`, `declare_plugin!`, `EventBus`, `ServiceRegistry`, commands, `TaskScheduler`, `ServerHandle`, `MockServerHandle`, `BungeeApi`. |
+| `a05777mc-plugin` | [Cargo.toml](../crates/a05777mc-plugin/Cargo.toml) | Plugin SDK: `Plugin`, `PluginManager`, `declare_plugin!`, `EventBus`, `ServiceRegistry`, `AuthApi`, commands, `TaskScheduler`, `ServerHandle`, `MockServerHandle`, `BungeeApi`. |
 | `a05777mc-anticheat` | [Cargo.toml](../crates/a05777mc-anticheat/Cargo.toml) | Basic in-process anticheat (`AnticheatEngine`) with 14 checks, 1000 ms AABB history, `BlockLookup`, alerts, and VL escalation. |
 | `a05777mc-server` | [Cargo.toml](../crates/a05777mc-server/Cargo.toml) | Async server core (`ServerBuilder`/`Server`/`RunningServer`), 20 TPS tick loop, `MojangSessionVerifier`, `anticheat_bridge`, virtual entities, and CLI binary. |
 | `a05777mc-example-plugin` | [Cargo.toml](../crates/a05777mc-example-plugin/Cargo.toml) | Dual `rlib` + `cdylib` example plugin demonstrating events, commands, timers, and `BungeeApi`. |
@@ -25,6 +25,7 @@ a05777MC is split into 16 Cargo crates (`a05777mc-*`) built on Rust and Tokio. A
 | `a05777mc-killtitle` | [Cargo.toml](../crates/a05777mc-killtitle/Cargo.toml) | Persistent 4-tier kill titles (`rlib` + `cdylib`), chat prefixes, Tablist sorting, and `data/kill_titles.json` storage. |
 | `a05777mc-owner-announcer` | [Cargo.toml](../crates/a05777mc-owner-announcer/Cargo.toml) | Config-driven join banners (`rlib` + `cdylib`) matching UUID first and case-insensitive usernames second. |
 | `a05777mc-skins` | [Cargo.toml](../crates/a05777mc-skins/Cargo.toml) | Offline skin restoration and live `/skin` switcher (`rlib` + `cdylib`) using pure-Rust TLS and disk caching. |
+| `a05777mc-auth` | [Cargo.toml](../crates/a05777mc-auth/Cargo.toml) | Offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown (`rlib` + `cdylib`). |
 | `a05777mc-integration-tests` | [Cargo.toml](../crates/a05777mc-integration-tests/Cargo.toml) | Real-TCP end-to-end tests using a multi-version `MockMcClient`. |
 
 ### 1.2 Dependency Graph
@@ -45,6 +46,7 @@ flowchart TD
     killtitle["a05777mc-killtitle"]
     owner["a05777mc-owner-announcer"]
     skins["a05777mc-skins"]
+    auth["a05777mc-auth"]
     server["a05777mc-server"]
     tests["a05777mc-integration-tests"]
 
@@ -76,6 +78,9 @@ flowchart TD
     owner --> plugin
     skins --> types
     skins --> plugin
+    auth --> types
+    auth --> plugin
+    auth --> bwapi
 
     server --> types
     server --> nbt
@@ -90,6 +95,7 @@ flowchart TD
     server --> killtitle
     server --> owner
     server --> skins
+    server --> auth
 
     tests --> types
     tests --> protocol
@@ -105,6 +111,7 @@ flowchart TD
     tests -. "dev-dependencies" .-> killtitle
     tests -. "dev-dependencies" .-> owner
     tests -. "dev-dependencies" .-> skins
+    tests -. "dev-dependencies" .-> auth
 ```
 
 ## 2. Tokio Network I/O and the 20 TPS Tick Loop
@@ -145,7 +152,7 @@ flowchart LR
     Client["Minecraft Client (1.8.9 - 26.4.1+ / Proto 47..779+)"] <-->|"target wire format (flattened IDs / 24-section chunks / Network NBT)"| Trans["VersionTranslator + Config Phase"]
     Trans <-->|"canonical Protocol 47 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
     Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
-    Core <-->|"multi-world / events / services"| Plugins["Plugins (BedWars / Lobby / Skins / Addons)"]
+    Core <-->|"multi-world / events / services"| Plugins["Plugins (BedWars / Lobby / Skins / Auth / Addons)"]
 ```
 
 A client moves through four phases from TCP accept to gameplay:
@@ -155,7 +162,7 @@ A client moves through four phases from TCP accept to gameplay:
    - `resolve_login_protocol` validates the client against `min_protocol..=max_protocol` and `allow_future_protocols`, then constructs `VersionTranslator`.
    - In BungeeCord mode, the server validates the TCP peer against `trusted_proxies` and parses forwarded IP/UUID/properties from `server_address`.
    - For direct `online_mode = true` logins, the server runs RSA-1024 + AES-128/CFB8 and verifies the session via `MojangSessionVerifier` (`hasJoined`, with optional `prevent_proxy_connections` and custom `session_server_url`). If an embedded caller builds `ServerBuilder` with `online_mode = true` and no `SessionVerifier`, login fails closed rather than letting unverified accounts through.
-   - After duplicate-login and `max_players` checks, the server fires `PlayerPreLoginEvent` (`a05777mc-skins` injects cached textures here before `LoginSuccess`), enables Zlib compression if configured, and sends `LoginSuccess`.
+   - After duplicate-login and `max_players` checks, the server fires `PlayerPreLoginEvent` (`a05777mc-auth` enforces brute-force lockouts and exact-case checks in offline mode; `a05777mc-skins` injects cached textures here before `LoginSuccess`), enables Zlib compression if configured, and sends `LoginSuccess`.
 3. **`1.20.2+` Configuration Phase**: Clients at protocol `>= 764` send `LoginAcknowledged`, receive brand info, known packs, and registries from `build_initial_config_packets`, exchange `ClientInformation`, and enter `Play` after `AcknowledgeFinishConfiguration`.
 4. **Play Join and Select Loop**:
    - On join, the server sends `JoinGame` (adding `generic.attack_speed = 1024.0` for `1.9+` clients when `legacy_pvp_1_8 = true`), initial world chunks, inventory, global `PlayerListItem`, and position sync.
@@ -180,7 +187,7 @@ Display and minigame entities live in a lightweight virtual entity registry (`en
 
 ### 5.2 Cross-`cdylib` Plugin Buses and Unload Safety
 
-Because Rust has no stable ABI across dynamic libraries, `EventBus` and `ServiceRegistry` resolve cross-DSO types by `(type_name, size, align)` plus an ABI fingerprint rather than `std::any::TypeId`, letting `.so`/`.dylib`/`.dll` plugins share all 26 system events, 17 BedWars events, and `Arc<dyn BedwarsApi>` with the host. During shutdown, `PluginManager::disable_all` tears down plugins in reverse order, waits on `DrainGate` for in-flight callbacks, destroys plugin objects, and keeps loaded `libloading::Library` handles pinned until process exit (`PINNED_LIBRARIES`) to avoid post-`dlclose` crashes. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety) for the full ABI contract.
+Because Rust has no stable ABI across dynamic libraries, `EventBus` and `ServiceRegistry` resolve cross-DSO types by `(type_name, size, align)` plus an ABI fingerprint rather than `std::any::TypeId`, letting `.so`/`.dylib`/`.dll` plugins share all 27 system events, 17 BedWars events, `Arc<dyn BedwarsApi>`, and `Arc<dyn AuthApi>` with the host. During shutdown, `PluginManager::disable_all` tears down plugins in reverse order, waits on `DrainGate` for in-flight callbacks, destroys plugin objects, and keeps loaded `libloading::Library` handles pinned until process exit (`PINNED_LIBRARIES`) to avoid post-`dlclose` crashes. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety) for the full ABI contract.
 
 ## 6. Concurrency, Backpressure, and Anvil `.mca` Storage
 

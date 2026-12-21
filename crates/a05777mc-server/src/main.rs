@@ -1,6 +1,7 @@
 //! a05777MC Minecraft (1.8.9 - 26.4.1+) standalone server binary.
 
 use clap::Parser;
+use a05777mc_auth::AuthPlugin;
 use a05777mc_bedwars::BedwarsPlugin;
 use a05777mc_bwaddons::BwAddonsPlugin;
 use a05777mc_example_plugin::ExamplePlugin;
@@ -118,6 +119,18 @@ struct Cli {
     /// 皮肤缓存与玩家绑定 JSON 持久化数据路径
     #[arg(long, default_value = "data/skins_cache.json")]
     skins_data: PathBuf,
+
+    /// 不自动注册内置登录验证 (Auth) 插件
+    #[arg(long)]
+    no_auth: bool,
+
+    /// 登录验证插件配置文件路径
+    #[arg(long, default_value = "config/auth.toml")]
+    auth_config: PathBuf,
+
+    /// 登录验证账号数据 JSON 持久化路径
+    #[arg(long, default_value = "data/auth.json")]
+    auth_data: PathBuf,
 }
 
 fn bedwars_root_from_config(config_path: &Path) -> PathBuf {
@@ -277,6 +290,12 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
             cli.skins_data.clone(),
         )));
     }
+    if !cli.no_auth && config.plugins.enabled {
+        builder = builder.with_fallback_plugin(Box::new(AuthPlugin::with_paths(
+            cli.auth_config.clone(),
+            cli.auth_data.clone(),
+        )));
+    }
 
     let server = builder.build()?;
     let running = Arc::new(server.start()?);
@@ -336,10 +355,11 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
                 match res {
                     a05777mc_plugin::CommandDispatchResult::Executed => {}
                     a05777mc_plugin::CommandDispatchResult::UnknownCommand(cmd) => {
+                        let safe_cmd = a05777mc_server::commands::redact_sensitive_command(&cmd);
                         if lang.is_en() {
-                            tracing::warn!("Unknown command '{cmd}'. Type 'help' for available commands.");
+                            tracing::warn!("Unknown command '{safe_cmd}'. Type 'help' for available commands.");
                         } else {
-                            tracing::warn!("未知指令 '{cmd}'，请输入 'help' 查看可用指令。");
+                            tracing::warn!("未知指令 '{safe_cmd}'，请输入 'help' 查看可用指令。");
                         }
                     }
                     a05777mc_plugin::CommandDispatchResult::NoPermission(perm) => {
@@ -451,5 +471,26 @@ mod tests {
         let custom_cli = Cli::try_parse_from(["a05777mc-server", "--data-dir", "custom_data"])
             .expect("parse --data-dir");
         assert_eq!(custom_cli.data_dir, PathBuf::from("custom_data"));
+    }
+
+    #[test]
+    fn cli_auth_flags_defaults_and_overrides() {
+        let default_cli = Cli::try_parse_from(["a05777mc-server"]).expect("parse default cli");
+        assert!(!default_cli.no_auth);
+        assert_eq!(default_cli.auth_config, PathBuf::from("config/auth.toml"));
+        assert_eq!(default_cli.auth_data, PathBuf::from("data/auth.json"));
+
+        let custom_cli = Cli::try_parse_from([
+            "a05777mc-server",
+            "--no-auth",
+            "--auth-config",
+            "custom/auth.toml",
+            "--auth-data",
+            "custom/auth.json",
+        ])
+        .expect("parse auth flags");
+        assert!(custom_cli.no_auth);
+        assert_eq!(custom_cli.auth_config, PathBuf::from("custom/auth.toml"));
+        assert_eq!(custom_cli.auth_data, PathBuf::from("custom/auth.json"));
     }
 }

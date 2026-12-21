@@ -20,8 +20,9 @@ use crate::command::SkinCommand;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use a05777mc_plugin::{
-    declare_plugin, EventPriority, PlayerJoinEvent, PlayerPreLoginEvent, PlayerQuitEvent, Plugin,
-    PluginContext, PluginMetadata, PLUGIN_API_VERSION,
+    declare_plugin, AuthApi, EventPriority, PlayerAuthSuccessEvent, PlayerJoinEvent,
+    PlayerPreLoginEvent, PlayerQuitEvent, Plugin, PluginContext, PluginMetadata,
+    PLUGIN_API_VERSION,
 };
 use a05777mc_types::ProfileProperty;
 use std::path::PathBuf;
@@ -61,6 +62,7 @@ pub struct SkinsPlugin {
     worker: Arc<RwLock<Option<Arc<SkinFetchWorker>>>>,
     pre_login_decisions: Arc<DashMap<Uuid, (PreLoginDecision, Instant)>>,
     player_seq: Arc<DashMap<Uuid, u64>>,
+    deferred_applies: Arc<DashMap<Uuid, (u64, SkinTexture)>>,
     cooldowns: Arc<DashMap<Uuid, Instant>>,
 }
 
@@ -83,6 +85,7 @@ impl SkinsPlugin {
             worker: Arc::new(RwLock::new(None)),
             pre_login_decisions: Arc::new(DashMap::new()),
             player_seq: Arc::new(DashMap::new()),
+            deferred_applies: Arc::new(DashMap::new()),
             cooldowns: Arc::new(DashMap::new()),
         }
     }
@@ -100,6 +103,7 @@ impl SkinsPlugin {
             worker: Arc::new(RwLock::new(None)),
             pre_login_decisions: Arc::new(DashMap::new()),
             player_seq: Arc::new(DashMap::new()),
+            deferred_applies: Arc::new(DashMap::new()),
             cooldowns: Arc::new(DashMap::new()),
         }
     }
@@ -122,6 +126,7 @@ impl SkinsPlugin {
             worker: Arc::new(RwLock::new(None)),
             pre_login_decisions: Arc::new(DashMap::new()),
             player_seq: Arc::new(DashMap::new()),
+            deferred_applies: Arc::new(DashMap::new()),
             cooldowns: Arc::new(DashMap::new()),
         }
     }
@@ -142,6 +147,7 @@ impl SkinsPlugin {
             worker: Arc::new(RwLock::new(None)),
             pre_login_decisions: Arc::new(DashMap::new()),
             player_seq: Arc::new(DashMap::new()),
+            deferred_applies: Arc::new(DashMap::new()),
             cooldowns: Arc::new(DashMap::new()),
         }
     }
@@ -238,7 +244,9 @@ impl Plugin for SkinsPlugin {
             Arc::clone(&self.storage),
             provider,
             Arc::clone(&ctx.server),
+            Arc::clone(&ctx.services),
             Arc::clone(&self.player_seq),
+            Arc::clone(&self.deferred_applies),
         );
         *self.worker.write() = Some(Arc::clone(&worker));
 
@@ -351,7 +359,9 @@ impl Plugin for SkinsPlugin {
             let decisions = Arc::clone(&self.pre_login_decisions);
             let worker_ref = Arc::clone(&self.worker);
             let player_seq = Arc::clone(&self.player_seq);
+            let deferred_applies = Arc::clone(&self.deferred_applies);
             let server = Arc::clone(&ctx.server);
+            let services = Arc::clone(&ctx.services);
 
             ctx.register_listener::<PlayerJoinEvent, _>(EventPriority::Normal, move |ev| {
                 let decision = decisions.remove(&ev.uuid).map(|(_, (d, _))| d);
@@ -375,6 +385,9 @@ impl Plugin for SkinsPlugin {
                         // Direct PlayerJoinEvent without prior PreLogin (e.g. unit test harness).
                         let has_existing = server.get_player_skin(ev.uuid).is_some();
                         let custom_override = storage.get_override(ev.uuid);
+                        let is_locked = services
+                            .get::<Arc<dyn AuthApi>>()
+                            .is_some_and(|a| a.is_locked(ev.uuid));
                         if has_existing
                             && !cfg.overwrite_existing_textures
                             && custom_override.is_none()
@@ -382,7 +395,12 @@ impl Plugin for SkinsPlugin {
                             None
                         } else if let Some(ov) = custom_override {
                             if let Some(tex) = storage.get_valid_cached(&ov, cfg.cache_ttl_secs) {
-                                let _ = server.set_player_skin(ev.uuid, tex.value, tex.signature);
+                                if is_locked {
+                                    let seq = bump_seq(&player_seq, ev.uuid);
+                                    deferred_applies.insert(ev.uuid, (seq, tex));
+                                } else {
+                                    let _ = server.set_player_skin(ev.uuid, tex.value, tex.signature);
+                                }
                                 None
                             } else if is_valid_mc_username(&ov) {
                                 Some((ov, false, false))
@@ -393,7 +411,12 @@ impl Plugin for SkinsPlugin {
                             if let Some(tex) =
                                 storage.get_valid_cached(&ev.username, cfg.cache_ttl_secs)
                             {
-                                let _ = server.set_player_skin(ev.uuid, tex.value, tex.signature);
+                                if is_locked {
+                                    let seq = bump_seq(&player_seq, ev.uuid);
+                                    deferred_applies.insert(ev.uuid, (seq, tex));
+                                } else {
+                                    let _ = server.set_player_skin(ev.uuid, tex.value, tex.signature);
+                                }
                                 None
                             } else {
                                 Some((ev.username.clone(), true, false))
@@ -428,15 +451,33 @@ impl Plugin for SkinsPlugin {
             });
         }
 
+        // 2b. PlayerAuthSuccessEvent (Normal): apply any skin deferred while the player was locked.
+        {
+            let deferred_applies = Arc::clone(&self.deferred_applies);
+            let player_seq = Arc::clone(&self.player_seq);
+            let server = Arc::clone(&ctx.server);
+            ctx.register_listener::<PlayerAuthSuccessEvent, _>(EventPriority::Normal, move |ev| {
+                if let Some((_, (seq, tex))) = deferred_applies.remove(&ev.uuid) {
+                    if player_seq.get(&ev.uuid).is_some_and(|s| *s == seq)
+                        && server.get_player(ev.uuid).is_some()
+                    {
+                        let _ = server.set_player_skin(ev.uuid, tex.value, tex.signature);
+                    }
+                }
+            });
+        }
+
         // 3. PlayerQuitEvent (Normal): invalidate in-flight fetch sequence and free per-player entries.
         {
             let decisions = Arc::clone(&self.pre_login_decisions);
             let player_seq = Arc::clone(&self.player_seq);
+            let deferred_applies = Arc::clone(&self.deferred_applies);
             let cooldowns = Arc::clone(&self.cooldowns);
             let config = Arc::clone(&self.config);
             ctx.register_listener::<PlayerQuitEvent, _>(EventPriority::Normal, move |ev| {
                 decisions.remove(&ev.uuid);
                 player_seq.remove(&ev.uuid);
+                deferred_applies.remove(&ev.uuid);
                 let cooldown_secs = config.read().command_cooldown_secs;
                 let now = Instant::now();
                 cooldowns.remove_if(&ev.uuid, |_, ts| {
@@ -488,6 +529,7 @@ impl Plugin for SkinsPlugin {
         self.storage.stop_and_flush();
         self.pre_login_decisions.clear();
         self.player_seq.clear();
+        self.deferred_applies.clear();
         self.cooldowns.clear();
         Ok(())
     }
@@ -1367,6 +1409,151 @@ mod tests {
         // Rejoining immediately generates a strictly higher global seq (ABA-safe!)
         let seq2 = bump_seq(&player_seq, u);
         assert!(seq2 > seq1);
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn locked_player_async_skin_apply_is_deferred_until_auth_success_and_cleaned_on_quit() {
+        struct LockableAuth {
+            locked: DashMap<Uuid, bool>,
+        }
+
+        impl AuthApi for LockableAuth {
+            fn is_authenticated(&self, uuid: Uuid) -> bool {
+                !self.is_locked(uuid)
+            }
+
+            fn is_locked(&self, uuid: Uuid) -> bool {
+                self.locked.get(&uuid).is_some_and(|v| *v)
+            }
+
+            fn is_registered(&self, _username: &str) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("deferred_skins.json");
+        let provider = Arc::new(MockSkinProvider::with_delay(Duration::from_millis(25)));
+        provider.insert("Notch", "NOTCH_VAL", "NOTCH_SIG");
+        provider.insert("Dinnerbone", "DB_VAL", "DB_SIG");
+
+        let plugin = SkinsPlugin::with_config_and_provider(
+            SkinsConfig::default(),
+            &data_path,
+            Arc::clone(&provider) as Arc<dyn SkinProvider>,
+        );
+        let deferred_ref = Arc::clone(&plugin.deferred_applies);
+        let storage_ref = Arc::clone(plugin.storage());
+
+        let server = Arc::new(MockServerHandle::new());
+        let mut manager = PluginManager::new();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let auth = Arc::new(LockableAuth {
+            locked: DashMap::new(),
+        });
+        manager
+            .services()
+            .register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+        // 1. Locked player joins on cache miss -> fetch caches texture & defers apply until auth!
+        let u1 = Uuid::new_v4();
+        auth.locked.insert(u1, true);
+        let mut pre1 = PlayerPreLoginEvent {
+            profile: GameProfile::new(u1, "Notch"),
+            remote_addr: sock(),
+            bungee_forwarded: false,
+            kick_reason: None,
+            cancelled: false,
+        };
+        manager.events().fire(&mut pre1);
+        server.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            u1,
+            "Notch",
+            Location::default(),
+            sock(),
+        ));
+        manager.events().fire(&mut PlayerJoinEvent {
+            uuid: u1,
+            username: "Notch".to_string(),
+            join_message: None,
+        });
+
+        assert!(
+            wait_until(Duration::from_secs(2), || deferred_ref.contains_key(&u1)),
+            "worker must record deferred skin apply while player is locked"
+        );
+        // Texture is cached in storage, yet server skin is NOT applied while locked!
+        assert!(storage_ref.get_valid_cached("Notch", 3600).is_some());
+        assert!(
+            server.get_player_skin(u1).is_none(),
+            "locked player must not receive set_player_skin before authentication"
+        );
+
+        // Unlock & fire PlayerAuthSuccessEvent -> deferred skin applies immediately!
+        auth.locked.insert(u1, false);
+        manager.events().fire(&mut PlayerAuthSuccessEvent {
+            uuid: u1,
+            username: "Notch".to_string(),
+            resumed_session: false,
+        });
+        assert_eq!(
+            server.get_player_skin(u1),
+            Some(("NOTCH_VAL".to_string(), Some("NOTCH_SIG".to_string())))
+        );
+        assert!(!deferred_ref.contains_key(&u1));
+
+        // 2. Locked player who quits before login has deferred entry dropped (zero leaks).
+        let u2 = Uuid::new_v4();
+        auth.locked.insert(u2, true);
+        let mut pre2 = PlayerPreLoginEvent {
+            profile: GameProfile::new(u2, "Dinnerbone"),
+            remote_addr: sock(),
+            bungee_forwarded: false,
+            kick_reason: None,
+            cancelled: false,
+        };
+        manager.events().fire(&mut pre2);
+        server.add_player(PlayerSnapshot::new(
+            EntityId(2),
+            u2,
+            "Dinnerbone",
+            Location::default(),
+            sock(),
+        ));
+        manager.events().fire(&mut PlayerJoinEvent {
+            uuid: u2,
+            username: "Dinnerbone".to_string(),
+            join_message: None,
+        });
+        assert!(wait_until(Duration::from_secs(2), || {
+            deferred_ref.contains_key(&u2)
+        }));
+        assert!(server.get_player_skin(u2).is_none());
+
+        manager.events().fire(&mut PlayerQuitEvent {
+            uuid: u2,
+            username: "Dinnerbone".to_string(),
+            quit_message: None,
+        });
+        assert!(
+            !deferred_ref.contains_key(&u2),
+            "PlayerQuitEvent must clear deferred_applies to avoid leaks"
+        );
+        // Even a stray PlayerAuthSuccessEvent after quit must not apply anything.
+        auth.locked.insert(u2, false);
+        manager.events().fire(&mut PlayerAuthSuccessEvent {
+            uuid: u2,
+            username: "Dinnerbone".to_string(),
+            resumed_session: false,
+        });
+        assert!(server.get_player_skin(u2).is_none());
 
         manager.disable_all();
     }

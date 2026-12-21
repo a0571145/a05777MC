@@ -26,6 +26,7 @@ a05777mc-bwaddons = { workspace = true }
 a05777mc-killtitle = { workspace = true }
 a05777mc-owner-announcer = { workspace = true }
 a05777mc-skins = { workspace = true }
+a05777mc-auth = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }

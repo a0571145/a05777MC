@@ -210,9 +210,36 @@ participation_xp = 25
 | `fallback_api_enabled` | `bool` | `true` | Mojang 限流或异常时是否自动回退到 Ashcon 备用接口。 |
 | `default_skin` | `String` | `""` | 未找到同名正版皮肤时的兜底皮肤名，留空关闭。 |
 
+### 2.6 `config/auth.toml`（`a05777mc-auth`）
+
+对应 `AuthConfig`（[config/auth.toml](../../config/auth.toml)），账号与会话数据保存在 `data/auth.json`（临时文件原子替换 + Unix `0o600` 权限）。正版服（`online_mode = true`）下默认自动跳过密码登录；在 BungeeCord 代理后端（`--bungeecord` 会自动将 `online_mode` 设为 `false`）中，若上游代理已处理正版校验或当前为下游游戏子服，请将 `enabled` 设为 `false` 或启动时加 `--no-auth`。
+
+| 配置键 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | 登录验证插件总开关。 |
+| `require_in_online_mode` | `bool` | `false` | 正版模式下是否仍强制要求密码登录。 |
+| `min_password_length` | `usize` | `6` | 密码最小字符数（范围 `4..=64`）。 |
+| `max_password_length` | `usize` | `64` | 密码最大字符数（`min_password_length..=120`，同时受 120 UTF-16 单元限制）。 |
+| `forbid_username_as_password` | `bool` | `true` | 是否禁止将用户名（不区分大小写）用作密码。 |
+| `forbid_common_weak_passwords` | `bool` | `true` | 是否拦截常见弱口令（如 `123456`、`password`、`qwerty` 等）。 |
+| `auth_timeout_seconds` | `u64` | `60` | 未完成登录/注册的超时踢出秒数（`10..=600`）。 |
+| `reminder_interval_seconds` | `u64` | `5` | 未登录期间循环提醒的间隔秒数（`2..=60`）。 |
+| `max_failed_attempts` | `u32` | `5` | 连续输错密码触发临时锁定的次数阈值（`1..=50`）。 |
+| `lockout_seconds` | `u64` | `300` | 防爆破临时锁定持续秒数（`10..=86400`）。 |
+| `max_accounts_per_ip` | `usize` | `3` | 同一 IP 允许注册的最大账号数（`0` 不限制，范围 `0..=1000`）。 |
+| `session_enabled` | `bool` | `true` | 是否允许同 IP 重连自动恢复会话。 |
+| `session_timeout_seconds` | `u64` | `600` | 同 IP 会话免密有效期秒数（`0` 关闭持久化，范围 `0..=86400`）。 |
+| `enforce_exact_username_case` | `bool` | `true` | 是否严格校验已注册用户名的大小写。 |
+| `apply_blindness` | `bool` | `true` | 未登录期间是否施加失明效果。 |
+| `hide_inventory` | `bool` | `true` | 未登录期间是否向客户端隐藏背包内容。 |
+| `protect_unauthenticated_damage` | `bool` | `true` | 未登录期间是否免受伤害并禁止攻击他人。 |
+| `allowed_unauth_commands` | `Vec<String>` | `["login", "l", "register", "reg"]` | 未登录前放行的指令列表（不含前导 `/`、不区分大小写）。 |
+| `pbkdf2_iterations` | `u32` | `120000` | 新密码 PBKDF2-HMAC-SHA256 哈希迭代次数（`10000..=1000000`）。 |
+| `max_stored_accounts` | `usize` | `100000` | `data/auth.json` 最多保存的账号数量（`100..=1000000`）。 |
+
 ## 3. CLI 启动参数完整列表
 
-以下 22 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
+以下 27 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -223,7 +250,9 @@ participation_xp = 25
 | `--world-gen <TYPE>` | 配置文件值 | 覆盖默认世界生成器类型：`flat`、`void`、`empty` 或 `default`。 |
 | `--world-dir <PATH>` | 配置文件值 | 覆盖默认主世界的 Anvil 存储目录。 |
 | `--plugins-dir <DIR>` | 配置文件值 | 覆盖外部动态插件扫描目录。 |
+| `--data-dir <PATH>` | `data` | 服务端持久化数据目录（存放 `ops.json` 与 `banned-players.json`）。 |
 | `--log-level <LEVEL>` | `info` | 日志级别过滤：`error`、`warn`、`info`、`debug` 或 `trace`。 |
+| `--with-example-plugin` | `false` | 启用内置兜底 `ExamplePlugin`（生产环境默认关闭）。 |
 | `--no-example-plugin` | `false` | 禁用内置兜底 `ExamplePlugin`。 |
 | `--no-bedwars` | `false` | 禁用内置兜底 `BedwarsPlugin`。 |
 | `--no-bwaddons` | `false` | 禁用内置兜底 `BwAddonsPlugin`。 |
@@ -238,6 +267,9 @@ participation_xp = 25
 | `--no-skins` | `false` | 禁用内置兜底 `SkinsPlugin`。 |
 | `--skins-config <PATH>` | `config/skins.toml` | 指定 `SkinsPlugin` 配置文件路径。 |
 | `--skins-data <PATH>` | `data/skins_cache.json` | 指定 `SkinsPlugin` 缓存与绑定数据路径。 |
+| `--no-auth` | `false` | 禁用内置兜底 `AuthPlugin`。 |
+| `--auth-config <PATH>` | `config/auth.toml` | 指定 `AuthPlugin` 配置文件路径。 |
+| `--auth-data <PATH>` | `data/auth.json` | 指定 `AuthPlugin` 账号数据 JSON 持久化路径。 |
 
 ## 4. 从原版 `server.properties` 迁移
 

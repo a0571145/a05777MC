@@ -1002,6 +1002,30 @@ pub fn handle_play_packet(
                             slots: inv_slots,
                         });
 
+                        // Resync active non-expired potion effects after Respawn so effects
+                        // applied during `PlayerRespawnEvent` are not wiped client-side.
+                        let now_tick = server.current_tick();
+                        let active_effects: Vec<(i8, i8, i32)> = {
+                            let states = player.effect_states.lock();
+                            states
+                                .iter()
+                                .filter(|&(_, &(_, expires_at))| now_tick < expires_at)
+                                .map(|(&eff_id, &(amp, expires_at))| {
+                                    let rem = (expires_at - now_tick).min(i32::MAX as u64) as i32;
+                                    (eff_id, amp.max(0), rem)
+                                })
+                                .collect()
+                        };
+                        for (eff_id, amp, rem) in active_effects {
+                            player.send(PlayClientbound::EntityEffect {
+                                entity_id: player.entity_id,
+                                effect_id: eff_id,
+                                amplifier: amp,
+                                duration: rem,
+                                hide_particles: false,
+                            });
+                        }
+
                         if !client_clears_world {
                             for cpos in old_chunks {
                                 if let Err(true) = player.try_send(PlayClientbound::ChunkData {
@@ -1385,12 +1409,13 @@ fn handle_chat_or_command(
         ) {
             CommandDispatchResult::Executed => {}
             CommandDispatchResult::UnknownCommand(cmd) => {
+                let redacted = crate::commands::redact_sensitive_command(&cmd);
                 let _ = server.send_message(
                     uuid,
                     ChatComponent::from_legacy_str(&if lang.is_en() {
-                        format!("§cUnknown command \"{cmd}\". Type /help for help.")
+                        format!("§cUnknown command \"{redacted}\". Type /help for help.")
                     } else {
-                        format!("§c未知指令 \"{cmd}\"，请输入 /help 查看可用指令。")
+                        format!("§c未知指令 \"{redacted}\"，请输入 /help 查看可用指令。")
                     }),
                 );
             }
@@ -4494,6 +4519,14 @@ fn handle_block_placement(
 }
 
 fn handle_tab_complete(server: &Arc<ServerInner>, player: &Arc<ConnectedPlayer>, text: &str) {
+    if let Some(auth) = server.services.get::<Arc<dyn a05777mc_plugin::AuthApi>>() {
+        if auth.is_locked(player.profile.uuid) {
+            player.send(PlayClientbound::TabComplete {
+                matches: Vec::new(),
+            });
+            return;
+        }
+    }
     let sender = CommandSender::Player {
         uuid: player.profile.uuid,
         name: player.profile.name.clone(),
@@ -8003,6 +8036,205 @@ mod tests {
                 cursor_y: 8,
                 cursor_z: 8,
             },
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn same_world_respawn_resends_active_effects_after_respawn_packet() {
+        use crate::server::ServerBuilder;
+        use a05777mc_plugin::{EventPriority, ServerHandle};
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (actor, mut actor_rx) =
+            insert_handler_test_player(&inner, "RespawnEffectUser", loc, GameMode::Survival);
+        let actor_uuid = actor.profile.uuid;
+
+        // Simulate a plugin (such as AuthPlugin) applying Blindness (15) inside PlayerRespawnEvent,
+        // and also seed an already-expired effect (2) to verify only non-expired effects are resent.
+        let inner_cb = Arc::clone(&inner);
+        let handle_cb = Arc::clone(&handle);
+        let actor_cb = Arc::clone(&actor);
+        inner.events.register::<PlayerRespawnEvent, _>(
+            "respawn-effect-resync-test",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == actor_uuid {
+                    handle_cb.add_potion_effect(ev.uuid, 15, 0, 600);
+                    let now_tick = inner_cb.current_tick();
+                    actor_cb.effect_states.lock().insert(2, (1, now_tick));
+                }
+            },
+        );
+
+        let _ = drain_test_receiver(&mut actor_rx);
+        actor.is_dead.store(true, Ordering::Release);
+        actor.awaiting_client_respawn.store(true, Ordering::Release);
+
+        handle_play_packet(
+            &inner,
+            &actor,
+            PlayServerbound::ClientStatus {
+                action: ClientStatusAction::PerformRespawn,
+            },
+        );
+
+        let packets = drain_test_receiver(&mut actor_rx);
+        let respawn_idx = packets
+            .iter()
+            .position(|pkt| matches!(pkt, PlayClientbound::Respawn { .. }))
+            .expect("same-world PerformRespawn must emit PlayClientbound::Respawn");
+        let post_respawn = &packets[respawn_idx + 1..];
+
+        assert!(
+            post_respawn.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::EntityEffect {
+                    entity_id,
+                    effect_id: 15,
+                    amplifier: 0,
+                    duration,
+                    hide_particles: false,
+                } if *entity_id == actor.entity_id && *duration > 0 && *duration <= 600
+            )),
+            "expected Blindness (15) EntityEffect after Respawn, post-respawn packets: {post_respawn:?}"
+        );
+        assert!(
+            !post_respawn.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::EntityEffect { effect_id: 2, .. }
+            )),
+            "expired effect (2) must not be resent after Respawn, post-respawn packets: {post_respawn:?}"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn tab_complete_returns_empty_for_auth_locked_players() {
+        use crate::server::ServerBuilder;
+        use a05777mc_plugin::AuthApi;
+        use a05777mc_types::ServerConfig;
+
+        struct MockAuthApi {
+            locked_uuid: uuid::Uuid,
+        }
+
+        impl AuthApi for MockAuthApi {
+            fn is_authenticated(&self, uuid: uuid::Uuid) -> bool {
+                uuid != self.locked_uuid
+            }
+
+            fn is_locked(&self, uuid: uuid::Uuid) -> bool {
+                uuid == self.locked_uuid
+            }
+
+            fn is_registered(&self, _username: &str) -> bool {
+                true
+            }
+        }
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (locked_player, mut locked_rx) =
+            insert_handler_test_player(&inner, "LockedSpoofer", loc, GameMode::Survival);
+        let (unlocked_player, mut unlocked_rx) =
+            insert_handler_test_player(&inner, "AliceOnline", loc, GameMode::Survival);
+
+        // Even if the locked player has OP privileges, tab completion must leak nothing.
+        inner
+            .permissions
+            .grant_permission(locked_player.profile.uuid, "*");
+        let auth_svc: Arc<dyn AuthApi> = Arc::new(MockAuthApi {
+            locked_uuid: locked_player.profile.uuid,
+        });
+        inner.services.register(auth_svc);
+        let _ = drain_test_receiver(&mut locked_rx);
+        let _ = drain_test_receiver(&mut unlocked_rx);
+
+        // 1. Locked player tab-completing a command prefix ("/") -> empty matches.
+        handle_play_packet(
+            &inner,
+            &locked_player,
+            PlayServerbound::TabComplete {
+                text: "/".to_string(),
+                looked_at_block: None,
+            },
+        );
+        let pkts_cmd = drain_test_receiver(&mut locked_rx);
+        assert!(
+            matches!(
+                pkts_cmd.as_slice(),
+                [PlayClientbound::TabComplete { matches }] if matches.is_empty()
+            ),
+            "locked player command tab-complete must return empty matches, got {pkts_cmd:?}"
+        );
+
+        // 2. Locked player tab-completing player names ("") -> empty matches.
+        handle_play_packet(
+            &inner,
+            &locked_player,
+            PlayServerbound::TabComplete {
+                text: "".to_string(),
+                looked_at_block: None,
+            },
+        );
+        let pkts_name = drain_test_receiver(&mut locked_rx);
+        assert!(
+            matches!(
+                pkts_name.as_slice(),
+                [PlayClientbound::TabComplete { matches }] if matches.is_empty()
+            ),
+            "locked player name tab-complete must return empty matches, got {pkts_name:?}"
+        );
+
+        // 3. Unlocked player tab-completing player names ("Ali") -> returns AliceOnline.
+        handle_play_packet(
+            &inner,
+            &unlocked_player,
+            PlayServerbound::TabComplete {
+                text: "Ali".to_string(),
+                looked_at_block: None,
+            },
+        );
+        let pkts_unlocked = drain_test_receiver(&mut unlocked_rx);
+        assert!(
+            matches!(
+                pkts_unlocked.as_slice(),
+                [PlayClientbound::TabComplete { matches }]
+                    if matches.iter().any(|m| m == "AliceOnline")
+            ),
+            "unlocked player name tab-complete must still work, got {pkts_unlocked:?}"
         );
 
         running.shutdown();

@@ -96,7 +96,7 @@ Inside `bw_lobby`, block edits without `a05777mc.lobby.build` and all PvP damage
 
 | Command | Aliases | Permission | Description |
 | :--- | :--- | :--- | :--- |
-| `/lobby` | `l` | none | Leaves any active BedWars match, returns to `bw_lobby`, and resets hotbar + scoreboard. Also registers `/hub` directly so it takes precedence over `a05777mc-example-plugin`'s `/hub`. |
+| `/lobby` | — | none | Leaves any active BedWars match, returns to `bw_lobby`, and resets hotbar + scoreboard. Also registers `/hub` directly so it takes precedence over `a05777mc-example-plugin`'s `/hub` (`/l` is reserved for `a05777mc-auth`'s `/login`). |
 | `/npc <list\|reload\|tp <id>>` | — | `a05777mc.lobby.admin` | List NPCs, reload `config/lobby.toml` and respawn NPCs, or teleport to one. |
 | `/setlobby` | — | `a05777mc.lobby.admin` | Save the caller's world and coordinates to `config/lobby.toml`. |
 

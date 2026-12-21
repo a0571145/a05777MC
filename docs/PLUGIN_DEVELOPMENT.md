@@ -133,7 +133,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 7 built-in plugins (`a05777mc-example-plugin`, `a05777mc-bedwars`, `a05777mc-lobby`, `a05777mc-bwaddons`, `a05777mc-killtitle`, `a05777mc-owner-announcer`, `a05777mc-skins`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
+When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 8 built-in plugins (`a05777mc-example-plugin`, `a05777mc-bedwars`, `a05777mc-lobby`, `a05777mc-bwaddons`, `a05777mc-killtitle`, `a05777mc-owner-announcer`, `a05777mc-skins`, `a05777mc-auth`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
 
 ### 2.2 Static Plugins
 
@@ -153,7 +153,7 @@ Listeners execute from lowest to highest priority, FIFO within each tier: `Lowes
 
 Events implementing `Cancellable` expose `is_cancelled()` and `set_cancelled(true)`. `EventBus::fire` clones the listener list and releases its read lock before running callbacks, so listeners can safely fire nested events or register/unregister listeners without deadlocking.
 
-### 3.2 All 26 System Events
+### 3.2 All 27 System Events
 
 | Event Struct | `Cancellable` | Key Fields |
 | :--- | :---: | :--- |
@@ -183,6 +183,7 @@ Events implementing `Cancellable` expose `is_cancelled()` and `set_cancelled(tru
 | `EntityDismountEvent` | Yes | `passenger_uuid`, `vehicle_uuid`, `cancelled` |
 | `AnticheatViolationEvent` | Yes | `uuid`, `username`, `check_name`, `vl`, `max_vl`, `detail`, `cancelled` |
 | `AnticheatPunishEvent` | Yes | `uuid`, `username`, `check_name`, `vl`, `action`, `cancelled` |
+| `PlayerAuthSuccessEvent` | No | `uuid`, `username`, `resumed_session` |
 
 `DamageCause` covers `Melee`, `Projectile`, `Explosion`, `Void`, `Fall`, `Fire`, `Mob`, and `Custom`. `a05777mc-bedwars-api` dispatches 17 additional BedWars events on the same bus (see [BEDWARS_API.md](./BEDWARS_API.md)).
 

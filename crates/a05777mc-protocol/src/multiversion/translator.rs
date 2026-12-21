@@ -3550,7 +3550,7 @@ impl VersionTranslator {
         }
 
         if ids.chat_command != NO_PACKET_ID && packet_id == ids.chat_command {
-            let cmd = r.read_string()?;
+            let cmd = r.read_string_bounded(256)?;
             consume_chat_command_trailing(&mut r, ver)?;
             let normalized = if cmd.starts_with('/') {
                 cmd
@@ -3563,7 +3563,7 @@ impl VersionTranslator {
         }
 
         if ids.chat_command_signed != NO_PACKET_ID && packet_id == ids.chat_command_signed {
-            let cmd = r.read_string()?;
+            let cmd = r.read_string_bounded(256)?;
             consume_chat_command_signed_trailing(&mut r, ver)?;
             let normalized = if cmd.starts_with('/') {
                 cmd
@@ -13262,5 +13262,69 @@ mod tests {
             assert_eq!(r.read_varint().unwrap(), 1); // Visibility::Never
             assert_eq!(r.read_varint().unwrap(), 1); // CollisionRule::Never
         }
+    }
+
+    #[test]
+    fn chat_command_and_signed_chat_command_enforce_256_char_bound() {
+        let ver = ProtocolVersion::V1_21_4;
+        let sb = ver.serverbound_ids();
+        let mut tr = VersionTranslator::new(ver);
+
+        // Exactly 256 ASCII chars is accepted for both unsigned and signed chat commands.
+        let ok_cmd = "a".repeat(256);
+        let mut w_ok = PacketWriter::new();
+        w_ok.write_string(&ok_cmd);
+        let decoded = tr
+            .decode_play_serverbound(sb.chat_command, w_ok.as_slice())
+            .expect("256-char chat_command must decode")
+            .expect("chat_command must yield ChatMessage");
+        assert_eq!(
+            decoded,
+            PlayServerbound::ChatMessage {
+                message: format!("/{ok_cmd}"),
+            }
+        );
+
+        let decoded_signed = tr
+            .decode_play_serverbound(sb.chat_command_signed, w_ok.as_slice())
+            .expect("256-char chat_command_signed must decode")
+            .expect("chat_command_signed must yield ChatMessage");
+        assert_eq!(
+            decoded_signed,
+            PlayServerbound::ChatMessage {
+                message: format!("/{ok_cmd}"),
+            }
+        );
+
+        // 257 chars (and huge VarInt lengths) must be rejected with StringTooLong before allocating.
+        let over_cmd = "a".repeat(257);
+        let mut w_over = PacketWriter::new();
+        w_over.write_string(&over_cmd);
+        assert!(matches!(
+            tr.decode_play_serverbound(sb.chat_command, w_over.as_slice()),
+            Err(ProtocolError::StringTooLong { len: 257, max: 256 })
+        ));
+        assert!(matches!(
+            tr.decode_play_serverbound(sb.chat_command_signed, w_over.as_slice()),
+            Err(ProtocolError::StringTooLong { len: 257, max: 256 })
+        ));
+
+        // Oversized claimed byte length (e.g. 1 MiB) is rejected immediately without reading body.
+        let mut w_huge = PacketWriter::new();
+        w_huge.write_varint(1_048_576);
+        assert!(matches!(
+            tr.decode_play_serverbound(sb.chat_command, w_huge.as_slice()),
+            Err(ProtocolError::StringTooLong {
+                len: 1_048_576,
+                max: 1024
+            })
+        ));
+        assert!(matches!(
+            tr.decode_play_serverbound(sb.chat_command_signed, w_huge.as_slice()),
+            Err(ProtocolError::StringTooLong {
+                len: 1_048_576,
+                max: 1024
+            })
+        ));
     }
 }

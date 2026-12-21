@@ -383,6 +383,14 @@ pub struct AnticheatPunishEvent {
     pub cancelled: bool,
 }
 
+/// Fired when a player completes authentication (login, registration, admin forcelogin, or same-IP session resume).
+#[derive(Clone, Debug)]
+pub struct PlayerAuthSuccessEvent {
+    pub uuid: Uuid,
+    pub username: String,
+    pub resumed_session: bool,
+}
+
 macro_rules! impl_cancellable {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -453,6 +461,7 @@ impl_builtin_cross_dso_events!(
     EntityDismountEvent          => 0x524d_4345_0001_4018_8a11_7f30_9c21_0018,
     AnticheatViolationEvent      => 0x524d_4345_0001_4019_8a11_7f30_9c21_0019,
     AnticheatPunishEvent         => 0x524d_4345_0001_401a_8a11_7f30_9c21_001a,
+    PlayerAuthSuccessEvent       => 0x524d_4345_0001_401b_8a11_7f30_9c21_001b,
 );
 
 /// Opaque handle identifying a registered event listener.
@@ -1467,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn all_26_builtin_events_have_unique_nonzero_cross_dso_schema_ids() {
+    fn all_27_builtin_events_have_unique_nonzero_cross_dso_schema_ids() {
         let ids: Vec<Option<u128>> = vec![
             ServerPingEvent::CROSS_DSO_SCHEMA_ID,
             PlayerPreLoginEvent::CROSS_DSO_SCHEMA_ID,
@@ -1495,14 +1504,36 @@ mod tests {
             EntityDismountEvent::CROSS_DSO_SCHEMA_ID,
             AnticheatViolationEvent::CROSS_DSO_SCHEMA_ID,
             AnticheatPunishEvent::CROSS_DSO_SCHEMA_ID,
+            PlayerAuthSuccessEvent::CROSS_DSO_SCHEMA_ID,
         ];
-        assert_eq!(ids.len(), 26);
+        assert_eq!(ids.len(), 27);
         let mut unique = std::collections::HashSet::new();
         for maybe_id in ids {
             let id = maybe_id.expect("built-in event must define CROSS_DSO_SCHEMA_ID");
             assert_ne!(id, 0);
             assert!(unique.insert(id), "duplicate CROSS_DSO_SCHEMA_ID: {id:#x}");
         }
+    }
+
+    #[test]
+    fn player_auth_success_event_dispatches_via_event_bus() {
+        let bus = EventBus::new();
+        let observed = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let obs = Arc::clone(&observed);
+        bus.register::<PlayerAuthSuccessEvent, _>("skins", EventPriority::Normal, move |ev| {
+            obs.lock()
+                .push((ev.uuid, ev.username.clone(), ev.resumed_session));
+        });
+
+        let uuid = Uuid::new_v4();
+        let mut ev = PlayerAuthSuccessEvent {
+            uuid,
+            username: "Steve".to_string(),
+            resumed_session: true,
+        };
+        bus.fire(&mut ev);
+
+        assert_eq!(*observed.lock(), vec![(uuid, "Steve".to_string(), true)]);
     }
 
     #[test]

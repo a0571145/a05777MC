@@ -33,8 +33,8 @@ pub(crate) const MOVE_DELTA_EPSILON: f64 = 1e-4;
 /// (handling same-world server teleports such as Lobby void rescue or `/tp`).
 const TELEPORT_RESYNC_THRESHOLD: f64 = 0.5;
 
-/// Maximum number of tracked failure keys (`user:<lower>` / `ip:<ip>`) retained concurrently
-/// to prevent unbounded RAM growth under distributed brute-force attacks.
+/// Maximum number of tracked failure keys (`pair:<canonical_ip>|<lower>` / `ip:<canonical_ip>`)
+/// retained concurrently to prevent unbounded RAM growth under distributed brute-force attacks.
 const MAX_FAILURE_ENTRIES: usize = 16_384;
 
 /// Minimum interval between chat notices when a locked player spams blocked actions or commands.
@@ -60,6 +60,19 @@ const OFFLINE_SWEEP_THRESHOLD: u8 = 3;
 /// normalize to their IPv4 representation (`127.0.0.1`).
 pub fn canonical_ip(ip: IpAddr) -> String {
     ip.to_canonical().to_string()
+}
+
+/// Trims and canonicalizes an IP string so equivalent representations (such as `::ffff:10.0.0.1`
+/// and `10.0.0.1`) always map to the identical key.
+fn normalize_ip_str(ip: &str) -> Option<String> {
+    let trimmed = ip.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(addr) => Some(canonical_ip(addr)),
+        Err(_) => Some(trimmed.to_string()),
+    }
 }
 
 fn default_max_concurrent_hashes() -> usize {
@@ -383,9 +396,10 @@ impl Drop for IpRegisterGuard {
 /// Outcome of recording a failed authentication attempt in [`FailedTracker`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FailureOutcome {
-    /// Account/IP is not yet locked out; `remaining` attempts left before temporary lockout.
+    /// `(IP, account)` pair and IP are not yet locked out; `remaining` attempts left before
+    /// temporary lockout.
     Remaining { remaining: u32 },
-    /// Account or IP is now temporarily locked out for `remaining_secs` seconds.
+    /// `(IP, account)` pair or IP is now temporarily locked out for `remaining_secs` seconds.
     LockedOut { remaining_secs: u64 },
 }
 
@@ -396,8 +410,10 @@ struct AttemptRecord {
     locked_until: Option<Instant>,
 }
 
-/// Bounded concurrent brute-force failure tracker tracking both per-account (`user:<lower>`) and
-/// per-IP (`ip:<ip>`) login failures independently.
+/// Bounded concurrent brute-force failure tracker tracking strictly IP-scoped `(IP, account)`
+/// pairs (`pair:<canonical_ip>|<lower>`) and per-IP cross-account spray totals
+/// (`ip:<canonical_ip>`) independently, so an attacker on one IP can never lock a legitimate
+/// player out of their account on another IP.
 pub(crate) struct FailedTracker {
     records: DashMap<String, AttemptRecord>,
     /// Serializes eviction scans and caches the earliest active lockout expiration when the map is
@@ -419,22 +435,22 @@ impl FailedTracker {
         }
     }
 
-    fn user_key(username: &str) -> Option<String> {
-        let trimmed = username.trim();
-        if trimmed.is_empty() {
+    fn pair_key(ip: &str, username: &str) -> Option<String> {
+        let norm_ip = normalize_ip_str(ip)?;
+        let trimmed_user = username.trim();
+        if trimmed_user.is_empty() {
             None
         } else {
-            Some(format!("user:{}", trimmed.to_ascii_lowercase()))
+            Some(format!(
+                "pair:{norm_ip}|{}",
+                trimmed_user.to_ascii_lowercase()
+            ))
         }
     }
 
     fn ip_key(ip: &str) -> Option<String> {
-        let trimmed = ip.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(format!("ip:{trimmed}"))
-        }
+        let norm_ip = normalize_ip_str(ip)?;
+        Some(format!("ip:{norm_ip}"))
     }
 
     fn remaining_lockout_secs(until: Instant, now: Instant) -> Option<u64> {
@@ -451,12 +467,13 @@ impl FailedTracker {
         Self::remaining_lockout_secs(locked_until, now)
     }
 
-    /// Returns `Some(remaining_secs)` if either `username` or `ip` is currently locked out.
+    /// Returns `Some(remaining_secs)` if either the `(ip, username)` pair or `ip` is currently
+    /// locked out.
     pub(crate) fn check_lockout(&self, username: &str, ip: &str) -> Option<u64> {
         let now = Instant::now();
-        let user_rem = Self::user_key(username).and_then(|k| self.check_key_lockout(&k, now));
+        let pair_rem = Self::pair_key(ip, username).and_then(|k| self.check_key_lockout(&k, now));
         let ip_rem = Self::ip_key(ip).and_then(|k| self.check_key_lockout(&k, now));
-        match (user_rem, ip_rem) {
+        match (pair_rem, ip_rem) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -595,9 +612,9 @@ impl FailedTracker {
         }
     }
 
-    /// Records a failed login attempt for `username` (locked at `max_attempts`) and `ip`
-    /// (locked at `max_attempts * 3` to prevent cross-account password spraying while avoiding
-    /// collateral lockouts on shared NAT/LAN IPs).
+    /// Records a failed login attempt for the `(ip, username)` pair (locked at `max_attempts`)
+    /// and `ip` (locked at `max_attempts * 3` to prevent cross-account password spraying while
+    /// avoiding collateral lockouts on shared NAT/LAN IPs and never affecting any other IP).
     pub(crate) fn record_failure(
         &self,
         username: &str,
@@ -611,14 +628,14 @@ impl FailedTracker {
 
         let now = Instant::now();
 
-        let allow_new_user = self.ensure_capacity(lockout_secs);
-        let user_outcome = Self::user_key(username)
-            .map(|k| self.record_key_failure(k, max_attempts, lockout_secs, now, allow_new_user));
+        let allow_new_pair = self.ensure_capacity(lockout_secs);
+        let pair_outcome = Self::pair_key(ip, username)
+            .map(|k| self.record_key_failure(k, max_attempts, lockout_secs, now, allow_new_pair));
         let allow_new_ip = self.ensure_capacity(lockout_secs);
         let ip_outcome = Self::ip_key(ip)
             .map(|k| self.record_key_failure(k, ip_max_attempts, lockout_secs, now, allow_new_ip));
 
-        match (user_outcome, ip_outcome) {
+        match (pair_outcome, ip_outcome) {
             (
                 Some(FailureOutcome::LockedOut { remaining_secs: a }),
                 Some(FailureOutcome::LockedOut { remaining_secs: b }),
@@ -643,11 +660,24 @@ impl FailedTracker {
         }
     }
 
-    /// Clears the per-account failure/lockout entry for `username`.
-    pub(crate) fn clear_user(&self, username: &str) {
-        if let Some(key) = Self::user_key(username) {
+    /// Clears ONLY the `(ip, username)` pair failure/lockout entry (called on successful player
+    /// authentication from `ip` so legitimate login on IP B never clears attacker IP A's lockout).
+    pub(crate) fn clear_pair(&self, username: &str, ip: &str) {
+        if let Some(key) = Self::pair_key(ip, username) {
             self.records.remove(&key);
         }
+    }
+
+    /// Clears all `pair:*|<lower_username>` failure/lockout entries across all IPs (used by
+    /// admin `/auth` unblock paths and account deletion).
+    pub(crate) fn clear_all_pairs_for_user(&self, username: &str) {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let suffix = format!("|{}", trimmed.to_ascii_lowercase());
+        self.records
+            .retain(|key, _| !(key.starts_with("pair:") && key.ends_with(&suffix)));
     }
 
     /// Purges expired lockout entries and stale failure windows to keep memory bounded.
@@ -1767,47 +1797,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_tracker_locks_account_and_spraying_ip_independently() {
+    fn failed_tracker_locks_ip_account_pair_and_spraying_ip_independently() {
         let tracker = FailedTracker::new();
 
-        // 3 failures on Alice from 1.2.3.4 -> locks user:alice, does not lock user:bob on same IP.
+        // 3 failures on Alice from 10.0.0.1 -> locks ONLY pair:10.0.0.1|alice (and ::ffff:10.0.0.1).
         assert_eq!(
-            tracker.record_failure("Alice", "1.2.3.4", 3, 60),
+            tracker.record_failure("Alice", "10.0.0.1", 3, 60),
             FailureOutcome::Remaining { remaining: 2 }
         );
         assert_eq!(
-            tracker.record_failure("alice", "1.2.3.4", 3, 60),
+            tracker.record_failure("alice", "10.0.0.1", 3, 60),
             FailureOutcome::Remaining { remaining: 1 }
         );
         assert!(matches!(
-            tracker.record_failure("ALICE", "1.2.3.4", 3, 60),
+            tracker.record_failure("ALICE", "::ffff:10.0.0.1", 3, 60),
             FailureOutcome::LockedOut { remaining_secs } if remaining_secs > 0 && remaining_secs <= 60
         ));
 
-        assert!(tracker.check_lockout("Alice", "9.9.9.9").is_some());
-        // Roommate Bob on same IP is NOT locked out after Alice's 3 typos.
-        assert!(tracker.check_lockout("Bob", "1.2.3.4").is_none());
+        // Attacker IP (both IPv4 and IPv4-mapped IPv6) is locked for Alice.
+        assert!(tracker.check_lockout("Alice", "10.0.0.1").is_some());
+        assert!(tracker.check_lockout("alice", "::ffff:10.0.0.1").is_some());
 
-        // Clearing Alice clears user:alice lockout.
-        tracker.clear_user("Alice");
-        assert!(tracker.check_lockout("Alice", "9.9.9.9").is_none());
+        // Legitimate player on another IP (10.0.0.2) is NEVER locked out of Alice!
+        assert!(tracker.check_lockout("Alice", "10.0.0.2").is_none());
 
-        // Password spraying across accounts from 1.2.3.4 eventually hits IP limit (3 * 3 = 9).
-        // 1.2.3.4 already has 3 recorded attempts; 6 more across distinct usernames locks the IP.
+        // Roommate Bob on same IP (10.0.0.1) is NOT collateral-locked after Alice's 3 failures.
+        assert!(tracker.check_lockout("Bob", "10.0.0.1").is_none());
+
+        // Legitimate login from 10.0.0.2 calling clear_pair("Alice", "10.0.0.2") MUST NOT clear
+        // attacker 10.0.0.1's lockout!
+        tracker.clear_pair("Alice", "10.0.0.2");
+        assert!(tracker.check_lockout("Alice", "10.0.0.1").is_some());
+        assert!(tracker.check_lockout("Alice", "::ffff:10.0.0.1").is_some());
+
+        // Clearing the matching canonical pair unblocks 10.0.0.1 for Alice.
+        tracker.clear_pair("Alice", "::ffff:10.0.0.1");
+        assert!(tracker.check_lockout("Alice", "10.0.0.1").is_none());
+
+        // Password spraying across accounts from 10.0.0.1 eventually hits IP limit (3 * 3 = 9).
+        // 10.0.0.1 already has 3 recorded attempts; 6 more across distinct usernames locks the IP.
         for idx in 0..5 {
             let user = format!("SprayUser{idx}");
             assert!(matches!(
-                tracker.record_failure(&user, "1.2.3.4", 3, 60),
+                tracker.record_failure(&user, "10.0.0.1", 3, 60),
                 FailureOutcome::Remaining { .. }
             ));
         }
         assert!(matches!(
-            tracker.record_failure("SprayUser5", "1.2.3.4", 3, 60),
+            tracker.record_failure("SprayUser5", "::ffff:10.0.0.1", 3, 60),
             FailureOutcome::LockedOut { remaining_secs } if remaining_secs > 0
         ));
-        // Now even a fresh username from 1.2.3.4 is locked out by IP.
-        assert!(tracker.check_lockout("FreshUser", "1.2.3.4").is_some());
-        assert!(tracker.check_lockout("FreshUser", "5.6.7.8").is_none());
+        // Now even a fresh username from 10.0.0.1 (or ::ffff:10.0.0.1) is locked out by IP,
+        // while 10.0.0.2 remains 100% unaffected.
+        assert!(tracker.check_lockout("FreshUser", "10.0.0.1").is_some());
+        assert!(tracker.check_lockout("FreshUser", "::ffff:10.0.0.1").is_some());
+        assert!(tracker.check_lockout("FreshUser", "10.0.0.2").is_none());
+        assert!(tracker.check_lockout("Alice", "10.0.0.2").is_none());
+    }
+
+    #[test]
+    fn failed_tracker_clear_all_pairs_for_user_unblocks_matching_user_only() {
+        let tracker = FailedTracker::new();
+
+        for _ in 0..3 {
+            let _ = tracker.record_failure("Alice", "10.0.0.1", 3, 60);
+            let _ = tracker.record_failure("Alice", "10.0.0.3", 3, 60);
+            let _ = tracker.record_failure("AliceTwo", "10.0.0.1", 3, 60);
+        }
+        assert!(tracker.check_lockout("Alice", "10.0.0.1").is_some());
+        assert!(tracker.check_lockout("Alice", "10.0.0.3").is_some());
+        assert!(tracker.check_lockout("AliceTwo", "10.0.0.1").is_some());
+
+        // Admin unblock clears all pair:*|alice entries without touching AliceTwo or ip:* records.
+        tracker.clear_all_pairs_for_user("Alice");
+        assert!(tracker.check_lockout("Alice", "10.0.0.1").is_none());
+        assert!(tracker.check_lockout("Alice", "10.0.0.3").is_none());
+        assert!(tracker.check_lockout("AliceTwo", "10.0.0.1").is_some());
     }
 
     #[test]
@@ -1816,8 +1881,30 @@ mod tests {
         assert_eq!(tracker.len(), 0);
         let _ = tracker.record_failure("Steve", "127.0.0.1", 5, 300);
         assert_eq!(tracker.len(), 2);
-        tracker.clear_user("Steve");
+        // Clearing a different IP leaves both entries intact.
+        tracker.clear_pair("Steve", "10.0.0.99");
+        assert_eq!(tracker.len(), 2);
+        // Clearing via canonical IPv4-mapped IPv6 removes the pair entry, leaving ip:127.0.0.1.
+        tracker.clear_pair("Steve", "::ffff:127.0.0.1");
         assert_eq!(tracker.len(), 1);
+    }
+
+    #[test]
+    fn normalize_ip_str_canonicalizes_v4_v6_and_fallback() {
+        assert_eq!(normalize_ip_str("  "), None);
+        assert_eq!(
+            normalize_ip_str(" ::ffff:10.0.0.1 "),
+            Some("10.0.0.1".to_string())
+        );
+        assert_eq!(normalize_ip_str("10.0.0.1"), Some("10.0.0.1".to_string()));
+        assert_eq!(
+            normalize_ip_str("2001:DB8::1"),
+            Some("2001:db8::1".to_string())
+        );
+        assert_eq!(
+            normalize_ip_str(" custom-token "),
+            Some("custom-token".to_string())
+        );
     }
 
     #[test]
@@ -1890,23 +1977,57 @@ mod tests {
     fn failed_tracker_never_evicts_active_lockout_under_20k_entry_flood() {
         let tracker = FailedTracker::new();
 
-        // Lock out TargetAccount (max_attempts = 3, lockout = 300s).
+        // 1. Lock out pair:198.51.100.1|targetaccount (max_attempts = 3, lockout = 300s).
         for _ in 0..3 {
             let _ = tracker.record_failure("TargetAccount", "198.51.100.1", 3, 300);
         }
         assert!(
-            tracker.check_lockout("TargetAccount", "9.9.9.9").is_some(),
-            "TargetAccount must be locked out before flood"
+            tracker
+                .check_lockout("TargetAccount", "198.51.100.1")
+                .is_some(),
+            "TargetAccount pair must be locked out before flood"
+        );
+        assert!(
+            tracker.check_lockout("TargetAccount", "9.9.9.9").is_none(),
+            "other IP must not be affected by 198.51.100.1 pair lockout"
         );
 
-        // Flood 20,000 distinct unlocked usernames -> only unlocked records may be evicted.
-        for idx in 0..20_000usize {
-            let user = format!("FloodUnlocked{idx}");
-            let _ = tracker.record_failure(&user, "", 5, 300);
+        // 2. Lock out ip:198.51.100.2 via cross-account spray (3 * 3 = 9 failures).
+        for idx in 0..9 {
+            let user = format!("SprayTarget{idx}");
+            let _ = tracker.record_failure(&user, "198.51.100.2", 3, 300);
         }
         assert!(
-            tracker.check_lockout("TargetAccount", "9.9.9.9").is_some(),
-            "active lockout must survive 20,000 unlocked flood entries"
+            tracker.check_lockout("AnyFreshUser", "198.51.100.2").is_some(),
+            "spraying IP must be locked out before flood"
+        );
+
+        // Flood 20,000 distinct unlocked (IP, username) pairs -> only unlocked records may be evicted.
+        for idx in 0..20_000usize {
+            let user = format!("FloodUnlocked{idx}");
+            let ip = format!(
+                "10.{}.{}.{}",
+                (idx >> 16) & 0xff,
+                (idx >> 8) & 0xff,
+                idx & 0xff
+            );
+            let _ = tracker.record_failure(&user, &ip, 5, 300);
+        }
+        assert!(
+            tracker
+                .check_lockout("TargetAccount", "198.51.100.1")
+                .is_some(),
+            "active pair lockout must survive 20,000 unlocked flood entries"
+        );
+        assert!(
+            tracker
+                .check_lockout("TargetAccount", "::ffff:198.51.100.1")
+                .is_some(),
+            "active canonical pair lockout must survive 20,000 unlocked flood entries"
+        );
+        assert!(
+            tracker.check_lockout("AnyFreshUser", "198.51.100.2").is_some(),
+            "active IP lockout must survive 20,000 unlocked flood entries"
         );
         assert!(
             tracker.len() <= MAX_FAILURE_ENTRIES,
@@ -1916,14 +2037,26 @@ mod tests {
         );
 
         // Also verify saturation with active lockouts refuses new records instead of evicting
-        // existing active lockouts.
+        // existing active `pair:` or `ip:` lockouts.
         for idx in 0..20_000usize {
             let user = format!("FloodLocked{idx}");
-            let _ = tracker.record_failure(&user, "", 1, 300);
+            let ip = format!(
+                "100.{}.{}.{}",
+                (idx >> 16) & 0xff,
+                (idx >> 8) & 0xff,
+                idx & 0xff
+            );
+            let _ = tracker.record_failure(&user, &ip, 1, 300);
         }
         assert!(
-            tracker.check_lockout("TargetAccount", "9.9.9.9").is_some(),
-            "active lockout must survive 20,000 locked-out flood entries"
+            tracker
+                .check_lockout("TargetAccount", "198.51.100.1")
+                .is_some(),
+            "active pair lockout must survive 20,000 locked-out flood entries"
+        );
+        assert!(
+            tracker.check_lockout("AnyFreshUser", "198.51.100.2").is_some(),
+            "active IP lockout must survive 20,000 locked-out flood entries"
         );
         assert!(tracker.len() <= MAX_FAILURE_ENTRIES);
     }

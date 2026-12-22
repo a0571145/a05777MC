@@ -116,13 +116,13 @@ a05777 = [
 
 - **正版模式（`online_mode = true`）**：默认自动跳过密码登录验证；仅当在 `config/auth.toml` 中显式设置 `require_in_online_mode = true` 时才在正版服强制要求密码。
 - **独立离线模式（`online_mode = false` 且 `bungeecord.enabled = false`）**：默认启用，玩家需注册并登录后才能操作；如需关闭可传 `--no-auth` 或在 `config/auth.toml` 设置 `enabled = false`。
-- **BungeeCord / Waterfall / Velocity 代理模式（`bungeecord.enabled = true` 或 `--bungeecord`）**：默认自动停用（`require_in_bungeecord_mode = false`），正版代理后端与下游起床战争子服无需再额外传 `--no-auth`。仅在专门负责离线玩家登录的独立代理登录大厅（AuthLobby）子服上，于 `config/auth.toml` 中设置 `require_in_bungeecord_mode = true`（此时会自动使用代理转发的客户端真实 IP 进行同 IP 注册上限与会话免密恢复）。
+- **BungeeCord / Waterfall / Velocity 代理模式（`bungeecord.enabled = true` 或 `--bungeecord`）**：默认自动停用（`require_in_bungeecord_mode = false`），正版代理后端与下游起床战争子服无需再额外传 `--no-auth`。仅在专门负责离线玩家登录的独立代理登录大厅（AuthLobby）子服上，于 `config/auth.toml` 中设置 `require_in_bungeecord_mode = true`（此时会自动使用代理转发的客户端真实 IP 进行按 IP 隔离的防爆破锁定、同 IP 注册上限与会话免密恢复）。
 
 ### 5.2 密码哈希、未登录锁定与会话恢复
 
 - **异步 PBKDF2-HMAC-SHA256 哈希**：使用 16 字节随机盐、32 字节派生密钥与默认 `120,000` 次迭代（格式 `$pbkdf2-sha256$i=<iterations>$<salt>$<dk>`），计算和常量时间比对都在有界 OS 加密工作池中执行，不阻塞 20 TPS 主循环，敏感内存使用后自动清零。服务端日志会自动对 `/register`、`/login`、`/changepassword`、`/unregister` 与 `/auth` 的密码参数做 `***` 脱敏。
 - **未登录锁定**：未完成验证前拦截移动、聊天、白名单外的指令（默认放行 `login`、`l`、`register`、`reg`）、破坏/放置方块、背包点击、丢弃/拾取物品、PvP 伤害及加入起床竞技场；按配置施加失明效果、隐藏背包、开启免伤保护，超过 `auth_timeout_seconds`（默认 `60` 秒）仍未登录则自动踢出。
-- **防爆破与防冒充**：连续输错达到 `max_failed_attempts`（默认 `5` 次）后临时锁定 `lockout_seconds`（默认 `300` 秒）；限制同 IP 注册上限（`max_accounts_per_ip = 3`）、拦截用户名作密码与常见弱口令；`enforce_exact_username_case = true` 在 `PlayerPreLoginEvent` 阶段阻止大小写变体冒名顶替。
+- **防爆破与防冒充**：采用按 IP 隔离的 `(当前 IP + 账号)` 防爆破锁定，连续输错达到 `max_failed_attempts`（默认 `5` 次）后仅临时锁定该 IP 对该账号的登录 `lockout_seconds`（默认 `300` 秒），其他 IP 上的正常玩家不受影响；同时对单 IP 跨账号爆破提供 `3×` 总次数（默认 `15` 次）保护；另有限制同 IP 注册上限（`max_accounts_per_ip = 3`）、拦截用户名作密码与常见弱口令，以及 `enforce_exact_username_case = true` 在 `PlayerPreLoginEvent` 阶段阻止大小写变体冒名顶替。
 - **同 IP 会话恢复**：开启 `session_enabled = true` 后，同一 IP 在 `session_timeout_seconds`（默认 `600` 秒）内重连可免密恢复登录态，直到超时或玩家执行 `/logout`。
 
 ### 5.3 跨插件 `AuthApi` 与 `PlayerAuthSuccessEvent`

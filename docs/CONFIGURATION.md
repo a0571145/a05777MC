@@ -229,8 +229,8 @@ Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`, 21 fields); a
 | `forbid_common_weak_passwords` | `bool` | `true` | Reject common weak passwords (`123456`, `password`, `qwerty`, etc.). |
 | `auth_timeout_seconds` | `u64` | `60` | Kick unauthenticated players after this many seconds (`10..=600`). |
 | `reminder_interval_seconds` | `u64` | `5` | Interval between login/register reminders in seconds (`2..=60`). |
-| `max_failed_attempts` | `u32` | `5` | Consecutive wrong passwords before temporary lockout (`1..=50`). |
-| `lockout_seconds` | `u64` | `300` | Temporary brute-force lockout duration in seconds (`10..=86400`). |
+| `max_failed_attempts` | `u32` | `5` | Consecutive wrong passwords before locking `(current IP + account)` without affecting other IPs; `3×` total failures from one IP across accounts lock that IP (`1..=50`). |
+| `lockout_seconds` | `u64` | `300` | Temporary `(IP + account)` and per-IP spray lockout duration in seconds (`10..=86400`). |
 | `max_accounts_per_ip` | `usize` | `3` | Maximum accounts registered from one IP (`0` = unlimited, `0..=1000`). |
 | `session_enabled` | `bool` | `true` | Auto-resume login when reconnecting from the same IP. |
 | `session_timeout_seconds` | `u64` | `600` | Same-IP session resume window in seconds (`0` disables persistence, `0..=86400`). |

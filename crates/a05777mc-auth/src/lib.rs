@@ -149,8 +149,8 @@ fn extract_command_label(command_line: &str) -> &str {
 }
 
 fn register_lockdown_listeners(ctx: &PluginContext, state: &Arc<AuthState>) {
-    // 1. PlayerPreLoginEvent (Lowest): reject invalid usernames, locked-out accounts/IPs, and
-    //    exact-case spoofing.
+    // 1. PlayerPreLoginEvent (Lowest): reject invalid usernames, locked-out (IP, account) pairs /
+    //    spraying IPs, and exact-case spoofing.
     {
         let state = Arc::clone(state);
         let server = Arc::clone(&ctx.server);
@@ -863,13 +863,22 @@ mod tests {
         }
 
         fn pre_login(&self, uuid: Uuid, name: &str, ip: [u8; 4]) -> PlayerPreLoginEvent {
+            self.pre_login_addr(uuid, name, Self::addr(ip))
+        }
+
+        fn pre_login_addr(
+            &self,
+            uuid: Uuid,
+            name: &str,
+            remote_addr: SocketAddr,
+        ) -> PlayerPreLoginEvent {
             let mut ev = PlayerPreLoginEvent {
                 profile: GameProfile {
                     uuid,
                     name: name.to_string(),
                     properties: Vec::new(),
                 },
-                remote_addr: Self::addr(ip),
+                remote_addr,
                 bungee_forwarded: false,
                 kick_reason: None,
                 cancelled: false,
@@ -3763,5 +3772,233 @@ max_accounts_per_ip = 1
         };
         h.events.fire(&mut chat);
         assert!(!chat.cancelled);
+    }
+
+    #[test]
+    fn ip_scoped_lockout_isolates_attacker_from_legitimate_ip_supports_spray_cap_and_admin_unblock()
+    {
+        let mut cfg = fast_test_config();
+        cfg.max_failed_attempts = 3;
+        cfg.lockout_seconds = 120;
+        cfg.session_enabled = false;
+        let h = TestHarness::with_config(cfg, false);
+        let api = h.auth_api();
+
+        let ip_attacker = [10, 0, 0, 1];
+        let ip_owner = [10, 0, 0, 2];
+        let attacker_v6_mapped: SocketAddr = SocketAddr::new("::ffff:10.0.0.1".parse().unwrap(), 25565);
+
+        // Register Alice, Bob, and Carol from distinct non-attacker IPs.
+        let alice_uuid = Uuid::new_v4();
+        let bob_uuid = Uuid::new_v4();
+        let carol_uuid = Uuid::new_v4();
+        let dave_uuid = Uuid::new_v4();
+
+        h.join_player(alice_uuid, "Alice", ip_owner, GameMode::Survival, &[]);
+        h.run_player_cmd(alice_uuid, "Alice", "/register AlicePass99! AlicePass99!");
+        assert!(api.is_authenticated(alice_uuid));
+        h.quit_player(alice_uuid, "Alice");
+
+        h.join_player(bob_uuid, "Bob", [10, 0, 0, 3], GameMode::Survival, &[]);
+        h.run_player_cmd(bob_uuid, "Bob", "/register BobPass99! BobPass99!");
+        h.quit_player(bob_uuid, "Bob");
+
+        h.join_player(carol_uuid, "Carol", [10, 0, 0, 4], GameMode::Survival, &[]);
+        h.run_player_cmd(carol_uuid, "Carol", "/register CarolPass99! CarolPass99!");
+        h.quit_player(carol_uuid, "Carol");
+
+        // 1. Attacker on 10.0.0.1 fails 3 times on Alice -> kicked, (10.0.0.1, alice) &
+        //    (::ffff:10.0.0.1, alice) are locked out.
+        h.server.clear_recorded();
+        h.join_player_custom(
+            EntityId(10),
+            alice_uuid,
+            "Alice",
+            TestHarness::addr(ip_attacker),
+            GameMode::Survival,
+            &[],
+        );
+        h.run_player_cmd(alice_uuid, "Alice", "/login Wrong1!");
+        h.run_player_cmd(alice_uuid, "Alice", "/login Wrong2!");
+        h.run_player_cmd(alice_uuid, "Alice", "/login Wrong3!");
+        assert_eq!(h.server.kicks().len(), 1);
+        assert_eq!(h.server.kicks()[0].0, alice_uuid);
+
+        assert!(
+            h.pre_login(alice_uuid, "Alice", ip_attacker).cancelled,
+            "attacker IP 10.0.0.1 must be rejected for Alice"
+        );
+        assert!(
+            h.pre_login_addr(alice_uuid, "Alice", attacker_v6_mapped)
+                .cancelled,
+            "canonical ::ffff:10.0.0.1 must also be rejected for Alice"
+        );
+
+        // 2. Legitimate owner on 10.0.0.2 connects as Alice -> NOT locked out, logs in cleanly!
+        assert!(
+            !h.pre_login(alice_uuid, "Alice", ip_owner).cancelled,
+            "legitimate IP 10.0.0.2 must NEVER be locked out by attacker on 10.0.0.1"
+        );
+        h.join_player_custom(
+            EntityId(11),
+            alice_uuid,
+            "Alice",
+            TestHarness::addr(ip_owner),
+            GameMode::Survival,
+            &[],
+        );
+        assert!(api.is_locked(alice_uuid));
+        h.run_player_cmd(alice_uuid, "Alice", "/login AlicePass99!");
+        assert!(api.is_authenticated(alice_uuid));
+        assert!(!api.is_locked(alice_uuid));
+
+        // 3. After IP B's successful login as Alice, attacker IP A is STILL locked out for Alice!
+        assert!(
+            h.pre_login(alice_uuid, "Alice", ip_attacker).cancelled,
+            "legitimate login from 10.0.0.2 must NOT clear attacker 10.0.0.1's lockout"
+        );
+        assert!(
+            h.pre_login_addr(alice_uuid, "Alice", attacker_v6_mapped)
+                .cancelled,
+            "legitimate login from 10.0.0.2 must NOT clear ::ffff:10.0.0.1's lockout"
+        );
+
+        // 4. Shared-NAT non-collateral + 3x per-IP cross-account spray protection:
+        //    While (10.0.0.1, alice) is locked (3/9 on IP), 10.0.0.1 can still attempt Bob.
+        assert!(
+            !h.pre_login(bob_uuid, "Bob", ip_attacker).cancelled,
+            "Bob on same IP 10.0.0.1 must not be collateral-locked after Alice's 3 failures"
+        );
+        // 3 failures on Bob (total 6/9 on 10.0.0.1) + 3 failures on Carol (total 9/9 -> IP spray lock!)
+        h.join_player_custom(
+            EntityId(12),
+            bob_uuid,
+            "Bob",
+            TestHarness::addr(ip_attacker),
+            GameMode::Survival,
+            &[],
+        );
+        h.run_player_cmd(bob_uuid, "Bob", "/login WrongBob1!");
+        h.run_player_cmd(bob_uuid, "Bob", "/login WrongBob2!");
+        h.run_player_cmd(bob_uuid, "Bob", "/login WrongBob3!");
+        assert!(h.pre_login(bob_uuid, "Bob", ip_attacker).cancelled);
+        assert!(
+            !h.pre_login(carol_uuid, "Carol", ip_attacker).cancelled,
+            "at 6/9 total IP failures, Carol on 10.0.0.1 is not yet spray-locked"
+        );
+
+        h.join_player_custom(
+            EntityId(13),
+            carol_uuid,
+            "Carol",
+            TestHarness::addr(ip_attacker),
+            GameMode::Survival,
+            &[],
+        );
+        h.run_player_cmd(carol_uuid, "Carol", "/login WrongCarol1!");
+        h.run_player_cmd(carol_uuid, "Carol", "/login WrongCarol2!");
+        h.run_player_cmd(carol_uuid, "Carol", "/login WrongCarol3!");
+
+        // Now 10.0.0.1 has 9 failures (3 * 3) -> spray-locked across ALL accounts including fresh Dave!
+        assert!(
+            h.pre_login(dave_uuid, "Dave", ip_attacker).cancelled,
+            "spraying IP 10.0.0.1 must be locked out for all accounts after 3x failures"
+        );
+        assert!(
+            h.pre_login_addr(dave_uuid, "Dave", attacker_v6_mapped)
+                .cancelled,
+            "canonical ::ffff:10.0.0.1 must also be spray-locked"
+        );
+        // Legitimate IP 10.0.0.2 remains 100% unaffected across every account!
+        assert!(!h.pre_login(dave_uuid, "Dave", ip_owner).cancelled);
+        assert!(!h.pre_login(bob_uuid, "Bob", ip_owner).cancelled);
+        assert!(!h.pre_login(carol_uuid, "Carol", ip_owner).cancelled);
+        assert!(!h.pre_login(alice_uuid, "Alice", ip_owner).cancelled);
+
+        // 5. Admin `/auth changepassword` and `/auth forcelogin` clear `pair:*|<user>` so a
+        //    legitimately self-locked player can immediately log back in!
+        let self_locked_uuid = Uuid::new_v4();
+        let ip_self = [10, 0, 0, 50];
+        h.join_player(self_locked_uuid, "SelfLocked", ip_self, GameMode::Survival, &[]);
+        h.run_player_cmd(
+            self_locked_uuid,
+            "SelfLocked",
+            "/register SelfPass99! SelfPass99!",
+        );
+        h.quit_player(self_locked_uuid, "SelfLocked");
+
+        h.join_player_custom(
+            EntityId(20),
+            self_locked_uuid,
+            "SelfLocked",
+            TestHarness::addr(ip_self),
+            GameMode::Survival,
+            &[],
+        );
+        h.run_player_cmd(self_locked_uuid, "SelfLocked", "/login Oops1!");
+        h.run_player_cmd(self_locked_uuid, "SelfLocked", "/login Oops2!");
+        h.run_player_cmd(self_locked_uuid, "SelfLocked", "/login Oops3!");
+        assert!(h.pre_login(self_locked_uuid, "SelfLocked", ip_self).cancelled);
+
+        assert_eq!(
+            h.run_console_cmd("/auth changepassword SelfLocked AdminReset99!"),
+            CommandDispatchResult::Executed
+        );
+        assert!(
+            !h.pre_login(self_locked_uuid, "SelfLocked", ip_self).cancelled,
+            "/auth changepassword must clear pair:*|selflocked so the player can reconnect immediately"
+        );
+        h.join_player_custom(
+            EntityId(21),
+            self_locked_uuid,
+            "SelfLocked",
+            TestHarness::addr(ip_self),
+            GameMode::Survival,
+            &[],
+        );
+        h.run_player_cmd(self_locked_uuid, "SelfLocked", "/login AdminReset99!");
+        assert!(api.is_authenticated(self_locked_uuid));
+
+        // Verify `/auth forcelogin` also clears all `pair:*|<user>` lockouts for that user.
+        let fl_uuid = Uuid::new_v4();
+        let ip_fl_locked = [10, 0, 0, 51];
+        let ip_fl_alt = [10, 0, 0, 52];
+        h.join_player(fl_uuid, "ForceTarget", ip_fl_locked, GameMode::Survival, &[]);
+        h.run_player_cmd(fl_uuid, "ForceTarget", "/register ForcePass99! ForcePass99!");
+        h.quit_player(fl_uuid, "ForceTarget");
+
+        // Lock (10.0.0.51, forcetarget).
+        h.join_player_custom(
+            EntityId(30),
+            fl_uuid,
+            "ForceTarget",
+            TestHarness::addr(ip_fl_locked),
+            GameMode::Survival,
+            &[],
+        );
+        h.run_player_cmd(fl_uuid, "ForceTarget", "/login Bad1!");
+        h.run_player_cmd(fl_uuid, "ForceTarget", "/login Bad2!");
+        h.run_player_cmd(fl_uuid, "ForceTarget", "/login Bad3!");
+        assert!(h.pre_login(fl_uuid, "ForceTarget", ip_fl_locked).cancelled);
+
+        // Player connects from alternate IP (not locked), admin runs `/auth forcelogin ForceTarget`
+        // -> unlocks player AND clears `pair:*|forcetarget`!
+        h.join_player_custom(
+            EntityId(31),
+            fl_uuid,
+            "ForceTarget",
+            TestHarness::addr(ip_fl_alt),
+            GameMode::Survival,
+            &[],
+        );
+        assert_eq!(
+            h.run_console_cmd("/auth forcelogin ForceTarget"),
+            CommandDispatchResult::Executed
+        );
+        assert!(api.is_authenticated(fl_uuid));
+        assert!(
+            !h.pre_login(fl_uuid, "ForceTarget", ip_fl_locked).cancelled,
+            "/auth forcelogin must clear pair:*|forcetarget across IPs"
+        );
     }
 }

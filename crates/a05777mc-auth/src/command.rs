@@ -246,7 +246,7 @@ impl CommandHandler for RegisterCommand {
                     unix_now_secs(),
                 ) {
                     Ok(account) => {
-                        state.failures.clear_user(&account.username);
+                        state.failures.clear_pair(&account.username, &ip);
                         if state.unlock_player(
                             uuid,
                             Some(entity_id),
@@ -461,7 +461,7 @@ impl CommandHandler for LoginCommand {
                     return;
                 };
 
-                state.failures.clear_user(&logged_account.username);
+                state.failures.clear_pair(&logged_account.username, &ip);
                 if state.unlock_player(
                     uuid,
                     Some(entity_id),
@@ -644,7 +644,7 @@ impl CommandHandler for ChangePasswordCommand {
                     new_hash,
                     true,
                 ) {
-                    state.failures.clear_user(&account.username);
+                    state.failures.clear_pair(&account.username, &ip);
                     let _ = server.send_message(uuid, messages::password_changed(lang));
                 } else if state.storage.is_load_failed() {
                     let _ = server.send_message(uuid, messages::storage_locked(lang));
@@ -864,7 +864,7 @@ impl CommandHandler for UnregisterCommand {
                     .unregister_account_if_hash_matches(&account.username, &account.password_hash)
                     .is_some()
                 {
-                    state.failures.clear_user(&account.username);
+                    state.failures.clear_all_pairs_for_user(&account.username);
                     state.enter_lockdown(uuid, username, ip, &*server);
                     let _ = server.send_message(uuid, messages::unregister_success(lang));
                 } else if state.storage.is_load_failed() {
@@ -985,7 +985,7 @@ impl AuthAdminCommand {
                 .register_account(&owned_target, hash, reg_ip, 0, 0, unix_now_secs())
             {
                 Ok(account) => {
-                    state.failures.clear_user(&account.username);
+                    state.failures.clear_all_pairs_for_user(&account.username);
                     if let Some(online) = server.get_player_by_name(&account.username) {
                         state.update_locked_registered(online.uuid, true, &*server);
                     }
@@ -1091,7 +1091,7 @@ impl AuthAdminCommand {
             };
 
             if state.storage.update_password(&account.username, new_hash, true) {
-                state.failures.clear_user(&account.username);
+                state.failures.clear_all_pairs_for_user(&account.username);
                 if state.is_active(&*server) {
                     if let Some(online) = server.get_player_by_name(&account.username) {
                         // Evict from any active BedWars arena BEFORE locking so the player's
@@ -1149,7 +1149,9 @@ impl AuthAdminCommand {
 
         match self.state.storage.unregister_account(target) {
             Some(removed) => {
-                self.state.failures.clear_user(&removed.username);
+                self.state
+                    .failures
+                    .clear_all_pairs_for_user(&removed.username);
                 if self.state.is_active(&*ctx.server) {
                     if let Some(online) = ctx.server.get_player_by_name(&removed.username) {
                         leave_bedwars_arena_if_in_match(&ctx.services, online.uuid);
@@ -1191,7 +1193,9 @@ impl AuthAdminCommand {
             return;
         }
 
-        self.state.failures.clear_user(&online.username);
+        self.state
+            .failures
+            .clear_all_pairs_for_user(&online.username);
         if self.state.unlock_player(
             online.uuid,
             Some(online.entity_id),

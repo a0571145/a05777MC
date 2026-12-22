@@ -3016,3 +3016,224 @@ async fn auth_e2e_multiversion_matrix_rapid_reconnect_and_nonblocking_crypto() -
     server_c.wait_stopped().await;
     Ok(())
 }
+
+// ============================================================================
+// 11. IP-scoped `(IP + account)` brute-force lockout over BungeeCord forwarded
+//     IPs: attacker on 10.0.0.10 / ::ffff:10.0.0.10 cannot lock out owner on
+//     10.0.0.20, and owner login does not clear attacker's lockout
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auth_e2e_ip_scoped_lockout_isolates_attacker_from_owner() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data_path = dir.path().join("auth.json");
+
+    let mut srv_cfg = base_offline_server_config();
+    srv_cfg.bungeecord.enabled = true;
+    srv_cfg.bungeecord.trusted_proxies = vec!["127.0.0.1/32".to_string()];
+
+    let auth_cfg = AuthConfig {
+        require_in_bungeecord_mode: true,
+        pbkdf2_iterations: 10_000,
+        max_failed_attempts: 3,
+        lockout_seconds: 120,
+        session_enabled: false,
+        ..AuthConfig::default()
+    }
+    .normalized();
+
+    let server = ServerBuilder::new(srv_cfg)
+        .without_disk_persistence()
+        .without_dynamic_plugins()
+        .with_plugin(Box::new(AuthPlugin::with_config(auth_cfg, &data_path)))
+        .build()?
+        .start()?;
+    let addr = server.local_addr();
+    let handle = server.server_handle();
+    let api = auth_api_from(&server);
+
+    // 1. Register `TargetUser` from legitimate owner IP `10.0.0.20`, then disconnect (`session_enabled = false`).
+    let (mut owner_reg, _) =
+        login_bungeecord_and_collect_join(addr, "TargetUser", "10.0.0.20").await?;
+    let target_uuid = owner_reg.uuid().expect("TargetUser uuid");
+    assert!(api.is_locked(target_uuid));
+    owner_reg
+        .send_command("register OwnerPass99 OwnerPass99")
+        .await?;
+    let (_, _) = owner_reg
+        .recv_until(Duration::from_secs(5), true, |pkt| match pkt {
+            PlayClientbound::ChatMessage { message, .. }
+                if message.to_plain_text().contains("注册成功")
+                    || message.to_plain_text().contains("Registration complete") =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await?;
+    assert!(api.is_authenticated(target_uuid));
+
+    owner_reg.disconnect().await?;
+    assert!(wait_player_offline(&handle, target_uuid, Duration::from_secs(3)).await);
+
+    // 2. Attacker on `10.0.0.10` joins as `TargetUser` and submits 3 wrong passwords -> kicked on 3rd failure!
+    let (mut attacker, _) =
+        login_bungeecord_and_collect_join(addr, "TargetUser", "10.0.0.10").await?;
+    assert!(api.is_locked(target_uuid));
+
+    attacker.send_command("login WrongAttacker1").await?;
+    let (_, _) = attacker
+        .recv_until(Duration::from_secs(5), true, |pkt| match pkt {
+            PlayClientbound::ChatMessage { message, .. }
+                if message.to_plain_text().contains('2')
+                    && (message.to_plain_text().contains("密码错误")
+                        || message.to_plain_text().contains("Incorrect password")) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await?;
+
+    attacker.send_command("login WrongAttacker2").await?;
+    let (_, _) = attacker
+        .recv_until(Duration::from_secs(5), true, |pkt| match pkt {
+            PlayClientbound::ChatMessage { message, .. }
+                if message.to_plain_text().contains('1')
+                    && (message.to_plain_text().contains("密码错误")
+                        || message.to_plain_text().contains("Incorrect password")) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await?;
+
+    attacker.send_command("login WrongAttacker3").await?;
+    let (kick_reason, _) = attacker
+        .recv_until(Duration::from_secs(5), true, |pkt| match pkt {
+            PlayClientbound::Disconnect { reason } => Some(reason.to_plain_text()),
+            _ => None,
+        })
+        .await?;
+    assert!(
+        kick_reason.contains("锁定")
+            || kick_reason.contains("Too many failed")
+            || kick_reason.contains("错误次数过多"),
+        "attacker 3rd failure must kick with lockout reason; got: {kick_reason}"
+    );
+    assert!(wait_player_offline(&handle, target_uuid, Duration::from_secs(3)).await);
+
+    // 3. Immediate reconnect from `10.0.0.10` AND canonical `::ffff:10.0.0.10` rejected in Login phase!
+    for attacker_ip in ["10.0.0.10", "::ffff:10.0.0.10"] {
+        match MockMcClient::login_bungeecord_fields(
+            addr,
+            "TargetUser",
+            "play.example.com",
+            attacker_ip,
+            offline_uuid("TargetUser"),
+            Vec::new(),
+            false,
+        )
+        .await?
+        {
+            LoginOutcome::Disconnected(reason) => {
+                let text = reason.to_plain_text();
+                assert!(
+                    text.contains("锁定")
+                        || text.contains("Too many failed")
+                        || text.contains("错误次数过多"),
+                    "attacker reconnect from {attacker_ip} must be rejected with lockout reason; got: {text}"
+                );
+            }
+            LoginOutcome::Success { .. } => {
+                anyhow::bail!(
+                    "locked-out attacker from {attacker_ip} must be rejected during Login phase"
+                );
+            }
+        }
+    }
+
+    // 4. Legitimate owner on `10.0.0.20` connects as `TargetUser` -> NOT rejected, logs in cleanly!
+    let (mut owner, _) =
+        login_bungeecord_and_collect_join(addr, "TargetUser", "10.0.0.20").await?;
+    assert!(api.is_locked(target_uuid));
+    owner.send_command("login OwnerPass99").await?;
+    let (_, _) = owner
+        .recv_until(Duration::from_secs(5), true, |pkt| match pkt {
+            PlayClientbound::ChatMessage { message, .. }
+                if message.to_plain_text().contains("登录成功")
+                    || message.to_plain_text().contains("Logged in successfully") =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await?;
+    assert!(api.is_authenticated(target_uuid));
+    assert!(!api.is_locked(target_uuid));
+
+    // 5. Immediately after owner's login (both while online and after owner disconnects),
+    //    attacker on `10.0.0.10` / `::ffff:10.0.0.10` is STILL rejected with the lockout reason!
+    for attacker_ip in ["10.0.0.10", "::ffff:10.0.0.10"] {
+        match MockMcClient::login_bungeecord_fields(
+            addr,
+            "TargetUser",
+            "play.example.com",
+            attacker_ip,
+            offline_uuid("TargetUser"),
+            Vec::new(),
+            false,
+        )
+        .await?
+        {
+            LoginOutcome::Disconnected(reason) => {
+                let text = reason.to_plain_text();
+                assert!(
+                    text.contains("锁定")
+                        || text.contains("Too many failed")
+                        || text.contains("错误次数过多"),
+                    "attacker from {attacker_ip} must remain locked out after owner login; got: {text}"
+                );
+            }
+            LoginOutcome::Success { .. } => {
+                anyhow::bail!(
+                    "attacker from {attacker_ip} must remain rejected in Login phase after owner login"
+                );
+            }
+        }
+    }
+
+    owner.disconnect().await?;
+    assert!(wait_player_offline(&handle, target_uuid, Duration::from_secs(3)).await);
+
+    // Even once TargetUser is offline again, attacker IP `10.0.0.10` is STILL locked out!
+    match MockMcClient::login_bungeecord_fields(
+        addr,
+        "TargetUser",
+        "play.example.com",
+        "10.0.0.10",
+        offline_uuid("TargetUser"),
+        Vec::new(),
+        false,
+    )
+    .await?
+    {
+        LoginOutcome::Disconnected(reason) => {
+            let text = reason.to_plain_text();
+            assert!(
+                text.contains("锁定")
+                    || text.contains("Too many failed")
+                    || text.contains("错误次数过多"),
+                "attacker from 10.0.0.10 must remain locked out even after owner disconnects; got: {text}"
+            );
+        }
+        LoginOutcome::Success { .. } => {
+            anyhow::bail!("attacker from 10.0.0.10 must remain rejected after owner disconnects");
+        }
+    }
+
+    server.shutdown();
+    server.wait_stopped().await;
+    Ok(())
+}

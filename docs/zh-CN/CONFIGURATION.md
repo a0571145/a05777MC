@@ -225,8 +225,8 @@ participation_xp = 25
 | `forbid_common_weak_passwords` | `bool` | `true` | 是否拦截常见弱口令（如 `123456`、`password`、`qwerty` 等）。 |
 | `auth_timeout_seconds` | `u64` | `60` | 未完成登录/注册的超时踢出秒数（`10..=600`）。 |
 | `reminder_interval_seconds` | `u64` | `5` | 未登录期间循环提醒的间隔秒数（`2..=60`）。 |
-| `max_failed_attempts` | `u32` | `5` | 连续输错密码触发临时锁定的次数阈值（`1..=50`）。 |
-| `lockout_seconds` | `u64` | `300` | 防爆破临时锁定持续秒数（`10..=86400`）。 |
+| `max_failed_attempts` | `u32` | `5` | 同一 IP 对同一账号连续输错密码的临时锁定阈值（仅锁定当前 `IP + 账号`，不影响其他 IP）；同一 IP 跨账号累计达到 `3×` 次时锁定该 IP（`1..=50`）。 |
+| `lockout_seconds` | `u64` | `300` | `(IP + 账号)` 与单 IP 跨账号防爆破临时锁定持续秒数（`10..=86400`）。 |
 | `max_accounts_per_ip` | `usize` | `3` | 同一 IP 允许注册的最大账号数（`0` 不限制，范围 `0..=1000`）。 |
 | `session_enabled` | `bool` | `true` | 是否允许同 IP 重连自动恢复会话。 |
 | `session_timeout_seconds` | `u64` | `600` | 同 IP 会话免密有效期秒数（`0` 关闭持久化，范围 `0..=86400`）。 |

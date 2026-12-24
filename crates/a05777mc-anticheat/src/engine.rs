@@ -594,6 +594,8 @@ struct PredKinematicsSnapshot {
     ghost_up_ticks: u8,
     post_tp_zero_vy_pending: bool,
     prev_tick_fly_potion: bool,
+    prev_tick_unloaded_chunk: bool,
+    prev_tick_unloaded_vy: f64,
     prev_was_high_speed_graze: bool,
 }
 
@@ -640,6 +642,8 @@ impl PredKinematicsSnapshot {
             ghost_up_ticks: data.ghost_up_ticks,
             post_tp_zero_vy_pending: data.post_tp_zero_vy_pending,
             prev_tick_fly_potion: data.prev_tick_fly_potion,
+            prev_tick_unloaded_chunk: data.prev_tick_unloaded_chunk,
+            prev_tick_unloaded_vy: data.prev_tick_unloaded_vy,
             prev_was_high_speed_graze: data.prev_was_high_speed_graze,
         }
     }
@@ -685,6 +689,8 @@ impl PredKinematicsSnapshot {
         data.ghost_up_ticks = self.ghost_up_ticks;
         data.post_tp_zero_vy_pending = self.post_tp_zero_vy_pending;
         data.prev_tick_fly_potion = self.prev_tick_fly_potion;
+        data.prev_tick_unloaded_chunk = self.prev_tick_unloaded_chunk;
+        data.prev_tick_unloaded_vy = self.prev_tick_unloaded_vy;
         data.prev_was_high_speed_graze = self.prev_was_high_speed_graze;
     }
 }
@@ -762,6 +768,11 @@ impl BlockLookup for CacheOverlayLookup<'_> {
             return self.cache.is_pos_loaded(pos);
         }
         self.inner.is_chunk_loaded(world, pos)
+    }
+
+    #[inline]
+    fn is_chunk_server_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.inner.is_chunk_server_loaded(world, pos)
     }
 
     #[inline]
@@ -1566,8 +1577,14 @@ impl AnticheatEngine {
             let mut data = player.lock();
             let expected_horiz = (vx * vx + vz * vz).sqrt();
             let capped_ping = effective_ping_u32(&data, 200);
-            let max_wait_ticks = if data.has_ping_sample || data.tx_tracker.is_active() {
-                if data.ping_ms > strict_ping_threshold && !data.tx_tracker.is_active() {
+            let rtt_ticks = capped_ping.div_ceil(50).min(12);
+            let max_wait_ticks = if data.tx_tracker.is_active() {
+                // Active transaction synchronization: grant RTT/jitter headroom so a delayed
+                // TransactionPong across a high-jitter TCP relay never prematurely expires
+                // `pending_knockbacks`, while still catching low-RTT withheld-pong AntiKB cleanly.
+                rtt_ticks.saturating_mul(3).saturating_add(20).clamp(22, 80)
+            } else if data.has_ping_sample {
+                if data.ping_ms > strict_ping_threshold {
                     (capped_ping.div_ceil(50) + 12).clamp(14, 22)
                 } else {
                     (capped_ping.div_ceil(50) + 10).clamp(10, 22)
@@ -1575,8 +1592,8 @@ impl AnticheatEngine {
             } else {
                 14
             };
+            let vertical_wait_ticks = (capped_ping.div_ceil(50) + 12).clamp(14, 24);
             let decay_ticks = kb_decay_ticks(expected_horiz);
-            let rtt_ticks = capped_ping.div_ceil(50).min(12);
             let retain_min_ticks = rtt_ticks.saturating_add(2);
             data.pending_knockbacks
                 .retain(|kb| kb.is_explosion || kb.ticks_elapsed >= retain_min_ticks);
@@ -1608,7 +1625,7 @@ impl AnticheatEngine {
             data.pending_vertical_kbs.push_back(PendingVerticalKb {
                 vy,
                 is_additive: false,
-                remaining_ticks: max_wait_ticks
+                remaining_ticks: vertical_wait_ticks
                     .saturating_add(extra_movement_grace_ticks)
                     .min(120),
             });
@@ -1657,8 +1674,11 @@ impl AnticheatEngine {
             let env_vy = exp_vy.max(vy).max(0.0);
 
             let capped_ping = effective_ping_u32(&data, 200);
-            let max_wait_ticks = if data.has_ping_sample || data.tx_tracker.is_active() {
-                if data.ping_ms > strict_ping_threshold && !data.tx_tracker.is_active() {
+            let rtt_ticks = capped_ping.div_ceil(50).min(12);
+            let max_wait_ticks = if data.tx_tracker.is_active() {
+                rtt_ticks.saturating_mul(3).saturating_add(20).clamp(22, 80)
+            } else if data.has_ping_sample {
+                if data.ping_ms > strict_ping_threshold {
                     (capped_ping.div_ceil(50) + 12).clamp(14, 22)
                 } else {
                     (capped_ping.div_ceil(50) + 10).clamp(10, 22)
@@ -1666,8 +1686,8 @@ impl AnticheatEngine {
             } else {
                 14
             };
+            let vertical_wait_ticks = (capped_ping.div_ceil(50) + 12).clamp(14, 24);
             let decay_ticks = kb_decay_ticks(env_horiz);
-            let rtt_ticks = capped_ping.div_ceil(50).min(12);
 
             // Additive explosions NEVER evict other pending explosion impulses (e.g. same-tick double TNT).
             while data.pending_knockbacks.len() >= 8 {
@@ -1698,7 +1718,7 @@ impl AnticheatEngine {
             data.pending_vertical_kbs.push_back(PendingVerticalKb {
                 vy,
                 is_additive: true,
-                remaining_ticks: max_wait_ticks
+                remaining_ticks: vertical_wait_ticks
                     .saturating_add(extra_grace_ticks)
                     .saturating_add(6)
                     .min(120),
@@ -1735,6 +1755,10 @@ impl AnticheatEngine {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
             data.plugin_movement_exempt_ticks = data.plugin_movement_exempt_ticks.max(ticks);
+            if ticks > 0 {
+                let now_ms = data.last_seen_now_ms.max(self.elapsed_ms());
+                clear_stale_kbs_for_movement_exempt(&mut data, now_ms);
+            }
         }
     }
 
@@ -2021,7 +2045,7 @@ impl AnticheatEngine {
                 } => {
                     if vx.is_finite() && vy.is_finite() && vz.is_finite() {
                         data.recently_consumed_kbs
-                            .retain(|&(_, _, _, ts)| now_ms.saturating_sub(ts) <= 1000);
+                            .retain(|&(_, _, _, ts)| now_ms.saturating_sub(ts) <= 4_000);
                         if let Some(pos) =
                             data.recently_consumed_kbs
                                 .iter()
@@ -2038,6 +2062,7 @@ impl AnticheatEngine {
                         while data.confirmed_kbs.len() >= 8 {
                             data.confirmed_kbs.pop_front();
                         }
+                        let confirmed_wait_ticks = if data.protocol_version >= 477 { 4 } else { 2 };
                         data.confirmed_kbs.push_back(PendingKnockback {
                             vx,
                             vy,
@@ -2045,7 +2070,7 @@ impl AnticheatEngine {
                             expected_horiz,
                             sent_at_ms: now_ms,
                             ticks_elapsed: 0,
-                            max_wait_ticks: 2,
+                            max_wait_ticks: confirmed_wait_ticks,
                             max_observed_dy: 0.0,
                             max_observed_horiz_proj: 0.0,
                             last_observed_tick: None,
@@ -2349,10 +2374,31 @@ impl AnticheatEngine {
         violations
     }
 
-    /// Signals end of a client tick (resets `PostPacket` movement-order latch).
+    /// Signals end of a client tick (resets `PostPacket` movement-order latch and gently leaks
+    /// positive `timer_balance_ms` toward `0.0` when `1.21.2+` clients stand still without sending
+    /// movement packets).
     pub fn on_client_tick_end(&self, uuid: Uuid) {
+        self.on_client_tick_end_at(uuid, self.elapsed_ms());
+    }
+
+    /// Timestamped variant of [`Self::on_client_tick_end`]: resets `saw_movement_this_tick` and,
+    /// on stationary ticks with no movement packet (rate-limited to `>= 40ms`), gently leaks any
+    /// positive `timer_balance_ms` toward `0.0`.
+    pub fn on_client_tick_end_at(&self, uuid: Uuid, now_ms: u64) {
         if let Some(player) = self.player_mutex(uuid) {
-            player.lock().saw_movement_this_tick = false;
+            let mut data = player.lock();
+            let had_movement = data.saw_movement_this_tick;
+            data.saw_movement_this_tick = false;
+            if had_movement {
+                data.last_client_tick_end_ms = now_ms;
+            } else if data.last_client_tick_end_ms == 0
+                || now_ms.saturating_sub(data.last_client_tick_end_ms) >= 40
+            {
+                if data.timer_balance_ms > 0.0 {
+                    data.timer_balance_ms = (data.timer_balance_ms - 2.0).max(0.0);
+                }
+                data.last_client_tick_end_ms = now_ms;
+            }
         }
     }
 
@@ -2802,6 +2848,7 @@ impl AnticheatEngine {
         // 2. Cross-world packet guard.
         if data.world.as_ref() != world {
             if data.pending_teleport.is_some() && data.pending_teleport_ticks > 0 {
+                credit_teleport_stall_gap(&mut data, now_ms);
                 data.last_move_packet_ms = Some(now_ms);
                 return finish(violations, &data);
             }
@@ -2835,13 +2882,14 @@ impl AnticheatEngine {
                 data.prev_location = Some(to);
                 reset_prediction_kinematics(&mut data, to.on_ground);
                 data.prev_tick_angles = Some((to.yaw, to.pitch, now_ms));
-                data.last_move_packet_ms = Some(now_ms);
+                sync_timer_on_teleport_confirm(&mut data, now_ms);
                 data.last_movement_packet_ms = now_ms;
                 data.saw_movement_this_tick = true;
                 data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
                 return finish(violations, &data);
             }
             if data.pending_teleport_ticks > 0 {
+                credit_teleport_stall_gap(&mut data, now_ms);
                 data.last_move_packet_ms = Some(now_ms);
                 return finish(violations, &data);
             }
@@ -2873,7 +2921,7 @@ impl AnticheatEngine {
                 data.prev_location = Some(to);
                 reset_prediction_kinematics(&mut data, to.on_ground);
                 data.prev_tick_angles = Some((to.yaw, to.pitch, now_ms));
-                data.last_move_packet_ms = Some(now_ms);
+                sync_timer_on_teleport_confirm(&mut data, now_ms);
                 data.last_movement_packet_ms = now_ms;
                 data.saw_movement_this_tick = true;
                 data.push_position_sample_with_window(world, to, now_ms, cfg.lag_compensation_ms);
@@ -2893,8 +2941,11 @@ impl AnticheatEngine {
         // 4. Timer & Blink check (includes 1.17+ right-click duplicate PosRot filter).
         let pending_dup_ts = data.pending_dup_posrot_ms;
         let dup_posrot_followup = checks_protocol::is_confirmed_dup_posrot_followup(&data, now_ms);
-        let was_exempt_timer =
-            data.exempt || data.exempt_ticks > 0 || data.timer_stall_grace_ticks > 0;
+        let was_exempt_timer = data.exempt
+            || data.exempt_ticks > 0
+            || data.timer_stall_grace_ticks > 0
+            || data.movement_exempt_ticks > 0
+            || data.plugin_movement_exempt_ticks > 0;
         let timer_finding = checks_protocol::check_timer(
             &mut data,
             now_ms,
@@ -3125,6 +3176,8 @@ impl AnticheatEngine {
                 data.confirmed_kbs.clear();
                 data.recently_consumed_kbs.clear();
                 data.pending_vertical_kbs.clear();
+            } else {
+                clear_stale_kbs_for_movement_exempt(&mut data, now_ms);
             }
             let mut exempt_input = PredictionInput::new(
                 prev,
@@ -3200,10 +3253,26 @@ impl AnticheatEngine {
             blocks.is_chunk_loaded(world, to_feet)
         };
         if !prev_loaded || !to_loaded {
+            let prev_server_loaded =
+                prev_loaded || blocks.is_chunk_server_loaded(world, prev_feet);
+            let to_server_loaded = to_loaded || blocks.is_chunk_server_loaded(world, to_feet);
+            let only_client_chunk_grace = prev_server_loaded && to_server_loaded;
             let has_kb = data.kb_grace_ticks > 0
                 || !data.pending_knockbacks.is_empty()
                 || !data.confirmed_kbs.is_empty();
-            if !has_kb && dy > 0.08 {
+            let max_allowed_dy = if only_client_chunk_grace {
+                // Chunk is loaded on the server and only inside the client chunk-grace window:
+                // allow legitimate jumps / step-jumps / Jump Boost while still catching blatant
+                // vertical fly/TP bursts.
+                if data.jump_amplifier > 0 {
+                    (0.42 + 0.1 * f64::from(data.jump_amplifier) + 0.55).max(1.25)
+                } else {
+                    1.25
+                }
+            } else {
+                0.08
+            };
+            if !has_kb && dy > max_allowed_dy {
                 let vl = if dy > 2.0 {
                     cfg.check(CheckType::Fly).setback_vl.max(6.0)
                 } else {
@@ -3265,20 +3334,32 @@ impl AnticheatEngine {
                     &mut violations,
                 );
             } else {
-                // Vanilla unloaded-chunk velocity handoff: 1.13+ freezes to (0,0,0), 1.8.9 sinks -0.1 * 0.98.
-                data.pred_vx = if proto >= 393 { 0.0 } else { dx };
-                data.pred_vy = if proto >= 393 {
-                    0.0
+                // In a server-loaded chunk-grace window where the player is actively moving on
+                // real blocks, seed velocity from `(dx, dy, dz)` (if the client actually froze at
+                // `(0, 0, 0)`, `(dx, dy, dz)` is already `(0, 0, 0)`). For genuinely server-unloaded
+                // chunks, keep vanilla handoff (`1.13+` freezes to `(0,0,0)`, `1.8.9` sinks `-0.1 * 0.98`).
+                if only_client_chunk_grace && (horiz_dist > 1e-4 || dy.abs() > 1e-4) {
+                    data.pred_vx = dx;
+                    data.pred_vy = dy;
+                    data.pred_vz = dz;
                 } else {
-                    dy.min(0.0) * MC_GRAVITY_DRAG
-                };
-                data.pred_vz = if proto >= 393 { 0.0 } else { dz };
+                    data.pred_vx = if proto >= 393 { 0.0 } else { dx };
+                    data.pred_vy = if proto >= 393 {
+                        0.0
+                    } else {
+                        dy.min(0.0) * MC_GRAVITY_DRAG
+                    };
+                    data.pred_vz = if proto >= 393 { 0.0 } else { dz };
+                }
                 data.pred_initialized = true;
                 data.pred_was_on_ground = to.on_ground;
                 data.pred_collided_ground = to.on_ground;
                 data.pred_uncertainty_003 = !has_position;
                 data.prev_tick_unloaded_chunk = true;
                 data.prev_tick_unloaded_vy = data.pred_vy;
+                let grace_supported = only_client_chunk_grace
+                    && to.on_ground
+                    && has_cached_ground_support(&cache, &to, proto);
                 update_tracking_after_clean_move(
                     &mut data,
                     world,
@@ -3293,9 +3374,9 @@ impl AnticheatEngine {
                     cfg.lag_compensation_ms,
                     &cache,
                     proto,
+                    grace_supported,
                     false,
-                    false,
-                    false,
+                    grace_supported,
                 );
             }
             return finish(violations, &data);
@@ -5156,6 +5237,61 @@ fn kb_decay_ticks(expected_horiz: f64) -> u32 {
             .ceil()
             .clamp(10.0, 28.0) as u32
     }
+}
+
+/// Credits any `>= TIMER_PAUSE_GAP_MS` stall/world-load gap spanning a teleport or stale in-flight
+/// packet before updating `last_move_packet_ms`, so coalesced post-teleport ticks arriving right
+/// behind `ConfirmTeleportation` never lose their earned pause credit.
+#[inline]
+fn credit_teleport_stall_gap(data: &mut PlayerCheckData, now_ms: u64) {
+    if now_ms > data.timer_pause_credit_expires_ms {
+        data.timer_pause_credit_ms = 0.0;
+        data.timer_pause_credit_expires_ms = 0;
+    }
+    if let Some(prev_ms) = data.last_move_packet_ms {
+        let gap = now_ms.saturating_sub(prev_ms);
+        if gap >= checks_protocol::TIMER_PAUSE_GAP_MS {
+            let credit = ((gap - 50) as f64).min(checks_protocol::TIMER_MAX_PAUSE_CREDIT_MS);
+            data.timer_pause_credit_ms = (data.timer_pause_credit_ms + credit)
+                .min(checks_protocol::TIMER_MAX_PAUSE_CREDIT_MS);
+            data.timer_pause_credit_expires_ms =
+                now_ms.saturating_add(checks_protocol::TIMER_PAUSE_CREDIT_TTL_MS);
+        }
+    }
+}
+
+/// Synchronizes Timer/Blink timestamps and pause credit cleanly upon teleport confirmation or
+/// timeout resync.
+#[inline]
+fn sync_timer_on_teleport_confirm(data: &mut PlayerCheckData, now_ms: u64) {
+    credit_teleport_stall_gap(data, now_ms);
+    data.timer_balance_ms = data
+        .timer_balance_ms
+        .min(checks_protocol::TIMER_INITIAL_BALANCE_MS);
+    data.blink_burst_buffer = 0.0;
+    data.timer_pause_burst_covered_ms = 0.0;
+    data.timer_uncredited_burst_ms = 0.0;
+    data.move_tick_timestamps_ms.clear();
+    data.move_tick_timestamps_ms.push_back(now_ms);
+    data.last_move_packet_ms = Some(now_ms);
+}
+
+/// Clears stale pending/confirmed knockbacks during `movement_exempt_ticks` /
+/// `plugin_movement_exempt_ticks`, recording drained unconfirmed KBs in `recently_consumed_kbs` so
+/// a late `TransactionPong` cannot re-enqueue pre-teleport knockback after landing.
+#[inline]
+fn clear_stale_kbs_for_movement_exempt(data: &mut PlayerCheckData, now_ms: u64) {
+    for kb in data.pending_knockbacks.drain(..) {
+        data.recently_consumed_kbs
+            .retain(|&(_, _, _, ts)| now_ms.saturating_sub(ts) <= 4_000);
+        while data.recently_consumed_kbs.len() >= 8 {
+            data.recently_consumed_kbs.pop_front();
+        }
+        data.recently_consumed_kbs
+            .push_back((kb.vx, kb.vy, kb.vz, now_ms));
+    }
+    data.confirmed_kbs.clear();
+    data.pending_vertical_kbs.clear();
 }
 
 /// Returns `true` if `loc`'s foot AABB rests directly atop a 3D collision box inside `cache`.

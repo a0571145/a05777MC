@@ -46,10 +46,13 @@ pub struct DecodedBlockEntity {
 /// `1.9.4+` inline chunk block entities.
 #[derive(Clone, Debug)]
 pub struct DecodedClientbound {
+    pub raw_packet_id: i32,
     pub packet: PlayClientbound,
     pub keep_alive_i64: Option<i64>,
     pub teleport_id: Option<i32>,
     pub spawned_player_entity_type: Option<i32>,
+    pub entity_wire_pos: Option<(f64, f64, f64)>,
+    pub entity_wire_delta_4096: Option<(i16, i16, i16)>,
     pub set_passengers: Option<(i32, Vec<i32>)>,
     pub update_light: Option<(i32, i32)>,
     pub tab_complete_tx_id: Option<i32>,
@@ -59,15 +62,19 @@ pub struct DecodedClientbound {
     pub chunk_section_fluid_counts: Option<Vec<i16>>,
     pub chunk_block_entities: Option<Vec<DecodedBlockEntity>>,
     pub player_list_listed: Option<Vec<(Uuid, bool)>>,
+    pub player_list_actions: Option<u8>,
 }
 
 impl DecodedClientbound {
     fn plain(packet: PlayClientbound) -> Self {
         Self {
+            raw_packet_id: NO_PACKET_ID,
             packet,
             keep_alive_i64: None,
             teleport_id: None,
             spawned_player_entity_type: None,
+            entity_wire_pos: None,
+            entity_wire_delta_4096: None,
             set_passengers: None,
             update_light: None,
             tab_complete_tx_id: None,
@@ -77,6 +84,7 @@ impl DecodedClientbound {
             chunk_section_fluid_counts: None,
             chunk_block_entities: None,
             player_list_listed: None,
+            player_list_actions: None,
         }
     }
 }
@@ -253,6 +261,12 @@ pub fn encode_play_serverbound(
     action_seq: i32,
 ) -> anyhow::Result<(i32, Vec<u8>)> {
     if version == ProtocolVersion::V1_8_9 {
+        if matches!(packet, PlayServerbound::ClientTickEnd) {
+            bail!(
+                "PlayServerbound::ClientTickEnd is unsupported on {version} (protocol {} < 768)",
+                version.protocol
+            );
+        }
         return Ok((packet.packet_id(), packet.encode_payload()));
     }
 
@@ -735,6 +749,15 @@ pub fn encode_play_serverbound(
             });
             Ok((ids.resource_pack_status, w.into_inner()))
         }
+        PlayServerbound::ClientTickEnd => {
+            if ids.client_tick_end == NO_PACKET_ID {
+                bail!(
+                    "PlayServerbound::ClientTickEnd is unsupported on {version} (protocol {} < 768)",
+                    version.protocol
+                );
+            }
+            Ok((ids.client_tick_end, Vec::new()))
+        }
     }
 }
 
@@ -898,6 +921,16 @@ fn write_ground_flag(w: &mut PacketWriter, version: ProtocolVersion, on_ground: 
 
 /// Decodes a wire Play clientbound `(packet_id, payload)` into a canonical [`DecodedClientbound`].
 pub fn decode_play_clientbound(
+    version: ProtocolVersion,
+    packet_id: i32,
+    payload: &[u8],
+) -> anyhow::Result<DecodedClientbound> {
+    let mut decoded = decode_play_clientbound_inner(version, packet_id, payload)?;
+    decoded.raw_packet_id = packet_id;
+    Ok(decoded)
+}
+
+fn decode_play_clientbound_inner(
     version: ProtocolVersion,
     packet_id: i32,
     payload: &[u8],
@@ -1215,7 +1248,7 @@ pub fn decode_play_clientbound(
         } else {
             EntityMetadata::new()
         };
-        return Ok(DecodedClientbound::plain(PlayClientbound::SpawnPlayer {
+        let mut d = DecodedClientbound::plain(PlayClientbound::SpawnPlayer {
             entity_id,
             player_uuid,
             x: (fx * 32.0).round() as i32,
@@ -1225,7 +1258,9 @@ pub fn decode_play_clientbound(
             pitch,
             current_item: 0,
             metadata,
-        }));
+        });
+        d.entity_wire_pos = Some((fx, fy, fz));
+        return Ok(d);
     }
 
     if packet_id == ids.collect_item && ids.collect_item != NO_PACKET_ID {
@@ -1377,15 +1412,15 @@ pub fn decode_play_clientbound(
                 r.remaining()
             );
         }
-        return Ok(DecodedClientbound::plain(
-            PlayClientbound::EntityRelativeMove {
-                entity_id,
-                delta_x: (dx / 128) as i8,
-                delta_y: (dy / 128) as i8,
-                delta_z: (dz / 128) as i8,
-                on_ground,
-            },
-        ));
+        let mut d = DecodedClientbound::plain(PlayClientbound::EntityRelativeMove {
+            entity_id,
+            delta_x: (dx / 128) as i8,
+            delta_y: (dy / 128) as i8,
+            delta_z: (dz / 128) as i8,
+            on_ground,
+        });
+        d.entity_wire_delta_4096 = Some((dx, dy, dz));
+        return Ok(d);
     }
 
     if packet_id == ids.entity_look {
@@ -1445,17 +1480,17 @@ pub fn decode_play_clientbound(
                 r.remaining()
             );
         }
-        return Ok(DecodedClientbound::plain(
-            PlayClientbound::EntityLookAndRelativeMove {
-                entity_id,
-                delta_x: (dx / 128) as i8,
-                delta_y: (dy / 128) as i8,
-                delta_z: (dz / 128) as i8,
-                yaw,
-                pitch,
-                on_ground,
-            },
-        ));
+        let mut d = DecodedClientbound::plain(PlayClientbound::EntityLookAndRelativeMove {
+            entity_id,
+            delta_x: (dx / 128) as i8,
+            delta_y: (dy / 128) as i8,
+            delta_z: (dz / 128) as i8,
+            yaw,
+            pitch,
+            on_ground,
+        });
+        d.entity_wire_delta_4096 = Some((dx, dy, dz));
+        return Ok(d);
     }
 
     if packet_id == ids.entity_teleport {
@@ -1496,7 +1531,7 @@ pub fn decode_play_clientbound(
                 r.remaining()
             );
         }
-        return Ok(DecodedClientbound::plain(PlayClientbound::EntityTeleport {
+        let mut d = DecodedClientbound::plain(PlayClientbound::EntityTeleport {
             entity_id,
             x: (fx * 32.0).round() as i32,
             y: (fy * 32.0).round() as i32,
@@ -1504,7 +1539,9 @@ pub fn decode_play_clientbound(
             yaw,
             pitch,
             on_ground,
-        }));
+        });
+        d.entity_wire_pos = Some((fx, fy, fz));
+        return Ok(d);
     }
 
     if packet_id == ids.entity_position_sync && ids.entity_position_sync != NO_PACKET_ID {
@@ -1551,7 +1588,7 @@ pub fn decode_play_clientbound(
                 r.remaining()
             );
         }
-        return Ok(DecodedClientbound::plain(PlayClientbound::EntityTeleport {
+        let mut d = DecodedClientbound::plain(PlayClientbound::EntityTeleport {
             entity_id,
             x: (fx * 32.0).round() as i32,
             y: (fy * 32.0).round() as i32,
@@ -1559,7 +1596,9 @@ pub fn decode_play_clientbound(
             yaw: ((yaw_deg / 360.0) * 256.0).round() as i8,
             pitch: ((pitch_deg / 360.0) * 256.0).round() as i8,
             on_ground,
-        }));
+        });
+        d.entity_wire_pos = Some((fx, fy, fz));
+        return Ok(d);
     }
 
     if packet_id == ids.entity_head_look {
@@ -3515,6 +3554,7 @@ fn decode_spawn_entity(
             metadata: EntityMetadata::new(),
         });
         d.spawned_player_entity_type = Some(entity_type);
+        d.entity_wire_pos = Some((fx, fy, fz));
         return Ok(d);
     }
 
@@ -3530,6 +3570,7 @@ fn decode_spawn_entity(
         velocity,
     });
     d.spawned_player_entity_type = Some(entity_type);
+    d.entity_wire_pos = Some((fx, fy, fz));
     Ok(d)
 }
 
@@ -3770,6 +3811,7 @@ fn decode_player_list(
         PlayerListAction::AddPlayer(entries),
     ));
     d.player_list_listed = listed_flags;
+    d.player_list_actions = Some(actions);
     Ok(d)
 }
 
@@ -5848,5 +5890,80 @@ mod tests {
                 assert!(decode_play_clientbound(ver, wire_id, &payload).is_err());
             }
         }
+    }
+
+    #[test]
+    fn client_tick_end_encode_guard_and_decoded_wire_entity_fields() {
+        // < 768 (including 1.8.9 fast path) MUST return an explicit error instead of emitting 0x00.
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_1,
+        ] {
+            let err = encode_play_serverbound(ver, &PlayServerbound::ClientTickEnd, 0)
+                .expect_err(&format!("ClientTickEnd must fail on {ver}"));
+            assert!(
+                err.to_string().contains("ClientTickEnd"),
+                "expected clear ClientTickEnd error on {ver}, got: {err}"
+            );
+        }
+
+        // >= 768 emits (ids.client_tick_end, vec![]) and round-trips through VersionTranslator.
+        for ver in [
+            ProtocolVersion::V1_21_3,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_4_1,
+        ] {
+            let (id, payload) =
+                encode_play_serverbound(ver, &PlayServerbound::ClientTickEnd, 0).unwrap();
+            assert_eq!(id, ver.serverbound_ids().client_tick_end);
+            assert!(payload.is_empty());
+            let mut vt = VersionTranslator::new(ver);
+            assert_eq!(
+                vt.decode_play_serverbound(id, &payload).unwrap(),
+                Some(PlayServerbound::ClientTickEnd)
+            );
+        }
+
+        // Verify 1.21.4 EntityTeleport translates to EntityPositionSync (0x20), NOT TeleportEntity (0x77),
+        // and DecodedClientbound preserves raw_packet_id, exact entity_wire_pos, and entity_wire_delta_4096.
+        let mut vt = VersionTranslator::new(ProtocolVersion::V1_21_4);
+        let tp_frames = vt
+            .encode_play_clientbound(&PlayClientbound::EntityTeleport {
+                entity_id: EntityId(42),
+                x: (-29.5 * 32.0) as i32,
+                y: (65.0 * 32.0) as i32,
+                z: (-66.5 * 32.0) as i32,
+                yaw: 0,
+                pitch: 0,
+                on_ground: true,
+            })
+            .unwrap();
+        assert_eq!(tp_frames.len(), 1);
+        let (wire_id, wire_payload) = &tp_frames[0];
+        assert_eq!(*wire_id, 0x20, "1.21.4 EntityTeleport must emit EntityPositionSync (0x20)");
+        let decoded =
+            decode_play_clientbound(ProtocolVersion::V1_21_4, *wire_id, wire_payload).unwrap();
+        assert_eq!(decoded.raw_packet_id, 0x20);
+        assert_eq!(decoded.entity_wire_pos, Some((-29.5, 65.0, -66.5)));
+
+        let rel_frames = vt
+            .encode_play_clientbound(&PlayClientbound::EntityRelativeMove {
+                entity_id: EntityId(42),
+                delta_x: 4,
+                delta_y: -2,
+                delta_z: 8,
+                on_ground: false,
+            })
+            .unwrap();
+        assert_eq!(rel_frames.len(), 1);
+        let (rel_id, rel_payload) = &rel_frames[0];
+        assert_eq!(*rel_id, 0x2F);
+        let rel_dec =
+            decode_play_clientbound(ProtocolVersion::V1_21_4, *rel_id, rel_payload).unwrap();
+        assert_eq!(rel_dec.raw_packet_id, 0x2F);
+        assert_eq!(rel_dec.entity_wire_delta_4096, Some((512, -256, 1024)));
     }
 }

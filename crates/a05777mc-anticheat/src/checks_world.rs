@@ -181,6 +181,11 @@ impl BlockLookup for FilteredBlockLookup<'_> {
     }
 
     #[inline]
+    fn is_chunk_server_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.inner.is_chunk_server_loaded(world, pos)
+    }
+
+    #[inline]
     fn is_solid(&self, state: BlockState) -> bool {
         self.inner.is_solid(state)
     }

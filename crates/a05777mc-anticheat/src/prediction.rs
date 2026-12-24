@@ -120,7 +120,7 @@ const BLATANT_RESIDUAL_TRIGGER: f64 = 0.12;
 /// Strict prediction residual tolerance on knockback verification ticks.
 const KB_RESIDUAL_TOL: f64 = 0.015;
 /// Maximum number of base velocity candidates evaluated per tick (fixed stack array).
-const MAX_BASE_CANDIDATES: usize = 16;
+const MAX_BASE_CANDIDATES: usize = 20;
 
 // ---------------------------------------------------------------------------
 // Public API types
@@ -2840,7 +2840,7 @@ fn record_recently_consumed_kb(
 ) {
     player
         .recently_consumed_kbs
-        .retain(|&(_, _, _, ts)| now_ms.saturating_sub(ts) <= 1000);
+        .retain(|&(_, _, _, ts)| now_ms.saturating_sub(ts) <= 4_000);
     while player.recently_consumed_kbs.len() >= 8 {
         player.recently_consumed_kbs.pop_front();
     }
@@ -3354,15 +3354,16 @@ fn verify_knockbacks(
     for idx in (0..check_len).rev() {
         if remove_indices[idx] {
             if let Some(removed_kb) = player.pending_knockbacks.remove(idx) {
-                if matched.as_ref().is_some_and(|(m_idx, _)| *m_idx == idx) {
-                    record_recently_consumed_kb(
-                        player,
-                        removed_kb.vx,
-                        removed_kb.vy,
-                        removed_kb.vz,
-                        now_ms,
-                    );
-                }
+                // Record EVERY removed pending KB (both matched AND expired!) so a late
+                // `TransactionPong` arriving after jitter can never double-queue or double-flag
+                // the same knockback in `confirmed_kbs`.
+                record_recently_consumed_kb(
+                    player,
+                    removed_kb.vx,
+                    removed_kb.vy,
+                    removed_kb.vz,
+                    now_ms,
+                );
             }
         }
     }
@@ -3981,6 +3982,88 @@ pub fn predict_movement_tick(
             vz: 0.0,
             kind: BaseCandidateKind::PostTpZero,
         });
+    }
+
+    // First tick leaving an unloaded or freshly-streamed chunk-grace window: allow exact bounded
+    // velocity handoff from either client unloaded-chunk freeze `(0, 0, 0)` OR the previous tick's
+    // carried post-drag / post-gravity velocity, then consume the flag so tick 2+ stays strict.
+    let from_unloaded_chunk = player.prev_tick_unloaded_chunk;
+    player.prev_tick_unloaded_chunk = false;
+    player.prev_tick_unloaded_vy = 0.0;
+    if from_unloaded_chunk {
+        let (pvx, pvy, pvz) = player.velocity;
+        let g = if player.slow_falling_amplifier > 0 && pvy <= 0.0 {
+            MC_SLOW_FALLING_GRAVITY
+        } else {
+            MC_GRAVITY
+        };
+        let post_grav_vy = (pvy - g) * MC_GRAVITY_DRAG;
+        base_list.push(BaseVelCandidate {
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            kind: BaseCandidateKind::Normal,
+        });
+        if medium.in_water {
+            let water_vy = if input.protocol >= PROTOCOL_1_13 {
+                pvy * 0.8 - 0.005
+            } else {
+                pvy * 0.8 - 0.02
+            };
+            base_list.push(BaseVelCandidate {
+                vx: pvx * 0.8,
+                vy: water_vy,
+                vz: pvz * 0.8,
+                kind: BaseCandidateKind::Normal,
+            });
+            if input.protocol >= PROTOCOL_1_13 {
+                base_list.push(BaseVelCandidate {
+                    vx: pvx * 0.9,
+                    vy: pvy * 0.8,
+                    vz: pvz * 0.9,
+                    kind: BaseCandidateKind::Normal,
+                });
+            }
+        } else if was_on_ground {
+            base_list.push(BaseVelCandidate {
+                vx: 0.0,
+                vy: MC_GROUND_CARRIED_VY,
+                vz: 0.0,
+                kind: BaseCandidateKind::Normal,
+            });
+            base_list.push(BaseVelCandidate {
+                vx: pvx * primary_pre_slip,
+                vy: MC_GROUND_CARRIED_VY,
+                vz: pvz * primary_pre_slip,
+                kind: BaseCandidateKind::Normal,
+            });
+            base_list.push(BaseVelCandidate {
+                vx: pvx * MC_AIR_SLIP,
+                vy: MC_GROUND_CARRIED_VY,
+                vz: pvz * MC_AIR_SLIP,
+                kind: BaseCandidateKind::Normal,
+            });
+        } else {
+            let stone_slip = 0.6 * MC_AIR_SLIP;
+            base_list.push(BaseVelCandidate {
+                vx: pvx * MC_AIR_SLIP,
+                vy: post_grav_vy,
+                vz: pvz * MC_AIR_SLIP,
+                kind: BaseCandidateKind::Normal,
+            });
+            base_list.push(BaseVelCandidate {
+                vx: pvx * stone_slip,
+                vy: post_grav_vy,
+                vz: pvz * stone_slip,
+                kind: BaseCandidateKind::Normal,
+            });
+            base_list.push(BaseVelCandidate {
+                vx: pvx,
+                vy: post_grav_vy,
+                vz: pvz,
+                kind: BaseCandidateKind::Normal,
+            });
+        }
     }
 
     if had_003_uncertainty && (was_on_ground || input.has_position) {
@@ -4713,8 +4796,9 @@ pub fn predict_movement_tick(
     }
 
     // 4b. Exact 1.9+ (`protocol >= 107`) 1-tick silent apex / unloaded-resume packet omission:
-    //     When `|vy0| <= 0.035 && |v_horiz| <= 0.035` while airborne, a 1.9+ client silently skips
-    //     sending tick T (`dy1 = vy0`) and reports tick T+1 (`dy1 + dy2`) in one packet!
+    //     When `|vy0| <= 0.05 && |v_horiz| <= 0.035` while airborne, a 1.9+ / 1.21.4 client
+    //     silently skips sending tick T (`dy1 = vy0`) and reports tick T+1 (`dy1 + dy2`) in one
+    //     packet — including when the player holds WASD on the resume tick!
     if input.protocol >= PROTOCOL_1_9
         && input.has_position
         && !was_on_ground
@@ -4724,6 +4808,7 @@ pub fn predict_movement_tick(
         && !medium.in_ladder
         && vy0.abs() <= 0.05
         && vx0.hypot(vz0) <= 0.035
+        && best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL)
     {
         let g = if player.slow_falling_amplifier > 0 && vy0 <= 0.0 {
             MC_SLOW_FALLING_GRAVITY
@@ -4733,33 +4818,119 @@ pub fn predict_movement_tick(
         let vy1 = (vy0 - g) * MC_GRAVITY_DRAG;
         let vy2 = (vy1 - g) * MC_GRAVITY_DRAG;
         for (combined_dy, carried_vy) in [
-            (vy0 + vy1, vy2),         // 1 skipped apex tick: dy = vy0 + vy1
+            (vy0 + vy1, vy2),                         // 1 skipped apex tick: dy = vy0 + vy1
             (vy1 + vy2, (vy2 - g) * MC_GRAVITY_DRAG), // 1.17+ 2-tick summed post-apex fall
         ] {
-            let mut step = simulate_candidate(
-                &sim_ctx,
-                vx0,
-                combined_dy,
-                vz0,
-                0.0,
-                0.0,
-                false,
-                false,
-                0,
-                false,
-                0,
-            );
-            if !step.col.collided_y {
-                step.next_vy = carried_vy;
+            for &forward_raw in &[-1.0_f64, 0.0, 1.0] {
+                for &strafe_raw in &[-1.0_f64, 0.0, 1.0] {
+                    let can_lagged_air_sprint = sim_ctx.protocol < PROTOCOL_1_19_3
+                        && sim_ctx.prev_sprinting
+                        && (forward_raw != 0.0 || strafe_raw != 0.0);
+                    let can_sprint = (forward_raw > 0.0
+                        && !sim_ctx.sneaking
+                        && !sim_ctx.using_item_active)
+                        || can_lagged_air_sprint;
+                    let sprint_modes: &[bool] = if can_sprint { &[false, true] } else { &[false] };
+                    let diag_scales: &[f64] = if sim_ctx.protocol >= PROTOCOL_1_21_5
+                        && forward_raw != 0.0
+                        && strafe_raw != 0.0
+                    {
+                        &[1.0, std::f64::consts::FRAC_1_SQRT_2]
+                    } else {
+                        &[1.0]
+                    };
+                    for &diag_scale in diag_scales {
+                        let f_in = forward_raw * diag_scale;
+                        let s_in = strafe_raw * diag_scale;
+                        for &sprint in sprint_modes {
+                            let mut step = simulate_candidate(
+                                &sim_ctx,
+                                vx0,
+                                combined_dy,
+                                vz0,
+                                f_in,
+                                s_in,
+                                sprint,
+                                false,
+                                0,
+                                false,
+                                0,
+                            );
+                            if !step.col.collided_y {
+                                step.next_vy = carried_vy;
+                            }
+                            consider_eval(
+                                &mut best,
+                                step,
+                                BaseCandidateKind::UncertaintyZero,
+                                actual_dx,
+                                actual_dy,
+                                actual_dz,
+                            );
+                        }
+                    }
+                }
             }
-            consider_eval(
-                &mut best,
-                step,
-                BaseCandidateKind::UncertaintyZero,
-                actual_dx,
-                actual_dy,
-                actual_dz,
+        }
+        // Also model exact collision-resolved 2-tick apex recovery when tick T had small non-zero
+        // horizontal drift (`<= 0.035`), moving `(vx0, vy0, vz0)` on tick T and applying legal
+        // airborne WASD on tick T+1 with `(vx1, vy1, vz1)`.
+        if vx0.abs() > 1e-6 || vz0.abs() > 1e-6 {
+            let s1_col = resolve_entity_collision_versioned(
+                start_aabb,
+                vx0,
+                vy0,
+                vz0,
+                sim_ctx.step_height,
+                false,
+                sim_ctx.boxes,
+                sim_ctx.protocol,
             );
+            if !s1_col.collided_y {
+                let vx1 = if s1_col.collided_x {
+                    0.0
+                } else {
+                    vx0 * MC_AIR_SLIP
+                };
+                let vz1 = if s1_col.collided_z {
+                    0.0
+                } else {
+                    vz0 * MC_AIR_SLIP
+                };
+                let apex_ctx = SimContext {
+                    start_aabb: s1_col.final_aabb,
+                    ..sim_ctx
+                };
+                let mut apex_best: Option<BestEval> = None;
+                search_inputs_for_base_no_jump(
+                    &apex_ctx,
+                    BaseVelCandidate {
+                        vx: vx1,
+                        vy: vy1,
+                        vz: vz1,
+                        kind: BaseCandidateKind::UncertaintyZero,
+                    },
+                    actual_dx - s1_col.dx,
+                    actual_dy - s1_col.dy,
+                    actual_dz - s1_col.dz,
+                    attacked_this_tick,
+                    allow_web_exit,
+                    &mut apex_best,
+                );
+                if let Some(mut ab) = apex_best {
+                    ab.step.col.dx += s1_col.dx;
+                    ab.step.col.dy += s1_col.dy;
+                    ab.step.col.dz += s1_col.dz;
+                    consider_eval(
+                        &mut best,
+                        ab.step,
+                        BaseCandidateKind::UncertaintyZero,
+                        actual_dx,
+                        actual_dy,
+                        actual_dz,
+                    );
+                }
+            }
         }
     }
 

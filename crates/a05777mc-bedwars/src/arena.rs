@@ -2116,6 +2116,9 @@ impl ArenaRuntime {
             if server.player_world(*pid).as_deref() == Some(world.as_str()) {
                 self.transfer_epoch_bumps.push(*pid);
                 server.anticheat_exempt_ticks(*pid, 60);
+                if server.get_player(*pid).is_some_and(|p| p.invisible) {
+                    server.set_invisible(*pid, false);
+                }
                 let _ = server.teleport_player(*pid, spawn);
                 let _ = server.set_gamemode(*pid, GameMode::Survival);
                 server.set_health(*pid, 20.0, 20);
@@ -2385,6 +2388,9 @@ impl ArenaRuntime {
                 self.force_close_and_clear_inventory(pid, server);
                 self.transfer_epoch_bumps.push(pid);
                 server.anticheat_exempt_ticks(pid, 40);
+                if server.get_player(pid).is_some_and(|p| p.invisible) {
+                    server.set_invisible(pid, false);
+                }
                 let _ = server.teleport_player(pid, spawn);
                 let _ = server.set_gamemode(pid, GameMode::Survival);
                 server.set_health(pid, 20.0, 20);

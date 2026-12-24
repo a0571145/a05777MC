@@ -151,7 +151,12 @@ pub struct PlayerCheckData {
     pub blink_burst_buffer: f64,
     pub timer_pause_credit_ms: f64,
     pub timer_pause_credit_expires_ms: u64,
+    /// Total burst shortfall (ms) covered by `timer_pause_credit_ms` during the current contiguous burst.
+    pub timer_pause_burst_covered_ms: f64,
+    /// Total uncredited burst shortfall (ms) accumulated after pause credit ran out in the current burst.
+    pub timer_uncredited_burst_ms: f64,
     pub last_move_packet_ms: Option<u64>,
+    pub last_client_tick_end_ms: u64,
     pub last_seen_now_ms: u64,
     pub last_was_dup_posrot: bool,
     pub last_dup_posrot_ms: Option<u64>,
@@ -479,7 +484,10 @@ impl PlayerCheckData {
             blink_burst_buffer: 0.0,
             timer_pause_credit_ms: 0.0,
             timer_pause_credit_expires_ms: 0,
+            timer_pause_burst_covered_ms: 0.0,
+            timer_uncredited_burst_ms: 0.0,
             last_move_packet_ms: None,
+            last_client_tick_end_ms: 0,
             last_seen_now_ms: 0,
             last_was_dup_posrot: false,
             last_dup_posrot_ms: None,
@@ -921,8 +929,9 @@ impl PlayerCheckData {
         self.phase_buffer = 0.0;
         self.timer_balance_ms = self.timer_balance_ms.min(-150.0);
         self.blink_burst_buffer = 0.0;
-        self.timer_pause_credit_ms = 0.0;
-        self.timer_pause_credit_expires_ms = 0;
+        self.timer_pause_burst_covered_ms = 0.0;
+        self.timer_uncredited_burst_ms = 0.0;
+        self.last_client_tick_end_ms = 0;
         self.last_was_dup_posrot = false;
         self.last_dup_posrot_ms = None;
         self.unconfirmed_dup_posrot_ms = None;

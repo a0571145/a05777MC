@@ -6181,3 +6181,344 @@ fn bedwars_arena_npcs_use_mojang_signed_skins_for_shop_and_upgrades() {
 
     pm.disable_all();
 }
+
+#[test]
+fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    mock.attach_event_bus(Arc::clone(pm.events()));
+    mock.load_world("bw_lobby", std::path::Path::new("maps/bw_lobby"), "flat")
+        .unwrap();
+
+    let cfg = test_arena_config("spec_return");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg.clone()).unwrap();
+
+    let cfg_next = test_arena_config("spec_next");
+    seed_arena_world(&mock, &cfg_next);
+    bw.register_arena(cfg_next.clone()).unwrap();
+
+    // Observe the player's EXACT gamemode & invisibility at EventPriority::Lowest inside
+    // `transfer_player_world` (BEFORE `LobbyPlugin`'s Normal listener runs — matching what
+    // `sync_player_visibility_for_target` sees when sending `SpawnPlayer` to destination viewers).
+    let observed = Arc::new(parking_lot::Mutex::new(Vec::<(
+        Uuid,
+        String,
+        String,
+        GameMode,
+        bool,
+    )>::new()));
+    {
+        let obs = Arc::clone(&observed);
+        let m = Arc::clone(&mock);
+        pm.events().register::<PlayerWorldChangeEvent, _>(
+            "observer",
+            EventPriority::Lowest,
+            move |ev| {
+                let snap = m.get_player(ev.uuid).expect("player online during transfer");
+                obs.lock().push((
+                    ev.uuid,
+                    ev.from_world.clone(),
+                    ev.to_world.clone(),
+                    snap.gamemode,
+                    snap.invisible,
+                ));
+            },
+        );
+    }
+    // Simulate `LobbyPlugin` at EventPriority::Normal equipping the lobby hotbar & Adventure.
+    {
+        let m = Arc::clone(&mock);
+        pm.events().register::<PlayerWorldChangeEvent, _>(
+            "mock_lobby",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.to_world == "bw_lobby" {
+                    let _ = m.set_gamemode(ev.uuid, GameMode::Adventure);
+                    m.set_invisible(ev.uuid, false);
+                    m.clear_inventory(ev.uuid);
+                    m.set_player_slot(ev.uuid, 36, Some(ItemStack::new(345, 1, 0)));
+                }
+            },
+        );
+    }
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let charlie = add_test_player(&mock, 3, "Charlie");
+    for pid in [alice, bob, charlie] {
+        mock.transfer_player_world(pid, "bw_lobby", Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true));
+    }
+
+    // 1. Match reset path: eliminated Spectator (Bob) + invisible winner (Alice) return to bw_lobby
+    bw.join_arena(alice, "spec_return").unwrap();
+    bw.join_arena(bob, "spec_return").unwrap();
+    bw.force_start("spec_return").unwrap();
+
+    // Alice drinks Invisibility Potion and keeps it active through victory
+    mock.set_player_slot(alice, 36, Some(ItemStack::new(373, 1, 8238)));
+    let mut consume_invis = PlayerItemConsumeEvent {
+        uuid: alice,
+        slot: 36,
+        item: ItemStack::new(373, 1, 8238),
+        cancelled: false,
+    };
+    pm.events().fire(&mut consume_invis);
+    assert!(mock.get_player(alice).unwrap().invisible);
+
+    // Alice breaks Bob's bed and final-kills Bob -> Bob enters Spectator, match enters Ending
+    let bob_team = bw.player_team(bob).unwrap();
+    let bob_bed_foot = cfg
+        .teams
+        .iter()
+        .find(|t| t.color == bob_team)
+        .unwrap()
+        .bed_foot
+        .to_block_pos();
+    let mut break_bed = BlockBreakEvent {
+        uuid: alice,
+        pos: bob_bed_foot,
+        previous_state: BlockState::new(26, 0),
+        cancelled: false,
+    };
+    pm.events().fire(&mut break_bed);
+    assert!(!break_bed.is_cancelled());
+
+    let mut void_fall = PlayerMoveEvent {
+        uuid: bob,
+        from: Location::new(0.5, 40.0, 0.5, 0.0, 0.0, false),
+        to: Location::new(0.5, 30.0, 0.5, 0.0, 0.0, false),
+        cancelled: false,
+    };
+    pm.events().fire(&mut void_fall);
+    assert_eq!(mock.get_player(bob).unwrap().gamemode, GameMode::Spectator);
+    assert_eq!(bw.get_arena("spec_return").unwrap().state, ArenaState::Ending);
+
+    observed.lock().clear();
+    mock.clear_recorded();
+    let mut tick = 0_u64;
+    // Tick 6s (120 ticks) -> perform_reset returns both Bob (Spectator) and Alice (invisible) to bw_lobby
+    tick_n(&pm, &mock, &mut tick, 120);
+    assert_eq!(bw.get_arena("spec_return").unwrap().state, ArenaState::Waiting);
+
+    {
+        let obs = observed.lock();
+        let bob_return = obs
+            .iter()
+            .find(|(u, _, to, _, _)| *u == bob && to == "bw_lobby")
+            .expect("Bob must transfer back to bw_lobby on match reset");
+        assert_eq!(
+            bob_return.3,
+            GameMode::Adventure,
+            "eliminated Spectator must exit Spectator BEFORE transfer_player_world to bw_lobby"
+        );
+        assert!(
+            !bob_return.4,
+            "eliminated Spectator must not be invisible during transfer_player_world to bw_lobby"
+        );
+
+        let alice_return = obs
+            .iter()
+            .find(|(u, _, to, _, _)| *u == alice && to == "bw_lobby")
+            .expect("Alice must transfer back to bw_lobby on match reset");
+        assert_eq!(
+            alice_return.3,
+            GameMode::Adventure,
+            "returning winner must already be Adventure during transfer_player_world to bw_lobby"
+        );
+        assert!(
+            !alice_return.4,
+            "invisibility-potion winner must have invisible cleared BEFORE transfer_player_world to bw_lobby"
+        );
+    }
+    // Simulated LobbyPlugin hotbar compass (slot 36) must survive intact after execute_effects
+    for pid in [alice, bob] {
+        assert_eq!(
+            mock.get_player_inventory(pid)[36]
+                .as_ref()
+                .map(|s| s.item_id),
+            Some(345),
+            "LobbyPlugin hotbar compass must not be wiped after transfer_player_world"
+        );
+        assert_eq!(mock.get_player(pid).unwrap().gamemode, GameMode::Adventure);
+        assert!(!mock.get_player(pid).unwrap().invisible);
+    }
+
+    // 2. External spectator entering arena (must arrive as Spectator), then leaving to bw_lobby
+    //    (must exit Spectator & invisible BEFORE transfer_player_world)
+    bw.join_arena(alice, "spec_return").unwrap();
+    bw.join_arena(bob, "spec_return").unwrap();
+    bw.force_start("spec_return").unwrap();
+
+    observed.lock().clear();
+    bw.spectate_arena(charlie, "spec_return").unwrap();
+    {
+        let obs = observed.lock();
+        let charlie_enter = obs
+            .iter()
+            .find(|(u, _, to, _, _)| *u == charlie && to == &cfg.world_name)
+            .expect("Charlie must transfer into arena to spectate");
+        assert_eq!(
+            charlie_enter.3,
+            GameMode::Spectator,
+            "spectator entering arena must already be Spectator during transfer_player_world"
+        );
+        assert!(!charlie_enter.4);
+    }
+
+    // Even if spectator somehow became flagged invisible, leaving clears both before transfer
+    mock.set_invisible(charlie, true);
+    observed.lock().clear();
+    bw.leave_arena(charlie).unwrap();
+    {
+        let obs = observed.lock();
+        let charlie_leave = obs
+            .iter()
+            .find(|(u, _, to, _, _)| *u == charlie && to == "bw_lobby")
+            .expect("Charlie must transfer back to bw_lobby on /bw leave");
+        assert_eq!(
+            charlie_leave.3,
+            GameMode::Adventure,
+            "spectator leaving via /bw leave must exit Spectator BEFORE transfer_player_world"
+        );
+        assert!(
+            !charlie_leave.4,
+            "spectator leaving via /bw leave must clear invisible BEFORE transfer_player_world"
+        );
+    }
+
+    // 3. Spectator joining another arena's waiting lobby directly (/bw join spec_next)
+    bw.spectate_arena(charlie, "spec_return").unwrap();
+    assert_eq!(mock.get_player(charlie).unwrap().gamemode, GameMode::Spectator);
+    observed.lock().clear();
+    bw.join_arena(charlie, "spec_next").unwrap();
+    {
+        let obs = observed.lock();
+        let charlie_join_next = obs
+            .iter()
+            .find(|(u, _, to, _, _)| *u == charlie && to == &cfg_next.world_name)
+            .expect("Charlie must transfer to spec_next waiting lobby");
+        assert_eq!(
+            charlie_join_next.3,
+            GameMode::Adventure,
+            "Spectator joining another arena must exit Spectator BEFORE transfer_player_world"
+        );
+        assert!(!charlie_join_next.4);
+    }
+
+    // 4. Active player drinking Invisibility Potion then leaving mid-match via /bw leave
+    mock.set_player_slot(alice, 36, Some(ItemStack::new(373, 1, 8238)));
+    let mut consume_invis2 = PlayerItemConsumeEvent {
+        uuid: alice,
+        slot: 36,
+        item: ItemStack::new(373, 1, 8238),
+        cancelled: false,
+    };
+    pm.events().fire(&mut consume_invis2);
+    assert!(mock.get_player(alice).unwrap().invisible);
+    observed.lock().clear();
+    bw.leave_arena(alice).unwrap();
+    {
+        let obs = observed.lock();
+        let alice_leave = obs
+            .iter()
+            .find(|(u, _, to, _, _)| *u == alice && to == "bw_lobby")
+            .expect("Alice must transfer to bw_lobby on mid-match /bw leave");
+        assert_eq!(alice_leave.3, GameMode::Adventure);
+        assert!(
+            !alice_leave.4,
+            "invisible player leaving mid-match must clear invisible BEFORE transfer_player_world"
+        );
+    }
+
+    pm.disable_all();
+}
+
+#[test]
+fn spectator_superseded_by_force_start_exits_spectator_before_transfer_and_receives_survival_kit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    mock.attach_event_bus(Arc::clone(pm.events()));
+    mock.load_world("bw_lobby", std::path::Path::new("maps/bw_lobby"), "flat")
+        .unwrap();
+
+    let cfg = test_arena_config("spec_start_fallback");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg.clone()).unwrap();
+
+    let observed = Arc::new(parking_lot::Mutex::new(Vec::<(
+        Uuid,
+        String,
+        GameMode,
+        bool,
+    )>::new()));
+    let force_override_to_creative = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let obs = Arc::clone(&observed);
+        let m = Arc::clone(&mock);
+        let override_flag = Arc::clone(&force_override_to_creative);
+        pm.events().register::<PlayerWorldChangeEvent, _>(
+            "observer",
+            EventPriority::Lowest,
+            move |ev| {
+                let snap = m.get_player(ev.uuid).expect("player online during transfer");
+                obs.lock()
+                    .push((ev.uuid, ev.to_world.clone(), snap.gamemode, snap.invisible));
+                if override_flag.load(Ordering::Relaxed) && ev.to_world == "bw_lobby" {
+                    let _ = m.set_gamemode(ev.uuid, GameMode::Creative);
+                }
+            },
+        );
+    }
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    bw.join_arena(alice, "spec_start_fallback").unwrap();
+    bw.join_arena(bob, "spec_start_fallback").unwrap();
+
+    // Simulate Bob still being in another world as an invisible Spectator when `force_start` runs
+    // -> `start_match` emits a fallback `TransferWorld` with `gamemode: Some(GameMode::Survival)`.
+    mock.transfer_player_world(bob, "world", Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true));
+    mock.set_gamemode(bob, GameMode::Spectator).unwrap();
+    mock.set_invisible(bob, true);
+    mock.clear_inventory(bob);
+    observed.lock().clear();
+
+    bw.force_start("spec_start_fallback").unwrap();
+    {
+        let obs = observed.lock();
+        let bob_start = obs
+            .iter()
+            .find(|(u, to, _, _)| *u == bob && to == &cfg.world_name)
+            .expect("Bob must transfer into arena via start_match fallback");
+        assert_eq!(
+            bob_start.2,
+            GameMode::Adventure,
+            "Spectator superseded by start_match must exit Spectator via safe Adventure before transfer (neither Spectator nor premature Survival)"
+        );
+        assert!(
+            !bob_start.3,
+            "invisibility must be cleared before start_match fallback transfer"
+        );
+    }
+    assert_eq!(mock.get_player(bob).unwrap().gamemode, GameMode::Survival);
+    assert!(!mock.get_player(bob).unwrap().invisible);
+    assert!(
+        mock.get_player_inventory(bob)
+            .into_iter()
+            .flatten()
+            .any(|s| s.item_id == 268),
+        "Bob must receive Wooden Sword spawn kit after start_match fallback transfer"
+    );
+
+    // Also verify post-transfer verification restores Adventure if a listener overrode gamemode
+    force_override_to_creative.store(true, Ordering::Relaxed);
+    bw.leave_arena(bob).unwrap();
+    assert_eq!(
+        mock.get_player(bob).unwrap().gamemode,
+        GameMode::Adventure,
+        "post-transfer verification must restore Adventure if a world-change listener mutated gamemode"
+    );
+
+    pm.disable_all();
+}

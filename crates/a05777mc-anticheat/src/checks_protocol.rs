@@ -40,10 +40,17 @@ pub const TIMER_TRIGGER_BALANCE_MS: f64 = 220.0;
 pub const TIMER_DRAIN_MS: f64 = 140.0;
 /// Minimum inter-packet silence (ms) recognized as a client GC freeze or network stall.
 pub const TIMER_PAUSE_GAP_MS: u64 = 150;
-/// Hard cap on accumulated GC-freeze / WiFi-RTO pause credit (ms), blocking multi-second Blink banking.
-pub const TIMER_MAX_PAUSE_CREDIT_MS: f64 = 1800.0;
+/// Hard cap on accumulated GC-freeze / WiFi-RTO / TCP-relay pause credit (ms), blocking multi-second Blink banking.
+pub const TIMER_MAX_PAUSE_CREDIT_MS: f64 = 1900.0;
+/// Maximum uncredited RTT-drop spillover (ms) tolerated at the tail of a pause-covered burst
+/// before Blink's unpaused packet-count check engages (`timer_balance_ms` still charges every ms).
+const BLINK_PAUSE_TAIL_JITTER_MS: f64 = 150.0;
 /// Lifetime (ms) of pause credit after the post-freeze packet arrives.
-pub const TIMER_PAUSE_CREDIT_TTL_MS: u64 = 2500;
+pub const TIMER_PAUSE_CREDIT_TTL_MS: u64 = 3000;
+/// Gentle unused pause-credit decay (ms) on steady normal ticks (`40..=75ms`) so a brief stall
+/// cannot grant multi-second immunity to `PostPacket` or `AutoClicker`, without wiping credit
+/// on slow jittered relay ticks (`76..149ms`).
+const TIMER_PAUSE_CREDIT_STEADY_DRAIN_MS: f64 = 20.0;
 /// Gentle positive balance leak (ms) applied on steady ticks (`45..=55ms`) to absorb harmless
 /// `+0.5%` hardware clock skew without hiding `>= 1.03x` Timer cheats.
 const TIMER_CLOCK_SKEW_LEAK_MS: f64 = 0.4;
@@ -75,15 +82,15 @@ pub const BLINK_MAX_PACKETS_IN_WINDOW: usize = 25;
 /// Position-bearing packet count inside [`BLINK_WINDOW_MS`] without pause credit that triggers Blink.
 pub const BLINK_MAX_MOVING_PACKETS_IN_WINDOW: usize = 20;
 /// Position-bearing packet count inside [`BLINK_WINDOW_MS`] that triggers Blink even under pause credit.
-const BLINK_MAX_PAUSED_MOVING_PACKETS_IN_WINDOW: usize = 38;
+const BLINK_MAX_PAUSED_MOVING_PACKETS_IN_WINDOW: usize = 55;
 /// Accumulated excess burst tick-time (ms) triggering instant zero-buffer Blink detection.
-pub const BLINK_MAX_BURST_EXCESS_MS: f64 = 2000.0;
-/// Lower bound (ms) of medium burst excess tracked in `blink_burst_buffer` (requires repeated bursts).
+pub const BLINK_MAX_BURST_EXCESS_MS: f64 = 3000.0;
+/// Lower bound (ms) of medium uncredited burst excess tracked in `blink_burst_buffer` (requires repeated bursts).
 const BLINK_SOFT_BURST_EXCESS_MS: f64 = 700.0;
-/// Accumulated `blink_burst_buffer` threshold triggering `Timer (Blink)` on repeated freezes.
-const BLINK_BURST_TRIGGER_BUFFER: f64 = 2.0;
+/// Accumulated `blink_burst_buffer` threshold triggering `Timer (Blink)` on repeated uncredited freezes.
+const BLINK_BURST_TRIGGER_BUFFER: f64 = 1.9;
 /// Per-clean-tick decay applied to `blink_burst_buffer` once outside a soft burst window.
-const BLINK_BURST_CLEAN_TICK_DECAY: f64 = 0.01;
+const BLINK_BURST_CLEAN_TICK_DECAY: f64 = 0.025;
 /// Maximum number of timestamps retained in `move_tick_timestamps_ms` during bursts.
 const MAX_BURST_TIMESTAMPS: usize = 80;
 /// Normal steady-state retention length in `move_tick_timestamps_ms` (preserves 20-tick span).
@@ -348,6 +355,8 @@ pub fn check_timer(
         player.timer_pause_credit_ms =
             (player.timer_pause_credit_ms + credit).min(TIMER_MAX_PAUSE_CREDIT_MS);
         player.timer_pause_credit_expires_ms = now_ms.saturating_add(TIMER_PAUSE_CREDIT_TTL_MS);
+        player.timer_pause_burst_covered_ms = 0.0;
+        player.timer_uncredited_burst_ms = 0.0;
         // Clamp balance change on the pause gap strictly to 0.0 (no double-dipping!).
     } else if now_ms <= player.timer_pause_credit_expires_ms
         && player.timer_pause_credit_ms > 0.0
@@ -360,6 +369,8 @@ pub fn check_timer(
             player.timer_pause_credit_expires_ms = 0;
         }
         let rem_delta = shortfall - used;
+        player.timer_pause_burst_covered_ms += used;
+        player.timer_uncredited_burst_ms += rem_delta;
         pause_credit_covered = rem_delta <= 1e-9;
         player.timer_balance_ms =
             (player.timer_balance_ms + rem_delta).clamp(TIMER_BALANCE_MIN_MS, TIMER_BALANCE_MAX_MS);
@@ -367,17 +378,21 @@ pub fn check_timer(
         let delta = TIMER_TICK_MS - (elapsed as f64);
         player.timer_balance_ms =
             (player.timer_balance_ms + delta).clamp(TIMER_BALANCE_MIN_MS, TIMER_BALANCE_MAX_MS);
+        if elapsed < 40 && delta > 0.0 {
+            player.timer_uncredited_burst_ms += delta;
+        }
         // Gentle positive leak on normal steady ticks (`45..=55ms`) so `+0.5%` hardware clock
         // skew never creeps to `220ms`, while `>= 1.03x` Timer (`+1.5ms/tick`) still triggers.
         if (45..=55).contains(&elapsed) && player.timer_balance_ms > 0.0 {
             player.timer_balance_ms =
                 (player.timer_balance_ms - TIMER_CLOCK_SKEW_LEAK_MS).max(0.0);
         }
-        // Drain unused pause credit during normal non-paused ticks so a single brief stall
-        // cannot grant multi-second immunity to `PostPacket` or `AutoClicker`.
-        if elapsed >= 40 && player.timer_pause_credit_ms > 0.0 {
+        // Gently drain unused pause credit on steady normal ticks (`40..=75ms`) so a brief stall
+        // cannot grant multi-second immunity to `PostPacket` or `AutoClicker`, without wiping
+        // earned credit by full `elapsed` or draining on slow/jittered relay ticks (`76..149ms`).
+        if (40..=POST_PACKET_MAX_PREV_DT_MS).contains(&elapsed) && player.timer_pause_credit_ms > 0.0 {
             player.timer_pause_credit_ms =
-                (player.timer_pause_credit_ms - (elapsed as f64)).max(0.0);
+                (player.timer_pause_credit_ms - TIMER_PAUSE_CREDIT_STEADY_DRAIN_MS).max(0.0);
             if player.timer_pause_credit_ms == 0.0 {
                 player.timer_pause_credit_expires_ms = 0;
             }
@@ -406,14 +421,27 @@ pub fn check_timer(
 
     // 4. Blink / freeze-burst detector:
     //    (a) >= 25 movement packets in 100ms without pause credit covering the burst, OR
-    //    (b) > 2000ms accumulated excess burst tick-time (instant trigger), OR
-    //    (c) repeated 700..=2000ms burst episodes (`blink_burst_buffer >= 2.0`), OR
-    //    (d) moving burst: >= 20 position packets in 100ms when unpaused, or >= 38 (or
-    //        `blink_burst_buffer >= 2.0`) while pause credit covers the catch-up.
+    //    (b) > 3000ms accumulated excess burst tick-time (instant trigger), OR
+    //    (c) repeated uncredited (`!pause_covers`) 700..=3000ms burst episodes (`blink_burst_buffer >= 1.9`), OR
+    //    (d) moving burst: >= 20 position packets in 100ms when unpaused, or >= 55 (or
+    //        `blink_burst_buffer >= 1.9`) while pause credit covers the catch-up.
     let (count_100ms, burst_excess_ms) =
         inspect_blink_window(&player.move_tick_timestamps_ms, now_ms);
-    let crossed_soft_blink = !dup_posrot_credited
-        && elapsed < 35
+    if !dup_posrot_credited
+        && (40..TIMER_PAUSE_GAP_MS).contains(&elapsed)
+        && count_100ms < BLINK_MAX_MOVING_PACKETS_IN_WINDOW
+    {
+        player.timer_pause_burst_covered_ms = 0.0;
+        player.timer_uncredited_burst_ms = 0.0;
+    }
+    let pause_tail_grace = player.timer_pause_burst_covered_ms > 0.0
+        && player.timer_uncredited_burst_ms <= BLINK_PAUSE_TAIL_JITTER_MS;
+    let pause_covers = pause_credit_covered
+        || pause_tail_grace
+        || (player.timer_pause_credit_ms > 0.0 && now_ms <= player.timer_pause_credit_expires_ms);
+    let in_burst_tick = !dup_posrot_credited && elapsed < 35;
+    let crossed_soft_blink = in_burst_tick
+        && !pause_covers
         && count_100ms >= 4
         && (BLINK_SOFT_BURST_EXCESS_MS..=BLINK_MAX_BURST_EXCESS_MS).contains(&burst_excess_ms)
         && prev_burst_excess_ms < BLINK_SOFT_BURST_EXCESS_MS;
@@ -427,13 +455,13 @@ pub fn check_timer(
             (player.blink_burst_buffer - BLINK_BURST_CLEAN_TICK_DECAY).max(0.0);
     }
 
-    let pause_covers = pause_credit_covered
-        || (player.timer_pause_credit_ms > 0.0 && now_ms <= player.timer_pause_credit_expires_ms);
-    let unpaused_burst = count_100ms >= BLINK_MAX_PACKETS_IN_WINDOW && !pause_covers;
-    let oversized_burst = burst_excess_ms > BLINK_MAX_BURST_EXCESS_MS;
+    let unpaused_burst =
+        in_burst_tick && count_100ms >= BLINK_MAX_PACKETS_IN_WINDOW && !pause_covers;
+    let oversized_burst = in_burst_tick && burst_excess_ms > BLINK_MAX_BURST_EXCESS_MS;
     let soft_blink_triggered =
         crossed_soft_blink && player.blink_burst_buffer >= BLINK_BURST_TRIGGER_BUFFER;
-    let moving_burst = has_position
+    let moving_burst = in_burst_tick
+        && has_position
         && if pause_covers {
             count_100ms >= BLINK_MAX_PAUSED_MOVING_PACKETS_IN_WINDOW
                 || (count_100ms >= BLINK_MAX_MOVING_PACKETS_IN_WINDOW
@@ -446,6 +474,8 @@ pub fn check_timer(
         player.move_tick_timestamps_ms.push_back(now_ms);
         player.timer_pause_credit_ms = 0.0;
         player.timer_pause_credit_expires_ms = 0;
+        player.timer_pause_burst_covered_ms = 0.0;
+        player.timer_uncredited_burst_ms = 0.0;
         player.blink_burst_buffer = 0.0;
         if player.timer_balance_ms >= TIMER_TRIGGER_BALANCE_MS {
             player.timer_balance_ms = (player.timer_balance_ms - TIMER_DRAIN_MS).min(80.0);
@@ -1920,7 +1950,9 @@ mod tests {
 
     #[test]
     fn c4_blink_single_900ms_wifi_rto_zero_fp_and_repeated_or_2500ms_caught() {
-        // 1. Single 900ms WiFi TCP RTO burst (18 queued packets, 1ms apart) -> ZERO Blink/Timer VL!
+        // 1. Pause-covered 900ms WiFi / TCP-relay RTO bursts (18 queued packets, 1ms apart,
+        //    overall rate <= 1.0x) must produce ZERO Blink/Timer VL and ZERO `blink_burst_buffer`
+        //    accumulation even when repeated across a jittery L4 relay!
         let mut wifi = make_player(765);
         let mut t = 1000u64;
         for _ in 0..5 {
@@ -1928,66 +1960,65 @@ mod tests {
             t += 50;
         }
         wifi.timer_balance_ms = 0.0;
-        t += 850; // 900ms silence -> 850ms pause credit
-        assert!(check_timer(&mut wifi, t, true, false, 765).is_none());
-        assert!((wifi.timer_pause_credit_ms - 850.0).abs() < 1e-6);
-        for i in 0..17 {
-            t += 1;
-            let res = check_timer(&mut wifi, t, true, false, 765);
-            assert!(
-                res.is_none(),
-                "single 900ms WiFi TCP RTO burst false-flagged at pkt #{i}: {res:?}"
-            );
-        }
-        assert!(
-            (wifi.blink_burst_buffer - 1.0).abs() < 1e-6,
-            "single 900ms burst should record exactly 1.0 in blink_burst_buffer, got {}",
-            wifi.blink_burst_buffer
-        );
-
-        // 5 seconds (100 clean ticks) of steady play decays blink_burst_buffer by >= 0.5
-        for _ in 0..100 {
-            t += 50;
+        for burst in 0..3 {
+            t += 850; // 900ms silence -> 850ms pause credit covering all 17 catch-up packets
             assert!(check_timer(&mut wifi, t, true, false, 765).is_none());
+            for i in 0..17 {
+                t += 1;
+                let res = check_timer(&mut wifi, t, true, false, 765);
+                assert!(
+                    res.is_none(),
+                    "pause-covered 900ms TCP relay burst #{burst} false-flagged at pkt #{i}: {res:?}"
+                );
+            }
+            assert_eq!(
+                wifi.blink_burst_buffer, 0.0,
+                "pause-covered relay burst must not accumulate blink_burst_buffer"
+            );
+            for _ in 0..6 {
+                t += 50;
+                assert!(check_timer(&mut wifi, t, true, false, 765).is_none());
+            }
         }
-        assert!(
-            wifi.blink_burst_buffer <= 0.5,
-            "5s clean play must decay blink_burst_buffer by >= 0.5, got {}",
-            wifi.blink_burst_buffer
-        );
 
-        // 2. Repeated 900ms Blink freezes -> STILL FLAGGED on 2nd burst!
+        // 2. Repeated UNCREDITED (`!pause_covers`) bursts (>= 700ms excess without pause gap) ->
+        //    STILL FLAGGED as `Timer (Blink)` on the 2nd burst!
         let mut rep = make_player(765);
         let mut rt = 1000u64;
-        assert!(check_timer(&mut rep, rt, true, false, 765).is_none());
-        rep.timer_balance_ms = 0.0;
+        assert!(check_timer(&mut rep, rt, false, false, 765).is_none());
         let mut caught_repeated = false;
         for burst in 0..2 {
-            rt += 900;
-            assert!(check_timer(&mut rep, rt, true, false, 765).is_none());
-            for _ in 0..17 {
-                rt += 1;
-                if let Some(f) = check_timer(&mut rep, rt, true, false, 765) {
+            // Reset balance headroom cleanly without granting pause credit (`timer_pause_credit_ms == 0`).
+            rep.timer_balance_ms = TIMER_BALANCE_MIN_MS;
+            // Send 18 non-position packets at 4ms spacing (burst_excess = 17*50 - 68 = 782ms >= 700ms,
+            // count_100ms <= 19 < 25) with zero pause credit!
+            for _ in 0..18 {
+                rt += 4;
+                if let Some(f) = check_timer(&mut rep, rt, false, false, 765) {
                     if f.detail_en.contains("Blink") {
                         assert_eq!(f.check, CheckType::Timer);
                         assert!((f.vl - 3.0).abs() < 1e-9);
-                        assert_eq!(burst, 1, "must not flag on 1st 900ms burst");
+                        assert_eq!(burst, 1, "must not flag soft uncredited Blink on 1st burst");
                         caught_repeated = true;
                         break;
                     }
                 }
             }
-            // Brief 300ms normal ticks between Blink freezes
             if !caught_repeated {
-                for _ in 0..6 {
+                // Advance 21 normal 50ms ticks (1050ms) so burst 1 scrolls out of the 1000ms window
+                // and re-arms the rising edge before burst 2 arrives.
+                for _ in 0..21 {
                     rt += 50;
-                    assert!(check_timer(&mut rep, rt, true, false, 765).is_none());
+                    let _ = check_timer(&mut rep, rt, false, false, 765);
                 }
             }
         }
-        assert!(caught_repeated, "repeated 900ms Blink freezes must trigger Blink");
+        assert!(
+            caught_repeated,
+            "repeated uncredited (!pause_covers) soft Blink bursts must still trigger Blink"
+        );
 
-        // 3. Single 2500ms Blink freeze (> 2000ms excess) -> STILL FLAGGED immediately!
+        // 3. Single 2500ms Blink freeze (> 2000ms pause credit cap) -> STILL FLAGGED immediately!
         let mut big = make_player(765);
         let mut bt = 1000u64;
         assert!(check_timer(&mut big, bt, true, false, 765).is_none());

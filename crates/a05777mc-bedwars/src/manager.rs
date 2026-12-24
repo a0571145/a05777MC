@@ -28,7 +28,8 @@ use a05777mc_plugin::{
     AuthApi, Cancellable, DamageCause, EventBus, ServerHandle, ServiceRegistry,
 };
 use a05777mc_types::{
-    BlockPos, BlockState, ChatComponent, Direction, EntityId, ItemStack, Location, ServerLanguage,
+    BlockPos, BlockState, ChatComponent, Direction, EntityId, GameMode, ItemStack, Location,
+    ServerLanguage,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -306,8 +307,44 @@ impl BedwarsManager {
                         self.server.close_window(uuid, 0);
                         self.server.clear_inventory(uuid);
                     }
-                    if gamemode == Some(a05777mc_types::GameMode::Spectator) {
-                        let _ = self.server.set_gamemode(uuid, a05777mc_types::GameMode::Spectator);
+                    // Guarantee no player ever enters a destination world (e.g. `bw_lobby` or a
+                    // new match) still flagged invisible from a BedWars invisibility potion.
+                    if self.server.get_player(uuid).is_some_and(|p| p.invisible) {
+                        self.server.set_invisible(uuid, false);
+                    }
+                    // Determine whether gamemode must be applied BEFORE `transfer_player_world`:
+                    // - Entering as `Spectator`: must be `Spectator` before spawning in arena.
+                    // - Returning to a non-waiting destination in `Adventure` (e.g. `bw_lobby`):
+                    //   switch to `Adventure` before transfer so destination viewers never receive
+                    //   `PlayerInfoUpdate(Spectator)` + `SpawnPlayer` (translucent/head-only on
+                    //   1.21.4) and cross-world `Respawn` packets carry `Adventure` immediately.
+                    // - Leaving `Spectator` for any other non-Spectator target (waiting lobby or
+                    //   `start_match` fallback `Survival`): exit `Spectator` via safe `Adventure`
+                    //   before transfer (never granting `Survival` block-breaking in the old world),
+                    //   then apply the final target gamemode after transfer once `is_valid()`.
+                    let pre_gamemode = match gamemode {
+                        Some(GameMode::Spectator) => Some(GameMode::Spectator),
+                        Some(GameMode::Adventure) if !only_in_lobby_state => {
+                            Some(GameMode::Adventure)
+                        }
+                        Some(_)
+                            if self
+                                .server
+                                .get_player(uuid)
+                                .is_some_and(|p| p.gamemode == GameMode::Spectator) =>
+                        {
+                            Some(GameMode::Adventure)
+                        }
+                        _ => None,
+                    };
+                    if let Some(pre_gm) = pre_gamemode {
+                        if !is_valid() {
+                            continue;
+                        }
+                        let _ = self.server.set_gamemode(uuid, pre_gm);
+                    }
+                    if !is_valid() {
+                        continue;
                     }
                     self.server.transfer_player_world(uuid, &world, location);
                     // Re-verify transfer sequence after world transfer so a stale waiting transfer
@@ -319,7 +356,14 @@ impl BedwarsManager {
                         continue;
                     }
                     if let Some(gm) = gamemode {
-                        if gm != a05777mc_types::GameMode::Spectator {
+                        let needs_post_gm = match pre_gamemode {
+                            Some(pre) if pre == gm => self
+                                .server
+                                .get_player(uuid)
+                                .is_some_and(|p| p.gamemode != gm),
+                            _ => true,
+                        };
+                        if needs_post_gm {
                             let _ = self.server.set_gamemode(uuid, gm);
                         }
                     }

@@ -15,22 +15,22 @@
 https://github.com/user-attachments/assets/286eecde-56d6-4b74-a293-28a5584f0540
 
 > **公开测试服：** 任意 Java 版 **1.8.9–26.4.1+** 客户端直连 `test.rustmc.dev`  
-> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.75`）：** 官方镜像 [dl.m.rustmc.dev](https://dl.m.rustmc.dev/v0.0.75/)（Linux 13.9 MiB / Windows 25.8 MiB）· [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) 备用
+> **项目官网：** [rustmc.dev](https://rustmc.dev) · **预编译发行包（`v0.0.75-1`）：** 官方镜像 [dl.m.rustmc.dev](https://dl.m.rustmc.dev/v0.0.75-1/)（Linux 13.9 MiB / Windows 25.8 MiB）· [GitHub Releases](https://github.com/a0571145/a05777MC/releases/latest) 备用
 
 ---
 
 ## 快速开始
 
-下载 `v0.0.75` 预编译包即可运行，无需 JVM 或 ViaVersion（包内含 `a05777mc-server`、默认启用的 7 个玩法/大厅/登录插件、`plugins-cdylib/` 下全部 8 个动态库、主大厅和 18 张原创起床战争地图）：
+下载 `v0.0.75-1` 预编译包即可运行，无需 JVM 或 ViaVersion（包内含 `a05777mc-server`、默认启用的 7 个玩法/大厅/登录插件、`plugins-cdylib/` 下全部 8 个动态库、主大厅和 18 张原创起床战争地图）：
 
 ```bash
 # Linux x86_64（单压缩包 13.9 MiB）
-curl -LO https://dl.m.rustmc.dev/v0.0.75/a05777mc-v0.0.75-linux-x86_64.tar.gz
-tar -xzf a05777mc-v0.0.75-linux-x86_64.tar.gz && cd a05777mc-v0.0.75-linux-x86_64
+curl -LO https://dl.m.rustmc.dev/v0.0.75-1/a05777mc-v0.0.75-1-linux-x86_64.tar.gz
+tar -xzf a05777mc-v0.0.75-1-linux-x86_64.tar.gz && cd a05777mc-v0.0.75-1-linux-x86_64
 ./start.sh       # 默认简体中文；英文界面运行 ./start-en.sh
 ```
 
-Windows 直接下载 [`a05777mc-v0.0.75-windows-x86_64.zip`](https://dl.m.rustmc.dev/v0.0.75/a05777mc-v0.0.75-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
+Windows 直接下载 [`a05777mc-v0.0.75-1-windows-x86_64.zip`](https://dl.m.rustmc.dev/v0.0.75-1/a05777mc-v0.0.75-1-windows-x86_64.zip)，解压后双击 `start.bat`（英文模式运行 `start-en.bat`）即可开服。
 
 > **提示：** 预编译包内默认配置为 `online_mode = false` 方便本地测试，独立离线模式下内置登录插件 `a05777mc-auth` 默认启用（支持 `/register` 与 `/login`，可在 `config/auth.toml` 调整或通过 `--no-auth` 关闭）。公网开服如使用正版校验，请将 `server.toml` 里的 `[network] online_mode` 改为 `true`（已内置 Mojang 正版会话校验与纯 Rust 26.4+ X25519 登录加密；正版模式以及 BungeeCord / Velocity 代理模式下 `a05777mc-auth` 会自动停用，除非在 `config/auth.toml` 中显式开启）。
 
@@ -40,7 +40,7 @@ Windows 直接下载 [`a05777mc-v0.0.75-windows-x86_64.zip`](https://dl.m.rustmc
 
 大多数 1.8.9 起床战争服现在还在用老版本 Java 核心叠 ViaVersion 代理、塞一堆重型插件和第三方搬运地图。`a05777MC` 内部物理、方块和战斗判定按 **Minecraft 1.8.9（Protocol 47）** 实现，跨版本差异都在连接层翻译。
 
-| 对比项 | a05777MC（`v0.0.75`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
+| 对比项 | a05777MC（`v0.0.75-1`，Rust + Tokio） | 传统 Paper / Spigot 1.8.8 + ViaVersion + 起床插件 |
 | :--- | :--- | :--- |
 | **200 人内存占用** | `59.24 MiB` 进程总 RSS（约 `0.115 MiB/人`） | 通常需 `2–4 GiB` JVM 堆内存 + 代理开销 |
 | **跨版本支持** | 内置 `1.8.9–26.4.1+`（51 个正式版）直连，无需代理 | 需额外部署 Velocity/Bungee + ViaVersion 全家桶 |
@@ -90,11 +90,11 @@ Windows 直接下载 [`a05777mc-v0.0.75-windows-x86_64.zip`](https://dl.m.rustmc
 | **200 人单大厅压测** | `20.00` | `9.86 ms` / `12.47 ms` | `59.24 MiB`（约 `0.115 MiB/人`） | `521k+ pkt/s`，多波次 `0.00 MiB` 内存漂移 |
 | **160 人 10 局并发起床战争** | `19.98` | `5.08 ms` / `10.30 ms` | `69.74 MiB` | `0` 次主循环 `fsync` 卡顿，空闲竞技场自动卸载 |
 
-**实现细节与近期版本更新（`v0.0.5` – `v0.0.75`）：**
+**实现细节与近期版本更新（`v0.0.5` – `v0.0.75-1`）：**
 - **高并发优化：** 每连接独立 Tokio 任务 + `<= 32 B` 紧凑 `OutboundPacket` 有界队列、SIMD `zlib-rs` 线程局部复用压缩器、带空虚空快路径的有界 `ChunkWireCache`、反向 `tracked_by` 索引 + 20 Hz 合并移动预封包、物品/箭矢空间分桶、写时复制 `EventBus` 与异步合并 `FileStatsStorage`。
 - **`cdylib` + `rlib` 双模式插件 SDK：** 支持动态加载 `.so`/`.dylib`/`.dll` 或静态链接 `rlib`，共享 27 类系统事件、17 类 BedWars 事件、10 组扩展钩子、`Arc<dyn BedwarsApi>` 与 `Arc<dyn AuthApi>`；跨动态库采用 128-bit schema ID、布局校验与编译期 `A05777MC_ABI_FINGERPRINT` 指纹，避免 `TypeId` 失配。
 - **内置离线登录验证（`a05777mc-auth`）：** AuthMe 风格账号注册与密码登录插件，独立离线模式默认启用，正版模式（`online_mode = true`）与 BungeeCord / Velocity 代理模式（`bungeecord.enabled = true`）自动停用（仅在专门负责离线登录的代理登录大厅 AuthLobby 上于 `config/auth.toml` 设 `require_in_bungeecord_mode = true`，也可用 `--no-auth` 彻底关闭）；内置独立线程池 PBKDF2-HMAC-SHA256 哈希（默认 `120,000` 次迭代）、同 IP 会话免密恢复、未登录全方位锁定、按 IP 隔离防爆破锁定、`0o600` 原子写盘与日志密码自动脱敏。
-- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 重写反作弊 v2 预测引擎、新增静默自瞄检测并修复误报，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期，`v0.0.72` 重建主大厅地图（`maps/bw_lobby`）、新增中文下载镜像 `dl.m.rustmc.dev` 并修复 1.8.9–1.15.2 同维度跨世界切换时旧世界方块实体残留渲染的问题，`v0.0.73` 新增内置登录验证插件 `a05777mc-auth` 及跨插件 `AuthApi` / `PlayerAuthSuccessEvent` 联动，`v0.0.74` 新增 BungeeCord / Velocity 代理模式自动停用 `a05777mc-auth`（`require_in_bungeecord_mode = false`）并完成真实 BungeeCord / Waterfall / Velocity（`legacy` 转发）兼容实测，`v0.0.75` 将 `a05777mc-auth` 防爆破锁定改为严格按 IP 隔离（`(IP + 账号)` 组合锁定 + 单 IP 跨账号 `3×` 爆破锁定），避免攻击者从其他 IP 将正常玩家账号锁死。Clippy（`-D warnings`）**0** 警告。
+- **安全与稳定性：** 全局与单 IP 未认证连接上限、握手/登录超时、解码前 Play PPS 限流、数据包级共享 `NbtBudget`，`v0.0.51` 修复空虚空区块分裂（幽灵方块）与反作弊误报问题，`v0.0.6` 原生接入 Minecraft `26.4.1`（Protocol `779`），`v0.0.7` 重写反作弊 v2 预测引擎、新增静默自瞄检测并修复误报，`v0.0.71` 新增 Mojang 官方签名的大厅与起床战争 NPC 皮肤并修复 1.8.9 局内 NPC 皮肤可见性生命周期，`v0.0.72` 重建主大厅地图（`maps/bw_lobby`）、新增中文下载镜像 `dl.m.rustmc.dev` 并修复 1.8.9–1.15.2 同维度跨世界切换时旧世界方块实体残留渲染的问题，`v0.0.73` 新增内置登录验证插件 `a05777mc-auth` 及跨插件 `AuthApi` / `PlayerAuthSuccessEvent` 联动，`v0.0.74` 新增 BungeeCord / Velocity 代理模式自动停用 `a05777mc-auth`（`require_in_bungeecord_mode = false`）并完成真实 BungeeCord / Waterfall / Velocity（`legacy` 转发）兼容实测，`v0.0.75` 将 `a05777mc-auth` 防爆破锁定改为严格按 IP 隔离（`(IP + 账号)` 组合锁定 + 单 IP 跨账号 `3×` 爆破锁定），避免攻击者从其他 IP 将正常玩家账号锁死，`v0.0.75-1` 修复 `1.21.2–26.2` `EntityPositionSync` 与 `ClientTickEnd` 处理、实体追踪 `KeepTracked` 去重、起床战争观战返回游戏模式与隐身时序，以及 `1.21.4` 与 TCP 中继场景下的反作弊误报。Clippy（`-D warnings`）**0** 警告。
 - **内置物理预测反作弊（`a05777mc-anticheat` v2）：** 净室 `AGPL-3.0-only` 实现、受 Grim 架构启发的进程内引擎，覆盖 14 类检测，内置 1:1 原版 3D 移动预测、零堆分配 3D 多盒碰撞与遮挡、跨版本 Transaction Ping-Pong 延迟补偿（`ConfirmTransaction` / `CommonPing`）、射线 Reach/Hitbox、鼠标灵敏度 GCD 瞄准分析、香农熵 AutoClicker 及精确 Tick 级 FastBreak/BedFucker，详见 [docs/zh-CN/ANTICHEAT.md](docs/zh-CN/ANTICHEAT.md)。
 - **完整中英双语（`zh` / `en`）：** 通过 `server.toml` 中 `language = "en"` 或 `--lang en` 切换全部指令、商店、竞技场、计分板、大厅 NPC 与提示。
 

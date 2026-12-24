@@ -3289,6 +3289,18 @@ mod tests {
                 );
             }
             assert_eq!(cb.update_tags != NO_PACKET_ID, p >= 393, "update_tags for {ver}");
+            assert_eq!(
+                cb.entity_position_sync != NO_PACKET_ID,
+                p >= 768,
+                "entity_position_sync for {ver}"
+            );
+            if p >= 768 {
+                assert_eq!(
+                    cb.entity_position_sync,
+                    cb.entity_event + 1,
+                    "entity_position_sync order vs entity_event for {ver}"
+                );
+            }
             assert_eq!(cb.swing_animation != NO_PACKET_ID, p >= 777, "swing_animation for {ver}");
             assert_eq!(cb.add_entity_motion != NO_PACKET_ID, p >= 778, "add_entity_motion for {ver}");
             assert_eq!(
@@ -3334,6 +3346,7 @@ mod tests {
             assert_eq!(sb.acknowledge_message != NO_PACKET_ID, p >= 760, "acknowledge_message for {ver}");
             assert_eq!(sb.chat_session_update != NO_PACKET_ID, p >= 761, "chat_session_update for {ver}");
             assert_eq!(sb.ping_request != NO_PACKET_ID, p >= 764, "ping_request for {ver}");
+            assert_eq!(sb.client_tick_end != NO_PACKET_ID, p >= 768, "client_tick_end for {ver}");
             assert_eq!(sb.player_loaded != NO_PACKET_ID, p >= 769, "player_loaded for {ver}");
             assert_eq!(sb.attack != NO_PACKET_ID, p >= 775, "attack for {ver}");
             assert_eq!(sb.punch != NO_PACKET_ID, p >= 777, "punch for {ver}");

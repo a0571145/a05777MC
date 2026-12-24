@@ -894,6 +894,11 @@ impl MockMcClient {
         self.send_play(&PlayServerbound::Player { on_ground }).await
     }
 
+    /// Sends `1.21.2+` (`>= 768`) `ClientTickEnd` tick-boundary packet (errors on `< 768`).
+    pub async fn send_client_tick_end(&mut self) -> anyhow::Result<()> {
+        self.send_play(&PlayServerbound::ClientTickEnd).await
+    }
+
     /// Sends `PlayerPosition`.
     pub async fn send_position(
         &mut self,

@@ -220,6 +220,8 @@ pub enum PlayServerbound {
         hash: String,
         result: ResourcePackResult,
     },
+    /// `1.21.2+` (`>= 768`) — Client tick boundary signal (empty payload; modern-only, no 1.8.9 wire ID).
+    ClientTickEnd,
 }
 
 impl PlayServerbound {
@@ -260,6 +262,8 @@ impl PacketEncode for PlayServerbound {
             Self::PluginMessage { .. } => 0x17,
             Self::Spectate { .. } => 0x18,
             Self::ResourcePackStatus { .. } => 0x19,
+            // Modern-only variant; translated via `ServerboundPacketIds` on `1.21.2+` (`>= 768`).
+            Self::ClientTickEnd => 0x00,
         }
     }
 
@@ -434,6 +438,7 @@ impl PacketEncode for PlayServerbound {
                 writer.write_string(hash);
                 writer.write_varint(result.as_i32());
             }
+            Self::ClientTickEnd => {}
         }
     }
 }
@@ -825,5 +830,21 @@ mod tests {
         // Positive action_number or non-zero window_id are inventory acks, not TransactionPong
         assert!(PlayServerbound::decode(0x0F, &mut PacketReader::new(&[0, 0, 1, 1])).is_err());
         assert!(PlayServerbound::decode(0x0F, &mut PacketReader::new(&[2, hi, lo, 1])).is_err());
+    }
+
+    #[test]
+    fn client_tick_end_is_modern_only_and_preserves_1_8_9_packet_ids() {
+        assert_eq!(PlayServerbound::ClientTickEnd.packet_id(), 0x00);
+        assert!(PlayServerbound::ClientTickEnd.encode_payload().is_empty());
+
+        // 1.8.9 0x00 still decodes strictly as KeepAlive (never ClientTickEnd).
+        let mut w = PacketWriter::new();
+        w.write_varint(12345);
+        assert_eq!(
+            PlayServerbound::decode(0x00, &mut PacketReader::new(w.as_slice())).unwrap(),
+            PlayServerbound::KeepAlive {
+                keep_alive_id: 12345
+            }
+        );
     }
 }

@@ -17,6 +17,13 @@ pub trait BlockLookup: Send + Sync {
         true
     }
 
+    /// Returns `true` if the chunk containing `pos` in `world` is loaded on the server,
+    /// even if it is still inside a freshly-streamed client chunk-grace window.
+    /// Defaults to `is_chunk_loaded(world, pos)`.
+    fn is_chunk_server_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.is_chunk_loaded(world, pos)
+    }
+
     /// Returns `true` if `state` represents a solid block that impedes movement.
     fn is_solid(&self, state: BlockState) -> bool {
         block::is_solid(state.block_id())

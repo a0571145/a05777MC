@@ -8029,3 +8029,686 @@ fn generic_kick_and_ban_messages_hide_check_names_vl_and_details_bilingual() {
         }
     }
 }
+
+#[test]
+fn issue1_chunk_grace_1214_walk_jump_zero_fp_and_server_unloaded_fly_caught() {
+    use std::sync::atomic::AtomicBool;
+
+    struct GraceTestWorld {
+        grace_active: Arc<AtomicBool>,
+    }
+
+    impl BlockLookup for GraceTestWorld {
+        fn get_block(&self, _world: &str, pos: BlockPos) -> BlockState {
+            if pos.y <= 63 {
+                BlockState::new(block::STONE, 0)
+            } else {
+                BlockState::AIR
+            }
+        }
+
+        fn is_chunk_loaded(&self, _world: &str, pos: BlockPos) -> bool {
+            let (cx, cz) = (pos.x >> 4, pos.z >> 4);
+            if cx == 5 && cz == 5 {
+                return false; // genuinely unloaded on server
+            }
+            if cx == -1 && cz == 0 && self.grace_active.load(Ordering::Relaxed) {
+                return false; // server-loaded, client chunk-grace window active
+            }
+            true
+        }
+
+        fn is_chunk_server_loaded(&self, _world: &str, pos: BlockPos) -> bool {
+            let (cx, cz) = (pos.x >> 4, pos.z >> 4);
+            !(cx == 5 && cz == 5)
+        }
+    }
+
+    let grace_active = Arc::new(AtomicBool::new(true));
+    let world = GraceTestWorld {
+        grace_active: Arc::clone(&grace_active),
+    };
+    let engine = AnticheatEngine::new(AnticheatConfig::default());
+
+    // 1. 1.21.4 player sprints across x=0 into a server-loaded chunk-grace chunk (-1, 0),
+    //    jumps inside the grace window, and exits grace mid-sprint & mid-jump -> 0 Fly/Speed FP!
+    let p = setup_player(&engine, Location::new(0.4, 64.0, 0.5, 90.0, 0.0, true));
+    engine.set_player_protocol(p, 769);
+    engine.set_player_sprinting(p, true);
+
+    let mut x = 0.4_f64;
+    let mut y = 64.0_f64;
+    let mut vx = 0.0_f64;
+    let mut vy = 0.0_f64;
+    let mut on_ground = true;
+    let mut t = 1_000_u64;
+    let mut tick = 10_u64;
+
+    // Sprint west (-X, yaw=90) across x=0 into chunk (-1, 0) while grace_active = true
+    for step in 0..10_u64 {
+        t += 50;
+        tick += 1;
+        // Ground sprint accel on stone: 0.98 * 0.13 * (0.16277136 / 0.6^3) = 0.1274
+        let accel = 0.98 * 0.13 * (0.16277136 / (0.6_f64 * 0.6 * 0.6));
+        vx -= accel;
+        x += vx;
+        vx *= 0.6 * 0.91;
+        // Turn off chunk grace at step 6 to verify clean boundary handoff into full prediction!
+        if step == 6 {
+            grace_active.store(false, Ordering::Relaxed);
+        }
+        let vs = engine.check_movement(p, "world", Location::new(x, y, 0.5, 90.0, 0.0, true), &world, t, tick);
+        assert!(
+            vs.is_empty(),
+            "1.21.4 sprint across server-loaded chunk-grace boundary false-flagged at step={step} (x={x:.3}): {vs:?}"
+        );
+    }
+
+    // Re-enable chunk grace on (-1, 0), perform a full vanilla sprint-jump inside chunk-grace,
+    // and expire chunk grace mid-air -> 0 Fly/Speed FP!
+    grace_active.store(true, Ordering::Relaxed);
+    for jtick in 0..14_u64 {
+        t += 50;
+        tick += 1;
+        if jtick == 0 {
+            // Takeoff jump + sprint-jump boost west (-X)
+            let ground_accel = 0.98 * 0.13 * (0.16277136 / (0.6_f64 * 0.6 * 0.6));
+            vx -= 0.2 + ground_accel;
+            vy = 0.42;
+            on_ground = false;
+            x += vx;
+            y += vy;
+            vx *= 0.6 * 0.91;
+            vy = (vy - 0.08) * MC_GRAVITY_DRAG;
+        } else if !on_ground {
+            vx -= 0.98 * 0.026;
+            x += vx;
+            y += vy;
+            if y <= 64.0 {
+                y = 64.0;
+                vy = 0.0;
+                on_ground = true;
+            }
+            vx *= 0.91;
+            vy = (vy - 0.08) * MC_GRAVITY_DRAG;
+        } else {
+            let ground_accel = 0.98 * 0.13 * (0.16277136 / (0.6_f64 * 0.6 * 0.6));
+            vx -= ground_accel;
+            x += vx;
+            vx *= 0.6 * 0.91;
+        }
+        // Expire chunk grace mid-jump (jtick == 3) to test airborne boundary velocity handoff!
+        if jtick == 3 {
+            grace_active.store(false, Ordering::Relaxed);
+        }
+        let vs = engine.check_movement(
+            p,
+            "world",
+            Location::new(x, y, 0.5, 90.0, 0.0, on_ground),
+            &world,
+            t,
+            tick,
+        );
+        assert!(
+            vs.is_empty(),
+            "1.21.4 jump in/out of server-loaded chunk-grace false-flagged at jtick={jtick} (x={x:.3}, y={y:.3}): {vs:?}"
+        );
+    }
+
+    // 2. Blatant vertical burst (dy = 1.6) even inside client chunk-grace -> STILL flags Fly!
+    grace_active.store(true, Ordering::Relaxed);
+    let burst_cheater = setup_player(&engine, Location::new(-2.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(burst_cheater, 769);
+    let vs_burst = engine.check_movement(
+        burst_cheater,
+        "world",
+        Location::new(-2.5, 65.6, 0.5, 0.0, 0.0, false),
+        &world,
+        2_000,
+        50,
+    );
+    assert!(
+        vs_burst.iter().any(|v| v.check == CheckType::Fly),
+        "blatant dy=1.6 vertical burst inside chunk-grace must still flag Fly: {vs_burst:?}"
+    );
+
+    // 3. Genuinely server-unloaded chunk (5, 5): dy = 0.42 ascent -> STILL flags Fly!
+    let unloaded_cheater = setup_player(&engine, Location::new(84.5, 64.0, 84.5, 0.0, 0.0, false));
+    engine.set_player_protocol(unloaded_cheater, 769);
+    let vs_unloaded = engine.check_movement(
+        unloaded_cheater,
+        "world",
+        Location::new(84.5, 64.42, 84.5, 0.0, 0.0, false),
+        &world,
+        2_050,
+        51,
+    );
+    assert!(
+        vs_unloaded.iter().any(|v| v.check == CheckType::Fly),
+        "dy=0.42 ascent inside genuinely server-unloaded chunk must still flag Fly: {vs_unloaded:?}"
+    );
+}
+
+#[test]
+fn issue1_tcp_relay_jitter_and_post_tp_burst_zero_fp_and_real_timer_blink_caught() {
+    let engine = AnticheatEngine::new(AnticheatConfig::default());
+    let world = flat_ground();
+
+    // 1. Alternating TCP L4 relay stalls (250–1500ms) + coalesced bursts + interleaved slow
+    //    jittered ticks + 60ms RTT-drop spillover tail at ~1.0x average rate -> 0 Timer/Blink FP!
+    let relay = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(relay, 769);
+    let mut t = 1_000_u64;
+    let mut tick = 10_u64;
+    assert!(engine
+        .check_movement(relay, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, t, tick)
+        .is_empty());
+
+    let stall_patterns: &[(u64, usize, Option<u64>)] = &[
+        (250, 4, None),
+        (500, 9, Some(80)),  // 500ms stall + interleaved 80ms slow tick mid-burst
+        (900, 17, None),
+        (1_200, 23, Some(55)), // 1200ms stall + interleaved 55ms tick
+        (1_500, 30, None),   // 1500ms stall + 1 extra packet (~60ms RTT-drop tail spillover!)
+        (800, 15, None),
+        (1_400, 27, None),
+    ];
+    for (cycle, &(stall_ms, burst_pkts, mid_slow_ms)) in stall_patterns.iter().enumerate() {
+        t += stall_ms;
+        tick += stall_ms / 50;
+        let v_first = engine.check_movement(
+            relay,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            t,
+            tick,
+        );
+        assert!(v_first.is_empty(), "relay cycle={cycle} stall anchor flagged: {v_first:?}");
+
+        for b in 0..burst_pkts {
+            if let Some(slow_dt) = mid_slow_ms {
+                if b == burst_pkts / 2 {
+                    t += slow_dt;
+                    tick += 1;
+                    let v_slow = engine.check_movement(
+                        relay,
+                        "world",
+                        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+                        &world,
+                        t,
+                        tick,
+                    );
+                    assert!(v_slow.is_empty(), "relay cycle={cycle} mid-burst slow tick flagged: {v_slow:?}");
+                    continue;
+                }
+            }
+            t += 1;
+            let v_burst = engine.check_movement(
+                relay,
+                "world",
+                Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+                &world,
+                t,
+                tick,
+            );
+            assert!(
+                v_burst.is_empty(),
+                "TCP L4 relay jitter cycle={cycle} (stall={stall_ms}ms) false-flagged at burst #{b}: {v_burst:?}"
+            );
+        }
+        // 10 steady 50ms ticks between stalls
+        for _ in 0..10 {
+            t += 50;
+            tick += 1;
+            engine.tick_decay(tick);
+            let v_steady = engine.check_movement(
+                relay,
+                "world",
+                Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+                &world,
+                t,
+                tick,
+            );
+            assert!(v_steady.is_empty(), "relay cycle={cycle} steady tick flagged: {v_steady:?}");
+        }
+    }
+
+    // 2. Post-teleport coalesced burst after 900ms world-load/relay stall -> 0 Timer/Blink FP!
+    let tp_loc = Location::new(20.5, 64.0, 20.5, 0.0, 0.0, true);
+    engine.on_player_teleport(relay, "world", tp_loc);
+    t += 900;
+    tick += 18;
+    // Exact teleport confirmation packet arrives after 900ms stall
+    let v_conf = engine.check_movement(relay, "world", tp_loc, &world, t, tick);
+    assert!(v_conf.is_empty(), "teleport confirm flagged: {v_conf:?}");
+    // Clear the single remaining post-confirm movement_exempt_tick so Timer is actively evaluated
+    engine.tick_decay(tick + 1);
+    // 16 coalesced post-teleport ticks arrive right behind ConfirmTeleportation at 2ms spacing
+    for b in 0..16_u64 {
+        t += 2;
+        let v_post_tp = engine.check_movement(relay, "world", tp_loc, &world, t, tick + 2 + b / 4);
+        assert!(
+            v_post_tp.is_empty(),
+            "post-teleport coalesced burst false-flagged Timer/Blink at pkt #{b}: {v_post_tp:?}"
+        );
+    }
+
+    // 3. Real 1.20x Timer (41ms/tick) on 1.21.4 -> STILL flags Timer!
+    let timer_cheater = setup_player(&engine, Location::new(5.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(timer_cheater, 769);
+    let mut ct = 1_000_u64;
+    let mut caught_120x = false;
+    for i in 1..=60_u64 {
+        ct += 41;
+        let vs = engine.check_movement(
+            timer_cheater,
+            "world",
+            Location::new(5.5, 64.0, 0.5, (i % 7) as f32, 0.0, true),
+            &world,
+            ct,
+            i,
+        );
+        if vs.iter().any(|v| v.check == CheckType::Timer) {
+            caught_120x = true;
+            break;
+        }
+    }
+    assert!(caught_120x, "real 1.20x (41ms/tick) Timer on 1.21.4 must still flag");
+
+    // 4. Real extreme Blink (4000ms hold + 75 moving packets @ 1ms) -> STILL flags Timer (Blink)!
+    let blink_cheater = setup_player(&engine, Location::new(8.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(blink_cheater, 769);
+    let mut bt = 1_000_u64;
+    assert!(engine
+        .check_movement(blink_cheater, "world", Location::new(8.5, 64.0, 0.5, 0.0, 0.0, true), &world, bt, 1)
+        .is_empty());
+    bt += 4_000;
+    assert!(engine
+        .check_movement(blink_cheater, "world", Location::new(8.5, 64.0, 0.5, 0.0, 0.0, true), &world, bt, 81)
+        .is_empty());
+    let mut caught_extreme_blink = false;
+    for i in 0..75_u64 {
+        bt += 1;
+        let vs = engine.check_movement(
+            blink_cheater,
+            "world",
+            Location::new(8.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            bt,
+            82 + i / 5,
+        );
+        if vs.iter().any(|v| v.check == CheckType::Timer) {
+            caught_extreme_blink = true;
+            break;
+        }
+    }
+    assert!(caught_extreme_blink, "extreme 4000ms/75-pkt Blink on 1.21.4 must still flag");
+}
+
+#[test]
+fn issue1_velocity_1214_high_jitter_render_frame_and_exempt_zero_fp_and_antikb_caught() {
+    let engine = AnticheatEngine::new(AnticheatConfig::default());
+    let world = flat_ground();
+
+    // Helper: activate Grim-style transaction tracking with given RTT (ms)
+    let activate_tx = |p: Uuid, rtt_ms: u64| {
+        let tx0 = engine.next_transaction_id(p).expect("tx0");
+        engine.record_outbound_transaction(p, tx0, TxEvent::PingMarker);
+        let sent = engine.players.get(&p).unwrap().lock().tx_tracker.pending.back().unwrap().sent_ms;
+        assert!(engine.on_transaction_response(p, tx0, sent + rtt_ms).is_empty());
+        assert!(engine.has_active_transactions(p));
+    };
+
+    // 1. 1.21.4 high-jitter delayed TransactionPong (+350ms = 7 pre-KB ticks) + render-frame
+    //    early TransactionPong (3 ticks BEFORE KB movement arrives on tick 4) -> 0 Velocity FP!
+    let legit = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(legit, 769);
+    engine.on_player_ping(legit, 150);
+    activate_tx(legit, 150);
+    let mut t = 1_000_u64;
+    let mut tick = 10_u64;
+    assert!(engine
+        .check_movement(legit, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, t, tick)
+        .is_empty());
+
+    // Emit KB (0.0, 0.40, 0.40) + trailing TxEvent::Velocity
+    engine.register_knockback(legit, 0.0, 0.40, 0.40);
+    let vel_tx = engine.next_transaction_id(legit).expect("vel_tx");
+    engine.record_outbound_transaction(
+        legit,
+        vel_tx,
+        TxEvent::Velocity {
+            vx: 0.0,
+            vy: 0.40,
+            vz: 0.40,
+            is_explosion: false,
+            grace_ticks: 4,
+        },
+    );
+
+    // 7 stationary pre-KB ticks (350ms jitter delay before TransactionPong lands) -> 0 Velocity FP
+    for i in 0..7_u64 {
+        t += 50;
+        tick += 1;
+        let vs = engine.check_movement(legit, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, t, tick);
+        assert!(
+            vs.iter().all(|v| v.check != CheckType::Velocity),
+            "delayed TxPong pre-KB tick {i} false-flagged Velocity: {vs:?}"
+        );
+    }
+
+    // TransactionPong now lands in render loop (3 ticks BEFORE client game tick applies KB!)
+    assert!(engine.on_transaction_response(legit, vel_tx, t + 5).is_empty());
+    assert_eq!(engine.players.get(&legit).unwrap().lock().confirmed_kbs.len(), 1);
+    assert_eq!(engine.players.get(&legit).unwrap().lock().confirmed_kbs[0].max_wait_ticks, 4);
+
+    // 3 pre-KB ticks after render-frame TransactionPong -> STILL 0 Velocity FP on 1.14+!
+    for i in 0..3_u64 {
+        t += 50;
+        tick += 1;
+        let vs = engine.check_movement(legit, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, t, tick);
+        assert!(
+            vs.iter().all(|v| v.check != CheckType::Velocity),
+            "1.21.4 render-frame early TxPong pre-KB tick {i} false-flagged Velocity: {vs:?}"
+        );
+    }
+
+    // Tick 4 after TransactionPong: client applies exact KB (0.0, 0.40, 0.40)!
+    t += 50;
+    tick += 1;
+    let vs_kb = engine.check_movement(
+        legit,
+        "world",
+        Location::new(0.5, 64.40, 0.90, 0.0, 0.0, false),
+        &world,
+        t,
+        tick,
+    );
+    assert!(vs_kb.is_empty(), "1.21.4 tick-4 KB arrival false-flagged: {vs_kb:?}");
+    assert!(engine.players.get(&legit).unwrap().lock().confirmed_kbs.is_empty());
+
+    // 2. Movement-exempt cleanup: pre-exempt knockback cleared so late TxPong & post-exempt
+    //    movement incur 0 Velocity FP!
+    let ex = setup_player(&engine, Location::new(5.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(ex, 769);
+    activate_tx(ex, 80);
+    engine.register_knockback(ex, 0.0, 0.40, 0.40);
+    let ex_tx = engine.next_transaction_id(ex).expect("ex_tx");
+    engine.record_outbound_transaction(
+        ex,
+        ex_tx,
+        TxEvent::Velocity {
+            vx: 0.0,
+            vy: 0.40,
+            vz: 0.40,
+            is_explosion: false,
+            grace_ticks: 4,
+        },
+    );
+    engine.grant_movement_exempt_ticks(ex, 2);
+    assert!(engine.players.get(&ex).unwrap().lock().pending_knockbacks.is_empty());
+    // Late TransactionPong arrives after exempt: recently_consumed_kbs suppresses stale confirmed_kb!
+    let now_ex = engine.players.get(&ex).unwrap().lock().last_seen_now_ms.max(engine.elapsed_ms());
+    assert!(engine.on_transaction_response(ex, ex_tx, now_ex + 100).is_empty());
+    assert!(
+        engine.players.get(&ex).unwrap().lock().confirmed_kbs.is_empty(),
+        "stale pre-exempt Velocity tx must NOT re-populate confirmed_kbs"
+    );
+
+    // 3. Real 1.21.4 AntiKB WITH TransactionPong (0% KB across 4 confirmed ticks) -> STILL flags!
+    let antikb_tx = setup_player(&engine, Location::new(10.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(antikb_tx, 769);
+    activate_tx(antikb_tx, 20);
+    let mut at = 2_000_u64;
+    assert!(engine
+        .check_movement(antikb_tx, "world", Location::new(10.5, 64.0, 0.5, 0.0, 0.0, true), &world, at, 1)
+        .is_empty());
+    engine.register_knockback(antikb_tx, 0.0, 0.40, 0.40);
+    let ak_tx = engine.next_transaction_id(antikb_tx).expect("ak_tx");
+    engine.record_outbound_transaction(
+        antikb_tx,
+        ak_tx,
+        TxEvent::Velocity {
+            vx: 0.0,
+            vy: 0.40,
+            vz: 0.40,
+            is_explosion: false,
+            grace_ticks: 4,
+        },
+    );
+    assert!(engine.on_transaction_response(antikb_tx, ak_tx, at + 20).is_empty());
+    let mut caught_tx_antikb = false;
+    for i in 1..=5_u64 {
+        at += 50;
+        let vs = engine.check_movement(
+            antikb_tx,
+            "world",
+            Location::new(10.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            at,
+            1 + i,
+        );
+        if vs.iter().any(|v| v.check == CheckType::Velocity) {
+            caught_tx_antikb = true;
+            break;
+        }
+    }
+    assert!(caught_tx_antikb, "1.21.4 tx-confirmed 0% AntiKB must still flag Velocity");
+
+    // 4. Real 1.21.4 AntiKB WITHHELD TransactionPong (low RTT, 0% KB for 26 ticks) -> STILL flags,
+    //    AND a late TransactionPong afterwards must NOT double-flag!
+    let antikb_hold = setup_player(&engine, Location::new(15.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(antikb_hold, 769);
+    engine.on_player_ping(antikb_hold, 10);
+    activate_tx(antikb_hold, 10);
+    let mut ht = 3_000_u64;
+    assert!(engine
+        .check_movement(antikb_hold, "world", Location::new(15.5, 64.0, 0.5, 0.0, 0.0, true), &world, ht, 1)
+        .is_empty());
+    engine.register_knockback(antikb_hold, 0.0, 0.40, 0.40);
+    let hold_tx = engine.next_transaction_id(antikb_hold).expect("hold_tx");
+    engine.record_outbound_transaction(
+        antikb_hold,
+        hold_tx,
+        TxEvent::Velocity {
+            vx: 0.0,
+            vy: 0.40,
+            vz: 0.40,
+            is_explosion: false,
+            grace_ticks: 4,
+        },
+    );
+    let mut caught_withheld_antikb = false;
+    for i in 1..=26_u64 {
+        ht += 50;
+        let vs = engine.check_movement(
+            antikb_hold,
+            "world",
+            Location::new(15.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            ht,
+            1 + i,
+        );
+        if vs.iter().any(|v| v.check == CheckType::Velocity) {
+            caught_withheld_antikb = true;
+            break;
+        }
+    }
+    assert!(caught_withheld_antikb, "1.21.4 withheld-TxPong AntiKB must still flag within 26 ticks");
+    // Late TransactionPong arrives right after pending_knockbacks expired -> must NOT re-queue!
+    assert!(engine.on_transaction_response(antikb_hold, hold_tx, ht + 50).is_empty());
+    assert!(
+        engine.players.get(&antikb_hold).unwrap().lock().confirmed_kbs.is_empty(),
+        "expired pending_knockbacks must record in recently_consumed_kbs to prevent double-flagging"
+    );
+}
+
+#[test]
+fn issue1_1214_omitted_jump_apex_with_wasd_zero_fp_and_fly_caught() {
+    let engine = AnticheatEngine::new(AnticheatConfig::default());
+    let world = flat_ground();
+
+    // Test both non-sprint forward (W), sprint-air forward (W+sprint), and diagonal (W+A) on resume tick!
+    for (case_idx, &(sprinting, forward_in, strafe_in)) in [
+        (false, 1.0_f64, 0.0_f64),
+        (true, 1.0_f64, 0.0_f64),
+        (false, 1.0_f64, 1.0_f64),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        engine.set_player_protocol(p, 769);
+        engine.set_player_sprinting(p, sprinting);
+
+        let mut x = 0.5_f64;
+        let mut y = 64.0_f64;
+        let mut z = 0.5_f64;
+        let mut vx = 0.0_f64;
+        let mut vy = 0.42_f64;
+        let mut vz = 0.0_f64;
+        let mut t = 1_000_u64;
+        let mut tick = 10_u64;
+
+        // Ticks 1..=5: straight vertical jump up to apex (vy after tick 5 is ~+0.00417 <= 0.01414)
+        for i in 1..=5_u64 {
+            t += 50;
+            tick += 1;
+            y += vy;
+            let vs = engine.check_movement(p, "world", Location::new(x, y, z, 0.0, 0.0, false), &world, t, tick);
+            assert!(vs.is_empty(), "case={case_idx} ascent tick {i} false-flagged: {vs:?}");
+            vy = (vy - 0.08) * MC_GRAVITY_DRAG;
+        }
+        // Tick 6 (apex, vy ≈ 0.00417): client silently omits position packet (dist < 0.01414)!
+        let apex_dy = vy;
+        let vy_resume = (vy - 0.08) * MC_GRAVITY_DRAG;
+        // Tick 7 (resume tick, 100ms after tick 5): player holds WASD in mid-air!
+        let air_fric = if sprinting && forward_in > 0.0 { 0.026 } else { 0.02 };
+        let f_scaled = forward_in * 0.98;
+        let s_scaled = strafe_in * 0.98;
+        let dist_sq = f_scaled * f_scaled + s_scaled * s_scaled;
+        let scale = air_fric / dist_sq.sqrt().max(1.0);
+        // yaw = 0 -> sin(0) = 0, cos(0) = 1 => vx += s_scaled * scale, vz += f_scaled * scale
+        vx += s_scaled * scale;
+        vz += f_scaled * scale;
+        x += vx;
+        y += apex_dy + vy_resume;
+        z += vz;
+        t += 100;
+        tick += 2;
+        let vs_resume = engine.check_movement(p, "world", Location::new(x, y, z, 0.0, 0.0, false), &world, t, tick);
+        assert!(
+            vs_resume.is_empty(),
+            "1.21.4 omitted jump-apex followed by WASD case={case_idx} false-flagged: {vs_resume:?}"
+        );
+        vx *= 0.91;
+        vz *= 0.91;
+        vy = (vy_resume - 0.08) * MC_GRAVITY_DRAG;
+
+        // Continue descending with WASD all the way to landing -> 0 Fly/Speed FP!
+        for d in 0..8_u64 {
+            t += 50;
+            tick += 1;
+            vx += s_scaled * scale;
+            vz += f_scaled * scale;
+            x += vx;
+            y += vy;
+            z += vz;
+            let on_ground = y <= 64.0;
+            if on_ground {
+                y = 64.0;
+            }
+            let vs = engine.check_movement(
+                p,
+                "world",
+                Location::new(x, y, z, 0.0, 0.0, on_ground),
+                &world,
+                t,
+                tick,
+            );
+            assert!(
+                vs.is_empty(),
+                "1.21.4 post-apex WASD descent case={case_idx} tick={d} false-flagged: {vs:?}"
+            );
+            if on_ground {
+                break;
+            }
+            vx *= 0.91;
+            vz *= 0.91;
+            vy = (vy - 0.08) * MC_GRAVITY_DRAG;
+        }
+    }
+
+    // Upward Fly cheat right at jump apex (dy = +0.25) -> STILL flags Fly!
+    let cheater = setup_player(&engine, Location::new(5.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(cheater, 769);
+    let mut y = 64.0_f64;
+    let mut vy = 0.42_f64;
+    let mut t = 1_000_u64;
+    for i in 1..=5_u64 {
+        t += 50;
+        y += vy;
+        assert!(engine
+            .check_movement(cheater, "world", Location::new(5.5, y, 0.5, 0.0, 0.0, false), &world, t, i)
+            .is_empty());
+        vy = (vy - 0.08) * MC_GRAVITY_DRAG;
+    }
+    let vs_fly = engine.check_movement(
+        cheater,
+        "world",
+        Location::new(5.5, y + 0.25, 0.52, 0.0, 0.0, false),
+        &world,
+        t + 100,
+        7,
+    );
+    assert!(
+        vs_fly.iter().any(|v| v.check == CheckType::Fly),
+        "upward Fly cheat at jump apex must still flag Fly: {vs_fly:?}"
+    );
+}
+
+#[test]
+fn issue1_1214_stationary_client_tick_end_leaks_positive_timer_balance() {
+    let engine = AnticheatEngine::new(AnticheatConfig::default());
+    let world = flat_ground();
+    let p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(p, 769);
+
+    // Move once so `saw_movement_this_tick == true`, then set positive timer balance (+100ms).
+    assert!(engine
+        .check_movement(p, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, 1_000, 1)
+        .is_empty());
+    engine.players.get(&p).unwrap().lock().timer_balance_ms = 100.0;
+
+    // 1. ClientTickEnd ending a moving tick resets `saw_movement_this_tick` (PostPacket latch)
+    //    WITHOUT leaking `timer_balance_ms`!
+    engine.on_client_tick_end_at(p, 1_010);
+    {
+        let entry = engine.players.get(&p).unwrap();
+        let d = entry.lock();
+        assert!(!d.saw_movement_this_tick);
+        assert!((d.timer_balance_ms - 100.0).abs() < 1e-9);
+    }
+
+    // 2. Spamming ClientTickEnd at 5ms intervals (< 40ms rate limit) must NOT drain balance!
+    for i in 1..=5_u64 {
+        engine.on_client_tick_end_at(p, 1_010 + i * 5);
+    }
+    assert!(
+        (engine.players.get(&p).unwrap().lock().timer_balance_ms - 100.0).abs() < 1e-9,
+        "rapid ClientTickEnd spam must not drain timer_balance_ms"
+    );
+
+    // 3. Stationary 1.21.4 ClientTickEnd every 50ms gently leaks positive timer_balance_ms -> 0.0!
+    let mut t = 1_060_u64;
+    for _ in 0..55 {
+        engine.on_client_tick_end_at(p, t);
+        t += 50;
+    }
+    let final_bal = engine.players.get(&p).unwrap().lock().timer_balance_ms;
+    assert!(
+        final_bal.abs() < 1e-9,
+        "stationary 50ms ClientTickEnd ticks should leak positive timer_balance_ms to 0.0, got {final_bal}"
+    );
+}

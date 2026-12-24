@@ -918,6 +918,7 @@ pub fn handle_play_packet(
                     if live_world != cur_world {
                         Some((live_world, player.state.read().location))
                     } else {
+                        let tp_guard = crate::server::OutboundTeleportGuard::new(player);
                         let cleared_resync_due = player.chunk_resync_due.lock().take().is_some();
                         if cleared_resync_due {
                             let _ = server.pending_chunk_resync_count.try_update(
@@ -930,6 +931,11 @@ pub fn handle_play_packet(
                         let client_clears_world = player.protocol_version >= 735;
                         server.clear_viewer_tracking(player, &cur_world, !client_clears_world);
 
+                        // Arm anticheat teleport BEFORE mutating `st.location` so concurrent
+                        // movement/look packets cannot feed `old_loc -> dest_loc` into physics checks.
+                        server
+                            .anticheat
+                            .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
                         let (
                             old_chunks,
                             gamemode,
@@ -959,12 +965,7 @@ pub fn handle_play_packet(
                             target_w.touch_chunk(cpos);
                         }
                         player.clear_loaded_chunks_sent();
-                        server
-                            .anticheat
-                            .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
                         player.mark_movement_synced(&cur_world, dest_loc);
-                        player.reset_hurt_frames();
-                        player.is_dead.store(false, Ordering::Release);
 
                         player.send(PlayClientbound::Respawn {
                             dimension: target_w.dimension(),
@@ -1078,6 +1079,11 @@ pub fn handle_play_packet(
                             );
                         }
 
+                        // Refresh teleport grace right before sending `PlayerPositionAndLook` so
+                        // chunk unload/streaming duration does not drain the respawn grace window.
+                        server
+                            .anticheat
+                            .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
                         player.send(PlayClientbound::PlayerPositionAndLook {
                             x: dest_loc.x,
                             y: dest_loc.y,
@@ -1086,7 +1092,10 @@ pub fn handle_play_packet(
                             pitch: dest_loc.pitch,
                             flags: 0,
                         });
+                        drop(tp_guard);
                         player.mark_movement_synced(&cur_world, dest_loc);
+                        player.reset_hurt_frames();
+                        player.is_dead.store(false, Ordering::Release);
 
                         // Re-sync world players, NPCs, holograms, dropped items, mobs, and passenger links
                         // into the freshly loaded respawn chunks.
@@ -1177,6 +1186,12 @@ pub fn handle_play_packet(
                     }
                 }
             }
+        }
+        PlayServerbound::ClientTickEnd => {
+            let now_ms = server.anticheat.elapsed_ms();
+            server
+                .anticheat
+                .on_client_tick_end_at(player.profile.uuid, now_ms);
         }
         PlayServerbound::Spectate { .. } | PlayServerbound::ResourcePackStatus { .. } => {}
     }
@@ -2162,6 +2177,11 @@ impl a05777mc_anticheat::BlockLookup for ChunkGraceBlockLookup<'_> {
             Some(sent_ms) => self.now_ms.saturating_sub(sent_ms) >= self.grace_ms,
             None => true,
         }
+    }
+
+    #[inline]
+    fn is_chunk_server_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.inner.is_chunk_loaded(world, pos)
     }
 
     #[inline]
@@ -7952,11 +7972,19 @@ mod tests {
             "moving Silverfish attacked via recent prev_loc + expansion must not false-flag Reach"
         );
 
-        // 5. Mov H7: ChunkGraceBlockLookup returns false while chunk was queued < max(rtt+200, 250)ms
+        // 5. Mov H7: ChunkGraceBlockLookup returns false while chunk was queued < max(rtt+200, 250)ms,
+        //    while `is_chunk_server_loaded` still returns `true` during client grace and `false`
+        //    when the server chunk itself is genuinely unloaded.
         let test_cpos = ChunkPos::new(1, 1);
         world.set_block(BlockPos::new(20, 3, 20), BlockState::new(block::STONE, 0));
         player.state.write().loaded_chunks.insert(test_cpos);
         player.record_loaded_chunks_sent(&[test_cpos], 10_000);
+        let unloaded_cpos = ChunkPos::new(50, 50);
+        assert!(
+            !world.is_chunk_loaded_or_empty(unloaded_cpos),
+            "test precondition: chunk (50, 50) must be genuinely unloaded on server"
+        );
+        player.state.write().loaded_chunks.insert(unloaded_cpos);
         let base_lookup = SingleWorldBlockLookup::from_world_for_player(
             &inner.worlds,
             &world_name,
@@ -7974,6 +8002,22 @@ mod tests {
             !early_lookup.is_chunk_loaded(&world_name, BlockPos::new(20, 4, 20)),
             "chunk sent 200ms ago (< 250ms grace) must be treated as not yet loaded"
         );
+        assert!(
+            early_lookup.is_chunk_server_loaded(&world_name, BlockPos::new(20, 4, 20)),
+            "server-loaded chunk inside client grace window must report is_chunk_server_loaded == true"
+        );
+        assert!(
+            !early_lookup.is_chunk_loaded(&world_name, BlockPos::new(50 * 16 + 4, 4, 50 * 16 + 4)),
+            "genuinely unloaded server chunk must report is_chunk_loaded == false"
+        );
+        assert!(
+            !early_lookup.is_chunk_server_loaded(
+                &world_name,
+                BlockPos::new(50 * 16 + 4, 4, 50 * 16 + 4),
+            ),
+            "genuinely unloaded server chunk must report is_chunk_server_loaded == false"
+        );
+        player.state.write().loaded_chunks.remove(&unloaded_cpos);
         let late_lookup = ChunkGraceBlockLookup {
             inner: SingleWorldBlockLookup::from_world_for_player(
                 &inner.worlds,
@@ -7989,6 +8033,10 @@ mod tests {
         assert!(
             late_lookup.is_chunk_loaded(&world_name, BlockPos::new(20, 4, 20)),
             "chunk sent 260ms ago (>= 250ms grace) must be treated as loaded"
+        );
+        assert!(
+            late_lookup.is_chunk_server_loaded(&world_name, BlockPos::new(20, 4, 20)),
+            "chunk past grace window must still report is_chunk_server_loaded == true"
         );
 
         // 6. Proto H1: KeepAlive RTT prefers socket-write timestamp over stale enqueue timestamp
@@ -8235,6 +8283,203 @@ mod tests {
                     if matches.iter().any(|m| m == "AliceOnline")
             ),
             "unlocked player name tab-complete must still work, got {pkts_unlocked:?}"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn client_tick_end_packet_reaches_anticheat_and_resets_post_packet_latch() {
+        use crate::server::ServerBuilder;
+        use a05777mc_anticheat::CheckType;
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let inner = running.server_inner_for_test();
+
+        let world_name = inner.default_world_name.clone();
+        let world = inner.default_world();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        world.set_block(BlockPos::new(0, 3, 0), BlockState::new(block::STONE, 0));
+
+        // Control player (no ClientTickEnd between Move and ArmSwing -> PostPacket flags BadPackets)
+        let (control, _ctrl_rx) =
+            insert_handler_test_player(&inner, "PostCtrl", loc, GameMode::Survival);
+        inner.anticheat.on_player_join(
+            control.profile.uuid,
+            &control.profile.name,
+            &world_name,
+            loc,
+            GameMode::Survival,
+        );
+        inner.anticheat.set_player_protocol(control.profile.uuid, 47);
+        // Wired player (receives PlayServerbound::ClientTickEnd between Move and ArmSwing -> 0 BadPackets)
+        let (wired, mut wired_rx) =
+            insert_handler_test_player(&inner, "PostWired", loc, GameMode::Survival);
+        inner.anticheat.on_player_join(
+            wired.profile.uuid,
+            &wired.profile.name,
+            &world_name,
+            loc,
+            GameMode::Survival,
+        );
+        inner.anticheat.set_player_protocol(wired.profile.uuid, 47);
+        let _ = drain_test_receiver(&mut wired_rx);
+
+        // Clear initial join exempt/teleport grace so BadPackets/PostPacket checks run cleanly.
+        for t in 1..=70_u64 {
+            inner.anticheat.tick_decay(t);
+        }
+        let lookup = SingleWorldBlockLookup::from_world(&inner.worlds, &world_name, Arc::clone(&world));
+
+        let mut t = 1_000_u64;
+        for step in 0..10_u64 {
+            t += 50;
+            let tick = 100 + step;
+            let _ = inner
+                .anticheat
+                .check_movement(control.profile.uuid, &world_name, loc, &lookup, t, tick);
+            let _ = inner.anticheat.on_arm_swing(control.profile.uuid, t + 1);
+
+            let _ = inner
+                .anticheat
+                .check_movement(wired.profile.uuid, &world_name, loc, &lookup, t, tick);
+            handle_play_packet(&inner, &wired, PlayServerbound::ClientTickEnd);
+            let _ = inner.anticheat.on_arm_swing(wired.profile.uuid, t + 1);
+        }
+
+        let ctrl_bad_packets = inner
+            .anticheat
+            .get_violations(control.profile.uuid)
+            .get(&CheckType::BadPackets)
+            .copied()
+            .unwrap_or(0.0);
+        let wired_bad_packets = inner
+            .anticheat
+            .get_violations(wired.profile.uuid)
+            .get(&CheckType::BadPackets)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            ctrl_bad_packets > 0.0,
+            "control player sending ArmSwing 1ms after Move without ClientTickEnd should flag PostPacket BadPackets"
+        );
+        assert_eq!(
+            wired_bad_packets, 0.0,
+            "PlayServerbound::ClientTickEnd via handle_play_packet must call on_client_tick_end_at and reset PostPacket latch (got BadPackets VL {wired_bad_packets})"
+        );
+
+        // Smoke-check 1.21.4 protocol handling emits no outbound packets and no violations.
+        inner.anticheat.set_player_protocol(wired.profile.uuid, 769);
+        handle_play_packet(&inner, &wired, PlayServerbound::ClientTickEnd);
+        assert!(
+            drain_test_receiver(&mut wired_rx).is_empty(),
+            "ClientTickEnd must not emit outbound packets"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn same_world_perform_respawn_arms_teleport_guard_and_refreshes_anticheat() {
+        use crate::server::ServerBuilder;
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let inner = running.server_inner_for_test();
+
+        let world_name = inner.default_world_name.clone();
+        let death_loc = Location::new(48.5, 4.0, 48.5, 45.0, 10.0, true);
+        let (actor, mut actor_rx) =
+            insert_handler_test_player(&inner, "RespawnGuard", death_loc, GameMode::Survival);
+        let uuid = actor.profile.uuid;
+        inner.anticheat.on_player_join(
+            uuid,
+            &actor.profile.name,
+            &world_name,
+            death_loc,
+            GameMode::Survival,
+        );
+        inner.anticheat.set_player_protocol(uuid, 47);
+        let _ = drain_test_receiver(&mut actor_rx);
+
+        // Clear initial join pending teleport before triggering same-world respawn.
+        for t in 1..=70_u64 {
+            inner.anticheat.tick_decay(t);
+        }
+        assert!(
+            !inner.anticheat.has_pending_teleport(uuid),
+            "precondition: pending teleport must be cleared before respawn"
+        );
+        actor
+            .pending_outbound_teleports
+            .store(0, Ordering::Release);
+        actor.is_dead.store(true, Ordering::Release);
+        actor.awaiting_client_respawn.store(true, Ordering::Release);
+
+        handle_play_packet(
+            &inner,
+            &actor,
+            PlayServerbound::ClientStatus {
+                action: ClientStatusAction::PerformRespawn,
+            },
+        );
+
+        assert!(
+            !actor.is_dead.load(Ordering::Acquire),
+            "same-world PerformRespawn must clear is_dead after enqueuing respawn packets"
+        );
+        assert!(
+            inner.anticheat.has_pending_teleport(uuid),
+            "same-world PerformRespawn must refresh anticheat pending teleport after chunk sync"
+        );
+        // OutboundTeleportGuard dropped cleanly after `PlayerPositionAndLook` was enqueued, so
+        // `pending_outbound_teleports` equals exactly 1 (the single queued PlayerPositionAndLook).
+        assert_eq!(
+            actor.pending_outbound_teleports.load(Ordering::Acquire),
+            1,
+            "OutboundTeleportGuard must release cleanly leaving only the queued PlayerPositionAndLook reservation"
+        );
+        let spawn_chunk = inner.default_world().spawn_location().chunk_pos();
+        assert!(
+            actor
+                .loaded_chunk_sent_ms
+                .read()
+                .contains_key(&spawn_chunk),
+            "same-world PerformRespawn must record fresh loaded_chunk_sent_ms for the respawn chunk"
+        );
+        let pkts = drain_test_receiver(&mut actor_rx);
+        assert!(
+            pkts.iter()
+                .any(|p| matches!(p, PlayClientbound::Respawn { .. })),
+            "same-world PerformRespawn must emit Respawn"
+        );
+        assert!(
+            pkts.iter()
+                .any(|p| matches!(p, PlayClientbound::PlayerPositionAndLook { .. })),
+            "same-world PerformRespawn must emit PlayerPositionAndLook"
         );
 
         running.shutdown();

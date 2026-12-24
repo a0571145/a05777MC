@@ -1979,9 +1979,27 @@ impl VersionTranslator {
                     w.write_f32((*pitch as f32) * 360.0 / 256.0);
                     w.write_bool(*on_ground);
                     out.push((ids.entity_position_sync, w.into_inner()));
+                } else if ver.uses_new_player_pos_sync() && ids.entity_position_sync != NO_PACKET_ID
+                {
+                    // 1.21.2 - 26.2 (768..=776): ClientboundEntityPositionSyncPacket updates the
+                    // client's `VecDeltaCodec` base (`entity.syncPacketPositionCodec(x, y, z)`),
+                    // matching Vanilla `ServerEntity.sendChanges()`. `ClientboundTeleportEntityPacket`
+                    // does NOT sync `VecDeltaCodec`, causing subsequent `EntityRelativeMove` packets
+                    // to snap remote entities back to pre-teleport coordinates or drift vertically.
+                    let mut w = PacketWriter::new();
+                    w.write_varint(entity_id.0);
+                    w.write_f64(fx);
+                    w.write_f64(fy);
+                    w.write_f64(fz);
+                    w.write_f64(0.0);
+                    w.write_f64(0.0);
+                    w.write_f64(0.0);
+                    w.write_f32((*yaw as f32) * 360.0 / 256.0);
+                    w.write_f32((*pitch as f32) * 360.0 / 256.0);
+                    w.write_bool(*on_ground);
+                    out.push((ids.entity_position_sync, w.into_inner()));
                 } else if ver.uses_new_player_pos_sync() {
-                    // 1.21.2 - 26.2 (768..=776): ClientboundTeleportEntityPacket with relative velocity
-                    // flags (0xE0 = DELTA_X | DELTA_Y | DELTA_Z) so moving entities/projectiles retain momentum.
+                    // Fallback when `entity_position_sync` is unavailable (unreachable for 768..=776).
                     let mut w = PacketWriter::new();
                     w.write_varint(entity_id.0);
                     w.write_f64(fx);
@@ -3492,9 +3510,15 @@ impl VersionTranslator {
         }
 
         if ids.client_tick_end != NO_PACKET_ID && packet_id == ids.client_tick_end {
+            if !r.is_empty() {
+                return Err(ProtocolError::InvalidFrame(format!(
+                    "trailing {} bytes in ClientTickEnd for {ver}",
+                    r.remaining()
+                )));
+            }
             self.last_use_item_on = None;
             self.last_interact_at = None;
-            return Ok(None);
+            return Ok(Some(PlayServerbound::ClientTickEnd));
         }
 
         if ids.confirm_transaction != NO_PACKET_ID && packet_id == ids.confirm_transaction {
@@ -10286,32 +10310,46 @@ mod tests {
     }
 
     #[test]
-    fn entity_teleport_1_21_2_to_26_2_uses_teleport_entity_with_relative_velocity() {
-        for ver in [
-            ProtocolVersion::V1_21_3,
-            ProtocolVersion::V1_21_4,
-            ProtocolVersion::V1_21_5,
-            ProtocolVersion::V1_21_11,
-            ProtocolVersion::V26_1,
-            ProtocolVersion::V26_2,
-        ] {
+    fn entity_teleport_1_21_2_to_26_2_uses_entity_position_sync() {
+        let expected_768_to_776: &[(ProtocolVersion, i32)] = &[
+            (ProtocolVersion::V1_21_3, 0x20),  // 768 (1.21.2 / 1.21.3)
+            (ProtocolVersion::V1_21_4, 0x20),  // 769 (1.21.4)
+            (ProtocolVersion::V1_21_5, 0x1F),  // 770 (1.21.5)
+            (ProtocolVersion::V1_21_6, 0x1F),  // 771 (1.21.6)
+            (ProtocolVersion::V1_21_8, 0x1F),  // 772 (1.21.7 / 1.21.8)
+            (ProtocolVersion::V1_21_10, 0x23), // 773 (1.21.9 / 1.21.10)
+            (ProtocolVersion::V1_21_11, 0x23), // 774 (1.21.11)
+            (ProtocolVersion::V26_1, 0x23),    // 775 (26.1)
+            (ProtocolVersion::V26_2, 0x23),    // 776 (26.2)
+        ];
+        assert_eq!(expected_768_to_776.len(), 9);
+
+        let pkt = PlayClientbound::EntityTeleport {
+            entity_id: EntityId(55),
+            x: 320,
+            y: 2048,
+            z: -640,
+            yaw: 64,
+            pitch: -32,
+            on_ground: false,
+        };
+
+        // Every protocol in 768..=776 must emit ClientboundEntityPositionSyncPacket (no trailing relatives i32).
+        for &(ver, expected_id) in expected_768_to_776 {
             let mut tr = VersionTranslator::new(ver);
             let cb = ver.clientbound_ids();
-            let frames = tr
-                .encode_play_clientbound(&PlayClientbound::EntityTeleport {
-                    entity_id: EntityId(55),
-                    x: 320,
-                    y: 2048,
-                    z: -640,
-                    yaw: 64,
-                    pitch: -32,
-                    on_ground: false,
-                })
-                .unwrap();
+            assert_eq!(cb.entity_position_sync, expected_id, "entity_position_sync ID on {ver}");
+            let frames = tr.encode_play_clientbound(&pkt).unwrap();
             assert_eq!(frames.len(), 1);
             assert_eq!(
-                frames[0].0, cb.entity_teleport,
-                "768..=776 must use entity_teleport instead of entity_position_sync on {ver}"
+                frames[0].0, cb.entity_position_sync,
+                "768..=776 must use entity_position_sync so client VecDeltaCodec stays synced on {ver}"
+            );
+            // Exact byte length: 1 (VarInt 55) + 24 (x/y/z) + 24 (vx/vy/vz) + 8 (yaw/pitch) + 1 (on_ground) = 58 bytes.
+            assert_eq!(
+                frames[0].1.len(),
+                58,
+                "EntityPositionSync must omit the 4-byte relatives field on {ver}"
             );
             let mut r = PacketReader::new(&frames[0].1);
             assert_eq!(r.read_varint().unwrap(), 55);
@@ -10323,9 +10361,123 @@ mod tests {
             assert_eq!(r.read_f64().unwrap(), 0.0);
             assert_eq!(r.read_f32().unwrap(), 90.0);
             assert_eq!(r.read_f32().unwrap(), -45.0);
-            assert_eq!(r.read_i32().unwrap(), 0xE0); // DELTA_X | DELTA_Y | DELTA_Z
             assert!(!r.read_bool().unwrap());
             assert!(r.is_empty());
+        }
+
+        // 1.8.9 (47) encodes native 1.8.9 fixed-point EntityTeleport (0x18).
+        {
+            let mut tr = VersionTranslator::new(ProtocolVersion::V1_8_9);
+            let frames = tr.encode_play_clientbound(&pkt).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, 0x18);
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 55);
+            assert_eq!(r.read_i32().unwrap(), 320);
+            assert_eq!(r.read_i32().unwrap(), 2048);
+            assert_eq!(r.read_i32().unwrap(), -640);
+            assert_eq!(r.read_i8().unwrap(), 64);
+            assert_eq!(r.read_i8().unwrap(), -32);
+            assert!(!r.read_bool().unwrap());
+            assert!(r.is_empty());
+        }
+
+        // 1.9 (107) ..= 1.21.1 (767) still emit legacy ids.entity_teleport (VarInt + 3x f64 + 2x i8 + bool).
+        for p in 107..=767 {
+            if !ProtocolVersion::is_known_protocol(p) {
+                continue;
+            }
+            let ver = ProtocolVersion::from_protocol(p).unwrap();
+            let cb = ver.clientbound_ids();
+            assert_eq!(cb.entity_position_sync, NO_PACKET_ID, "pre-1.21.2 has no entity_position_sync on {ver}");
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&pkt).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, cb.entity_teleport, "107..=767 must emit entity_teleport on {ver}");
+            assert_eq!(frames[0].1.len(), 28, "legacy EntityTeleport payload len on {ver}");
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 55);
+            assert_eq!(r.read_f64().unwrap(), 10.0);
+            assert_eq!(r.read_f64().unwrap(), 64.0);
+            assert_eq!(r.read_f64().unwrap(), -20.0);
+            assert_eq!(r.read_i8().unwrap(), 64);
+            assert_eq!(r.read_i8().unwrap(), -32);
+            assert!(!r.read_bool().unwrap());
+            assert!(r.is_empty());
+        }
+
+        // 26.3 (777) and 26.4+ (778, 779) retain stepped EntityPositionSync encoding.
+        for ver in [
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            let cb = ver.clientbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&pkt).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, cb.entity_position_sync);
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 55);
+            assert_eq!(r.read_varint().unwrap(), 1); // Stepped
+            assert_eq!(r.read_varint().unwrap(), 1); // 1 step
+            assert_eq!(r.read_f64().unwrap(), 10.0);
+            assert_eq!(r.read_f64().unwrap(), 64.0);
+            assert_eq!(r.read_f64().unwrap(), -20.0);
+            assert_eq!(r.read_varint().unwrap(), 3);
+            if ver.uses_26_4_entity_movement() {
+                assert!(!r.read_bool().unwrap()); // startImmediately
+            }
+            assert_eq!(r.read_f32().unwrap(), 90.0);
+            assert_eq!(r.read_f32().unwrap(), -45.0);
+            if ver.uses_26_4_entity_movement() {
+                assert_eq!(r.read_f32().unwrap(), 90.0); // yHeadRot
+            }
+            assert!(!r.read_bool().unwrap());
+            assert!(r.is_empty());
+        }
+    }
+
+    #[test]
+    fn client_tick_end_1_21_2_plus_decodes_and_rejects_trailing_bytes() {
+        // Pre-1.21.2 protocols do not have client_tick_end.
+        for ver in [ProtocolVersion::V1_8_9, ProtocolVersion::V1_21_1] {
+            assert_eq!(ver.serverbound_ids().client_tick_end, NO_PACKET_ID);
+        }
+
+        // All 1.21.2+ protocols (768..=779 plus future 780) decode empty payload to PlayServerbound::ClientTickEnd
+        // and reject any trailing garbage bytes.
+        let mut protocols: Vec<i32> = (768..=ProtocolVersion::LATEST_KNOWN_PROTOCOL)
+            .filter(|&p| ProtocolVersion::is_known_protocol(p))
+            .collect();
+        protocols.push(ProtocolVersion::LATEST_KNOWN_PROTOCOL + 1);
+
+        for p in protocols {
+            let ver = ProtocolVersion::from_protocol(p).unwrap();
+            let sb = ver.serverbound_ids();
+            assert_ne!(sb.client_tick_end, NO_PACKET_ID, "client_tick_end missing on {ver}");
+
+            let mut tr = VersionTranslator::new(ver);
+            tr.last_use_item_on = Some((0, Some(1), Instant::now()));
+            tr.last_interact_at = Some((EntityId(7), 0, Instant::now()));
+
+            assert_eq!(
+                tr.decode_play_serverbound(sb.client_tick_end, &[]).unwrap(),
+                Some(PlayServerbound::ClientTickEnd),
+                "empty ClientTickEnd must emit PlayServerbound::ClientTickEnd on {ver}"
+            );
+            assert!(tr.last_use_item_on.is_none());
+            assert!(tr.last_interact_at.is_none());
+
+            for garbage in [&[0x00u8][..], &[0x01, 0x02][..]] {
+                let err = tr
+                    .decode_play_serverbound(sb.client_tick_end, garbage)
+                    .expect_err("ClientTickEnd with trailing bytes must fail");
+                assert!(
+                    matches!(err, ProtocolError::InvalidFrame(_)),
+                    "expected InvalidFrame for trailing bytes on {ver}, got {err:?}"
+                );
+            }
         }
     }
 
@@ -11010,7 +11162,7 @@ mod tests {
                 .is_some());
             assert_eq!(
                 tr.decode_play_serverbound(sb.client_tick_end, &[]).unwrap(),
-                None
+                Some(PlayServerbound::ClientTickEnd)
             );
             assert!(tr
                 .decode_play_serverbound(sb.use_item, uw21.as_slice())

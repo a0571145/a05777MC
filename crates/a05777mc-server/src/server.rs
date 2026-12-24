@@ -3962,11 +3962,30 @@ impl ServerInner {
     /// (spawning `target` to viewers whose `loaded_chunks` contain `target`, and despawning from
     /// viewers who no longer have `target`'s chunk loaded or hide `target`).
     pub(crate) fn sync_player_visibility_for_target(&self, target: &ConnectedPlayer) {
+        self.sync_player_visibility_for_target_inner(target, false);
+    }
+
+    fn sync_player_visibility_for_target_inner(
+        &self,
+        target: &ConnectedPlayer,
+        send_teleport_to_kept: bool,
+    ) {
         let target_uuid = target.profile.uuid;
         let target_eid = target.entity_id;
         let target_world = target.world.read().clone();
         let target_loc = target.state.read().location;
         let target_chunk = target_loc.chunk_pos();
+        let teleport_coords = send_teleport_to_kept.then(|| {
+            let (fx, fy, fz) = target_loc.fixed_point_xyz();
+            (
+                fx,
+                fy,
+                fz,
+                target_loc.yaw_byte(),
+                target_loc.pitch_byte(),
+                target_loc.on_ground,
+            )
+        });
 
         let viewers = self.players_in_world(&target_world);
         let high_density = viewers.len() > HIGH_DENSITY_PLAYER_THRESHOLD;
@@ -3979,7 +3998,8 @@ impl ServerInner {
         let keep_sq = (track_radius + 4.0) * (track_radius + 4.0);
 
         enum VisAction {
-            Keep,
+            KeepTracked,
+            KeepUntracked,
             Spawn,
             Despawn(EntityId),
         }
@@ -4027,13 +4047,13 @@ impl ServerInner {
                             .insert(viewer.profile.uuid, Arc::clone(&viewer));
                         VisAction::Spawn
                     } else {
-                        VisAction::Keep
+                        VisAction::KeepTracked
                     }
                 } else if let Some(eid) = tracked.remove(&target_uuid) {
                     target.tracked_by.lock().remove(&viewer.profile.uuid);
                     VisAction::Despawn(eid)
                 } else {
-                    VisAction::Keep
+                    VisAction::KeepUntracked
                 }
             };
             match action {
@@ -4046,7 +4066,24 @@ impl ServerInner {
                         entity_ids: vec![eid],
                     });
                 }
-                VisAction::Keep => {}
+                VisAction::KeepTracked => {
+                    if let Some((fx, fy, fz, yaw_b, pitch_b, on_ground)) = teleport_coords {
+                        viewer.send(PlayClientbound::EntityTeleport {
+                            entity_id: target_eid,
+                            x: fx,
+                            y: fy,
+                            z: fz,
+                            yaw: yaw_b,
+                            pitch: pitch_b,
+                            on_ground,
+                        });
+                        viewer.send(PlayClientbound::EntityHeadLook {
+                            entity_id: target_eid,
+                            head_yaw: yaw_b,
+                        });
+                    }
+                }
+                VisAction::KeepUntracked => {}
             }
         }
     }
@@ -5005,14 +5042,25 @@ impl ServerInner {
         viewer: &ConnectedPlayer,
         target: &ConnectedPlayer,
     ) {
-        if target.movement_dirty.load(Ordering::Acquire) {
-            target.mark_force_teleport_sync();
-        }
         let is_invisible = target.invisible.load(Ordering::Relaxed);
         let meta = target.current_metadata();
         let (fx, fy, fz, yaw, pitch, held_slot, armor) = {
+            // Strict lock order: `last_synced_move -> state` (matches `flush_movement_updates`).
+            // Checking `movement_dirty` and comparing against `synced` while holding both locks
+            // prevents a concurrent movement tick from interleaving and causing `viewer` to
+            // double-apply a relative move delta on top of `SpawnPlayer`.
+            let mut synced = target.last_synced_move.lock();
             let st = target.state.read();
             let (fx, fy, fz) = st.location.fixed_point_xyz();
+            let yaw = st.location.yaw_byte();
+            let pitch = st.location.pitch_byte();
+            if target.movement_dirty.load(Ordering::Acquire)
+                || fx != synced.fx
+                || fy != synced.fy
+                || fz != synced.fz
+            {
+                synced.force_teleport = true;
+            }
             let held_slot = st.inventory.held_item().clone();
             let armor = [
                 (1i16, st.inventory.get_slot(8).clone()),
@@ -5020,15 +5068,7 @@ impl ServerInner {
                 (3i16, st.inventory.get_slot(6).clone()),
                 (4i16, st.inventory.get_slot(5).clone()),
             ];
-            (
-                fx,
-                fy,
-                fz,
-                st.location.yaw_byte(),
-                st.location.pitch_byte(),
-                held_slot,
-                armor,
-            )
+            (fx, fy, fz, yaw, pitch, held_slot, armor)
         };
         let held_item_id = held_slot.as_ref().map_or(0, |s| s.item_id);
         viewer.send(PlayClientbound::SpawnPlayer {
@@ -6810,35 +6850,12 @@ impl ServerHandle for ServerInner {
         drop(tp_guard);
         player.mark_movement_synced(&world_name, location);
 
-        // Update viewer tracking BEFORE broadcasting EntityTeleport so viewers who just gained
-        // visibility receive SpawnPlayer at the destination and viewers who lost visibility
-        // receive DestroyEntities.
-        self.sync_player_visibility_for_target(&player);
-
-        let (fx, fy, fz) = location.fixed_point_xyz();
-        let yaw_b = location.yaw_byte();
-        let pitch_b = location.pitch_byte();
-        self.broadcast_world_except(
-            &world_name,
-            uuid,
-            PlayClientbound::EntityTeleport {
-                entity_id: player.entity_id,
-                x: fx,
-                y: fy,
-                z: fz,
-                yaw: yaw_b,
-                pitch: pitch_b,
-                on_ground: location.on_ground,
-            },
-        );
-        self.broadcast_world_except(
-            &world_name,
-            uuid,
-            PlayClientbound::EntityHeadLook {
-                entity_id: player.entity_id,
-                head_yaw: yaw_b,
-            },
-        );
+        // Update viewer tracking and emit `EntityTeleport` + `EntityHeadLook` ONLY to viewers
+        // who were already tracking `player` before the teleport and remain in tracking range
+        // (`VisAction::KeepTracked`). Newly-tracking viewers receive `SpawnPlayer` +
+        // `EntityHeadLook` at the destination directly without a duplicate `EntityTeleport`, and
+        // out-of-range viewers receive `DestroyEntities` (or nothing).
+        self.sync_player_visibility_for_target_inner(&player, true);
         Ok(())
     }
 
@@ -21519,6 +21536,235 @@ mod tests {
             matches!(pkts[0], PlayClientbound::Title(TitleAction::Reset)),
             "expected PlayClientbound::Title(TitleAction::Reset), got {:?}",
             pkts[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn teleport_player_sends_entity_teleport_only_to_kept_trackers() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        let origin = Location::new(0.5, 65.0, 0.5, 10.0, 5.0, true);
+        let dest = Location::new(160.5, 65.0, 0.5, 90.0, -15.0, true);
+        let origin_chunk = origin.chunk_pos();
+        let dest_chunk = dest.chunk_pos();
+        let far_chunk = ChunkPos::new(30, 30);
+
+        let (mover, _rx_mover) = insert_test_player(&inner, "TpMover", origin, GameMode::Survival);
+        let (kept_viewer, mut rx_kept) =
+            insert_test_player(&inner, "TpKept", origin, GameMode::Survival);
+        let (new_viewer, mut rx_new) =
+            insert_test_player(&inner, "TpNew", dest, GameMode::Survival);
+        let (lost_viewer, mut rx_lost) =
+            insert_test_player(&inner, "TpLost", origin, GameMode::Survival);
+        let (far_viewer, mut rx_far) = insert_test_player(
+            &inner,
+            "TpFar",
+            Location::new(480.5, 65.0, 480.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+
+        // Configure exact loaded_chunks for each viewer role:
+        // - kept_viewer: tracks origin AND dest -> stays tracked (VisAction::KeepTracked)
+        // - new_viewer: tracks ONLY dest -> newly spawned (VisAction::Spawn)
+        // - lost_viewer: tracks ONLY origin -> despawned (VisAction::Despawn)
+        // - far_viewer: tracks ONLY far_chunk -> untracked before & after (VisAction::KeepUntracked)
+        {
+            let mut st = kept_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(origin_chunk);
+            st.loaded_chunks.insert(dest_chunk);
+        }
+        {
+            let mut st = new_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(dest_chunk);
+        }
+        {
+            let mut st = lost_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(origin_chunk);
+        }
+        {
+            let mut st = far_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(far_chunk);
+        }
+
+        // Sync initial pre-teleport visibility and drain setup packets.
+        inner.sync_player_visibility_for_target(&mover);
+        assert!(kept_viewer.is_tracking_player(mover.profile.uuid));
+        assert!(lost_viewer.is_tracking_player(mover.profile.uuid));
+        assert!(!new_viewer.is_tracking_player(mover.profile.uuid));
+        assert!(!far_viewer.is_tracking_player(mover.profile.uuid));
+        while rx_kept.try_recv().is_ok() {}
+        while rx_new.try_recv().is_ok() {}
+        while rx_lost.try_recv().is_ok() {}
+        while rx_far.try_recv().is_ok() {}
+
+        inner.teleport_player(mover.profile.uuid, dest).unwrap();
+
+        let (dest_fx, dest_fy, dest_fz) = dest.fixed_point_xyz();
+        let dest_yaw_b = dest.yaw_byte();
+        let dest_pitch_b = dest.pitch_byte();
+
+        // 1. Already-tracking viewer receives 1 EntityTeleport + 1 EntityHeadLook (no Spawn/Destroy).
+        let mut kept_pkts = Vec::new();
+        while let Ok(pkt) = rx_kept.try_recv() {
+            kept_pkts.push(pkt);
+        }
+        let kept_tp_count = kept_pkts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PlayClientbound::EntityTeleport {
+                        entity_id,
+                        x,
+                        y,
+                        z,
+                        yaw,
+                        pitch,
+                        on_ground,
+                    } if *entity_id == mover.entity_id
+                        && *x == dest_fx
+                        && *y == dest_fy
+                        && *z == dest_fz
+                        && *yaw == dest_yaw_b
+                        && *pitch == dest_pitch_b
+                        && *on_ground == dest.on_ground
+                )
+            })
+            .count();
+        let kept_head_count = kept_pkts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PlayClientbound::EntityHeadLook {
+                        entity_id,
+                        head_yaw,
+                    } if *entity_id == mover.entity_id && *head_yaw == dest_yaw_b
+                )
+            })
+            .count();
+        assert_eq!(
+            kept_tp_count, 1,
+            "already-tracking viewer must receive exactly 1 EntityTeleport, got {kept_pkts:?}"
+        );
+        assert_eq!(
+            kept_head_count, 1,
+            "already-tracking viewer must receive exactly 1 EntityHeadLook, got {kept_pkts:?}"
+        );
+        assert!(
+            !kept_pkts
+                .iter()
+                .any(|p| matches!(p, PlayClientbound::SpawnPlayer { .. } | PlayClientbound::DestroyEntities { .. })),
+            "already-tracking viewer must not receive SpawnPlayer or DestroyEntities, got {kept_pkts:?}"
+        );
+
+        // 2. Newly-tracking viewer receives SpawnPlayer + 1 EntityHeadLook and ZERO EntityTeleport.
+        let mut new_pkts = Vec::new();
+        while let Ok(pkt) = rx_new.try_recv() {
+            new_pkts.push(pkt);
+        }
+        let new_spawn_count = new_pkts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PlayClientbound::SpawnPlayer {
+                        entity_id,
+                        x,
+                        y,
+                        z,
+                        yaw,
+                        pitch,
+                        ..
+                    } if *entity_id == mover.entity_id
+                        && *x == dest_fx
+                        && *y == dest_fy
+                        && *z == dest_fz
+                        && *yaw == dest_yaw_b
+                        && *pitch == dest_pitch_b
+                )
+            })
+            .count();
+        let new_tp_count = new_pkts
+            .iter()
+            .filter(|p| matches!(p, PlayClientbound::EntityTeleport { .. }))
+            .count();
+        let new_head_count = new_pkts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    PlayClientbound::EntityHeadLook {
+                        entity_id,
+                        head_yaw,
+                    } if *entity_id == mover.entity_id && *head_yaw == dest_yaw_b
+                )
+            })
+            .count();
+        assert_eq!(
+            new_spawn_count, 1,
+            "newly-tracking viewer must receive SpawnPlayer at destination, got {new_pkts:?}"
+        );
+        assert_eq!(
+            new_tp_count, 0,
+            "newly-tracking viewer must NOT receive duplicate EntityTeleport after SpawnPlayer, got {new_pkts:?}"
+        );
+        assert_eq!(
+            new_head_count, 1,
+            "newly-tracking viewer must receive exactly 1 EntityHeadLook (no duplicate), got {new_pkts:?}"
+        );
+
+        // 3. Viewer who lost visibility receives DestroyEntities and ZERO EntityTeleport/EntityHeadLook.
+        let mut lost_pkts = Vec::new();
+        while let Ok(pkt) = rx_lost.try_recv() {
+            lost_pkts.push(pkt);
+        }
+        assert!(
+            lost_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::DestroyEntities { entity_ids } if entity_ids.contains(&mover.entity_id)
+            )),
+            "viewer who lost visibility must receive DestroyEntities, got {lost_pkts:?}"
+        );
+        assert!(
+            !lost_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::EntityTeleport { .. } | PlayClientbound::EntityHeadLook { .. }
+            )),
+            "viewer who lost visibility must NOT receive EntityTeleport/EntityHeadLook, got {lost_pkts:?}"
+        );
+
+        // 4. Out-of-range viewer receives zero packets.
+        let mut far_pkts = Vec::new();
+        while let Ok(pkt) = rx_far.try_recv() {
+            far_pkts.push(pkt);
+        }
+        assert!(
+            far_pkts.is_empty(),
+            "out-of-range viewer must receive zero packets on teleport, got {far_pkts:?}"
+        );
+
+        // 5. Verify send_player_spawn_and_equipment_packets marks force_teleport when state.location
+        //    is ahead of last_synced_move (even before movement_dirty flips) to prevent TOCTOU double-apply.
+        let moved_loc = Location::new(dest.x + 0.5, dest.y, dest.z, dest.yaw, dest.pitch, true);
+        mover.state.write().location = moved_loc;
+        mover.movement_dirty.store(false, Ordering::Release);
+        mover.last_synced_move.lock().force_teleport = false;
+        inner.send_player_spawn_and_equipment(&far_viewer, &mover);
+        assert!(
+            mover.last_synced_move.lock().force_teleport,
+            "spawn snapshot ahead of last_synced_move must arm force_teleport to prevent double relative-move delta"
         );
     }
 }

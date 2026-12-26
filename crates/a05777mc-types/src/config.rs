@@ -589,7 +589,7 @@ pub fn default_anticheat_checks() -> BTreeMap<String, AnticheatCheckConfig> {
     map.insert("phase".to_string(), AnticheatCheckConfig::new(true, 12.0, 2.0, "setback"));
     map.insert("timer".to_string(), AnticheatCheckConfig::new(true, 18.0, 6.0, "setback"));
     map.insert("step".to_string(), AnticheatCheckConfig::new(true, 15.0, 2.0, "setback"));
-    map.insert("velocity".to_string(), AnticheatCheckConfig::new(true, 15.0, 5.0, "alert"));
+    map.insert("velocity".to_string(), AnticheatCheckConfig::new(true, 15.0, 5.0, "kick"));
     map.insert("reach".to_string(), AnticheatCheckConfig::new(true, 12.0, 3.0, "cancel"));
     map.insert("killaura".to_string(), AnticheatCheckConfig::new(true, 15.0, 3.0, "kick"));
     map.insert("autoclicker".to_string(), AnticheatCheckConfig::new(true, 20.0, 6.0, "cancel"));
@@ -644,6 +644,12 @@ pub struct AnticheatConfig {
     pub max_ping_for_strict_checks_ms: u32,
     #[serde(default = "default_true")]
     pub auto_kick_enabled: bool,
+    /// When enabled, spoofs enemy players' entity metadata (health -> 20.0 while alive,
+    /// absorption -> 0.0) and equipment (durability -> 0, stack count -> 1, exact enchant
+    /// levels replaced by a dummy glint) while preserving self, teammates, mobs, and
+    /// dyed team leather armor colors. Defaults to `false`.
+    #[serde(default)]
+    pub hide_enemy_health_and_enchants: bool,
     #[serde(default)]
     pub disabled_worlds: Vec<String>,
     #[serde(default = "default_anticheat_checks")]
@@ -661,6 +667,7 @@ impl Default for AnticheatConfig {
             lag_compensation_ms: default_lag_compensation_ms(),
             max_ping_for_strict_checks_ms: default_max_ping_for_strict_checks_ms(),
             auto_kick_enabled: true,
+            hide_enemy_health_and_enchants: false,
             disabled_worlds: Vec::new(),
             checks: default_anticheat_checks(),
         }
@@ -839,9 +846,49 @@ generate-structures=true
         assert_eq!(cfg.anticheat.lag_compensation_ms, 500);
         assert_eq!(cfg.anticheat.max_ping_for_strict_checks_ms, 250);
         assert!(cfg.anticheat.auto_kick_enabled);
+        assert!(!cfg.anticheat.hide_enemy_health_and_enchants);
         assert_eq!(cfg.anticheat.checks.len(), 14);
+        let velocity = cfg.anticheat.check_config("velocity");
+        assert!(velocity.enabled);
+        assert!((velocity.max_vl - 15.0).abs() < 1e-9);
+        assert!((velocity.setback_vl - 5.0).abs() < 1e-9);
+        assert_eq!(velocity.punish_action, "kick");
         assert_eq!(cfg.world.maps_dir, "maps");
         assert_eq!(cfg.world.lobby_world, None);
+    }
+
+    #[test]
+    fn anticheat_hide_enemy_health_and_enchants_and_velocity_config() {
+        // Omitting the field keeps full backward compatibility and defaults to false.
+        let legacy_toml = r#"
+[anticheat]
+enabled = true
+"#;
+        let legacy_cfg = ServerConfig::from_toml_str(legacy_toml).unwrap();
+        assert!(!legacy_cfg.anticheat.hide_enemy_health_and_enchants);
+        assert_eq!(
+            legacy_cfg.anticheat.check_config("velocity"),
+            AnticheatCheckConfig::new(true, 15.0, 5.0, "kick")
+        );
+
+        // Explicit `true` parses cleanly and survives TOML round-trip.
+        let enabled_toml = r#"
+[anticheat]
+hide_enemy_health_and_enchants = true
+"#;
+        let enabled_cfg = ServerConfig::from_toml_str(enabled_toml).unwrap();
+        assert!(enabled_cfg.anticheat.hide_enemy_health_and_enchants);
+        let serialized = enabled_cfg.to_toml_string().unwrap();
+        let reparsed = ServerConfig::from_toml_str(&serialized).unwrap();
+        assert!(reparsed.anticheat.hide_enemy_health_and_enchants);
+
+        // Bundled English config also mirrors both updates.
+        let en_cfg = ServerConfig::from_toml_str(include_str!("../../../server.en.toml")).unwrap();
+        assert!(!en_cfg.anticheat.hide_enemy_health_and_enchants);
+        assert_eq!(
+            en_cfg.anticheat.check_config("velocity"),
+            AnticheatCheckConfig::new(true, 15.0, 5.0, "kick")
+        );
     }
 
     #[test]

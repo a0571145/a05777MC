@@ -1475,8 +1475,22 @@ fn anticheat_tx_event_for_outbound(
             None
         }
         PlayClientbound::HeldItemChange { slot } => Some(TxEvent::HeldSlot(i16::from(*slot))),
-        PlayClientbound::Respawn { .. } => Some(TxEvent::HeldSlot(-1)),
+        PlayClientbound::Respawn { .. } => {
+            server.anticheat.on_server_held_slot_change(uuid);
+            Some(TxEvent::ClearTrackedEntities)
+        }
         PlayClientbound::KeepAlive { .. } => Some(TxEvent::PingMarker),
+        PlayClientbound::PlayerPositionAndLook {
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            ..
+        } if x.is_finite() && y.is_finite() && z.is_finite() => Some(TxEvent::Teleport {
+            world: String::new(),
+            location: a05777mc_types::Location::new(*x, *y, *z, *yaw, *pitch, false),
+        }),
         PlayClientbound::EntityStatus {
             entity_id,
             status: 9,
@@ -1498,11 +1512,56 @@ fn anticheat_tx_event_for_outbound(
     }
 }
 
+/// Spoofs living enemy player health (index `6`: any positive float -> `20.0`, keeping `<= 0.0`
+/// intact for death animations) and Golden Apple absorption hearts (index `17` -> `0.0`), while
+/// preserving entity flags (`0`), potion swirl color (`7`), skin parts (`10`), and all other entries.
+pub(crate) fn spoof_enemy_metadata(metadata: &mut EntityMetadata) {
+    if matches!(metadata.get(6), Some(MetadataValue::Float(v)) if *v > 0.0) {
+        metadata.set(6, MetadataValue::Float(20.0));
+    }
+    if matches!(metadata.get(17), Some(MetadataValue::Float(_))) {
+        metadata.set(17, MetadataValue::Float(0.0));
+    }
+}
+
+/// Applies enemy health & absorption spoofing in place to an outbound `EntityMetadata` or
+/// `SpawnPlayer` packet when `anticheat.hide_enemy_health_and_enchants()` is enabled and the
+/// target is another online non-cooperative-teammate player.
+pub(crate) fn maybe_spoof_enemy_metadata_packet(
+    server: &ServerInner,
+    viewer: &ConnectedPlayer,
+    pkt: &mut PlayClientbound,
+) {
+    if !server.anticheat.hide_enemy_health_and_enchants() {
+        return;
+    }
+    let (entity_id, metadata) = match pkt {
+        PlayClientbound::EntityMetadata {
+            entity_id,
+            metadata,
+        }
+        | PlayClientbound::SpawnPlayer {
+            entity_id,
+            metadata,
+            ..
+        } => (*entity_id, metadata),
+        _ => return,
+    };
+    if entity_id == viewer.entity_id {
+        return;
+    }
+    if let Some(target) = server.player_by_entity_id(entity_id) {
+        if !viewer.is_cooperative_teammate(&target.profile.name) {
+            spoof_enemy_metadata(metadata);
+        }
+    }
+}
+
 async fn buffer_play_cancellable(
     server: &ServerInner,
     stream: &mut MinecraftStream<TcpStream>,
     translator: &mut VersionTranslator,
-    outbound: &OutboundPacket,
+    outbound: OutboundPacket,
     player: &ConnectedPlayer,
     pending_teleport_dest: &mut Option<(f64, f64, f64, Instant)>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
@@ -1515,14 +1574,41 @@ async fn buffer_play_cancellable(
             }
             PlayWriteStatus::Ok
         }
-        OutboundPacket::Play(pkt) => {
-            let is_disconnect = matches!(**pkt, PlayClientbound::Disconnect { .. });
-            let keep_alive_id = match &**pkt {
+        OutboundPacket::TxBoundary(ev) => {
+            if !server.is_anticheat_enabled() {
+                return PlayWriteStatus::Ok;
+            }
+            if let Some(tx_id) = server
+                .anticheat
+                .allocate_and_record_outbound_tx(player.profile.uuid, *ev)
+            {
+                if let Ok(tx_frames) = translator
+                    .encode_play_clientbound(&PlayClientbound::TransactionPing { id: tx_id })
+                {
+                    for (id, payload) in tx_frames {
+                        if stream.buffer_raw_packet(id, &payload).is_err() {
+                            return PlayWriteStatus::IoError;
+                        }
+                        if stream.pending_write_bytes() >= WRITE_FLUSH_THRESHOLD_BYTES {
+                            let status = flush_play_cancellable(stream, player, shutdown_rx).await;
+                            if status != PlayWriteStatus::Ok {
+                                return status;
+                            }
+                        }
+                    }
+                }
+            }
+            PlayWriteStatus::Ok
+        }
+        OutboundPacket::Play(mut pkt) => {
+            maybe_spoof_enemy_metadata_packet(server, player, &mut pkt);
+            let is_disconnect = matches!(*pkt, PlayClientbound::Disconnect { .. });
+            let keep_alive_id = match &*pkt {
                 PlayClientbound::KeepAlive { keep_alive_id } => Some(*keep_alive_id),
                 _ => None,
             };
             let is_non_essential = matches!(
-                **pkt,
+                *pkt,
                 PlayClientbound::EntityEquipment { .. }
                     | PlayClientbound::EntityMetadata { .. }
                     | PlayClientbound::SoundEffect { .. }
@@ -1530,11 +1616,11 @@ async fn buffer_play_cancellable(
                     | PlayClientbound::ChatMessage { .. }
                     | PlayClientbound::Title(_)
             );
-            let teleport_dest = match &**pkt {
+            let teleport_dest = match &*pkt {
                 PlayClientbound::PlayerPositionAndLook { x, y, z, .. } => Some((*x, *y, *z)),
                 _ => None,
             };
-            let encoded = translator.encode_play_clientbound(pkt);
+            let encoded = translator.encode_play_clientbound(&pkt);
             if let Some((tx, ty, tz)) = teleport_dest {
                 // `translator.encode_play_clientbound` has now pushed the teleport ID into
                 // `translator.pending_teleports`, so hand off tracking from `pending_outbound_teleports`.
@@ -1593,13 +1679,11 @@ async fn buffer_play_cancellable(
                     // right alongside the paired `TransactionPing(TxEvent::PingMarker)` below.
                     player.record_keepalive_written(ka_id, Instant::now());
                 }
-                if let Some(tx_event) = anticheat_tx_event_for_outbound(server, player, pkt) {
-                    if let Some(tx_id) = server.anticheat.next_transaction_id(player.profile.uuid) {
-                        server.anticheat.record_outbound_transaction(
-                            player.profile.uuid,
-                            tx_id,
-                            tx_event,
-                        );
+                if let Some(tx_event) = anticheat_tx_event_for_outbound(server, player, &pkt) {
+                    if let Some(tx_id) = server
+                        .anticheat
+                        .allocate_and_record_outbound_tx(player.profile.uuid, tx_event)
+                    {
                         if keep_alive_id.is_some() {
                             server
                                 .anticheat
@@ -2914,12 +2998,10 @@ async fn handle_login_and_play(
     // (0 extra bytes before JoinGame, no-op when anticheat is disabled) so `tx_tracker.is_active()`
     // activates immediately on the first round-trip after login across all protocol versions.
     if !initial_buffer_failed {
-        if let Some(tx_id) = server.anticheat.next_transaction_id(profile.uuid) {
-            server.anticheat.record_outbound_transaction(
-                profile.uuid,
-                tx_id,
-                a05777mc_anticheat::TxEvent::PingMarker,
-            );
+        if let Some(tx_id) = server.anticheat.allocate_and_record_outbound_tx(
+            profile.uuid,
+            a05777mc_anticheat::TxEvent::PingMarker,
+        ) {
             if let Err(err) = buffer_translated_only(
                 &mut stream,
                 &mut translator,
@@ -3041,7 +3123,7 @@ async fn handle_login_and_play(
                 &server,
                 &mut stream,
                 &mut translator,
-                &pkt,
+                pkt,
                 &player_arc,
                 &mut pending_teleport_dest,
                 &mut shutdown_rx,
@@ -3183,7 +3265,7 @@ async fn handle_login_and_play(
                             &server,
                             &mut stream,
                             &mut translator,
-                            &pkt,
+                            pkt,
                             &player_arc,
                             &mut pending_teleport_dest,
                             &mut shutdown_rx,
@@ -3248,7 +3330,7 @@ async fn handle_login_and_play(
                                 &server,
                                 &mut stream,
                                 &mut translator,
-                                &next_pkt,
+                                next_pkt,
                                 &player_arc,
                                 &mut pending_teleport_dest,
                                 &mut shutdown_rx,
@@ -3419,8 +3501,7 @@ async fn handle_login_and_play(
                                             // freeze the player indefinitely while still filtering short
                                             // `<= 8`-block stale moves.
                                             if translator.pending_teleport_count() > 0 {
-                                                let ac_enabled =
-                                                    server.runtime_config.read().anticheat.enabled;
+                                                let ac_enabled = server.is_anticheat_enabled();
                                                 if ac_enabled {
                                                     let since = *unconfirmed_tp_since
                                                         .get_or_insert_with(
@@ -3540,6 +3621,7 @@ async fn handle_login_and_play(
                                                         == 0
                                                 {
                                                     st.location = loc;
+                                                    player_arc.update_last_fixed_pos(loc);
                                                 } else {
                                                     still_current = false;
                                                 }
@@ -7261,7 +7343,7 @@ mod tests {
             seq,
             vec![
                 0x09, 0x32, // HeldItemChange + TxEvent::HeldSlot(4)
-                0x07, 0x32, // Respawn + TxEvent::HeldSlot(-1)
+                0x07, 0x32, // Respawn + TxEvent::ClearTrackedEntities
                 0x00, 0x32, // KeepAlive + paired PingMarker
             ]
         );
@@ -7386,6 +7468,201 @@ mod tests {
         let post_cleanup = LoginReservation::acquire(&inner, uuid, name_lower)
             .expect("LoginReservation::acquire must succeed immediately after cleanup finishes");
         drop(post_cleanup);
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn wave4_tx_boundary_teleport_tx_and_metadata_spoof_over_wire() {
+        use crate::server::ServerBuilder;
+        use a05777mc_anticheat::{EntityPosUpdate, TxEvent};
+        use a05777mc_protocol::{PacketDecode, PacketWriter};
+        use a05777mc_types::{offline_uuid, ServerConfig};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.network.online_mode = false;
+        cfg.network.compression_threshold = -1;
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        cfg.anticheat.auto_kick_enabled = false;
+        cfg.anticheat.hide_enemy_health_and_enchants = true;
+        cfg.world.view_distance = 2;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let addr = running.local_addr();
+        let inner = running.server_inner_for_test();
+
+        let uuid = offline_uuid("W4WireViewer");
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut stream = MinecraftStream::new(tcp);
+        stream
+            .write_packet(&HandshakingServerbound::Handshake {
+                protocol_version: 47,
+                server_address: "127.0.0.1".to_string(),
+                server_port: addr.port(),
+                next_state: NextState::Login,
+            })
+            .await
+            .unwrap();
+        let mut lw = PacketWriter::new();
+        lw.write_string("W4WireViewer");
+        stream.write_raw_packet(0x00, lw.as_slice()).await.unwrap();
+        assert_eq!(stream.read_raw_packet().await.unwrap().0, 0x02);
+
+        // Drain login burst up to initial TransactionPing (0x32) and echo accepted=true.
+        let mut init_tx = None;
+        while init_tx.is_none() {
+            let (pid, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if pid == 0x32 {
+                let mut r = PacketReader::new(&payload);
+                let wid = r.read_i8().unwrap();
+                let act = r.read_i16().unwrap();
+                let acc = r.read_bool().unwrap();
+                if wid == 0 && act < 0 && !acc {
+                    init_tx = Some(act);
+                }
+            }
+        }
+        let mut pong0 = PacketWriter::new();
+        pong0.write_i8(0);
+        pong0.write_i16(init_tx.unwrap());
+        pong0.write_bool(true);
+        stream.write_raw_packet(0x0F, pong0.as_slice()).await.unwrap();
+        for _ in 0..40 {
+            if inner.anticheat.has_active_transactions(uuid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(inner.anticheat.has_active_transactions(uuid));
+
+        // Register a live enemy player in the same world so buffer_play_cancellable spoofs metadata.
+        let enemy_profile = GameProfile::offline("W4WireEnemy");
+        let enemy_eid = inner.entity_ids.allocate();
+        let enemy_loc = a05777mc_types::Location::new(3.5, 4.0, 0.5, 0.0, 0.0, true);
+        let enemy_state = PlayerState::new(
+            enemy_eid,
+            enemy_profile.clone(),
+            enemy_loc,
+            GameMode::Survival,
+            "127.0.0.1:25565".parse().unwrap(),
+        );
+        let (enemy_raw, _enemy_rx) = ConnectedPlayer::new(
+            enemy_eid,
+            enemy_profile.clone(),
+            47,
+            "1.8.9".to_string(),
+            inner.default_world_name.clone(),
+            enemy_state,
+        );
+        let enemy = Arc::new(enemy_raw);
+        inner.register_online_player(Arc::clone(&enemy), "w4wireenemy".to_string());
+
+        let viewer = inner.player(uuid).expect("viewer online");
+        // 1. Outbound PlayerPositionAndLook -> trailing TransactionPing (TxEvent::Teleport).
+        viewer.send(PlayClientbound::PlayerPositionAndLook {
+            x: 1.5,
+            y: 4.0,
+            z: 1.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+        });
+        // 2. Outbound TxBoundary(EntityPosBatch) -> TransactionPing.
+        viewer.try_send_tx_boundary(TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+            entity_id: enemy_eid.0,
+            fx: 112,
+            fy: 128,
+            fz: 16,
+            is_teleport: false,
+        }]));
+        // 3. Outbound alive enemy EntityMetadata -> spoofed health 20.0 & absorption 0.0 on the wire!
+        viewer.send(PlayClientbound::EntityMetadata {
+            entity_id: enemy_eid,
+            metadata: EntityMetadata::new()
+                .with_entity_flags(0x02)
+                .with_health(6.5)
+                .with(17, MetadataValue::Float(4.0)),
+        });
+        // 4. Outbound dead enemy EntityMetadata -> health 0.0 preserved on the wire!
+        viewer.send(PlayClientbound::EntityMetadata {
+            entity_id: enemy_eid,
+            metadata: EntityMetadata::new()
+                .with_health(0.0)
+                .with(17, MetadataValue::Float(4.0)),
+        });
+
+        let mut seq = Vec::new();
+        let mut tx_ids = Vec::new();
+        let mut decoded_metas = Vec::new();
+        while tx_ids.len() < 2 || decoded_metas.len() < 2 {
+            let (pid, payload) =
+                tokio::time::timeout(Duration::from_secs(3), stream.read_raw_packet())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match pid {
+                0x08 => seq.push(0x08),
+                0x32 => {
+                    let mut r = PacketReader::new(&payload);
+                    let wid = r.read_i8().unwrap();
+                    let act = r.read_i16().unwrap();
+                    let acc = r.read_bool().unwrap();
+                    if wid == 0 && act < 0 && !acc {
+                        seq.push(0x32);
+                        tx_ids.push(act);
+                    }
+                }
+                0x1C => {
+                    let mut r = PacketReader::new(&payload);
+                    if let Ok(PlayClientbound::EntityMetadata { entity_id, metadata }) =
+                        PlayClientbound::decode(pid, &mut r)
+                    {
+                        if entity_id == enemy_eid {
+                            decoded_metas.push(metadata);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seq,
+            vec![0x08, 0x32, 0x32],
+            "PlayerPositionAndLook must emit trailing TransactionPing followed by TxBoundary TransactionPing"
+        );
+        assert_eq!(decoded_metas.len(), 2);
+        assert_eq!(decoded_metas[0].get(6), Some(&MetadataValue::Float(20.0)));
+        assert_eq!(decoded_metas[0].get(17), Some(&MetadataValue::Float(0.0)));
+        assert_eq!(decoded_metas[0].get(0), Some(&MetadataValue::Byte(0x02)));
+        assert_eq!(decoded_metas[1].get(6), Some(&MetadataValue::Float(0.0)));
+        assert_eq!(decoded_metas[1].get(17), Some(&MetadataValue::Float(0.0)));
+
+        // Echo both pongs in FIFO order -> zero BadPackets violations!
+        for tid in tx_ids {
+            let mut p = PacketWriter::new();
+            p.write_i8(0);
+            p.write_i16(tid);
+            p.write_bool(true);
+            stream.write_raw_packet(0x0F, p.as_slice()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            inner.anticheat.get_violations(uuid).is_empty(),
+            "FIFO pongs for Teleport + EntityPosBatch must produce 0 violations: {:?}",
+            inner.anticheat.get_violations(uuid)
+        );
 
         running.shutdown();
         running.wait_stopped().await;

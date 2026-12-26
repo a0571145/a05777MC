@@ -15,8 +15,21 @@ pub const MAX_COLLISION_BOXES: usize = 96;
 /// Maximum number of cached [`BlockState`] cells stored on the stack in a [`LocalWorldCache`] (`6 * 6 * 6`).
 pub const LOCAL_WORLD_CACHE_CAP: usize = 216;
 
+/// Maximum number of cached [`BlockState`] cells stored on the stack in a [`RaycastWorldCache`]
+/// (`1536` cells = 3 KB on stack; covers `12 × 8 × 12 = 1152` attack/bed raycast spans plus `±1`
+/// neighbor borders in a single [`BlockLookup::sample_box`] call).
+pub const RAYCAST_WORLD_CACHE_CAP: usize = 1536;
+
+/// Side length of the stack-allocated per-chunk loaded grid inside [`FixedWorldCache`] (`4 × 4`
+/// chunk columns = up to 49–64 blocks per horizontal axis with exact per-chunk loaded tracking).
+const CHUNK_LOADED_GRID: usize = 4;
+
 /// Maximum coordinate magnitude accepted by spatial queries (Minecraft world border guard).
 const MAX_WORLD_COORD: f64 = 30_000_000.0;
+
+/// Maximum integer block coordinate magnitude accepted by [`FixedWorldCache::sample_bounds`]
+/// (Minecraft world border plus neighbor-padding slack).
+const MAX_WORLD_BLOCK_COORD: i64 = 30_000_016;
 
 /// Zero-valued sentinel [`Aabb`] used to initialize fixed stack arrays.
 const ZERO_AABB: Aabb = Aabb::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -95,13 +108,82 @@ impl AsRef<[Aabb]> for BoxList {
     }
 }
 
-/// Stack-allocated 3D snapshot of up to `6 * 6 * 6 = 216` [`BlockState`] cells around a movement AABB.
+/// Computes clamped inclusive bounds `(min_x, min_y, min_z, dx, dy, dz)` fitting within `CAP`.
+///
+/// Keeps the full exact span `[x0..=x1] × [y0..=y1] × [z0..=z1]` whenever `dx * dy * dz <= CAP`.
+/// When the requested volume exceeds `CAP`, finds the largest uniform per-axis cap `limit` such
+/// that `min(span_x, limit) * min(span_y, limit) * min(span_z, limit) <= CAP` and centers each
+/// clamped axis around its midpoint within `[min..=max]`.
+fn clamp_inclusive_bounds<const CAP: usize>(
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+) -> Option<(i32, i32, i32, usize, usize, usize)> {
+    if CAP == 0 {
+        return None;
+    }
+    let span_x = usize::try_from(i64::from(x1) - i64::from(x0) + 1).ok()?;
+    let span_y = usize::try_from(i64::from(y1) - i64::from(y0) + 1).ok()?;
+    let span_z = usize::try_from(i64::from(z1) - i64::from(z0) + 1).ok()?;
+    if span_x == 0 || span_y == 0 || span_z == 0 {
+        return None;
+    }
+    if span_x
+        .checked_mul(span_y)
+        .and_then(|v| v.checked_mul(span_z))
+        .is_some_and(|total| total <= CAP)
+    {
+        return Some((x0, y0, z0, span_x, span_y, span_z));
+    }
+
+    let mut lo = 1usize;
+    let mut hi = span_x.max(span_y).max(span_z).min(CAP);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prod = (span_x.min(mid) as u128)
+            .saturating_mul(span_y.min(mid) as u128)
+            .saturating_mul(span_z.min(mid) as u128);
+        if prod <= CAP as u128 {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    let dx = span_x.min(lo);
+    let dy = span_y.min(lo);
+    let dz = span_z.min(lo);
+
+    let center_axis = |a: i32, b: i32, d: usize, span: usize| -> i32 {
+        if d >= span {
+            a
+        } else {
+            let span_i64 = i64::from(b) - i64::from(a) + 1;
+            let offset = (span_i64 - d as i64) / 2;
+            (i64::from(a) + offset) as i32
+        }
+    };
+
+    Some((
+        center_axis(x0, x1, dx, span_x),
+        center_axis(y0, y1, dy, span_y),
+        center_axis(z0, z1, dz, span_z),
+        dx,
+        dy,
+        dz,
+    ))
+}
+
+/// Stack-allocated 3D snapshot of up to `CAP` [`BlockState`] cells (`CAP * 2` bytes on stack).
 ///
 /// Populated in a single [`BlockLookup::sample_box`] call with zero fallback `get_block` calls and
 /// zero heap allocation, preserving chunk-loaded flags for every chunk column touched by the cache.
 #[derive(Clone, Debug)]
-pub struct LocalWorldCache {
-    blocks: [BlockState; LOCAL_WORLD_CACHE_CAP],
+pub struct FixedWorldCache<const CAP: usize> {
+    blocks: [BlockState; CAP],
     min_x: i32,
     min_y: i32,
     min_z: i32,
@@ -112,16 +194,24 @@ pub struct LocalWorldCache {
     chunk_min_z: i32,
     chunks_dx: usize,
     chunks_dz: usize,
-    chunks_loaded: [[bool; 2]; 2],
+    chunks_loaded: [[bool; CHUNK_LOADED_GRID]; CHUNK_LOADED_GRID],
     all_loaded: bool,
 }
 
-impl LocalWorldCache {
+/// Stack-allocated 3D movement snapshot of up to `6 * 6 * 6 = 216` [`BlockState`] cells.
+pub type LocalWorldCache = FixedWorldCache<LOCAL_WORLD_CACHE_CAP>;
+
+/// Stack-allocated 3D raycast snapshot of up to `1536` [`BlockState`] cells (3 KB on stack, zero
+/// heap allocation), covering `12 × 8 × 12 = 1152` attack/bed raycast spans plus `±1` neighbor
+/// borders in a single [`BlockLookup::sample_box`] call.
+pub type RaycastWorldCache = FixedWorldCache<RAYCAST_WORLD_CACHE_CAP>;
+
+impl<const CAP: usize> FixedWorldCache<CAP> {
     /// Returns an empty unloaded cache.
     #[inline]
     pub const fn empty() -> Self {
         Self {
-            blocks: [BlockState::AIR; LOCAL_WORLD_CACHE_CAP],
+            blocks: [BlockState::AIR; CAP],
             min_x: 0,
             min_y: 0,
             min_z: 0,
@@ -132,97 +222,24 @@ impl LocalWorldCache {
             chunk_min_z: 0,
             chunks_dx: 0,
             chunks_dz: 0,
-            chunks_loaded: [[false; 2]; 2],
+            chunks_loaded: [[false; CHUNK_LOADED_GRID]; CHUNK_LOADED_GRID],
             all_loaded: false,
         }
     }
 
-    /// Samples the world around `query_aabb` in a single [`BlockLookup::sample_box`] call.
-    ///
-    /// Expands `query_aabb` by `1.0` block horizontally and `[min_y - 1.5 .. max_y + 1.0]`
-    /// vertically so 1.5-tall fences/walls below `y - 1` and fence/wall/pane/chest/door neighbors
-    /// are available in L1 stack memory without any fallback `get_block` calls.
-    ///
-    /// Falls back gracefully to tighter bounds (clamped to `<= 216` cells) if `query_aabb` is large.
-    pub fn sample(blocks: &dyn BlockLookup, world: &str, query_aabb: Aabb) -> Self {
-        if !query_aabb.min_x.is_finite()
-            || !query_aabb.min_y.is_finite()
-            || !query_aabb.min_z.is_finite()
-            || !query_aabb.max_x.is_finite()
-            || !query_aabb.max_y.is_finite()
-            || !query_aabb.max_z.is_finite()
-            || query_aabb.min_x.abs() > MAX_WORLD_COORD
-            || query_aabb.min_y.abs() > MAX_WORLD_COORD
-            || query_aabb.min_z.abs() > MAX_WORLD_COORD
-            || query_aabb.max_x.abs() > MAX_WORLD_COORD
-            || query_aabb.max_y.abs() > MAX_WORLD_COORD
-            || query_aabb.max_z.abs() > MAX_WORLD_COORD
-        {
-            return Self::empty();
-        }
-
-        let q_min_x = query_aabb.min_x.min(query_aabb.max_x);
-        let q_max_x = query_aabb.min_x.max(query_aabb.max_x);
-        let q_min_y = query_aabb.min_y.min(query_aabb.max_y);
-        let q_max_y = query_aabb.min_y.max(query_aabb.max_y);
-        let q_min_z = query_aabb.min_z.min(query_aabb.max_z);
-        let q_max_z = query_aabb.min_z.max(query_aabb.max_z);
-
-        let try_bounds =
-            |x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64| -> Option<(i32, i32, i32, usize, usize, usize)> {
-                let min_x = x0.floor() as i32;
-                let max_x = x1.floor() as i32;
-                let min_y = y0.floor() as i32;
-                let max_y = y1.floor() as i32;
-                let min_z = z0.floor() as i32;
-                let max_z = z1.floor() as i32;
-                let dx = usize::try_from(max_x.checked_sub(min_x)?.checked_add(1)?).ok()?;
-                let dy = usize::try_from(max_y.checked_sub(min_y)?.checked_add(1)?).ok()?;
-                let dz = usize::try_from(max_z.checked_sub(min_z)?.checked_add(1)?).ok()?;
-                if dx > 0
-                    && dy > 0
-                    && dz > 0
-                    && dx.checked_mul(dy)?.checked_mul(dz)? <= LOCAL_WORLD_CACHE_CAP
-                {
-                    Some((min_x, min_y, min_z, dx, dy, dz))
-                } else {
-                    None
-                }
-            };
-
-        let (min_x, min_y, min_z, dx, dy, dz) = try_bounds(
-            q_min_x - 1.0,
-            q_max_x + 1.0,
-            q_min_y - 1.5,
-            q_max_y + 1.0,
-            q_min_z - 1.0,
-            q_max_z + 1.0,
-        )
-        .or_else(|| {
-            try_bounds(
-                q_min_x,
-                q_max_x,
-                q_min_y - 1.5,
-                q_max_y,
-                q_min_z,
-                q_max_z,
-            )
-        })
-        .unwrap_or_else(|| {
-            // Extreme movement AABB (> 216 blocks): center a 6x6x6 window around query center.
-            let cx = ((q_min_x + q_max_x) * 0.5).floor() as i32;
-            let cy = ((q_min_y + q_max_y) * 0.5).floor() as i32;
-            let cz = ((q_min_z + q_max_z) * 0.5).floor() as i32;
-            (
-                cx.saturating_sub(3),
-                cy.saturating_sub(3),
-                cz.saturating_sub(3),
-                6,
-                6,
-                6,
-            )
-        });
-
+    /// Populates a cache over `[min_x..min_x+dx) × [min_y..min_y+dy) × [min_z..min_z+dz)` in a
+    /// single [`BlockLookup::sample_box`] call. Caller must ensure `dx * dy * dz <= CAP`.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_from_lookup(
+        blocks: &dyn BlockLookup,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+    ) -> Self {
         let mut cache = Self::empty();
         cache.min_x = min_x;
         cache.min_y = min_y;
@@ -259,8 +276,9 @@ impl LocalWorldCache {
             let cx_off = (cx - min_cx) as usize;
             for cz in min_cz..=max_cz {
                 let cz_off = (cz - min_cz) as usize;
-                let loaded = blocks.is_chunk_loaded(world, BlockPos::new(cx << 4, min_y, cz << 4));
-                if cx_off < 2 && cz_off < 2 {
+                let loaded =
+                    blocks.is_chunk_loaded(world, BlockPos::new(cx << 4, min_y, cz << 4));
+                if cx_off < CHUNK_LOADED_GRID && cz_off < CHUNK_LOADED_GRID {
                     cache.chunks_loaded[cx_off][cz_off] = loaded;
                 }
                 if !loaded {
@@ -271,6 +289,140 @@ impl LocalWorldCache {
         cache.all_loaded = all_loaded;
 
         cache
+    }
+
+    /// Samples the inclusive integer box `[min_x..=max_x] × [min_y..=max_y] × [min_z..=max_z]` in
+    /// a single [`BlockLookup::sample_box`] call.
+    ///
+    /// Keeps the exact requested span whenever `dx * dy * dz <= CAP`; when the requested volume
+    /// exceeds `CAP`, clamps and centers gracefully within `CAP` cells without heap allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_bounds(
+        blocks: &dyn BlockLookup,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        max_x: i32,
+        max_y: i32,
+        max_z: i32,
+    ) -> Self {
+        if i64::from(min_x).abs() > MAX_WORLD_BLOCK_COORD
+            || i64::from(min_y).abs() > MAX_WORLD_BLOCK_COORD
+            || i64::from(min_z).abs() > MAX_WORLD_BLOCK_COORD
+            || i64::from(max_x).abs() > MAX_WORLD_BLOCK_COORD
+            || i64::from(max_y).abs() > MAX_WORLD_BLOCK_COORD
+            || i64::from(max_z).abs() > MAX_WORLD_BLOCK_COORD
+        {
+            return Self::empty();
+        }
+
+        let x0 = min_x.min(max_x);
+        let x1 = min_x.max(max_x);
+        let y0 = min_y.min(max_y);
+        let y1 = min_y.max(max_y);
+        let z0 = min_z.min(max_z);
+        let z1 = min_z.max(max_z);
+
+        let Some((bx, by, bz, dx, dy, dz)) = clamp_inclusive_bounds::<CAP>(x0, y0, z0, x1, y1, z1)
+        else {
+            return Self::empty();
+        };
+
+        Self::populate_from_lookup(blocks, world, bx, by, bz, dx, dy, dz)
+    }
+
+    /// Samples the world around `query_aabb` in a single [`BlockLookup::sample_box`] call.
+    ///
+    /// Expands `query_aabb` by `1.0` block horizontally and `[min_y - 1.5 .. max_y + 1.0]`
+    /// vertically so 1.5-tall fences/walls below `y - 1` and fence/wall/pane/chest/door neighbors
+    /// are available in L1 stack memory without any fallback `get_block` calls.
+    ///
+    /// Falls back gracefully to tighter bounds (clamped to `<= CAP` cells) if `query_aabb` is large.
+    pub fn sample(blocks: &dyn BlockLookup, world: &str, query_aabb: Aabb) -> Self {
+        if CAP == 0
+            || !query_aabb.min_x.is_finite()
+            || !query_aabb.min_y.is_finite()
+            || !query_aabb.min_z.is_finite()
+            || !query_aabb.max_x.is_finite()
+            || !query_aabb.max_y.is_finite()
+            || !query_aabb.max_z.is_finite()
+            || query_aabb.min_x.abs() > MAX_WORLD_COORD
+            || query_aabb.min_y.abs() > MAX_WORLD_COORD
+            || query_aabb.min_z.abs() > MAX_WORLD_COORD
+            || query_aabb.max_x.abs() > MAX_WORLD_COORD
+            || query_aabb.max_y.abs() > MAX_WORLD_COORD
+            || query_aabb.max_z.abs() > MAX_WORLD_COORD
+        {
+            return Self::empty();
+        }
+
+        let q_min_x = query_aabb.min_x.min(query_aabb.max_x);
+        let q_max_x = query_aabb.min_x.max(query_aabb.max_x);
+        let q_min_y = query_aabb.min_y.min(query_aabb.max_y);
+        let q_max_y = query_aabb.min_y.max(query_aabb.max_y);
+        let q_min_z = query_aabb.min_z.min(query_aabb.max_z);
+        let q_max_z = query_aabb.min_z.max(query_aabb.max_z);
+
+        let try_bounds = |x0: f64,
+                          x1: f64,
+                          y0: f64,
+                          y1: f64,
+                          z0: f64,
+                          z1: f64|
+         -> Option<(i32, i32, i32, usize, usize, usize)> {
+            let min_x = x0.floor() as i32;
+            let max_x = x1.floor() as i32;
+            let min_y = y0.floor() as i32;
+            let max_y = y1.floor() as i32;
+            let min_z = z0.floor() as i32;
+            let max_z = z1.floor() as i32;
+            let dx = usize::try_from(max_x.checked_sub(min_x)?.checked_add(1)?).ok()?;
+            let dy = usize::try_from(max_y.checked_sub(min_y)?.checked_add(1)?).ok()?;
+            let dz = usize::try_from(max_z.checked_sub(min_z)?.checked_add(1)?).ok()?;
+            if dx > 0
+                && dy > 0
+                && dz > 0
+                && dx.checked_mul(dy)?.checked_mul(dz)? <= CAP
+            {
+                Some((min_x, min_y, min_z, dx, dy, dz))
+            } else {
+                None
+            }
+        };
+
+        let Some((min_x, min_y, min_z, dx, dy, dz)) = try_bounds(
+            q_min_x - 1.0,
+            q_max_x + 1.0,
+            q_min_y - 1.5,
+            q_max_y + 1.0,
+            q_min_z - 1.0,
+            q_max_z + 1.0,
+        )
+        .or_else(|| {
+            try_bounds(
+                q_min_x,
+                q_max_x,
+                q_min_y - 1.5,
+                q_max_y,
+                q_min_z,
+                q_max_z,
+            )
+        })
+        .or_else(|| {
+            clamp_inclusive_bounds::<CAP>(
+                q_min_x.floor() as i32,
+                (q_min_y - 1.5).floor() as i32,
+                q_min_z.floor() as i32,
+                q_max_x.floor() as i32,
+                q_max_y.floor() as i32,
+                q_max_z.floor() as i32,
+            )
+        }) else {
+            return Self::empty();
+        };
+
+        Self::populate_from_lookup(blocks, world, min_x, min_y, min_z, dx, dy, dz)
     }
 
     /// O(1) stack-memory block lookup with zero locks and zero heap allocations.
@@ -377,7 +529,9 @@ impl LocalWorldCache {
         {
             if self.all_loaded {
                 true
-            } else if (cx_off as usize) < 2 && (cz_off as usize) < 2 {
+            } else if (cx_off as usize) < CHUNK_LOADED_GRID
+                && (cz_off as usize) < CHUNK_LOADED_GRID
+            {
                 self.chunks_loaded[cx_off as usize][cz_off as usize]
             } else {
                 false
@@ -397,6 +551,102 @@ impl LocalWorldCache {
     #[inline]
     pub const fn dims(&self) -> (usize, usize, usize) {
         (self.dx, self.dy, self.dz)
+    }
+}
+
+impl<const CAP: usize> BlockLookup for FixedWorldCache<CAP> {
+    #[inline]
+    fn get_block(&self, _world: &str, pos: BlockPos) -> BlockState {
+        self.get_or_air(pos)
+    }
+
+    #[inline]
+    fn is_chunk_loaded(&self, _world: &str, pos: BlockPos) -> bool {
+        self.is_pos_loaded(pos)
+    }
+}
+
+/// Zero-allocation [`BlockLookup`] backed by a stack [`FixedWorldCache`], falling back to
+/// `fallback` only for coordinates outside the cached volume.
+#[derive(Copy, Clone)]
+pub struct OverlayCacheLookup<'a, const CAP: usize> {
+    pub cache: &'a FixedWorldCache<CAP>,
+    pub fallback: &'a dyn BlockLookup,
+}
+
+impl<const CAP: usize> BlockLookup for OverlayCacheLookup<'_, CAP> {
+    #[inline]
+    fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+        if let Some(state) = self.cache.get(pos) {
+            state
+        } else {
+            self.fallback.get_block(world, pos)
+        }
+    }
+
+    #[inline]
+    fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        if self.cache.contains(pos) {
+            self.cache.is_pos_loaded(pos)
+        } else {
+            self.fallback.is_chunk_loaded(world, pos)
+        }
+    }
+
+    #[inline]
+    fn is_chunk_server_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.fallback.is_chunk_server_loaded(world, pos)
+    }
+
+    #[inline]
+    fn is_solid(&self, state: BlockState) -> bool {
+        self.fallback.is_solid(state)
+    }
+}
+
+/// Zero-allocation [`BlockLookup`] adapter that treats any [`BlockPos`] in `exempt` as
+/// [`BlockState::AIR`] while delegating all other queries to `inner`.
+///
+/// Generic over `L: BlockLookup + ?Sized` so callers can layer recent-place/break exemptions over
+/// a stack [`RaycastWorldCache`] or [`OverlayCacheLookup`] with zero extra chunk locks, or over
+/// `&dyn BlockLookup`.
+pub struct ExemptBlockOverlayLookup<'a, L: BlockLookup + ?Sized> {
+    pub inner: &'a L,
+    pub exempt: &'a [BlockPos],
+}
+
+impl<L: BlockLookup + ?Sized> Copy for ExemptBlockOverlayLookup<'_, L> {}
+
+impl<L: BlockLookup + ?Sized> Clone for ExemptBlockOverlayLookup<'_, L> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: BlockLookup + ?Sized> BlockLookup for ExemptBlockOverlayLookup<'_, L> {
+    #[inline]
+    fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+        if self.exempt.contains(&pos) {
+            BlockState::AIR
+        } else {
+            self.inner.get_block(world, pos)
+        }
+    }
+
+    #[inline]
+    fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.inner.is_chunk_loaded(world, pos)
+    }
+
+    #[inline]
+    fn is_chunk_server_loaded(&self, world: &str, pos: BlockPos) -> bool {
+        self.inner.is_chunk_server_loaded(world, pos)
+    }
+
+    #[inline]
+    fn is_solid(&self, state: BlockState) -> bool {
+        self.inner.is_solid(state)
     }
 }
 
@@ -835,6 +1085,7 @@ fn emit_post_and_arms(
 /// - Fences, cobblestone walls, and closed fence gates use their visual/raycast height (`1.0`)
 ///   rather than their `1.5` movement-barrier height so players can legitimately look/attack over
 ///   a 1-block fence.
+/// - Ladders emit `0` boxes so melee/bed LOS rays still pass through open ladder voxels.
 /// - Zero-thickness 1.8.9 1-layer snow planes are skipped so they do not falsely block rays.
 fn emit_block_boxes(
     pos: BlockPos,
@@ -851,14 +1102,13 @@ fn emit_block_boxes(
     let z0 = pos.z as f64;
 
     match id {
-        // Explicit pass-through non-solids (including ladder, which is solid in `block::is_solid`)
+        // Explicit pass-through non-solids
         block::AIR
         | block::FLOWING_WATER
         | block::WATER
         | block::FLOWING_LAVA
         | block::LAVA
         | block::WEB
-        | block::LADDER
         | block::VINE
         | block::SAPLING
         | block::TALLGRASS
@@ -900,6 +1150,14 @@ fn emit_block_boxes(
         | block::STANDING_BANNER
         | block::WALL_BANNER
         | block::PISTON_EXTENSION => {}
+
+        // Ladders: thin wall-mounted collision box (`0.125` on 1.8.9, `0.1875` on 1.9+),
+        // omitted during LOS/occlusion raycasts so melee/bed rays pass through open ladder voxels.
+        block::LADDER => {
+            if !for_occlusion {
+                emit(ladder_raycast_box(pos, state, protocol));
+            }
+        }
 
         // Double slabs & explicit glass full cubes
         block::DOUBLE_STONE_SLAB
@@ -1633,8 +1891,8 @@ pub fn ladder_raycast_box(pos: BlockPos, state: BlockState, protocol: i32) -> Aa
 /// Scans down to `floor(query.min_y) - 1` (matching vanilla `World.getCollidingBoundingBoxes`)
 /// so 1.5-block-tall fences, cobblestone walls, and closed fence gates below `query.min_y` are
 /// included. Zero heap allocations and zero lock acquisitions.
-pub fn collect_collision_boxes(
-    cache: &LocalWorldCache,
+pub fn collect_collision_boxes<const CAP: usize>(
+    cache: &FixedWorldCache<CAP>,
     query: Aabb,
     protocol: i32,
     out: &mut BoxList,
@@ -2016,7 +2274,6 @@ mod tests {
             block::FIRE,
             block::PORTAL,
             block::VINE,
-            block::LADDER,
         ];
         for id in non_solids {
             assert!(
@@ -3162,5 +3419,279 @@ mod tests {
                 &[Aabb::new(0.0, 0.0, 0.0, 1.0, 0.75, 1.0)]
             );
         }
+    }
+
+    #[test]
+    fn ladder_collision_boxes_versioned_and_occlusion_passthrough() {
+        let pos = BlockPos::new(1, 64, 2);
+
+        for (proto, t) in [(47, 0.125), (107, 0.1875)] {
+            let cases = [
+                (2u8, Aabb::new(1.0, 64.0, 2.0 + (1.0 - t), 2.0, 65.0, 3.0)),
+                (3u8, Aabb::new(1.0, 64.0, 2.0, 2.0, 65.0, 2.0 + t)),
+                (4u8, Aabb::new(1.0 + (1.0 - t), 64.0, 2.0, 2.0, 65.0, 3.0)),
+                (5u8, Aabb::new(1.0, 64.0, 2.0, 1.0 + t, 65.0, 3.0)),
+            ];
+            for (facing, expected) in cases {
+                let state = BlockState::new(block::LADDER, facing);
+
+                // for_occlusion == false: exact thin wall-mounted collision box
+                let mut col = BoxList::new();
+                push_block_collision_boxes(pos, state, proto, |_| BlockState::AIR, &mut col);
+                assert_eq!(
+                    col.as_slice(),
+                    &[expected],
+                    "ladder facing={facing} proto={proto} collision box mismatch"
+                );
+                assert_eq!(col.as_slice()[0], ladder_raycast_box(pos, state, proto));
+
+                // for_occlusion == true: 0 boxes so LOS/melee/bed rays pass through open ladders
+                let mut occ = BoxList::new();
+                emit_block_boxes(pos, state, proto, true, &|_| BlockState::AIR, &mut |b| {
+                    occ.push(b);
+                });
+                assert!(
+                    occ.is_empty(),
+                    "ladder facing={facing} proto={proto} must emit 0 occlusion boxes"
+                );
+            }
+        }
+
+        // End-to-end 3D raycast occlusion: ray passing directly through a ladder's solid strip is NOT blocked
+        let mut world = MapWorld::new();
+        world.set(1, 64, 0, BlockState::new(block::LADDER, 5)); // West wall strip x=[1.0..1.1875]
+        for proto in [47, 107, 769] {
+            assert!(!segment_blocked_by_3d_boxes(
+                (0.5, 64.5, 0.5),
+                (2.5, 64.5, 0.5),
+                None,
+                &world,
+                "world",
+                proto,
+            ));
+        }
+
+        // collect_collision_boxes emits the ladder collision box from cache with 0 fallback calls
+        let cache = LocalWorldCache::sample(&world, "world", Aabb::new(1.0, 64.0, 0.0, 2.0, 65.0, 1.0));
+        let mut out = BoxList::new();
+        collect_collision_boxes(
+            &cache,
+            Aabb::new(1.0, 64.0, 0.0, 1.1, 65.0, 1.0),
+            107,
+            &mut out,
+        );
+        assert_eq!(
+            out.as_slice(),
+            &[Aabb::new(1.0, 64.0, 0.0, 1.1875, 65.0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn raycast_world_cache_sample_bounds_exact_and_clamped() {
+        assert_eq!(std::mem::size_of::<BlockState>(), 2);
+        assert_eq!(RAYCAST_WORLD_CACHE_CAP, 1536);
+
+        let mut world = MapWorld::new();
+        world.set(-2, 60, -2, BlockState::new(block::STONE, 0));
+        world.set(9, 67, 9, BlockState::new(block::OBSIDIAN, 0));
+        world.set(4, 64, 4, BlockState::new(block::OAK_STAIRS, 0));
+        world.set_chunk_loaded(-1, -1, false);
+        world.set_chunk_loaded(0, 0, true);
+
+        // Exact 12x8x12 = 1152 <= 1536 span in ONE sample_box call + ZERO get_block calls!
+        let cache = RaycastWorldCache::sample_bounds(&world, "world", -2, 60, -2, 9, 67, 9);
+        assert_eq!(world.sample_box_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(world.get_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.min_pos(), BlockPos::new(-2, 60, -2));
+        assert_eq!(cache.dims(), (12, 8, 12));
+        assert_eq!(
+            cache.get(BlockPos::new(-2, 60, -2)),
+            Some(BlockState::new(block::STONE, 0))
+        );
+        assert_eq!(
+            cache.get(BlockPos::new(9, 67, 9)),
+            Some(BlockState::new(block::OBSIDIAN, 0))
+        );
+        assert_eq!(
+            cache.get(BlockPos::new(4, 64, 4)),
+            Some(BlockState::new(block::OAK_STAIRS, 0))
+        );
+        assert_eq!(cache.get(BlockPos::new(10, 64, 4)), None);
+        assert!(!cache.is_all_loaded());
+        assert!(!cache.is_pos_loaded(BlockPos::new(-2, 60, -2)));
+        assert!(cache.is_pos_loaded(BlockPos::new(4, 64, 4)));
+
+        // Reversed min/max inputs normalize cleanly
+        let rev = RaycastWorldCache::sample_bounds(&world, "world", 9, 67, 9, -2, 60, -2);
+        assert_eq!(rev.min_pos(), BlockPos::new(-2, 60, -2));
+        assert_eq!(rev.dims(), (12, 8, 12));
+
+        // Oversized span (51x21x51 > 1536) clamps & centers gracefully to <= 1536 in 1 sample_box call
+        let prev_samples = world.sample_box_calls.load(Ordering::Relaxed);
+        let clamped = RaycastWorldCache::sample_bounds(&world, "world", 0, 60, 0, 50, 80, 50);
+        assert_eq!(
+            world.sample_box_calls.load(Ordering::Relaxed),
+            prev_samples + 1
+        );
+        let (dx, dy, dz) = clamped.dims();
+        assert!(dx * dy * dz <= RAYCAST_WORLD_CACHE_CAP);
+        assert!(dx > 0 && dy > 0 && dz > 0);
+        // Center point (25, 70, 25) must be contained inside the centered window
+        assert!(clamped.contains(BlockPos::new(25, 70, 25)));
+
+        // Flat oversized span (200x4x4 = 3200 > 1536) preserves narrow Y/Z axes (4x4) and clamps X to 96
+        let flat = RaycastWorldCache::sample_bounds(&world, "world", 0, 60, 0, 199, 63, 3);
+        assert_eq!(flat.dims(), (96, 4, 4));
+        assert!(flat.contains(BlockPos::new(100, 61, 2)));
+
+        // Out-of-world-border coordinates return empty cache safely
+        let oob = RaycastWorldCache::sample_bounds(
+            &world,
+            "world",
+            i32::MIN,
+            0,
+            0,
+            i32::MAX,
+            10,
+            10,
+        );
+        assert!(oob.is_empty());
+    }
+
+    #[test]
+    fn overlay_cache_lookup_and_exempt_block_overlay_lookup() {
+        struct ServerLoadedWorld {
+            inner: MapWorld,
+            server_loaded_override: bool,
+        }
+
+        impl BlockLookup for ServerLoadedWorld {
+            fn get_block(&self, world: &str, pos: BlockPos) -> BlockState {
+                self.inner.get_block(world, pos)
+            }
+
+            fn is_chunk_loaded(&self, world: &str, pos: BlockPos) -> bool {
+                self.inner.is_chunk_loaded(world, pos)
+            }
+
+            fn is_chunk_server_loaded(&self, _world: &str, _pos: BlockPos) -> bool {
+                self.server_loaded_override
+            }
+
+            fn sample_box(
+                &self,
+                world: &str,
+                min_x: i32,
+                min_y: i32,
+                min_z: i32,
+                dx: usize,
+                dy: usize,
+                dz: usize,
+                out: &mut [BlockState],
+            ) {
+                self.inner
+                    .sample_box(world, min_x, min_y, min_z, dx, dy, dz, out);
+            }
+        }
+
+        let mut map = MapWorld::new();
+        map.set(1, 64, 0, BlockState::new(block::STONE, 0));
+        map.set(2, 64, 0, BlockState::new(block::GLASS, 0));
+        map.set(3, 64, 0, BlockState::new(block::BED, 0));
+        map.set(50, 64, 50, BlockState::new(block::OBSIDIAN, 0));
+        map.set_chunk_loaded(0, 0, true);
+        map.set_chunk_loaded(-1, 0, false);
+        map.set_chunk_loaded(3, 3, false);
+
+        let world = ServerLoadedWorld {
+            inner: map,
+            server_loaded_override: true,
+        };
+
+        let cache = RaycastWorldCache::sample_bounds(&world, "world", -2, 63, -2, 5, 66, 5);
+        assert_eq!(world.inner.sample_box_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(world.inner.get_calls.load(Ordering::Relaxed), 0);
+
+        let overlay = OverlayCacheLookup {
+            cache: &cache,
+            fallback: &world,
+        };
+
+        // In-bounds lookups hit cache with ZERO fallback get_block calls!
+        assert_eq!(
+            overlay.get_block("world", BlockPos::new(1, 64, 0)),
+            BlockState::new(block::STONE, 0)
+        );
+        assert_eq!(
+            overlay.get_block("world", BlockPos::new(2, 64, 0)),
+            BlockState::new(block::GLASS, 0)
+        );
+        assert_eq!(world.inner.get_calls.load(Ordering::Relaxed), 0);
+
+        // In-bounds chunk-loaded queries use cached per-chunk flags; server-loaded delegates to fallback
+        assert!(overlay.is_chunk_loaded("world", BlockPos::new(1, 64, 0)));
+        assert!(!overlay.is_chunk_loaded("world", BlockPos::new(-1, 64, 0)));
+        assert!(overlay.is_chunk_server_loaded("world", BlockPos::new(-1, 64, 0)));
+
+        // Out-of-bounds lookups fall back cleanly to `fallback`
+        assert_eq!(
+            overlay.get_block("world", BlockPos::new(50, 64, 50)),
+            BlockState::new(block::OBSIDIAN, 0)
+        );
+        assert_eq!(world.inner.get_calls.load(Ordering::Relaxed), 1);
+        assert!(!overlay.is_chunk_loaded("world", BlockPos::new(50, 64, 50)));
+
+        // ExemptBlockOverlayLookup layered directly over &RaycastWorldCache (0 fallback calls!)
+        let exempt_cells = [BlockPos::new(1, 64, 0), BlockPos::new(2, 64, 0)];
+        let exempt_over_cache = ExemptBlockOverlayLookup {
+            inner: &cache,
+            exempt: &exempt_cells,
+        };
+        assert_eq!(
+            exempt_over_cache.get_block("world", BlockPos::new(1, 64, 0)),
+            BlockState::AIR
+        );
+        assert_eq!(
+            exempt_over_cache.get_block("world", BlockPos::new(3, 64, 0)),
+            BlockState::new(block::BED, 0)
+        );
+        assert!(exempt_over_cache.is_chunk_loaded("world", BlockPos::new(1, 64, 0)));
+        assert!(!exempt_over_cache.is_chunk_loaded("world", BlockPos::new(-1, 64, 0)));
+
+        // Raycast is blocked over raw cache, but clears over ExemptBlockOverlayLookup with 0 extra world calls
+        let calls_before = world.inner.get_calls.load(Ordering::Relaxed);
+        assert!(segment_blocked_by_3d_boxes(
+            (0.5, 64.5, 0.5),
+            (3.5, 64.5, 0.5),
+            Some(BlockPos::new(3, 64, 0)),
+            &cache,
+            "world",
+            47,
+        ));
+        assert!(!segment_blocked_by_3d_boxes(
+            (0.5, 64.5, 0.5),
+            (3.5, 64.5, 0.5),
+            Some(BlockPos::new(3, 64, 0)),
+            &exempt_over_cache,
+            "world",
+            47,
+        ));
+        assert_eq!(world.inner.get_calls.load(Ordering::Relaxed), calls_before);
+
+        // ExemptBlockOverlayLookup also works over unsized `&dyn BlockLookup`
+        let dyn_inner: &dyn BlockLookup = &overlay;
+        let exempt_over_dyn = ExemptBlockOverlayLookup {
+            inner: dyn_inner,
+            exempt: &[BlockPos::new(1, 64, 0)],
+        };
+        assert_eq!(
+            exempt_over_dyn.get_block("world", BlockPos::new(1, 64, 0)),
+            BlockState::AIR
+        );
+        assert_eq!(
+            exempt_over_dyn.get_block("world", BlockPos::new(2, 64, 0)),
+            BlockState::new(block::GLASS, 0)
+        );
+        assert_eq!(world.inner.get_calls.load(Ordering::Relaxed), calls_before);
     }
 }

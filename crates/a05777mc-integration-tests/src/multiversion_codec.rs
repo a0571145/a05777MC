@@ -645,11 +645,11 @@ pub fn encode_play_serverbound(
             }
             Ok((ids.click_window, w.into_inner()))
         }
-        PlayServerbound::TransactionPong { id } => {
+        PlayServerbound::TransactionPong { id, accepted } => {
             if version.protocol < 755 {
                 w.write_i8(0);
                 w.write_i16(*id as i16);
-                w.write_bool(true);
+                w.write_bool(*accepted);
                 Ok((ids.confirm_transaction, w.into_inner()))
             } else {
                 w.write_i32(*id);
@@ -5503,6 +5503,7 @@ mod tests {
                 },
                 PlayServerbound::TransactionPong {
                     id: if ver.protocol < 755 { -42 } else { -123_456 },
+                    accepted: true,
                 },
                 PlayServerbound::CreativeInventoryAction {
                     slot: 36,
@@ -5556,7 +5557,7 @@ mod tests {
                     assert_eq!(wire_id, ver.serverbound_ids().punch);
                     assert!(wire_payload.is_empty());
                 }
-                if let PlayServerbound::TransactionPong { id } = sb {
+                if let PlayServerbound::TransactionPong { id, accepted } = sb {
                     let expected_sb_id = if ver.protocol < 755 {
                         ver.serverbound_ids().confirm_transaction
                     } else {
@@ -5567,9 +5568,37 @@ mod tests {
                     let decoded_back = vt.decode_play_serverbound(wire_id, &wire_payload).unwrap();
                     assert_eq!(
                         decoded_back,
-                        Some(PlayServerbound::TransactionPong { id: *id }),
+                        Some(PlayServerbound::TransactionPong {
+                            id: *id,
+                            accepted: *accepted,
+                        }),
                         "TransactionPong round-trip mismatch on {ver:?}"
                     );
+                    if ver == ProtocolVersion::V1_8_9 {
+                        let (unacc_id, unacc_payload) = encode_play_serverbound(
+                            ver,
+                            &PlayServerbound::TransactionPong {
+                                id: *id,
+                                accepted: false,
+                            },
+                            1,
+                        )
+                        .unwrap();
+                        assert_eq!(unacc_id, expected_sb_id);
+                        assert_eq!(unacc_payload.len(), 4);
+                        assert_eq!(unacc_payload[3], 0, "1.8.9 accepted=false must encode trailing 0 byte");
+                        let unacc_back = vt
+                            .decode_play_serverbound(unacc_id, &unacc_payload)
+                            .unwrap();
+                        assert_eq!(
+                            unacc_back,
+                            Some(PlayServerbound::TransactionPong {
+                                id: *id,
+                                accepted: false,
+                            }),
+                            "1.8.9 TransactionPong(accepted=false) round-trip mismatch"
+                        );
+                    }
                     continue;
                 }
                 let back = vt

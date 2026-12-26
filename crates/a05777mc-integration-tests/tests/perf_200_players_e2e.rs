@@ -802,7 +802,10 @@ impl LoadClient {
                                             PlayClientbound::TransactionPing { id } => {
                                                 if let Ok(frame) = encode_play_serverbound(
                                                     version,
-                                                    &PlayServerbound::TransactionPong { id: *id },
+                                                    &PlayServerbound::TransactionPong {
+                                                        id: *id,
+                                                        accepted: true,
+                                                    },
                                                     0,
                                                 ) {
                                                     let _ = r_tx.try_send(frame);

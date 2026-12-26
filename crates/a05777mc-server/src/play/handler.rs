@@ -343,12 +343,16 @@ pub fn handle_play_packet(
             if (0..=8).contains(&slot) {
                 let new_slot = slot as u8;
                 player.is_digging.store(false, Ordering::Relaxed);
-                let _ = server.clear_active_item_use(player);
-                let _ = server.anticheat.set_using_item(
+                let use_vs = server.anticheat.set_using_item_ext(
                     player.profile.uuid,
                     false,
+                    a05777mc_anticheat::ItemUseKind::None,
                     server.anticheat.elapsed_ms(),
                 );
+                let _ = server.clear_active_item_use(player);
+                if process_violations(server, player, use_vs).kicked {
+                    return;
+                }
                 let new_item_if_changed = {
                     let mut st = player.state.write();
                     let old_slot = st.inventory.held_slot();
@@ -450,12 +454,40 @@ pub fn handle_play_packet(
                 let changed = (st.sneaking != old_sneaking) || (st.sprinting != old_sprinting);
                 (st.sneaking, st.sprinting, changed)
             };
-            server
-                .anticheat
-                .set_player_sneaking(player.profile.uuid, sneaking);
+            if matches!(
+                action,
+                EntityActionKind::StartSneaking
+                    | EntityActionKind::StopSneaking
+                    | EntityActionKind::StartSprinting
+                    | EntityActionKind::StopSprinting
+            ) {
+                let is_start_sprinting = matches!(action, EntityActionKind::StartSprinting);
+                let post_vs = server
+                    .anticheat
+                    .on_entity_action_post(player.profile.uuid, is_start_sprinting);
+                if process_violations(server, player, post_vs).kicked {
+                    return;
+                }
+            }
+            let sneak_vs = if matches!(
+                action,
+                EntityActionKind::StartSneaking | EntityActionKind::StopSneaking
+            ) {
+                server
+                    .anticheat
+                    .set_player_sneaking_checked(player.profile.uuid, sneaking)
+            } else {
+                server
+                    .anticheat
+                    .set_player_sneaking(player.profile.uuid, sneaking);
+                Vec::new()
+            };
             server
                 .anticheat
                 .set_player_sprinting(player.profile.uuid, sprinting);
+            if !sneak_vs.is_empty() && process_violations(server, player, sneak_vs).kicked {
+                return;
+            }
 
             if changed {
                 let world_name = player.world.read().clone();
@@ -588,11 +620,14 @@ pub fn handle_play_packet(
                 }
             }
         }
-        PlayServerbound::TransactionPong { id } => {
+        PlayServerbound::TransactionPong { id, accepted } => {
             let now_ms = server.anticheat.elapsed_ms();
-            let violations = server
-                .anticheat
-                .on_transaction_response(player.profile.uuid, id, now_ms);
+            let violations = server.anticheat.on_transaction_response_checked(
+                player.profile.uuid,
+                id,
+                accepted,
+                now_ms,
+            );
             let _ = process_violations(server, player, violations);
         }
         PlayServerbound::CreativeInventoryAction { slot, clicked_item } => {
@@ -949,6 +984,7 @@ pub fn handle_play_packet(
                             let mut st = player.state.write();
                             let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
                             st.location = dest_loc;
+                            player.update_last_fixed_pos(dest_loc);
                             player.teleport_seq.fetch_add(1, Ordering::Release);
                             (
                                 old,
@@ -1807,7 +1843,9 @@ fn handle_use_entity(
         return;
     }
 
-    // Run anticheat combat checks for attackable non-player mobs/objects BEFORE firing plugin events.
+    // Run anticheat combat checks for attackable non-player mobs/objects BEFORE firing plugin events,
+    // and evaluate non-attack `Interact` / `InteractAt` packets for `PostPacket` ordering.
+    // Note: `set_attack_kb_enchant` is strictly for player melee attacks (not non-player mobs).
     if is_attack {
         if let Some((tloc, taabb)) = non_player_attack_target {
             let lookup = SingleWorldBlockLookup::new(&server.worlds, &attacker_world);
@@ -1825,6 +1863,12 @@ fn handle_use_entity(
             if outcome.cancelled || outcome.kicked {
                 return;
             }
+        }
+    } else {
+        let vs = server.anticheat.on_entity_interact(player.profile.uuid);
+        let outcome = process_violations(server, player, vs);
+        if outcome.cancelled || outcome.kicked {
+            return;
         }
     }
 
@@ -1861,6 +1905,14 @@ fn handle_use_entity(
     if victim_gm == GameMode::Spectator || victim_invuln {
         return;
     }
+
+    let kb_level = {
+        let st = player.state.read();
+        crate::combat::melee_weapon_enchants(st.inventory.held_item().as_ref()).1
+    };
+    server
+        .anticheat
+        .set_attack_kb_enchant(player.profile.uuid, kb_level);
 
     let lookup = SingleWorldBlockLookup::new(&server.worlds, &attacker_world);
     let ac_now_ms = server.anticheat.elapsed_ms();
@@ -2112,6 +2164,7 @@ fn rollback_player_movement(
             *player.last_vy.lock() = 0.0;
             let guard = crate::server::OutboundTeleportGuard::new(player);
             st.location = from;
+            player.update_last_fixed_pos(from);
             let setback_seq = player
                 .teleport_seq
                 .fetch_add(1, Ordering::AcqRel)
@@ -2402,6 +2455,7 @@ fn handle_movement(
             return;
         }
         st.location = ev.to;
+        player.update_last_fixed_pos(ev.to);
     }
     if !has_position || ev.to.on_ground {
         *player.last_vy.lock() = 0.0;
@@ -2716,6 +2770,25 @@ fn consume_one_arrow(server: &ServerInner, player: &ConnectedPlayer, world_name:
     }
 }
 
+/// Classifies the held item into [`a05777mc_anticheat::ItemUseKind`] for 1.8.9 `AutoBlock`
+/// vs `Consumable` vs `Bow` / `Shield` distinction.
+#[inline]
+fn classify_item_use_kind(
+    item: Option<&ItemStack>,
+    using: bool,
+) -> a05777mc_anticheat::ItemUseKind {
+    use a05777mc_anticheat::ItemUseKind;
+    if !using {
+        return ItemUseKind::None;
+    }
+    match item.map(|s| s.item_id) {
+        Some(267 | 268 | 272 | 276 | 283) => ItemUseKind::SwordBlock,
+        Some(261) => ItemUseKind::Bow,
+        Some(442) => ItemUseKind::Shield,
+        _ => ItemUseKind::Consumable,
+    }
+}
+
 fn try_start_active_item_use(
     server: &Arc<ServerInner>,
     player: &Arc<ConnectedPlayer>,
@@ -2789,11 +2862,11 @@ fn try_start_active_item_use(
     let ac_exempt_item_use =
         matches!(gamemode, GameMode::Creative | GameMode::Spectator) || invulnerable;
     if ac_continuous_use && !ac_exempt_item_use {
-        let is_consumable = matches!(kind, Some(ActiveItemUseKind::Consume { .. }));
+        let ac_kind = classify_item_use_kind(Some(stack), true);
         let violations = server.anticheat.set_using_item_ext(
             player.profile.uuid,
             true,
-            is_consumable,
+            ac_kind,
             server.anticheat.elapsed_ms(),
         );
         let _ = process_violations(server, player, violations);
@@ -2861,7 +2934,16 @@ fn handle_digging(
     // 1.9+ SwapItemWithOffhand (key F): immediately resync held hotbar slot and clear offhand slot 45
     // on >= 1.9 clients (protocol >= 107) so modern clients never display a ghost offhand item.
     if status == 6 {
+        let use_vs = server.anticheat.set_using_item_ext(
+            player.profile.uuid,
+            false,
+            a05777mc_anticheat::ItemUseKind::None,
+            server.anticheat.elapsed_ms(),
+        );
         let _ = server.clear_active_item_use(player);
+        if process_violations(server, player, use_vs).kicked {
+            return;
+        }
         let (active_idx, held_item) = {
             let st = player.state.read();
             let idx = HOTBAR_START + (st.inventory.held_slot() as usize);
@@ -2884,12 +2966,13 @@ fn handle_digging(
 
     // Release Use Item (status == 5): shoot drawn bow, stop eating/drinking, or release sword block.
     if status == 5 {
+        let use_vs = server
+            .anticheat
+            .on_release_use_item(player.profile.uuid, server.anticheat.elapsed_ms());
         let active = server.clear_active_item_use(player);
-        let _ = server.anticheat.set_using_item(
-            player.profile.uuid,
-            false,
-            server.anticheat.elapsed_ms(),
-        );
+        if process_violations(server, player, use_vs).kicked {
+            return;
+        }
         if player.is_dead.load(Ordering::Acquire) {
             return;
         }
@@ -2997,12 +3080,16 @@ fn handle_digging(
     }
 
     if matches!(status, 3 | 4) {
-        let _ = server.clear_active_item_use(player);
-        let _ = server.anticheat.set_using_item(
+        let use_vs = server.anticheat.set_using_item_ext(
             player.profile.uuid,
             false,
+            a05777mc_anticheat::ItemUseKind::None,
             server.anticheat.elapsed_ms(),
         );
+        let _ = server.clear_active_item_use(player);
+        if process_violations(server, player, use_vs).kicked {
+            return;
+        }
         if player.is_dead.load(Ordering::Acquire) {
             return;
         }
@@ -3389,6 +3476,9 @@ fn handle_digging(
     server.events.fire(&mut ev);
 
     if ev.cancelled || survival_unbreakable || *player.world.read() != world_name {
+        // Note: `AnticheatEngine` keeps `last_cancelled_dig_finish` internal (no public
+        // cancelled-dig-finish setter is exposed yet); do NOT call `record_recent_block_breaks_by`
+        // here because the block remained solid and world-wide break grace is for actual removals.
         if *player.world.read() == world_name {
             let current_state = world
                 .get_block_if_loaded_or_empty(location)
@@ -3499,6 +3589,29 @@ fn is_right_click_interactable_block(block_id: u16) -> bool {
         )
 }
 
+/// Records a cancelled client-predicted block placement in anticheat and anchors a trailing
+/// `TxEvent::BlockChange` boundary right after the revert `BlockChange` packet so
+/// `recent_cancelled_place` clears on exact client RTT.
+#[inline]
+fn record_cancelled_place_with_tx(
+    server: &ServerInner,
+    player: &ConnectedPlayer,
+    pos: BlockPos,
+    reverted_state: BlockState,
+    now_ms: u64,
+) {
+    server
+        .anticheat
+        .on_cancelled_block_place(player.profile.uuid, pos, now_ms);
+    if server.is_anticheat_enabled() {
+        player.try_send_tx_boundary(a05777mc_anticheat::TxEvent::BlockChange {
+            pos,
+            prev: reverted_state,
+            next: reverted_state,
+        });
+    }
+}
+
 /// Reverts a client-predicted door, trapdoor, or fence-gate toggle (including the partner half of
 /// a 2-block door) and notifies anticheat via `on_cancelled_block_place` so the 1-RTT local
 /// open/close toggle does not trigger `Phase`.
@@ -3514,9 +3627,7 @@ fn revert_client_toggleable_block(
         location,
         block_state: clicked_state,
     });
-    server
-        .anticheat
-        .on_cancelled_block_place(player.profile.uuid, location, now_ms);
+    record_cancelled_place_with_tx(server, player, location, clicked_state, now_ms);
     if let Some(partner_pos) = double_block_partner_pos(location, clicked_state) {
         if (0..256).contains(&partner_pos.y) {
             if let Some(partner_state) = world.get_block_if_loaded_or_empty(partner_pos) {
@@ -3524,9 +3635,7 @@ fn revert_client_toggleable_block(
                     location: partner_pos,
                     block_state: partner_state,
                 });
-                server
-                    .anticheat
-                    .on_cancelled_block_place(player.profile.uuid, partner_pos, now_ms);
+                record_cancelled_place_with_tx(server, player, partner_pos, partner_state, now_ms);
             }
         }
     }
@@ -3870,10 +3979,8 @@ fn handle_block_placement(
                                 block_state: existing,
                             });
                             if holds_placeable && clicked_valid_support {
-                                server.anticheat.on_cancelled_block_place(
-                                    player.profile.uuid,
-                                    location,
-                                    now_ms,
+                                record_cancelled_place_with_tx(
+                                    server, player, location, existing, now_ms,
                                 );
                             }
                         }
@@ -3887,8 +3994,12 @@ fn handle_block_placement(
                                 location: adj,
                                 block_state: existing,
                             });
-                        }
-                        if holds_placeable && clicked_valid_support {
+                            if holds_placeable && clicked_valid_support {
+                                record_cancelled_place_with_tx(
+                                    server, player, adj, existing, now_ms,
+                                );
+                            }
+                        } else if holds_placeable && clicked_valid_support {
                             server
                                 .anticheat
                                 .on_cancelled_block_place(player.profile.uuid, adj, now_ms);
@@ -3957,8 +4068,12 @@ fn handle_block_placement(
                                     location: target_pos,
                                     block_state: existing,
                                 });
-                            }
-                            if holds_placeable && valid_support {
+                                if holds_placeable && valid_support {
+                                    record_cancelled_place_with_tx(
+                                        server, player, target_pos, existing, now_ms,
+                                    );
+                                }
+                            } else if holds_placeable && valid_support {
                                 server.anticheat.on_cancelled_block_place(
                                     player.profile.uuid,
                                     target_pos,
@@ -4036,11 +4151,7 @@ fn handle_block_placement(
                     block_state: existing,
                 });
                 if holds_placeable && valid_support {
-                    server.anticheat.on_cancelled_block_place(
-                        player.profile.uuid,
-                        target_pos,
-                        now_ms,
-                    );
+                    record_cancelled_place_with_tx(server, player, target_pos, existing, now_ms);
                 }
             }
         }
@@ -4127,8 +4238,16 @@ fn handle_block_placement(
                             location: adj,
                             block_state: existing_adj,
                         });
-                    }
-                    if holds_placeable {
+                        if holds_placeable {
+                            record_cancelled_place_with_tx(
+                                server,
+                                player,
+                                adj,
+                                existing_adj,
+                                server.anticheat.elapsed_ms(),
+                            );
+                        }
+                    } else if holds_placeable {
                         server.anticheat.on_cancelled_block_place(
                             player.profile.uuid,
                             adj,
@@ -4164,8 +4283,16 @@ fn handle_block_placement(
                             location: adj,
                             block_state: existing_adj,
                         });
-                    }
-                    if holds_placeable {
+                        if holds_placeable {
+                            record_cancelled_place_with_tx(
+                                server,
+                                player,
+                                adj,
+                                existing_adj,
+                                server.anticheat.elapsed_ms(),
+                            );
+                        }
+                    } else if holds_placeable {
                         server.anticheat.on_cancelled_block_place(
                             player.profile.uuid,
                             adj,
@@ -4198,9 +4325,11 @@ fn handle_block_placement(
         });
         resync_held_slot(player, gamemode);
         if holds_placeable && valid_clicked_support {
-            server.anticheat.on_cancelled_block_place(
-                player.profile.uuid,
+            record_cancelled_place_with_tx(
+                server,
+                player,
                 target_pos,
+                BlockState::AIR,
                 server.anticheat.elapsed_ms(),
             );
         }
@@ -4222,9 +4351,11 @@ fn handle_block_placement(
                 block_state: BlockState::AIR,
             });
             if holds_placeable && valid_clicked_support {
-                server.anticheat.on_cancelled_block_place(
-                    player.profile.uuid,
+                record_cancelled_place_with_tx(
+                    server,
+                    player,
                     target_pos,
+                    BlockState::AIR,
                     server.anticheat.elapsed_ms(),
                 );
             }
@@ -4240,9 +4371,11 @@ fn handle_block_placement(
         });
         resync_held_slot(player, gamemode);
         if holds_placeable && valid_clicked_support {
-            server.anticheat.on_cancelled_block_place(
-                player.profile.uuid,
+            record_cancelled_place_with_tx(
+                server,
+                player,
                 target_pos,
+                existing_target,
                 server.anticheat.elapsed_ms(),
             );
         }
@@ -4269,9 +4402,13 @@ fn handle_block_placement(
                 block_state: existing_target,
             });
             if valid_clicked_support {
-                server
-                    .anticheat
-                    .on_cancelled_block_place(player.profile.uuid, target_pos, now_ms);
+                record_cancelled_place_with_tx(
+                    server,
+                    player,
+                    target_pos,
+                    existing_target,
+                    now_ms,
+                );
             }
             // Revert upper block for doors (item IDs 324, 330, 427..=431) and second block for beds (355)
             if matches!(item.item_id, 324 | 330 | 427..=431) {
@@ -4282,8 +4419,10 @@ fn handle_block_placement(
                             location: upper,
                             block_state: ex_up,
                         });
-                    }
-                    if valid_clicked_support {
+                        if valid_clicked_support {
+                            record_cancelled_place_with_tx(server, player, upper, ex_up, now_ms);
+                        }
+                    } else if valid_clicked_support {
                         server
                             .anticheat
                             .on_cancelled_block_place(player.profile.uuid, upper, now_ms);
@@ -4304,8 +4443,10 @@ fn handle_block_placement(
                             location: head,
                             block_state: ex_head,
                         });
-                    }
-                    if valid_clicked_support {
+                        if valid_clicked_support {
+                            record_cancelled_place_with_tx(server, player, head, ex_head, now_ms);
+                        }
+                    } else if valid_clicked_support {
                         server
                             .anticheat
                             .on_cancelled_block_place(player.profile.uuid, head, now_ms);
@@ -4324,9 +4465,11 @@ fn handle_block_placement(
             block_state: existing_target,
         });
         if holds_placeable && valid_clicked_support {
-            server.anticheat.on_cancelled_block_place(
-                player.profile.uuid,
+            record_cancelled_place_with_tx(
+                server,
+                player,
                 target_pos,
+                existing_target,
                 server.anticheat.elapsed_ms(),
             );
         }
@@ -4372,9 +4515,11 @@ fn handle_block_placement(
                 block_state: existing_target,
             });
             if valid_clicked_support {
-                server.anticheat.on_cancelled_block_place(
-                    player.profile.uuid,
+                record_cancelled_place_with_tx(
+                    server,
+                    player,
                     target_pos,
+                    existing_target,
                     server.anticheat.elapsed_ms(),
                 );
             }
@@ -4416,9 +4561,11 @@ fn handle_block_placement(
         });
         // Guard with `valid_clicked_support` so air/liquid-place hacks cannot farm ghost-block grace.
         if outcome.cancelled && valid_clicked_support {
-            server.anticheat.on_cancelled_block_place(
-                player.profile.uuid,
+            record_cancelled_place_with_tx(
+                server,
+                player,
                 target_pos,
+                existing,
                 server.anticheat.elapsed_ms(),
             );
         }
@@ -4457,9 +4604,11 @@ fn handle_block_placement(
             block_state: existing,
         });
         resync_held_slot(player, gamemode);
-        server.anticheat.on_cancelled_block_place(
-            player.profile.uuid,
+        record_cancelled_place_with_tx(
+            server,
+            player,
             target_pos,
+            existing,
             server.anticheat.elapsed_ms(),
         );
     } else {
@@ -4493,9 +4642,11 @@ fn handle_block_placement(
                     block_state: existing,
                 });
                 resync_held_slot(player, gamemode);
-                server.anticheat.on_cancelled_block_place(
-                    player.profile.uuid,
+                record_cancelled_place_with_tx(
+                    server,
+                    player,
                     target_pos,
+                    existing,
                     server.anticheat.elapsed_ms(),
                 );
                 return;
@@ -6508,6 +6659,7 @@ mod tests {
         while let Ok(pkt) = rx.try_recv() {
             match pkt {
                 OutboundPacket::Play(play) => out.push(*play),
+                OutboundPacket::TxBoundary(_) => {}
                 OutboundPacket::PreFramed(frame) | OutboundPacket::PreFramedLowPriority(frame) => {
                     let mut codec = PacketCodec::new();
                     let mut buf = BytesMut::from(&frame[..]);
@@ -7347,7 +7499,7 @@ mod tests {
             inner.anticheat.tick_decay(t);
         }
 
-        // 1. TransactionPong activates TransactionTracker; unknown ID flags BadPackets.
+        // 1. TransactionPong activates TransactionTracker; unknown ID & accepted=false flag BadPackets.
         let tx_id = inner
             .anticheat
             .next_transaction_id(profile.uuid)
@@ -7355,11 +7507,25 @@ mod tests {
         inner
             .anticheat
             .record_outbound_transaction(profile.uuid, tx_id, TxEvent::PingMarker);
-        handle_play_packet(&inner, &player, PlayServerbound::TransactionPong { id: tx_id });
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::TransactionPong {
+                id: tx_id,
+                accepted: true,
+            },
+        );
         assert!(inner.anticheat.has_active_transactions(profile.uuid));
         assert!(inner.anticheat.get_violations(profile.uuid).is_empty());
 
-        handle_play_packet(&inner, &player, PlayServerbound::TransactionPong { id: -9999 });
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::TransactionPong {
+                id: -9999,
+                accepted: true,
+            },
+        );
         assert!(
             inner
                 .anticheat
@@ -7369,6 +7535,30 @@ mod tests {
                 .unwrap_or(0.0)
                 > 0.0,
             "unknown TransactionPong ID must flag BadPackets"
+        );
+        inner.anticheat.reset_violations(profile.uuid);
+
+        let tx_unacc = inner
+            .anticheat
+            .allocate_and_record_outbound_tx(profile.uuid, TxEvent::PingMarker)
+            .expect("tx id");
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::TransactionPong {
+                id: tx_unacc,
+                accepted: false,
+            },
+        );
+        assert!(
+            inner
+                .anticheat
+                .get_violations(profile.uuid)
+                .get(&CheckType::BadPackets)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0,
+            "TransactionPong with accepted=false must flag BadPackets"
         );
         inner.anticheat.reset_violations(profile.uuid);
 
@@ -8480,6 +8670,369 @@ mod tests {
             pkts.iter()
                 .any(|p| matches!(p, PlayClientbound::PlayerPositionAndLook { .. })),
             "same-world PerformRespawn must emit PlayerPositionAndLook"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn wave4_cancelled_block_place_emits_tx_boundary_and_item_use_hooks() {
+        use crate::server::{OutboundPacket, ServerBuilder};
+        use a05777mc_anticheat::TxEvent;
+        use a05777mc_plugin::{BlockPlaceEvent, EventPriority};
+        use a05777mc_types::{BlockPos, BlockState, ItemStack, ServerConfig};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        cfg.anticheat.auto_kick_enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let inner = running.server_inner_for_test();
+        let world_name = inner.default_world_name.clone();
+        let world = inner.default_world();
+
+        // Prepare solid ground block at (4, 3, 4) and air above at (4, 4, 4).
+        let support = BlockPos::new(4, 3, 4);
+        let target = BlockPos::new(4, 4, 4);
+        world.set_block(support, BlockState::new(1, 0));
+        world.set_block(target, BlockState::AIR);
+
+        // Register listener that cancels placement at `target`.
+        inner.events.register::<BlockPlaceEvent, _>(
+            "w4-cancel-place-test",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.pos == target {
+                    ev.cancelled = true;
+                }
+            },
+        );
+
+        let loc = Location::new(2.5, 4.0, 4.5, -90.0, 20.0, true);
+        let (player, mut rx) =
+            insert_handler_test_player(&inner, "W4CancelPlacer", loc, GameMode::Survival);
+        inner.anticheat.on_player_join(
+            player.profile.uuid,
+            &player.profile.name,
+            &world_name,
+            loc,
+            GameMode::Survival,
+        );
+        inner.anticheat.set_player_protocol(player.profile.uuid, 47);
+        for t in 1..=60 {
+            inner.anticheat.tick_decay(t);
+        }
+
+        // Hold wool in hotbar slot 0 and try to place on top of (4, 3, 4) -> cancelled!
+        let wool = ItemStack::new(35, 16, 14);
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(wool.clone()));
+        while rx.try_recv().is_ok() {}
+
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: support,
+                face: 1, // Up -> target (4, 4, 4)
+                held_item: Some(wool),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+
+        let mut raw_pkts = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            raw_pkts.push(p);
+        }
+        let bc_idx = raw_pkts.iter().position(|p| {
+            matches!(
+                p,
+                OutboundPacket::Play(inner_pkt)
+                    if matches!(**inner_pkt, PlayClientbound::BlockChange { location, .. } if location == target)
+            )
+        });
+        let tx_idx = raw_pkts.iter().position(|p| {
+            matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(**ev, TxEvent::BlockChange { pos, .. } if pos == target)
+            )
+        });
+        assert!(
+            bc_idx.is_some() && tx_idx.is_some() && bc_idx.unwrap() < tx_idx.unwrap(),
+            "cancelled block place must send BlockChange strictly BEFORE TxBoundary(TxEvent::BlockChange), got {raw_pkts:?}"
+        );
+
+        // Verify classify_item_use_kind covers SwordBlock, Bow, Shield, Consumable, and None.
+        use a05777mc_anticheat::ItemUseKind;
+        for sword_id in [267, 268, 272, 276, 283] {
+            assert_eq!(
+                classify_item_use_kind(Some(&ItemStack::new(sword_id, 1, 0)), true),
+                ItemUseKind::SwordBlock
+            );
+        }
+        assert_eq!(
+            classify_item_use_kind(Some(&ItemStack::new(261, 1, 0)), true),
+            ItemUseKind::Bow
+        );
+        assert_eq!(
+            classify_item_use_kind(Some(&ItemStack::new(442, 1, 0)), true),
+            ItemUseKind::Shield
+        );
+        assert_eq!(
+            classify_item_use_kind(Some(&ItemStack::new(322, 1, 0)), true),
+            ItemUseKind::Consumable
+        );
+        assert_eq!(
+            classify_item_use_kind(Some(&ItemStack::new(276, 1, 0)), false),
+            ItemUseKind::None
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn release_use_item_stamps_autoblock_while_held_item_change_does_not_and_zero_vl_cancel_skips_alert() {
+        use crate::server::{OutboundPacket, ServerBuilder};
+        use a05777mc_anticheat::{CheckType, CheckViolation, ViolationAction};
+        use a05777mc_protocol::UseEntityAction;
+        use a05777mc_types::ServerConfig;
+        use std::sync::{Arc, Mutex as StdMutex};
+        use uuid::Uuid;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = true;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let world_name = inner.default_world_name.clone();
+        let origin = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let victim_loc = Location::new(0.5, 4.0, 2.5, 180.0, 0.0, true);
+
+        let (victim, _rx_victim) =
+            insert_handler_test_player(&inner, "AbVictim", victim_loc, GameMode::Survival);
+        let (swap_player, _rx_swap) =
+            insert_handler_test_player(&inner, "AbSwapUser", origin, GameMode::Survival);
+        let (cheat_player, _rx_cheat) =
+            insert_handler_test_player(&inner, "AbCheatUser", origin, GameMode::Survival);
+        let (staff_player, mut rx_staff) =
+            insert_handler_test_player(&inner, "AbStaff", origin, GameMode::Survival);
+        inner.permissions.add_op(staff_player.profile.uuid);
+        inner.anticheat.set_alerts(staff_player.profile.uuid, true);
+        while rx_staff.try_recv().is_ok() {}
+
+        let sword = ItemStack::new(276, 1, 0);
+        for p in [&swap_player, &cheat_player] {
+            inner.anticheat.on_player_join(
+                p.profile.uuid,
+                &p.profile.name,
+                &world_name,
+                origin,
+                GameMode::Survival,
+            );
+            inner.anticheat.set_player_protocol(p.profile.uuid, 47);
+            let mut st = p.state.write();
+            st.inventory.set_slot(HOTBAR_START, Some(sword.clone()));
+            st.inventory.set_slot(HOTBAR_START + 1, Some(sword.clone()));
+        }
+        inner.anticheat.on_player_join(
+            victim.profile.uuid,
+            &victim.profile.name,
+            &world_name,
+            victim_loc,
+            GameMode::Survival,
+        );
+        for t in 1..=60 {
+            inner.anticheat.tick_decay(t);
+        }
+
+        let captured_details: Arc<StdMutex<Vec<(Uuid, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_details);
+        inner
+            .events
+            .register::<a05777mc_plugin::AnticheatViolationEvent, _>(
+                "autoblock-test",
+                a05777mc_plugin::EventPriority::Monitor,
+                move |ev| {
+                    captured_clone
+                        .lock()
+                        .unwrap()
+                        .push((ev.uuid, ev.detail.clone()));
+                },
+            );
+
+        // 1. 1.8.9 sword block -> movement tick -> `HeldItemChange` -> `Animation` -> `UseEntity(Attack)`
+        //    must NEVER trigger `AutoBlock-SameTick`!
+        let mut next_slot: i16 = 1;
+        for cycle in 0..6_u64 {
+            inner.tick_count.store(100 + cycle * 2, Ordering::Relaxed);
+            handle_play_packet(
+                &inner,
+                &swap_player,
+                PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(-1, -1, -1),
+                    face: -1,
+                    held_item: Some(sword.clone()),
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_z: 0,
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            inner.tick_count.store(101 + cycle * 2, Ordering::Relaxed);
+            handle_play_packet(
+                &inner,
+                &swap_player,
+                PlayServerbound::PlayerPositionAndLook {
+                    x: origin.x,
+                    feet_y: origin.y,
+                    z: origin.z,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: true,
+                },
+            );
+            handle_play_packet(
+                &inner,
+                &swap_player,
+                PlayServerbound::HeldItemChange { slot: next_slot },
+            );
+            next_slot = 1 - next_slot;
+            handle_play_packet(&inner, &swap_player, PlayServerbound::Animation);
+            handle_play_packet(
+                &inner,
+                &swap_player,
+                PlayServerbound::UseEntity {
+                    target_entity_id: victim.entity_id,
+                    action: UseEntityAction::Attack,
+                },
+            );
+            victim.state.write().health = 20.0;
+        }
+        assert!(
+            captured_details
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(u, _)| *u == swap_player.profile.uuid)
+                .all(|(_, d)| !d.contains("AutoBlock-SameTick")),
+            "HeldItemChange must NOT stamp release for AutoBlock-SameTick: {:?}",
+            captured_details.lock().unwrap()
+        );
+
+        // 2. Explicit `PlayerDigging { status: 5 }` (`RELEASE_USE_ITEM`) -> same-tick Attack
+        //    MUST stamp release via `on_release_use_item` and trigger `AutoBlock-SameTick`!
+        for cycle in 0..6_u64 {
+            inner.tick_count.store(200 + cycle * 2, Ordering::Relaxed);
+            handle_play_packet(
+                &inner,
+                &cheat_player,
+                PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(-1, -1, -1),
+                    face: -1,
+                    held_item: Some(sword.clone()),
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_z: 0,
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            inner.tick_count.store(201 + cycle * 2, Ordering::Relaxed);
+            handle_play_packet(
+                &inner,
+                &cheat_player,
+                PlayServerbound::PlayerPositionAndLook {
+                    x: origin.x,
+                    feet_y: origin.y,
+                    z: origin.z,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: true,
+                },
+            );
+            handle_play_packet(
+                &inner,
+                &cheat_player,
+                PlayServerbound::PlayerDigging {
+                    status: 5,
+                    location: BlockPos::new(0, 0, 0),
+                    face: 0,
+                },
+            );
+            handle_play_packet(&inner, &cheat_player, PlayServerbound::Animation);
+            handle_play_packet(
+                &inner,
+                &cheat_player,
+                PlayServerbound::UseEntity {
+                    target_entity_id: victim.entity_id,
+                    action: UseEntityAction::Attack,
+                },
+            );
+            victim.state.write().health = 20.0;
+        }
+        assert!(
+            captured_details
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(u, d)| *u == cheat_player.profile.uuid && d.contains("AutoBlock-SameTick")),
+            "PlayerDigging(status=5) must call on_release_use_item and trigger AutoBlock-SameTick: {:?}",
+            captured_details.lock().unwrap()
+        );
+
+        // 3. Silent 0.0-VL cancel (`added_vl == 0.0`, e.g. FairReach hit #1) honors `outcome.cancelled`
+        //    while sending ZERO staff alert chat messages.
+        while rx_staff.try_recv().is_ok() {}
+        let silent_cancel = CheckViolation {
+            player_uuid: cheat_player.profile.uuid,
+            player_name: cheat_player.profile.name.clone(),
+            check: CheckType::Reach,
+            vl: 0.0,
+            added_vl: 0.0,
+            max_vl: 20.0,
+            detail: "FairReach silent hit #1".to_string(),
+            action: ViolationAction::Cancel,
+            cancelled: true,
+            setback_to: None,
+        };
+        let outcome = process_violations(&inner, &cheat_player, vec![silent_cancel]);
+        assert!(outcome.cancelled, "silent 0.0-VL cancel must honor outcome.cancelled");
+        let mut staff_msgs = Vec::new();
+        while let Ok(p) = rx_staff.try_recv() {
+            if matches!(
+                p,
+                OutboundPacket::Play(ref inner_p)
+                    if matches!(**inner_p, PlayClientbound::ChatMessage { .. })
+            ) {
+                staff_msgs.push(p);
+            }
+        }
+        assert!(
+            staff_msgs.is_empty(),
+            "added_vl <= 0.0 violation must skip staff alert broadcast, got {staff_msgs:?}"
         );
 
         running.shutdown();

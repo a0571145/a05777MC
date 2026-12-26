@@ -91,29 +91,31 @@ When `language = "en"` (or `--lang en`), the CLI automatically replaces an untou
 | `enabled` | `bool` | `true` | Master toggle for `a05777mc-anticheat`. |
 | `alert_permission` | `String` | `"a05777mc.anticheat.alerts"` | Permission required to receive live staff alerts. |
 | `bypass_permission` | `String` | `"a05777mc.anticheat.bypass"` | Permission that bypasses strict checks. |
-| `vl_decay_interval_secs` | `u64` | `30` | Interval in seconds between VL decay passes. |
-| `vl_decay_amount` | `f64` | `1.0` | VL subtracted per decay interval. |
+| `vl_decay_interval_secs` | `u64` | `15` | Interval in seconds between lazy VL decay passes. |
+| `vl_decay_amount` | `f64` | `1.5` | VL subtracted per decay interval. |
 | `lag_compensation_ms` | `u64` | `500` | Combat rewind window in ms (internal history retains up to `1000` ms). |
-| `max_ping_for_strict_checks_ms` | `u32` | `250` | Skip strict jitter-sensitive checks (`Timer`, `Velocity`, autoclicker variance) above this RTT. |
+| `max_ping_for_strict_checks_ms` | `u32` | `250` | Relax jitter-sensitive fallback checks above this RTT (transaction-backed checks remain active). |
 | `auto_kick_enabled` | `bool` | `true` | Allow checks with `punish_action = "kick"` to disconnect players at `max_vl`. |
+| `hide_enemy_health_and_enchants` | `bool` | `false` | Spoof enemy players' outbound entity metadata (health → `20.0` while alive, absorption → `0.0`) and equipment (durability → `0`, stack count → `1`, exact enchant levels replaced by a dummy glint) while preserving self, teammates, mobs, and dyed team leather armor. |
+| `disabled_worlds` | `Vec<String>` | `[]` | World names where anticheat checks are bypassed (e.g. build lobbies). |
 
-Default per-check thresholds under `[anticheat.checks.<name>]` (`AnticheatCheckConfig`):
+Default per-check thresholds under `[anticheat.checks.<name>]` (`AnticheatCheckConfig`; see [ANTICHEAT.md](./ANTICHEAT.md) for check details):
 
 | Check Key | `enabled` | `setback_vl` | `max_vl` | `punish_action` |
 | :--- | :---: | :---: | :---: | :--- |
-| `fly` | `true` | `3.0` | `15.0` | `"kick"` |
-| `speed` | `true` | `4.0` | `20.0` | `"setback"` |
-| `nofall` | `true` | `3.0` | `15.0` | `"setback"` |
-| `phase` | `true` | `1.0` | `10.0` | `"setback"` |
-| `timer` | `true` | `5.0` | `15.0` | `"setback"` |
-| `step` | `true` | `2.0` | `12.0` | `"setback"` |
-| `velocity` | `true` | `5.0` | `15.0` | `"alert"` |
+| `fly` | `true` | `5.0` | `25.0` | `"kick"` |
+| `speed` | `true` | `6.0` | `24.0` | `"setback"` |
+| `nofall` | `true` | `5.0` | `20.0` | `"setback"` |
+| `phase` | `true` | `2.0` | `12.0` | `"setback"` |
+| `timer` | `true` | `6.0` | `18.0` | `"setback"` |
+| `step` | `true` | `2.0` | `15.0` | `"setback"` |
+| `velocity` | `true` | `5.0` | `15.0` | `"kick"` |
 | `reach` | `true` | `3.0` | `12.0` | `"cancel"` |
-| `killaura` | `true` | `3.0` | `12.0` | `"kick"` |
+| `killaura` | `true` | `3.0` | `15.0` | `"kick"` |
 | `autoclicker` | `true` | `6.0` | `20.0` | `"cancel"` |
-| `scaffold` | `true` | `3.0` | `12.0` | `"cancel"` |
-| `fastbreak` | `true` | `2.0` | `10.0` | `"cancel"` |
-| `bedfucker` | `true` | `1.0` | `6.0` | `"kick"` |
+| `scaffold` | `true` | `4.0` | `15.0` | `"cancel"` |
+| `fastbreak` | `true` | `2.0` | `12.0` | `"cancel"` |
+| `bedfucker` | `true` | `1.0` | `10.0` | `"kick"` |
 | `badpackets` | `true` | `1.0` | `5.0` | `"kick"` |
 
 ## 2. Built-In Plugin Configs (`config/`)

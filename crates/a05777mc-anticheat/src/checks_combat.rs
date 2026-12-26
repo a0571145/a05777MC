@@ -20,11 +20,20 @@
 //!   50ms-multiple quantization bypasses.
 
 use crate::aabb::{eye_position, look_vector, Aabb};
+use crate::aim_ml::{
+    evaluate_aim_window, AimTickSample, AIM_ML_DEFAULT_THRESHOLD, AIM_ML_FLAG_HAS_TARGET,
+    AIM_ML_FLAG_IN_KB, AIM_ML_FLAG_TELEPORT_OR_FORCED, AIM_ML_FLAG_VICTIM_MOVED,
+    AIM_ML_WINDOW_TICKS,
+};
 use crate::blocks::{is_liquid, BlockLookup};
 use crate::checks::CheckType;
-use crate::collision::{push_block_collision_boxes, segment_blocked_by_3d_boxes, BoxList};
+use crate::collision::{
+    push_block_collision_boxes, segment_blocked_by_3d_boxes, BoxList, OverlayCacheLookup,
+    RaycastWorldCache,
+};
 use crate::player::{
-    AabbSample, PendingAttackFov, PlayerCheckData, MAX_CLICK_HISTORY,
+    AabbSample, ItemUseKind, PendingAttackFov, PlayerCheckData, MAX_CLICK_HISTORY,
+    MAX_RMB_CLICK_HISTORY,
 };
 use a05777mc_types::{BlockPos, BlockState, EntityId, GameMode, Location};
 
@@ -150,6 +159,49 @@ impl BlockLookup for RecentPlaceFilteredLookup<'_> {
     #[inline]
     fn is_solid(&self, state: BlockState) -> bool {
         self.inner.is_solid(state)
+    }
+
+    fn sample_box(
+        &self,
+        world: &str,
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        dx: usize,
+        dy: usize,
+        dz: usize,
+        out: &mut [BlockState],
+    ) {
+        self.inner
+            .sample_box(world, min_x, min_y, min_z, dx, dy, dz, out);
+        let total = dx.saturating_mul(dy).saturating_mul(dz);
+        if total == 0 || out.len() < total {
+            return;
+        }
+        for iy in 0..dy {
+            let Some(y) = min_y.checked_add(iy as i32) else {
+                continue;
+            };
+            let y_off = iy * dz;
+            for iz in 0..dz {
+                let Some(z) = min_z.checked_add(iz as i32) else {
+                    continue;
+                };
+                let row_off = (y_off + iz) * dx;
+                for ix in 0..dx {
+                    let idx = row_off + ix;
+                    if out[idx].is_air() {
+                        continue;
+                    }
+                    let Some(x) = min_x.checked_add(ix as i32) else {
+                        continue;
+                    };
+                    if (self.is_recent_place)(BlockPos::new(x, y, z)) {
+                        out[idx] = BlockState::AIR;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -403,32 +455,60 @@ fn fit_mouse_quantum(
 }
 
 /// Detects smooth cinematic camera / Optifine zoom / spyglass `SmoothDouble` low-pass
-/// exponential decay tails (4 consecutive monotonically shrinking small deltas on an axis).
+/// exponential decay (`r ∈ [0.40, 0.97]`) or smooth ramp-up (`r ∈ [1.03, 2.20]`) with
+/// smooth ratio continuity (`|r_2 - r_1| <= 0.25`) and consistent rotation sign across
+/// 4 consecutive ticks.
 #[inline]
 fn is_smooth_cinematic_decay(
     yaw_history: &std::collections::VecDeque<(f32, f32)>,
-    cur_delta: f64,
+    cur_signed_delta: f64,
     use_yaw: bool,
 ) -> bool {
-    if yaw_history.len() < 3 || !(0.005..3.0).contains(&cur_delta) {
+    let cur_abs = cur_signed_delta.abs();
+    if yaw_history.len() < 3 || !(0.005..3.0).contains(&cur_abs) {
         return false;
     }
     let n = yaw_history.len();
     let get = |idx: usize| -> f64 {
         let (dy, dp) = yaw_history[idx];
-        f64::from(if use_yaw { dy } else { dp }).abs()
+        f64::from(if use_yaw { dy } else { dp })
     };
-    let d0 = get(n - 3);
-    let d1 = get(n - 2);
-    let d2 = get(n - 1);
-    let d3 = cur_delta;
-    d0 < 4.0
-        && d1 >= d0 * 0.35
-        && d1 <= d0 * 0.97
-        && d2 >= d1 * 0.35
-        && d2 <= d1 * 0.97
-        && d3 >= d2 * 0.35
-        && d3 <= d2 * 0.97
+    let s0 = get(n - 3);
+    let s1 = get(n - 2);
+    let s2 = get(n - 1);
+    let s3 = cur_signed_delta;
+
+    let all_pos = s0 > 0.0 && s1 > 0.0 && s2 > 0.0 && s3 > 0.0;
+    let all_neg = s0 < 0.0 && s1 < 0.0 && s2 < 0.0 && s3 < 0.0;
+    if !all_pos && !all_neg {
+        return false;
+    }
+
+    let d0 = s0.abs();
+    let d1 = s1.abs();
+    let d2 = s2.abs();
+    let d3 = cur_abs;
+    if d0 < 0.005 || d0 >= 4.0 || d1 < 0.005 || d2 < 0.005 {
+        return false;
+    }
+
+    let r0 = d1 / d0;
+    let r1 = d2 / d1;
+    let r2 = d3 / d2;
+
+    let smooth_decay = (0.40..=0.97).contains(&r0)
+        && (0.40..=0.97).contains(&r1)
+        && (0.40..=0.97).contains(&r2)
+        && (r2 - r1).abs() <= 0.25
+        && (r1 - r0).abs() <= 0.25;
+
+    let smooth_ramp = (1.03..=2.20).contains(&r0)
+        && (1.03..=2.20).contains(&r1)
+        && (1.03..=2.20).contains(&r2)
+        && (r2 - r1).abs() <= 0.25
+        && (r1 - r0).abs() <= 0.25;
+
+    smooth_decay || smooth_ramp
 }
 
 /// Protocol-aware Hitbox raycast slack: `0.18` on 1.8.9 (`protocol < 107`, accounting for vanilla's
@@ -552,6 +632,465 @@ fn lerp_aabb(a: &Aabb, b: &Aabb, t: f64) -> Aabb {
         a.max_y + (b.max_y - a.max_y) * t,
         a.max_z + (b.max_z - a.max_z) * t,
     )
+}
+
+/// Result of transaction-tracked combat entity AABB reconstruction ([`collect_tx_entity_aabbs`]).
+#[derive(Clone, Debug)]
+pub struct TxEntityAabbs {
+    /// Full transaction-confirmed (`interp_min..interp_max`) + in-flight wire AABBs.
+    pub normal_aabbs: Vec<Aabb>,
+    /// FairReach-clamped AABBs when transactions are stalled (`Some` iff `is_backtrack_stalled`).
+    pub fair_aabbs: Option<Vec<Aabb>>,
+    /// True when the attacker's transaction timeline is actively stalled (potential Backtrack/FakeLag).
+    pub is_backtrack_stalled: bool,
+    /// Age (ms) of the oldest unconfirmed transaction (`0` if none pending).
+    pub oldest_unconfirmed_age_ms: u64,
+    /// Effective FairReach max in-flight age window (ms) clamped to `[300, 750]`.
+    pub fair_max_in_flight_age_ms: u64,
+}
+
+#[inline]
+fn feet_hull_to_aabb(
+    pmin: (f64, f64, f64),
+    pmax: (f64, f64, f64),
+    half_x: f64,
+    height: f64,
+    half_z: f64,
+    pad_xz: f64,
+    pad_y: f64,
+) -> Aabb {
+    Aabb::new(
+        pmin.0.min(pmax.0) - half_x - pad_xz,
+        pmin.1.min(pmax.1) - pad_y,
+        pmin.2.min(pmax.2) - half_z - pad_xz,
+        pmin.0.max(pmax.0) + half_x + pad_xz,
+        pmin.1.max(pmax.1) + height + pad_y,
+        pmin.2.max(pmax.2) + half_z + pad_xz,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_tx_segment_aabbs(
+    out: &mut Vec<Aabb>,
+    prev: (f64, f64, f64),
+    cur: (f64, f64, f64),
+    is_tp: bool,
+    half_x: f64,
+    height: f64,
+    half_z: f64,
+    pad_xz: f64,
+    pad_y: f64,
+) {
+    let dx = cur.0 - prev.0;
+    let dy = cur.1 - prev.1;
+    let dz = cur.2 - prev.2;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !is_tp && dist_sq > 1e-6 && dist_sq <= 64.0 {
+        if dist_sq <= 0.64 {
+            out.push(feet_hull_to_aabb(
+                prev, cur, half_x, height, half_z, pad_xz, pad_y,
+            ));
+        } else {
+            let steps = ((dist_sq.sqrt() / 0.5).ceil() as usize).clamp(2, 6);
+            let mut p0 = prev;
+            for s in 1..=steps {
+                let t = (s as f64) / (steps as f64);
+                let p1 = (prev.0 + dx * t, prev.1 + dy * t, prev.2 + dz * t);
+                out.push(feet_hull_to_aabb(
+                    p0, p1, half_x, height, half_z, pad_xz, pad_y,
+                ));
+                p0 = p1;
+            }
+        }
+    } else {
+        out.push(feet_hull_to_aabb(
+            cur, cur, half_x, height, half_z, pad_xz, pad_y,
+        ));
+    }
+}
+
+#[inline]
+fn is_tx_entity_stale_dropped(
+    entity: &crate::player::TrackedCombatEntity,
+    latest_center: (f64, f64, f64),
+    now_ms: u64,
+) -> bool {
+    if !entity.in_flight.is_empty() || now_ms.saturating_sub(entity.last_updated_ms) <= 250 {
+        return false;
+    }
+    let dx = entity.confirmed_pos.0 - latest_center.0;
+    let dy = entity.confirmed_pos.1 - latest_center.1;
+    let dz = entity.confirmed_pos.2 - latest_center.2;
+    dx * dx + dy * dy + dz * dz > 0.36
+}
+
+/// Returns `true` when `victim_entity_id` has an active, confirmed, non-stale transaction-tracked
+/// entry so [`collect_tx_entity_aabbs`] will return `Some` without falling back to
+/// [`collect_lag_comp_aabbs`].
+#[inline]
+pub(crate) fn has_usable_tx_entity_tracking(
+    player: &PlayerCheckData,
+    victim_entity_id: EntityId,
+    latest_aabb: Aabb,
+    now_ms: u64,
+) -> bool {
+    if !player.tx_tracker.is_active() {
+        return false;
+    }
+    let Some(entity) = player
+        .tracked_entities
+        .iter()
+        .find(|e| e.entity_id == victim_entity_id.0)
+    else {
+        return false;
+    };
+    if !entity.has_confirmed {
+        return false;
+    }
+    let latest_center = (
+        (latest_aabb.min_x + latest_aabb.max_x) * 0.5,
+        latest_aabb.min_y,
+        (latest_aabb.min_z + latest_aabb.max_z) * 0.5,
+    );
+    !is_tx_entity_stale_dropped(entity, latest_center, now_ms)
+}
+
+/// Reconstructs exact transaction-tracked victim bounding boxes (`1/32` wire targets + 3-tick
+/// `EntityOtherPlayerMP` interpolation hull) and, during active transaction stalls, a
+/// CultAC-style `FairReach` clamped AABB set that evicts stale pre-stall backtrack ghosts.
+///
+/// Returns `None` when transaction synchronization is inactive, `victim_entity_id` is not
+/// currently tracked or not yet transaction-confirmed (`!entity.has_confirmed`), or a dropped
+/// outbound transaction left an empty `in_flight` queue with `confirmed_pos` stale `> 250ms` and
+/// `> 0.6` blocks away from `latest_aabb`.
+pub fn collect_tx_entity_aabbs(
+    player: &PlayerCheckData,
+    victim_entity_id: EntityId,
+    latest_aabb: Aabb,
+    now_ms: u64,
+) -> Option<TxEntityAabbs> {
+    if !player.tx_tracker.is_active() {
+        return None;
+    }
+    let entity = player
+        .tracked_entities
+        .iter()
+        .find(|e| e.entity_id == victim_entity_id.0)?;
+    if !entity.has_confirmed {
+        return None;
+    }
+
+    let eff_rtt = player.tx_tracker.effective_rtt_ms(player.ping_ms);
+    let fair_max_in_flight_age_ms = u64::from(eff_rtt)
+        .saturating_add((u64::from(eff_rtt) / 2).max(250))
+        .clamp(300, 750);
+    // Guard teleport FairReach against EWMA transaction-RTT inflation (e.g., after an idle burst
+    // or deliberate Backtrack tx stall): a client cannot answer KeepAlive faster than its true
+    // physical TCP RTT, while PingSpoof (inflated KeepAlive) stays bounded by `eff_rtt`.
+    let tp_rtt = if player.has_ping_sample {
+        eff_rtt.min(player.ping_ms)
+    } else {
+        eff_rtt
+    };
+    let fair_tp_in_flight_age_ms = (u64::from(tp_rtt)
+        .saturating_add((u64::from(tp_rtt) / 2 + 90).min(200)))
+    .clamp(95, 650);
+    let latest_center = (
+        (latest_aabb.min_x + latest_aabb.max_x) * 0.5,
+        latest_aabb.min_y,
+        (latest_aabb.min_z + latest_aabb.max_z) * 0.5,
+    );
+
+    // Stale dropped-tx safety net: if an outbound EntityPosBatch tx was dropped under channel
+    // backpressure, `in_flight` stays empty while `confirmed_pos` diverges > 0.6 blocks from
+    // `latest_aabb` after > 250ms. Return `None` so `check_reach_and_hitbox_tx` falls back cleanly
+    // to `collect_lag_comp_aabbs` (never freezes a permanent stale ghost).
+    if is_tx_entity_stale_dropped(entity, latest_center, now_ms) {
+        return None;
+    }
+
+    let oldest_age = player
+        .tx_tracker
+        .oldest_unconfirmed_age_ms(now_ms)
+        .unwrap_or(0);
+    let entity_oldest_in_flight_age_ms = entity
+        .in_flight
+        .front()
+        .map(|e| now_ms.saturating_sub(e.2))
+        .unwrap_or(0);
+    let severe_entity_age_ms = u64::from(eff_rtt)
+        .saturating_mul(2)
+        .saturating_add(300)
+        .max(550);
+    let normal_move_overdue = (player.tx_freeze_move_ticks >= 3
+        && entity_oldest_in_flight_age_ms > fair_max_in_flight_age_ms)
+        || entity_oldest_in_flight_age_ms > severe_entity_age_ms;
+    let tp_overdue = entity
+        .in_flight
+        .iter()
+        .any(|e| e.3 && now_ms.saturating_sub(e.2) > fair_tp_in_flight_age_ms);
+    let entity_in_flight_overdue = normal_move_overdue || tp_overdue;
+    let is_backtrack_stalled = (oldest_age
+        > (u64::from(eff_rtt).saturating_mul(2).saturating_add(250)).max(450)
+        && player.tx_freeze_move_ticks >= 4)
+        || oldest_age >= 1_500
+        || entity_in_flight_overdue;
+
+    let half_x = ((latest_aabb.max_x - latest_aabb.min_x) * 0.5).clamp(0.1, 4.0);
+    let height = (latest_aabb.max_y - latest_aabb.min_y).clamp(0.2, 8.0);
+    let half_z = ((latest_aabb.max_z - latest_aabb.min_z) * 0.5).clamp(0.1, 4.0);
+    let (pad_xz, pad_y) = if player.protocol_version < 107 {
+        (0.03125, 0.015625)
+    } else {
+        (0.003, 0.003)
+    };
+
+    // 1. Normal Tx AABB Set: confirmed 3-tick lerp hull + every in-flight wire update & segment.
+    let mut normal_aabbs = Vec::with_capacity(entity.in_flight.len() * 2 + 2);
+    let hull_min = (
+        entity
+            .interp_min
+            .0
+            .min(entity.interp_max.0)
+            .min(entity.confirmed_pos.0),
+        entity
+            .interp_min
+            .1
+            .min(entity.interp_max.1)
+            .min(entity.confirmed_pos.1),
+        entity
+            .interp_min
+            .2
+            .min(entity.interp_max.2)
+            .min(entity.confirmed_pos.2),
+    );
+    let hull_max = (
+        entity
+            .interp_min
+            .0
+            .max(entity.interp_max.0)
+            .max(entity.confirmed_pos.0),
+        entity
+            .interp_min
+            .1
+            .max(entity.interp_max.1)
+            .max(entity.confirmed_pos.1),
+        entity
+            .interp_min
+            .2
+            .max(entity.interp_max.2)
+            .max(entity.confirmed_pos.2),
+    );
+    normal_aabbs.push(feet_hull_to_aabb(
+        hull_min, hull_max, half_x, height, half_z, pad_xz, pad_y,
+    ));
+
+    let mut prev_pos = entity.confirmed_pos;
+    for &(_tx_id, target_xyz, _sent_ms, is_tp) in &entity.in_flight {
+        push_tx_segment_aabbs(
+            &mut normal_aabbs,
+            prev_pos,
+            target_xyz,
+            is_tp,
+            half_x,
+            height,
+            half_z,
+            pad_xz,
+            pad_y,
+        );
+        prev_pos = target_xyz;
+    }
+
+    // 2. FairReach Clamped Set (built ONLY when transactions are stalled or entity in-flight
+    //    updates are overdue): evicts stale pre-stall `confirmed_pos` hull and advances the oldest
+    //    allowed target to the newest overdue `in_flight` entry (preserving the 3-tick vanilla
+    //    lerp hull from `prev_anchor` toward `anchor_pos` on non-teleport moves, and advancing
+    //    forward if older than `anchor_limit + 150ms`).
+    let fair_aabbs = if is_backtrack_stalled {
+        let mut fair = Vec::with_capacity(entity.in_flight.len() + 3);
+        let latest_feet = latest_center;
+
+        let anchor_idx = entity
+            .in_flight
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, &(_, _, sent_ms, is_tp))| {
+                let limit = if is_tp {
+                    fair_tp_in_flight_age_ms
+                } else {
+                    fair_max_in_flight_age_ms
+                };
+                now_ms.saturating_sub(sent_ms) >= limit
+            })
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = anchor_idx {
+            let &(_, anchor_pos, anchor_sent_ms, anchor_is_tp) = &entity.in_flight[idx];
+            let anchor_age = now_ms.saturating_sub(anchor_sent_ms);
+            let anchor_limit = if anchor_is_tp {
+                fair_tp_in_flight_age_ms
+            } else {
+                fair_max_in_flight_age_ms
+            };
+
+            let (start_pos, start_skip) = if anchor_age <= anchor_limit.saturating_add(150) {
+                if !anchor_is_tp {
+                    // Include the trailing 3-tick vanilla `EntityOtherPlayerMP` lerp hull from
+                    // `prev_anchor` toward `anchor_pos` (eliminating the ~0.56-block geometric
+                    // lag error on sprinting victims while stopping at any teleport boundary).
+                    let prev_anchor = if idx > 0 {
+                        let mut p = entity.in_flight[idx - 1].1;
+                        let mut j = idx - 1;
+                        while j > 0 && !entity.in_flight[j].3 {
+                            let prev_cand = entity.in_flight[j - 1];
+                            if anchor_sent_ms.saturating_sub(prev_cand.2) <= 100 {
+                                p = prev_cand.1;
+                                j -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        p
+                    } else if anchor_sent_ms.saturating_sub(entity.confirmed_at_ms) <= 250 {
+                        entity.confirmed_pos
+                    } else {
+                        // Sparse pre-stall `confirmed_pos`: cap trailing hull length to 3 ticks
+                        // of sprint (~0.90 blocks) so stale pre-stall anchors cannot leak back.
+                        let dx = entity.confirmed_pos.0 - anchor_pos.0;
+                        let dy = entity.confirmed_pos.1 - anchor_pos.1;
+                        let dz = entity.confirmed_pos.2 - anchor_pos.2;
+                        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if d > 0.90 {
+                            let s = 0.90 / d;
+                            (
+                                anchor_pos.0 + dx * s,
+                                anchor_pos.1 + dy * s,
+                                anchor_pos.2 + dz * s,
+                            )
+                        } else {
+                            entity.confirmed_pos
+                        }
+                    };
+                    let lerp_t =
+                        (anchor_age.saturating_sub(anchor_limit) as f64 / 150.0).clamp(0.0, 1.0);
+                    let lerp_tail = (
+                        prev_anchor.0 + (anchor_pos.0 - prev_anchor.0) * lerp_t,
+                        prev_anchor.1 + (anchor_pos.1 - prev_anchor.1) * lerp_t,
+                        prev_anchor.2 + (anchor_pos.2 - prev_anchor.2) * lerp_t,
+                    );
+                    push_tx_segment_aabbs(
+                        &mut fair, lerp_tail, anchor_pos, false, half_x, height, half_z, pad_xz,
+                        pad_y,
+                    );
+                } else {
+                    fair.push(feet_hull_to_aabb(
+                        anchor_pos, anchor_pos, half_x, height, half_z, pad_xz, pad_y,
+                    ));
+                }
+                (anchor_pos, idx + 1)
+            } else if idx + 1 < entity.in_flight.len() {
+                let next_pos = entity.in_flight[idx + 1].1;
+                fair.push(feet_hull_to_aabb(
+                    next_pos, next_pos, half_x, height, half_z, pad_xz, pad_y,
+                ));
+                (next_pos, idx + 2)
+            } else {
+                fair.push(feet_hull_to_aabb(
+                    latest_feet,
+                    latest_feet,
+                    half_x,
+                    height,
+                    half_z,
+                    pad_xz,
+                    pad_y,
+                ));
+                (latest_feet, entity.in_flight.len())
+            };
+
+            let mut cur_prev = start_pos;
+            for &(_tx_id, target_xyz, _sent_ms, is_tp) in entity.in_flight.iter().skip(start_skip) {
+                push_tx_segment_aabbs(
+                    &mut fair, cur_prev, target_xyz, is_tp, half_x, height, half_z, pad_xz, pad_y,
+                );
+                cur_prev = target_xyz;
+            }
+        } else if !entity.in_flight.is_empty() {
+            // All in-flight updates are newer than `fair_max_in_flight_age_ms`.
+            let confirmed_fresh = now_ms.saturating_sub(entity.confirmed_at_ms)
+                <= fair_max_in_flight_age_ms.saturating_add(150);
+            let mut cur_prev = if confirmed_fresh {
+                if !entity.last_was_teleport {
+                    fair.push(feet_hull_to_aabb(
+                        hull_min, hull_max, half_x, height, half_z, pad_xz, pad_y,
+                    ));
+                } else {
+                    fair.push(feet_hull_to_aabb(
+                        entity.confirmed_pos,
+                        entity.confirmed_pos,
+                        half_x,
+                        height,
+                        half_z,
+                        pad_xz,
+                        pad_y,
+                    ));
+                }
+                entity.confirmed_pos
+            } else {
+                let first = entity.in_flight[0].1;
+                fair.push(feet_hull_to_aabb(
+                    first, first, half_x, height, half_z, pad_xz, pad_y,
+                ));
+                first
+            };
+            let skip_n = usize::from(!confirmed_fresh);
+            for &(_tx_id, target_xyz, _sent_ms, is_tp) in entity.in_flight.iter().skip(skip_n) {
+                push_tx_segment_aabbs(
+                    &mut fair, cur_prev, target_xyz, is_tp, half_x, height, half_z, pad_xz, pad_y,
+                );
+                cur_prev = target_xyz;
+            }
+        } else if now_ms.saturating_sub(entity.confirmed_at_ms)
+            <= fair_max_in_flight_age_ms.saturating_add(150)
+        {
+            if !entity.last_was_teleport {
+                fair.push(feet_hull_to_aabb(
+                    hull_min, hull_max, half_x, height, half_z, pad_xz, pad_y,
+                ));
+            } else {
+                fair.push(feet_hull_to_aabb(
+                    entity.confirmed_pos,
+                    entity.confirmed_pos,
+                    half_x,
+                    height,
+                    half_z,
+                    pad_xz,
+                    pad_y,
+                ));
+            }
+        }
+
+        fair.push(feet_hull_to_aabb(
+            latest_feet,
+            latest_feet,
+            half_x,
+            height,
+            half_z,
+            pad_xz,
+            pad_y,
+        ));
+        Some(fair)
+    } else {
+        None
+    };
+
+    Some(TxEntityAabbs {
+        normal_aabbs,
+        fair_aabbs,
+        is_backtrack_stalled,
+        oldest_unconfirmed_age_ms: oldest_age.max(entity_oldest_in_flight_age_ms),
+        fair_max_in_flight_age_ms,
+    })
 }
 
 #[inline]
@@ -729,8 +1268,10 @@ pub fn analyze_rotation_packet(
     new_pitch: f32,
     now_ms: u64,
 ) -> Vec<CombatFinding> {
+    let attacker_loc = player.location;
     analyze_rotation_packet_with_target(
         player,
+        &attacker_loc,
         prev_yaw,
         prev_pitch,
         new_yaw,
@@ -747,10 +1288,231 @@ enum GcdAxisOutcome {
     Fail(&'static str, f64, f64),
 }
 
-/// Evaluates rotation packets with an optional live `tracked_victim` `(location, aabb)` snapshot
-/// for active-combat `Aim-Lock` and `Aim-SnapStop` detection alongside Silent-Aim and GCD checks.
+#[allow(clippy::too_many_arguments)]
+fn eval_gcd_axes(
+    player: &mut PlayerCheckData,
+    dpitch: f64,
+    dyaw: f64,
+    new_yaw: f32,
+    prev_yaw: f32,
+    pitch_eligible: bool,
+    yaw_eligible: bool,
+    tol_p: f64,
+    pitch_buf: &[f64; MAX_AIM_PITCH_SAMPLES],
+    pitch_len: usize,
+) -> (GcdAxisOutcome, GcdAxisOutcome) {
+    let tol_y = 8.0e-4_f64.max(32.0 * f32_ulp_f64(new_yaw.abs().max(prev_yaw.abs())));
+
+    // 1a. Pitch quantization-residual test
+    let pitch_outcome = if pitch_eligible {
+        if let Some(q) = player.fitted_mouse_q {
+            let res = quant_residual(dpitch, q);
+            if res <= tol_p.min(q * 0.08) {
+                GcdAxisOutcome::Pass
+            } else if pitch_len >= 8 {
+                // Allow live sensitivity changes without FP: check if a new quantum fits
+                // >= 75% of the most recent 8 samples OR >= 65% of the window (requiring
+                // cross-axis agreement when yaw is also changing so 2D irrational bots
+                // cannot ping-pong `fitted_mouse_q` between fake pitch/yaw quanta).
+                let refit = fit_mouse_quantum(
+                    &pitch_buf[pitch_len - 8..pitch_len],
+                    tol_p,
+                    0.75,
+                    true,
+                )
+                .or_else(|| fit_mouse_quantum(&pitch_buf[..pitch_len], tol_p, 0.65, true))
+                .filter(|&(new_q, _)| {
+                    !yaw_eligible || quant_residual(dyaw, new_q) <= tol_y.min(new_q * 0.08)
+                });
+                if let Some((new_q, _)) = refit {
+                    player.fitted_mouse_q = Some(new_q);
+                    player.estimated_gcd = new_q;
+                    GcdAxisOutcome::Pass
+                } else {
+                    GcdAxisOutcome::Fail("pitch", res, dpitch)
+                }
+            } else {
+                GcdAxisOutcome::Skip
+            }
+        } else if pitch_len >= 8 {
+            if let Some((q, inliers)) =
+                fit_mouse_quantum(&pitch_buf[..pitch_len], tol_p, 0.65, false)
+            {
+                if (inliers as f64) >= (pitch_len as f64) * 0.75 {
+                    player.fitted_mouse_q = Some(q);
+                    player.estimated_gcd = q;
+                }
+                GcdAxisOutcome::Pass
+            } else {
+                GcdAxisOutcome::Fail("pitch", 0.0, dpitch)
+            }
+        } else {
+            GcdAxisOutcome::Skip
+        }
+    } else {
+        GcdAxisOutcome::Skip
+    };
+
+    // 1b. Yaw quantization-residual test (catches flat-ground pure-yaw irrational aimbots
+    //     while remaining 0 FP across 144–600 FPS real-client yaw ULP drift).
+    let yaw_outcome = if yaw_eligible {
+        let mut yaw_buf = [0.0_f64; MAX_AIM_PITCH_SAMPLES];
+        let mut yaw_len = 0usize;
+        for &(hy, _) in &player.yaw_history {
+            let y = f64::from(hy).abs();
+            if y > 0.05 && y < 15.0 && yaw_len + 1 < MAX_AIM_PITCH_SAMPLES {
+                yaw_buf[yaw_len] = y;
+                yaw_len += 1;
+            }
+        }
+        yaw_buf[yaw_len] = dyaw;
+        yaw_len += 1;
+
+        if let Some(q) = player.fitted_mouse_q {
+            let res = quant_residual(dyaw, q);
+            if res <= tol_y.min(q * 0.08) {
+                GcdAxisOutcome::Pass
+            } else if yaw_len >= 8 {
+                let refit = fit_mouse_quantum(
+                    &yaw_buf[yaw_len - 8..yaw_len],
+                    tol_y,
+                    0.75,
+                    true,
+                )
+                .or_else(|| fit_mouse_quantum(&yaw_buf[..yaw_len], tol_y, 0.65, true))
+                .filter(|&(new_q, _)| {
+                    !pitch_eligible || quant_residual(dpitch, new_q) <= tol_p.min(new_q * 0.08)
+                });
+                if let Some((new_q, _)) = refit {
+                    player.fitted_mouse_q = Some(new_q);
+                    player.estimated_gcd = new_q;
+                    GcdAxisOutcome::Pass
+                } else {
+                    GcdAxisOutcome::Fail("yaw", res, dyaw)
+                }
+            } else {
+                GcdAxisOutcome::Skip
+            }
+        } else if yaw_len >= 8 {
+            if fit_mouse_quantum(&yaw_buf[..yaw_len], tol_y, 0.65, false).is_some() {
+                GcdAxisOutcome::Pass
+            } else {
+                GcdAxisOutcome::Fail("yaw", 0.0, dyaw)
+            }
+        } else {
+            GcdAxisOutcome::Skip
+        }
+    } else {
+        GcdAxisOutcome::Skip
+    };
+
+    (pitch_outcome, yaw_outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_and_eval_aim_ml(
+    player: &mut PlayerCheckData,
+    attacker_loc: &Location,
+    new_yaw: f32,
+    new_pitch: f32,
+    signed_dyaw: f64,
+    signed_dpitch: f64,
+    prev_signed_dyaw: f64,
+    prev_signed_dpitch: f64,
+    tracked_victim: Option<(Location, Aabb)>,
+    victim_lateral_moved: bool,
+    findings: &mut Vec<CombatFinding>,
+) {
+    let mut target_yaw_err = 0.0_f32;
+    let mut target_pitch_err = 0.0_f32;
+    let mut flags = 0u8;
+
+    if let Some((_vloc, vaabb)) = tracked_victim {
+        let eye = eye_position_for_protocol(
+            attacker_loc,
+            player.sneaking,
+            player.protocol_version,
+        );
+        let vc = vaabb.center();
+        let dx = vc.0 - eye.0;
+        let dy = vc.1 - eye.1;
+        let dz = vc.2 - eye.2;
+        let hdist = dx.hypot(dz);
+        if hdist > 0.25 && hdist <= 12.0 {
+            let target_yaw = (-dx).atan2(dz).to_degrees();
+            let target_pitch = (-dy).atan2(hdist).to_degrees();
+            target_yaw_err = wrap_angle_deg(target_yaw - f64::from(new_yaw)) as f32;
+            target_pitch_err = (target_pitch - f64::from(new_pitch)) as f32;
+            flags |= AIM_ML_FLAG_HAS_TARGET;
+            if victim_lateral_moved {
+                flags |= AIM_ML_FLAG_VICTIM_MOVED;
+            }
+        }
+    }
+    if player.kb_grace_ticks > 0 {
+        flags |= AIM_ML_FLAG_IN_KB;
+    }
+    if player.pending_teleport.is_some() && player.pending_teleport_ticks > 0 {
+        flags |= AIM_ML_FLAG_TELEPORT_OR_FORCED;
+    }
+
+    let ticks_since_attack = if player.last_attack_ms > 0 {
+        player
+            .client_tick_counter
+            .saturating_sub(player.last_attack_client_tick)
+            .min(AIM_ML_WINDOW_TICKS as u64) as u16
+    } else {
+        AIM_ML_WINDOW_TICKS as u16
+    };
+
+    let sample = AimTickSample {
+        signed_dyaw: signed_dyaw as f32,
+        signed_dpitch: signed_dpitch as f32,
+        accel_yaw: (signed_dyaw - prev_signed_dyaw) as f32,
+        accel_pitch: (signed_dpitch - prev_signed_dpitch) as f32,
+        target_yaw_err,
+        target_pitch_err,
+        ticks_since_attack,
+        flags,
+    };
+
+    let tick = player.client_tick_counter;
+    player.aim_ml_ring.push_tick(tick, sample);
+    if let Some(window) = player.aim_ml_ring.take_ready_window(tick) {
+        let res = evaluate_aim_window(&window);
+        if res.probability >= AIM_ML_DEFAULT_THRESHOLD {
+            player.aim_ml_ring.ml_aim_buffer = (player.aim_ml_ring.ml_aim_buffer + 1.0).min(8.0);
+            if player.aim_ml_ring.ml_aim_buffer >= 3.0 {
+                player.aim_ml_ring.ml_aim_buffer = 1.5;
+                findings.push(CombatFinding {
+                    check: CheckType::KillAura,
+                    vl: 1.5,
+                    detail_en: format!(
+                        "KillAura (Aim-ML/{} p={:.3})",
+                        res.dominant_signal, res.probability
+                    ),
+                    detail_zh: format!(
+                        "AI视角异常 (Aim-ML/{} p={:.3})",
+                        res.dominant_signal, res.probability
+                    ),
+                    force_cancel: false,
+                });
+            }
+        } else if res.probability < 0.50 {
+            player.aim_ml_ring.ml_aim_buffer = (player.aim_ml_ring.ml_aim_buffer - 0.5).max(0.0);
+        }
+    }
+}
+
+/// Evaluates rotation packets with the current tick's `attacker_loc` (eliminating 1-tick parallax
+/// against stale `player.location`) and an optional live `tracked_victim` `(location, aabb)`
+/// snapshot for active-combat `Aim-Lock`, `Aim-Track`, `Aim-Reversal`, `Aim-SnapStop`, local
+/// 32-tick `Aim-ML`, and out-of-combat bridging `Scaffold (RotGCD / SnapBack)` detection alongside
+/// Silent-Aim and GCD checks.
+#[allow(clippy::too_many_arguments)]
 pub fn analyze_rotation_packet_with_target(
     player: &mut PlayerCheckData,
+    attacker_loc: &Location,
     prev_yaw: f32,
     prev_pitch: f32,
     new_yaw: f32,
@@ -784,9 +1546,24 @@ pub fn analyze_rotation_packet_with_target(
         && now_ms.saturating_sub(player.last_attack_ms) <= ROTATION_COMBAT_WINDOW_MS;
     let in_gcd_combat = player.last_attack_ms > 0
         && now_ms.saturating_sub(player.last_attack_ms) <= AIM_GCD_COMBAT_WINDOW_MS;
+    let in_bridging = player.last_bridge_place_ms > 0
+        && now_ms.saturating_sub(player.last_bridge_place_ms) <= 1_500
+        && player.recent_bridge_places >= 3;
     let idle_rot_gap = (player.last_movement_packet_ms > 0
         && now_ms.saturating_sub(player.last_movement_packet_ms) > 120)
         || (player.has_received_movement && player.prev_move_packet_dt_ms > 120);
+    let eff_tick = if player.client_tick_counter > 0 {
+        player.client_tick_counter
+    } else {
+        (now_ms / 50).max(1)
+    };
+
+    // Guard Aim-ML and Aim-SnapStop against > 120ms movement packet gaps (e.g. 1.21.4 1Hz
+    // stationary heartbeat compression).
+    if idle_rot_gap && !is_dup_posrot {
+        player.aim_ml_ring.mark_truncation();
+        player.snap_stop_armed = false;
+    }
 
     // Expire stale snap/return windows even on zero-rotation ticks.
     if player.recent_attack_snap_tick > 0
@@ -810,13 +1587,21 @@ pub fn analyze_rotation_packet_with_target(
             player.silent_v_return_buffer = (player.silent_v_return_buffer - 0.5).max(0.0);
         }
     }
+    if let Some((_, _, armed_tick)) = player.scaffold_snapback_arm {
+        if eff_tick > armed_tick.saturating_add(2) {
+            player.scaffold_snapback_arm = None;
+            player.scaffold_snapback_buffer = (player.scaffold_snapback_buffer - 0.5).max(0.0);
+        }
+    }
 
     if dyaw < 1e-6 && dpitch < 1e-6 {
         // Aim-SnapStop: a >= 45° snap tightly aligned onto the victim immediately followed
         // by an exact zero-velocity dead stop (`dyaw == 0 && dpitch == 0`) during combat.
-        // Never trigger on 1.17+ duplicate PosRot packets (which legitimately carry zero delta).
+        // Never trigger on 1.17+ duplicate PosRot packets or after idle rotation gaps (`> 120ms`).
         if !is_dup_posrot {
-            if in_combat && player.snap_stop_armed {
+            let prev_dy = f64::from(player.prev_delta_yaw);
+            let prev_dp = f64::from(player.prev_delta_pitch);
+            if in_combat && !idle_rot_gap && player.snap_stop_armed {
                 player.snap_stop_armed = false;
                 player.snap_stop_buffer = (player.snap_stop_buffer + 1.0).min(8.0);
                 if player.snap_stop_buffer >= 3.0 {
@@ -833,12 +1618,94 @@ pub fn analyze_rotation_packet_with_target(
             } else {
                 player.snap_stop_armed = false;
             }
+
+            let mut ml_victim_moved = false;
+            if in_combat {
+                if let Some((_vloc, vaabb)) = tracked_victim {
+                    let eye = eye_position_for_protocol(
+                        attacker_loc,
+                        player.sneaking,
+                        player.protocol_version,
+                    );
+                    let vc = vaabb.center();
+                    let hdist = (vc.0 - eye.0).hypot(vc.2 - eye.2);
+                    if (1.2..=5.0).contains(&hdist) {
+                        let cur_victim_id = player
+                            .last_switch_target
+                            .map_or(EntityId(0), |(id, _, _, _)| id);
+                        let lat_vel = match player.prev_victim_pos {
+                            Some((prev_id, px, _py, pz)) if prev_id == cur_victim_id => {
+                                let vc_dx = vc.0 - px;
+                                let vc_dz = vc.2 - pz;
+                                let right_x = -(vc.2 - eye.2) / hdist;
+                                let right_z = (vc.0 - eye.0) / hdist;
+                                Some(vc_dx * right_x + vc_dz * right_z)
+                            }
+                            _ => None,
+                        };
+                        if let Some(lv) = lat_vel {
+                            ml_victim_moved = lv.abs() >= 0.05;
+                            if lv.abs() >= 0.10 {
+                                let prev_lat = player.prev_victim_world_lat_vel;
+                                if player.prev_victim_lat_vel_tick > 0
+                                    && prev_lat.abs() >= 0.10
+                                    && prev_lat * lv < 0.0
+                                    && player.aim_reversal_buffer > 0.0
+                                {
+                                    player.aim_reversal_buffer =
+                                        (player.aim_reversal_buffer - 0.75).max(0.0);
+                                }
+                                player.prev_victim_world_lat_vel = lv;
+                                player.prev_victim_lat_vel_tick = eff_tick;
+                            }
+                        } else {
+                            player.prev_victim_world_lat_vel = 0.0;
+                            player.prev_victim_lat_vel_tick = 0;
+                        }
+                        player.prev_victim_pos = Some((cur_victim_id, vc.0, vc.1, vc.2));
+                        let target_yaw = (-(vc.0 - eye.0)).atan2(vc.2 - eye.2).to_degrees();
+                        player.prev_victim_bearing_yaw = Some(target_yaw);
+                    } else {
+                        player.prev_victim_bearing_yaw = None;
+                        player.prev_victim_pos = None;
+                        player.prev_target_dyaw = 0.0;
+                        player.prev_target_dyaw_tick = 0;
+                        player.prev_victim_world_lat_vel = 0.0;
+                        player.prev_victim_lat_vel_tick = 0;
+                    }
+                } else {
+                    player.prev_victim_bearing_yaw = None;
+                    player.prev_victim_pos = None;
+                    player.prev_target_dyaw = 0.0;
+                    player.prev_target_dyaw_tick = 0;
+                    player.prev_victim_world_lat_vel = 0.0;
+                    player.prev_victim_lat_vel_tick = 0;
+                }
+            }
+
             player.prev_delta_yaw = 0.0;
             player.prev_delta_pitch = 0.0;
+            push_and_eval_aim_ml(
+                player,
+                attacker_loc,
+                new_yaw,
+                new_pitch,
+                0.0,
+                0.0,
+                prev_dy,
+                prev_dp,
+                tracked_victim,
+                ml_victim_moved,
+                &mut findings,
+            );
         }
         if !in_combat {
             player.prev_victim_bearing_yaw = None;
             player.prev_victim_pos = None;
+            player.prev_target_dyaw = 0.0;
+            player.prev_target_dyaw_tick = 0;
+            player.prev_victim_world_lat_vel = 0.0;
+            player.prev_victim_lat_vel_tick = 0;
         }
         player.push_recent_rotation(new_yaw, new_pitch, player.client_tick_counter);
         return findings;
@@ -1046,7 +1913,62 @@ pub fn analyze_rotation_packet_with_target(
         player.silent_v_return_buffer = (player.silent_v_return_buffer - 0.5).max(0.0);
     }
 
-    // 1. Quantization-Residual Mouse Sensitivity Analysis (`Aim-GCD`)
+    // 0D. Out-of-Combat Bridging Silent Snap-Back (`Scaffold (SnapBack)`):
+    //     if a >= 45° yaw turn precedes a bridge placement and snaps back within <= 2.5° yaw
+    //     AND <= 1.5° pitch of the pre-turn heading in 1–2 ticks, buffer and flag CheckType::Scaffold
+    //     at >= 3.0. Allows looking straight down (`|pitch| >= 85°`) on the intermediate place tick
+    //     and Vanilla 1.8.9 `C08`-before-`C03` tick ordering (`last_bridge_place_tick + 1 >= armed_tick`).
+    if in_combat {
+        player.scaffold_snapback_arm = None;
+    } else if !is_dup_posrot {
+        let mut scaffold_sb_matched = false;
+        if let Some((pre_turn_yaw, pre_turn_pitch, armed_tick)) = player.scaffold_snapback_arm {
+            if pre_turn_pitch.abs() < 85.0 && new_pitch.abs() < 85.0 {
+                let dt_ticks = eff_tick.saturating_sub(armed_tick);
+                let placed_in_window = player.last_bridge_place_ms > 0
+                    && now_ms.saturating_sub(player.last_bridge_place_ms) <= 250
+                    && ((player.last_bridge_place_tick > 0
+                        && player.last_bridge_place_tick.saturating_add(1) >= armed_tick
+                        && player.last_bridge_place_tick <= eff_tick)
+                        || (player.last_bridge_place_tick == 0
+                            && now_ms.saturating_sub(player.last_bridge_place_ms) <= 150));
+                if (1..=2).contains(&dt_ticks) && dyaw >= 45.0 && placed_in_window {
+                    let back_err =
+                        wrap_angle_deg(f64::from(new_yaw) - f64::from(pre_turn_yaw)).abs();
+                    let pitch_back_err = (f64::from(new_pitch) - f64::from(pre_turn_pitch)).abs();
+                    if back_err <= 2.5 && pitch_back_err <= 1.5 {
+                        player.scaffold_snapback_arm = None;
+                        scaffold_sb_matched = true;
+                        player.scaffold_snapback_buffer =
+                            (player.scaffold_snapback_buffer + 1.0).min(8.0);
+                        if player.scaffold_snapback_buffer >= 3.0 {
+                            player.scaffold_snapback_buffer = 1.5;
+                            findings.push(CombatFinding {
+                                check: CheckType::Scaffold,
+                                vl: 2.0,
+                                detail_en: format!(
+                                    "Scaffold (SnapBack): silent bridging snap-back dyaw={dyaw:.1}° err={back_err:.1}° pitch_err={pitch_back_err:.1}°"
+                                ),
+                                detail_zh: format!(
+                                    "自动搭路静默回正 (Scaffold SnapBack 转角={dyaw:.1}° 误差={back_err:.1}° 俯仰差={pitch_back_err:.1}°)"
+                                ),
+                                force_cancel: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !scaffold_sb_matched
+            && player.scaffold_snapback_arm.is_none()
+            && prev_pitch.abs() < 85.0
+            && dyaw >= 45.0
+        {
+            player.scaffold_snapback_arm = Some((prev_yaw, prev_pitch, eff_tick));
+        }
+    }
+
+    // 1. Quantization-Residual Mouse Sensitivity Analysis (`Aim-GCD` & `Scaffold (RotGCD)`)
     //    Replaces pairwise Euclidean `x % y` (which amplifies multi-frame 144–600 FPS `f32`
     //    rounding noise by Bézout's identity) with direct quantization residuals
     //    `|delta - round(delta / Q) * Q|`. Never accumulates `bad_gcd_buffer` out of combat,
@@ -1054,10 +1976,58 @@ pub fn analyze_rotation_packet_with_target(
     if !is_dup_posrot && !idle_rot_gap {
         let unclamped_pitch = new_pitch.abs() < 85.0 && prev_pitch.abs() < 85.0;
         let safe_yaw_mag = new_yaw.abs() < 512.0 && prev_yaw.abs() < 512.0;
-        let smooth_pitch = is_smooth_cinematic_decay(&player.yaw_history, dpitch, false);
-        let smooth_yaw = is_smooth_cinematic_decay(&player.yaw_history, dyaw, true);
+
+        let raw_smooth_pitch =
+            is_smooth_cinematic_decay(&player.yaw_history, signed_dpitch, false);
+        let raw_smooth_yaw = is_smooth_cinematic_decay(&player.yaw_history, signed_dyaw, true);
+
+        if !in_combat && !in_bridging {
+            if raw_smooth_yaw || raw_smooth_pitch {
+                player.cinematic_pre_combat_ticks =
+                    player.cinematic_pre_combat_ticks.saturating_add(1).min(40);
+            } else {
+                player.cinematic_pre_combat_ticks =
+                    player.cinematic_pre_combat_ticks.saturating_sub(1);
+            }
+        } else if in_bridging && !(raw_smooth_yaw || raw_smooth_pitch) {
+            player.cinematic_pre_combat_ticks =
+                player.cinematic_pre_combat_ticks.saturating_sub(1);
+        }
+
+        // Reject cinematic exemption for exponential-smoothing AimAssist converging onto a tracked
+        // combat target when smooth cinematic motion was NOT observed prior to combat (< 6 ticks).
+        let mut reject_cinematic_for_target = false;
+        if in_combat && player.cinematic_pre_combat_ticks < 6 {
+            if let Some((_vloc, vaabb)) = tracked_victim {
+                let eye = eye_position_for_protocol(
+                    attacker_loc,
+                    player.sneaking,
+                    player.protocol_version,
+                );
+                let vc = vaabb.center();
+                let hdist = (vc.0 - eye.0).hypot(vc.2 - eye.2);
+                if hdist > 0.5 {
+                    let target_yaw = (-(vc.0 - eye.0)).atan2(vc.2 - eye.2).to_degrees();
+                    let new_yaw_err = wrap_angle_deg(target_yaw - f64::from(new_yaw));
+                    let prev_yaw_err = wrap_angle_deg(target_yaw - f64::from(prev_yaw));
+                    let converging = new_yaw_err.abs() < prev_yaw_err.abs()
+                        && prev_yaw_err.abs() <= 35.0
+                        && signed_dyaw * prev_yaw_err > 0.0;
+                    if new_yaw_err.abs() <= 2.5 || converging {
+                        reject_cinematic_for_target = true;
+                    }
+                }
+            }
+        }
+        let reject_cinematic_for_bridging = in_bridging && player.cinematic_pre_combat_ticks < 6;
+
+        let smooth_pitch =
+            raw_smooth_pitch && !reject_cinematic_for_target && !reject_cinematic_for_bridging;
+        let smooth_yaw =
+            raw_smooth_yaw && !reject_cinematic_for_target && !reject_cinematic_for_bridging;
 
         let pitch_eligible = unclamped_pitch && !smooth_pitch && dpitch > 0.03 && dpitch < 12.0;
+        let yaw_eligible = safe_yaw_mag && !smooth_yaw && dyaw > 0.05 && dyaw < 15.0;
         let tol_p = 4.0e-4_f64.max(16.0 * f32_ulp_f64(new_pitch.abs().max(prev_pitch.abs())));
 
         // Collect small unclamped pitch deltas and silently calibrate `fitted_mouse_q` even out of combat.
@@ -1085,133 +2055,84 @@ pub fn analyze_rotation_packet_with_target(
         }
 
         if !in_gcd_combat {
-            // Silently track live sensitivity changes out of combat and decay buffer.
-            if pitch_eligible && pitch_len >= 8 {
-                if let Some(q) = player.fitted_mouse_q {
-                    if quant_residual(dpitch, q) > tol_p.min(q * 0.08) {
-                        if let Some((new_q, _)) = fit_mouse_quantum(
-                            &pitch_buf[pitch_len - 8..pitch_len],
-                            tol_p,
-                            0.75,
-                            true,
-                        ) {
-                            player.fitted_mouse_q = Some(new_q);
-                            player.estimated_gcd = new_q;
-                        }
-                    }
-                }
-            }
+            // Never accumulate `bad_gcd_buffer` out of combat.
             player.bad_gcd_buffer = (player.bad_gcd_buffer - 0.5).max(0.0);
+
+            if in_bridging {
+                // Out-of-combat bridging quantization check (`Scaffold (RotGCD)`) using its own
+                // dedicated `scaffold_rot_gcd_buffer`.
+                let (pitch_outcome, yaw_outcome) = eval_gcd_axes(
+                    player,
+                    dpitch,
+                    dyaw,
+                    new_yaw,
+                    prev_yaw,
+                    pitch_eligible,
+                    yaw_eligible,
+                    tol_p,
+                    &pitch_buf,
+                    pitch_len,
+                );
+                let combined_fail = match (pitch_outcome, yaw_outcome) {
+                    (GcdAxisOutcome::Fail(axis, res, d), _) => Some((axis, res, d)),
+                    (_, GcdAxisOutcome::Fail(axis, res, d)) => Some((axis, res, d)),
+                    _ => None,
+                };
+                if let Some((axis, res, delta_val)) = combined_fail {
+                    player.scaffold_rot_gcd_buffer =
+                        (player.scaffold_rot_gcd_buffer + 1.0).min(12.0);
+                    if player.scaffold_rot_gcd_buffer >= 8.0 {
+                        player.scaffold_rot_gcd_buffer = 4.5;
+                        findings.push(CombatFinding {
+                            check: CheckType::Scaffold,
+                            vl: 2.0,
+                            detail_en: format!(
+                                "Scaffold (RotGCD): non-quantized bridging rotation ({axis}) res={res:.6} delta={delta_val:.4}"
+                            ),
+                            detail_zh: format!(
+                                "自动搭路非鼠标量化视角 (Scaffold RotGCD {axis}) 残差={res:.6} delta={delta_val:.4}"
+                            ),
+                            force_cancel: false,
+                        });
+                    }
+                } else if matches!(pitch_outcome, GcdAxisOutcome::Pass)
+                    || matches!(yaw_outcome, GcdAxisOutcome::Pass)
+                {
+                    player.scaffold_rot_gcd_buffer =
+                        (player.scaffold_rot_gcd_buffer - 0.75).max(0.0);
+                }
+            } else {
+                // Silently track live sensitivity changes out of combat and decay scaffold buffer.
+                if pitch_eligible && pitch_len >= 8 {
+                    if let Some(q) = player.fitted_mouse_q {
+                        if quant_residual(dpitch, q) > tol_p.min(q * 0.08) {
+                            if let Some((new_q, _)) = fit_mouse_quantum(
+                                &pitch_buf[pitch_len - 8..pitch_len],
+                                tol_p,
+                                0.75,
+                                true,
+                            ) {
+                                player.fitted_mouse_q = Some(new_q);
+                                player.estimated_gcd = new_q;
+                            }
+                        }
+                    }
+                }
+                player.scaffold_rot_gcd_buffer = (player.scaffold_rot_gcd_buffer - 0.5).max(0.0);
+            }
         } else {
-            let yaw_eligible = safe_yaw_mag && !smooth_yaw && dyaw > 0.05 && dyaw < 15.0;
-            let tol_y = 8.0e-4_f64.max(32.0 * f32_ulp_f64(new_yaw.abs().max(prev_yaw.abs())));
-
-            // 1a. Pitch quantization-residual test
-            let pitch_outcome = if pitch_eligible {
-                if let Some(q) = player.fitted_mouse_q {
-                    let res = quant_residual(dpitch, q);
-                    if res <= tol_p.min(q * 0.08) {
-                        GcdAxisOutcome::Pass
-                    } else if pitch_len >= 8 {
-                        // Allow live mid-combat sensitivity changes without FP: check if a new
-                        // quantum fits >= 75% of the most recent 8 samples OR >= 65% of the window
-                        // (requiring cross-axis agreement when yaw is also changing so 2D irrational
-                        // aimbots cannot ping-pong `fitted_mouse_q` between fake pitch/yaw quanta).
-                        let refit = fit_mouse_quantum(
-                            &pitch_buf[pitch_len - 8..pitch_len],
-                            tol_p,
-                            0.75,
-                            true,
-                        )
-                        .or_else(|| {
-                            fit_mouse_quantum(&pitch_buf[..pitch_len], tol_p, 0.65, true)
-                        })
-                        .filter(|&(new_q, _)| {
-                            !yaw_eligible
-                                || quant_residual(dyaw, new_q) <= tol_y.min(new_q * 0.08)
-                        });
-                        if let Some((new_q, _)) = refit {
-                            player.fitted_mouse_q = Some(new_q);
-                            player.estimated_gcd = new_q;
-                            GcdAxisOutcome::Pass
-                        } else {
-                            GcdAxisOutcome::Fail("pitch", res, dpitch)
-                        }
-                    } else {
-                        GcdAxisOutcome::Skip
-                    }
-                } else if pitch_len >= 8 {
-                    if let Some((q, inliers)) =
-                        fit_mouse_quantum(&pitch_buf[..pitch_len], tol_p, 0.65, false)
-                    {
-                        if (inliers as f64) >= (pitch_len as f64) * 0.75 {
-                            player.fitted_mouse_q = Some(q);
-                            player.estimated_gcd = q;
-                        }
-                        GcdAxisOutcome::Pass
-                    } else {
-                        GcdAxisOutcome::Fail("pitch", 0.0, dpitch)
-                    }
-                } else {
-                    GcdAxisOutcome::Skip
-                }
-            } else {
-                GcdAxisOutcome::Skip
-            };
-
-            // 1b. Yaw quantization-residual test (catches flat-ground pure-yaw irrational aimbots
-            //     while remaining 0 FP across 144–600 FPS real-client yaw ULP drift).
-            let yaw_outcome = if yaw_eligible {
-                let mut yaw_buf = [0.0_f64; MAX_AIM_PITCH_SAMPLES];
-                let mut yaw_len = 0usize;
-                for &(hy, _) in &player.yaw_history {
-                    let y = f64::from(hy).abs();
-                    if y > 0.05 && y < 15.0 && yaw_len + 1 < MAX_AIM_PITCH_SAMPLES {
-                        yaw_buf[yaw_len] = y;
-                        yaw_len += 1;
-                    }
-                }
-                yaw_buf[yaw_len] = dyaw;
-                yaw_len += 1;
-
-                if let Some(q) = player.fitted_mouse_q {
-                    let res = quant_residual(dyaw, q);
-                    if res <= tol_y.min(q * 0.08) {
-                        GcdAxisOutcome::Pass
-                    } else if yaw_len >= 8 {
-                        let refit = fit_mouse_quantum(
-                            &yaw_buf[yaw_len - 8..yaw_len],
-                            tol_y,
-                            0.75,
-                            true,
-                        )
-                        .or_else(|| fit_mouse_quantum(&yaw_buf[..yaw_len], tol_y, 0.65, true))
-                        .filter(|&(new_q, _)| {
-                            !pitch_eligible
-                                || quant_residual(dpitch, new_q) <= tol_p.min(new_q * 0.08)
-                        });
-                        if let Some((new_q, _)) = refit {
-                            player.fitted_mouse_q = Some(new_q);
-                            player.estimated_gcd = new_q;
-                            GcdAxisOutcome::Pass
-                        } else {
-                            GcdAxisOutcome::Fail("yaw", res, dyaw)
-                        }
-                    } else {
-                        GcdAxisOutcome::Skip
-                    }
-                } else if yaw_len >= 8 {
-                    if fit_mouse_quantum(&yaw_buf[..yaw_len], tol_y, 0.65, false).is_some() {
-                        GcdAxisOutcome::Pass
-                    } else {
-                        GcdAxisOutcome::Fail("yaw", 0.0, dyaw)
-                    }
-                } else {
-                    GcdAxisOutcome::Skip
-                }
-            } else {
-                GcdAxisOutcome::Skip
-            };
+            let (pitch_outcome, yaw_outcome) = eval_gcd_axes(
+                player,
+                dpitch,
+                dyaw,
+                new_yaw,
+                prev_yaw,
+                pitch_eligible,
+                yaw_eligible,
+                tol_p,
+                &pitch_buf,
+                pitch_len,
+            );
 
             // Combine axes: AT MOST `+1.0` total per movement tick!
             let combined_fail = match (pitch_outcome, yaw_outcome) {
@@ -1295,11 +2216,13 @@ pub fn analyze_rotation_packet_with_target(
         player.constant_aim_buffer = (player.constant_aim_buffer - 0.5).max(0.0);
     }
 
-    // 3. Target-Aware Zero-Lag `Aim-Lock` & `Aim-SnapStop` (skipped on 1.17+ duplicate PosRot)
+    // 3. Target-Aware Zero-Lag `Aim-Lock`, Offset-Invariant `Aim-Track`, Sub-Human `Aim-Reversal`,
+    //    and `Aim-SnapStop` (skipped on 1.17+ duplicate PosRot)
+    let mut ml_victim_lateral_moved = false;
     if in_combat && !is_dup_posrot {
         if let Some((_vloc, vaabb)) = tracked_victim {
             let eye = eye_position_for_protocol(
-                &player.location,
+                attacker_loc,
                 player.sneaking,
                 player.protocol_version,
             );
@@ -1307,7 +2230,7 @@ pub fn analyze_rotation_packet_with_target(
             let hdist = (vc.0 - eye.0).hypot(vc.2 - eye.2);
 
             if player.snap_stop_armed {
-                if dyaw < 0.04 && dpitch < 0.04 {
+                if !idle_rot_gap && dyaw < 0.04 && dpitch < 0.04 {
                     player.snap_stop_buffer = (player.snap_stop_buffer + 1.0).min(8.0);
                     if player.snap_stop_buffer >= 3.0 {
                         player.snap_stop_buffer = 1.5;
@@ -1337,28 +2260,46 @@ pub fn analyze_rotation_packet_with_target(
                 .acos()
                 .to_degrees();
             let tight_target_align = hdist > 1.2 && torso_ang.min(head_ang) <= 3.0;
-            player.snap_stop_armed = ang_jump >= 45.0 && tight_target_align;
+            player.snap_stop_armed = !idle_rot_gap && ang_jump >= 45.0 && tight_target_align;
 
             if (1.2..=5.0).contains(&hdist) {
                 let cur_victim_id = player
                     .last_switch_target
                     .map_or(EntityId(0), |(id, _, _, _)| id);
-                let victim_lateral_moved = match player.prev_victim_pos {
+                let dir_x = (vc.0 - eye.0) / hdist;
+                let dir_z = (vc.2 - eye.2) / hdist;
+                // Unit horizontal perpendicular vector (`right`) to `eye -> vc`.
+                let right_x = -dir_z;
+                let right_z = dir_x;
+                let victim_world_lat_vel = match player.prev_victim_pos {
                     Some((prev_id, px, _py, pz)) if prev_id == cur_victim_id => {
-                        let dvx = vc.0 - px;
-                        let dvz = vc.2 - pz;
-                        let dir_x = (vc.0 - eye.0) / hdist;
-                        let dir_z = (vc.2 - eye.2) / hdist;
-                        // Perpendicular component of victim movement relative to eye->victim line of sight.
-                        let lateral = (dir_x * dvz - dir_z * dvx).abs();
-                        lateral >= 0.05
+                        let vc_dx = vc.0 - px;
+                        let vc_dz = vc.2 - pz;
+                        Some(vc_dx * right_x + vc_dz * right_z)
                     }
-                    _ => false,
+                    _ => None,
                 };
-                let same_victim_pos = player
-                    .prev_victim_pos
-                    .is_some_and(|(prev_id, _, _, _)| prev_id == cur_victim_id);
+                let same_victim_pos = victim_world_lat_vel.is_some();
+                let lat_vel = victim_world_lat_vel.unwrap_or(0.0);
+                let victim_lateral_moved = same_victim_pos && lat_vel.abs() >= 0.05;
+                ml_victim_lateral_moved = victim_lateral_moved;
                 player.prev_victim_pos = Some((cur_victim_id, vc.0, vc.1, vc.2));
+
+                // Check whether the attacker reversed horizontal strafe direction (A <-> D switch).
+                let (prev_atk_dx, prev_atk_dz) = if let Some(pl) = player.prev_location {
+                    let pdx = player.location.x - pl.x;
+                    let pdz = player.location.z - pl.z;
+                    if pdx * pdx + pdz * pdz > 1e-8 {
+                        (pdx, pdz)
+                    } else {
+                        (player.velocity.0, player.velocity.2)
+                    }
+                } else {
+                    (player.velocity.0, player.velocity.2)
+                };
+                let atk_dx = attacker_loc.x - player.location.x;
+                let atk_dz = attacker_loc.z - player.location.z;
+                let attacker_reversed = (prev_atk_dx * atk_dx + prev_atk_dz * atk_dz) < -1e-4;
 
                 let target_yaw = (-(vc.0 - eye.0)).atan2(vc.2 - eye.2).to_degrees();
                 if same_victim_pos {
@@ -1403,23 +2344,178 @@ pub fn analyze_rotation_packet_with_target(
                                     player.aim_lock_total_angle = 0.0;
                                 }
                             }
+
+                            // 3b. Offset-Invariant `Aim-Track`: requires victim world-space lateral
+                            //     speed >= 0.10 b/t and tight vel_err <= 0.30° (strictly negative
+                            //     expected drift for any human σ >= 0.45°/tick).
+                            if lat_vel.abs() >= 0.10 && target_dyaw.abs() >= 1.5 {
+                                let on_hitbox = look_hits_aabb_expanded(
+                                    eye, new_yaw, new_pitch, &vaabb, 0.10,
+                                );
+                                let same_sign = signed_dyaw * target_dyaw > 0.0;
+
+                                if on_hitbox && same_sign && vel_err <= 0.30 {
+                                    player.aim_track_buffer =
+                                        (player.aim_track_buffer + 1.0).min(30.0);
+                                    let n_hist = (player.aim_track_buffer.floor() as usize)
+                                        .min(player.yaw_history.len() + 1)
+                                        .max(1);
+                                    let mut window_sum = dyaw;
+                                    for &(hy, _) in player
+                                        .yaw_history
+                                        .iter()
+                                        .rev()
+                                        .take(n_hist.saturating_sub(1))
+                                    {
+                                        window_sum += f64::from(hy).abs();
+                                    }
+                                    let tracked_angle = if player.aim_track_buffer
+                                        <= (player.yaw_history.len() + 1) as f64
+                                    {
+                                        window_sum
+                                    } else {
+                                        (window_sum / (n_hist as f64)) * player.aim_track_buffer
+                                    };
+                                    if player.aim_track_buffer >= 14.0 && tracked_angle >= 35.0 {
+                                        player.aim_track_buffer = 7.0;
+                                        findings.push(CombatFinding {
+                                            check: CheckType::KillAura,
+                                            vl: 2.0,
+                                            detail_en: format!(
+                                                "KillAura (Aim-Track): offset-invariant velocity match vel_err={vel_err:.2}° angle={tracked_angle:.1}°"
+                                            ),
+                                            detail_zh: format!(
+                                                "偏移无关等速跟瞄 (Aim-Track 速度差={vel_err:.2}° 追踪角={tracked_angle:.1}°)"
+                                            ),
+                                            force_cancel: false,
+                                        });
+                                    }
+                                } else if !on_hitbox || !same_sign || vel_err > 0.80 {
+                                    player.aim_track_buffer =
+                                        (player.aim_track_buffer - 1.25).max(0.0);
+                                } else {
+                                    player.aim_track_buffer =
+                                        (player.aim_track_buffer - 0.75).max(0.0);
+                                }
+                            }
+                        }
+
+                        // 3c. Sub-human world-space lateral `Aim-Reversal` (`<= 2` ticks reaction):
+                        //     strictly gated on victim's own world-space lateral velocity flipping
+                        //     sign (`>= +0.10` <-> `<= -0.10` b/t), attacker NOT reversing strafe,
+                        //     and tight `vel_err <= 0.8°`. Decays -0.75 on any non-matching victim
+                        //     reversal so human reaction delays cannot ratchet.
+                        let prev_lat = player.prev_victim_world_lat_vel;
+                        let victim_world_reversed = player.prev_victim_lat_vel_tick > 0
+                            && eff_tick.saturating_sub(player.prev_victim_lat_vel_tick) <= 2
+                            && prev_lat.abs() >= 0.10
+                            && lat_vel.abs() >= 0.10
+                            && prev_lat * lat_vel < 0.0;
+                        let victim_world_slow_reversed = player.prev_victim_lat_vel_tick > 0
+                            && eff_tick.saturating_sub(player.prev_victim_lat_vel_tick) > 2
+                            && prev_lat.abs() >= 0.10
+                            && lat_vel.abs() >= 0.10
+                            && prev_lat * lat_vel < 0.0;
+
+                        if victim_world_reversed && !attacker_reversed {
+                            let mut aim_reversal_matched = false;
+                            let ptd = f64::from(player.prev_target_dyaw);
+                            let bearing_reversed = player.prev_target_dyaw_tick > 0
+                                && eff_tick.saturating_sub(player.prev_target_dyaw_tick) <= 2
+                                && ptd.abs() >= 1.5
+                                && target_dyaw.abs() >= 1.5
+                                && target_dyaw.abs() <= 35.0
+                                && ptd * target_dyaw < 0.0;
+                            if bearing_reversed {
+                                let on_hitbox = look_hits_aabb_expanded(
+                                    eye, new_yaw, new_pitch, &vaabb, 0.10,
+                                );
+                                let same_sign = signed_dyaw * target_dyaw > 0.0;
+                                let vel_err = (signed_dyaw - target_dyaw).abs();
+                                let mut player_was_old_dir =
+                                    prev_signed_dyaw * ptd > 0.0 && prev_signed_dyaw.abs() >= 0.8;
+                                if !player_was_old_dir {
+                                    for &(hy, _) in player.yaw_history.iter().rev().take(2) {
+                                        let h = f64::from(hy);
+                                        if h * ptd > 0.0 && h.abs() >= 0.8 {
+                                            player_was_old_dir = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if on_hitbox && same_sign && player_was_old_dir && vel_err <= 0.8 {
+                                    aim_reversal_matched = true;
+                                    player.aim_reversal_buffer =
+                                        (player.aim_reversal_buffer + 2.5).min(12.0);
+                                    if player.aim_reversal_buffer >= 7.5 {
+                                        player.aim_reversal_buffer = 4.0;
+                                        findings.push(CombatFinding {
+                                            check: CheckType::KillAura,
+                                            vl: 2.5,
+                                            detail_en: format!(
+                                                "KillAura (Aim-Reversal): sub-human lateral reversal ({ptd:.1}° -> {target_dyaw:.1}°)"
+                                            ),
+                                            detail_zh: format!(
+                                                "非人类瞬时反向跟瞄 (Aim-Reversal {ptd:.1}° -> {target_dyaw:.1}°)"
+                                            ),
+                                            force_cancel: false,
+                                        });
+                                    }
+                                }
+                            }
+                            if !aim_reversal_matched && player.aim_reversal_buffer > 0.0 {
+                                player.aim_reversal_buffer =
+                                    (player.aim_reversal_buffer - 0.75).max(0.0);
+                            }
+                        } else if victim_world_slow_reversed && player.aim_reversal_buffer > 0.0 {
+                            player.aim_reversal_buffer =
+                                (player.aim_reversal_buffer - 0.75).max(0.0);
+                        }
+
+                        if lat_vel.abs() >= 0.10 {
+                            player.prev_victim_world_lat_vel = lat_vel;
+                            player.prev_victim_lat_vel_tick = eff_tick;
+                        }
+                        if victim_lateral_moved
+                            && target_dyaw.abs() >= 1.5
+                            && target_dyaw.abs() <= 35.0
+                        {
+                            player.prev_target_dyaw = target_dyaw as f32;
+                            player.prev_target_dyaw_tick = eff_tick;
                         }
                     }
+                } else {
+                    player.prev_target_dyaw = 0.0;
+                    player.prev_target_dyaw_tick = 0;
+                    player.prev_victim_world_lat_vel = 0.0;
+                    player.prev_victim_lat_vel_tick = 0;
                 }
                 player.prev_victim_bearing_yaw = Some(target_yaw);
             } else {
                 player.prev_victim_bearing_yaw = None;
                 player.prev_victim_pos = None;
+                player.prev_target_dyaw = 0.0;
+                player.prev_target_dyaw_tick = 0;
+                player.prev_victim_world_lat_vel = 0.0;
+                player.prev_victim_lat_vel_tick = 0;
             }
         } else {
             player.snap_stop_armed = false;
             player.prev_victim_bearing_yaw = None;
             player.prev_victim_pos = None;
+            player.prev_target_dyaw = 0.0;
+            player.prev_target_dyaw_tick = 0;
+            player.prev_victim_world_lat_vel = 0.0;
+            player.prev_victim_lat_vel_tick = 0;
         }
     } else if !is_dup_posrot {
         player.snap_stop_armed = false;
         player.prev_victim_bearing_yaw = None;
         player.prev_victim_pos = None;
+        player.prev_target_dyaw = 0.0;
+        player.prev_target_dyaw_tick = 0;
+        player.prev_victim_world_lat_vel = 0.0;
+        player.prev_victim_lat_vel_tick = 0;
     }
 
     if !is_dup_posrot {
@@ -1429,7 +2525,20 @@ pub fn analyze_rotation_packet_with_target(
         if dpitch > 1e-6 {
             player.prev_delta_pitch = signed_dpitch as f32;
         }
-        player.push_yaw_sample(dyaw as f32, dpitch as f32);
+        player.push_yaw_sample(signed_dyaw as f32, signed_dpitch as f32);
+        push_and_eval_aim_ml(
+            player,
+            attacker_loc,
+            new_yaw,
+            new_pitch,
+            signed_dyaw,
+            signed_dpitch,
+            prev_signed_dyaw,
+            prev_signed_dpitch,
+            tracked_victim,
+            ml_victim_lateral_moved,
+            &mut findings,
+        );
     }
     player.push_recent_rotation(new_yaw, new_pitch, player.client_tick_counter);
 
@@ -1508,6 +2617,37 @@ pub fn check_reach_and_hitbox(
     world: &str,
     now_ms: u64,
 ) -> Vec<CombatFinding> {
+    check_reach_and_hitbox_tx(
+        player,
+        None,
+        victim_aabbs,
+        latest_aabb,
+        blocks,
+        world,
+        now_ms,
+    )
+}
+
+/// Transaction-tracked melee `Reach`, `FairReach` (anti-Backtrack/FakeLag), and `Hitbox` evaluator.
+///
+/// When `victim_entity_id` is `Some(vid)` and `vid` is tracked in `player.tracked_entities` with
+/// active transaction synchronization, evaluates against the exact `1/32` wire + 3-tick lerp
+/// bounding boxes with a tightened **`3.01`** survival reach cap (`5.25` Creative) and enforces
+/// CultAC-style `FairReach` clamping (plus a `4.25`-block live-distance hard cap) whenever the
+/// attacker's transaction timeline is stalled.
+///
+/// Falls back transparently to `victim_aabbs` + `latest_aabb` (`3.05` tx-active / `3.18 + ping`
+/// inactive) when `victim_entity_id` is `None` or untracked.
+#[allow(clippy::too_many_arguments)]
+pub fn check_reach_and_hitbox_tx(
+    player: &mut PlayerCheckData,
+    victim_entity_id: Option<EntityId>,
+    victim_aabbs: &[Aabb],
+    latest_aabb: Aabb,
+    blocks: &dyn BlockLookup,
+    world: &str,
+    now_ms: u64,
+) -> Vec<CombatFinding> {
     let mut findings = Vec::new();
     if player.pending_teleport.is_some() && player.pending_teleport_ticks > 0 {
         return findings;
@@ -1528,8 +2668,15 @@ pub fn check_reach_and_hitbox(
     };
     let reach_exp = base_reach_exp + if player.pred_uncertainty_003 { 0.03 } else { 0.0 };
 
+    let tx_data =
+        victim_entity_id.and_then(|vid| collect_tx_entity_aabbs(player, vid, latest_aabb, now_ms));
+    let active_aabbs: &[Aabb] = match tx_data.as_ref() {
+        Some(td) => &td.normal_aabbs,
+        None => victim_aabbs,
+    };
+
     let mut min_dist = f64::INFINITY;
-    for aabb in std::iter::once(&latest_aabb).chain(victim_aabbs.iter()) {
+    for aabb in std::iter::once(&latest_aabb).chain(active_aabbs.iter()) {
         let expanded = aabb.expanded(reach_exp, reach_exp, reach_exp);
         for &eye in eyes.as_slice() {
             let d = expanded.distance_to_point(eye.0, eye.1, eye.2);
@@ -1542,6 +2689,8 @@ pub fn check_reach_and_hitbox(
     let is_creative = matches!(player.gamemode, GameMode::Creative | GameMode::Spectator);
     let max_reach = if is_creative {
         5.25
+    } else if tx_data.is_some() {
+        3.01
     } else if player.tx_tracker.is_active() {
         3.05
     } else {
@@ -1554,7 +2703,7 @@ pub fn check_reach_and_hitbox(
         3.18 + ping_margin
     };
 
-    // Metric 1: Closest-point distance Reach
+    // Metric 1: Closest-point distance Reach & FairReach anti-Backtrack
     if min_dist > max_reach {
         if min_dist > max_reach + 0.50 {
             player.reach_buffer = 0.0;
@@ -1589,6 +2738,79 @@ pub fn check_reach_and_hitbox(
         }
     } else {
         player.reach_buffer = (player.reach_buffer - 0.5).max(0.0);
+
+        // FairReach check: passed unclamped confirmed box ONLY while transactions are stalled?
+        if let Some(ref td) = tx_data {
+            if td.is_backtrack_stalled {
+                let mut fair_min_dist = f64::INFINITY;
+                if let Some(ref fair_boxes) = td.fair_aabbs {
+                    for aabb in fair_boxes.iter() {
+                        let expanded = aabb.expanded(reach_exp, reach_exp, reach_exp);
+                        for &eye in eyes.as_slice() {
+                            let d = expanded.distance_to_point(eye.0, eye.1, eye.2);
+                            if d < fair_min_dist {
+                                fair_min_dist = d;
+                            }
+                        }
+                    }
+                }
+                let live_expanded = latest_aabb.expanded(reach_exp, reach_exp, reach_exp);
+                let mut live_min_dist = f64::INFINITY;
+                for &eye in eyes.as_slice() {
+                    let d = live_expanded.distance_to_point(eye.0, eye.1, eye.2);
+                    if d < live_min_dist {
+                        live_min_dist = d;
+                    }
+                }
+                if live_min_dist < fair_min_dist {
+                    fair_min_dist = live_min_dist;
+                }
+
+                let hard_live_cap_failed = !is_creative && live_min_dist > 4.25;
+                if fair_min_dist > max_reach || hard_live_cap_failed {
+                    let reported_dist = if hard_live_cap_failed {
+                        fair_min_dist.max(live_min_dist)
+                    } else {
+                        fair_min_dist
+                    };
+                    let oldest_age = td.oldest_unconfirmed_age_ms;
+                    player.backtrack_buffer = (player.backtrack_buffer + 1.0).min(8.0);
+                    if reported_dist > max_reach + 0.40 || player.backtrack_buffer >= 1.5 {
+                        if player.backtrack_buffer >= 1.5 {
+                            player.backtrack_buffer = 1.0;
+                        }
+                        findings.push(CombatFinding {
+                            check: CheckType::Reach,
+                            vl: 2.0,
+                            detail_en: format!(
+                                "FairReach: Backtrack/FakeLag reach={reported_dist:.3} (tx_stall={oldest_age}ms)"
+                            ),
+                            detail_zh: format!(
+                                "反回溯/假延迟 (FairReach) 距离={reported_dist:.3} (事务卡顿={oldest_age}ms)"
+                            ),
+                            force_cancel: true,
+                        });
+                    } else {
+                        // Immediately cancel the unfair backtracked hit while buffering VL.
+                        findings.push(CombatFinding {
+                            check: CheckType::Reach,
+                            vl: 0.0,
+                            detail_en: format!(
+                                "FairReach: Backtrack/FakeLag cancel reach={reported_dist:.3} (tx_stall={oldest_age}ms)"
+                            ),
+                            detail_zh: format!(
+                                "反回溯拦截 (FairReach) 距离={reported_dist:.3} (事务卡顿={oldest_age}ms)"
+                            ),
+                            force_cancel: true,
+                        });
+                    }
+                }
+            } else if player.backtrack_buffer > 0.0 {
+                player.backtrack_buffer = (player.backtrack_buffer - 0.35).max(0.0);
+            }
+        } else if player.backtrack_buffer > 0.0 {
+            player.backtrack_buffer = (player.backtrack_buffer - 0.35).max(0.0);
+        }
     }
 
     // Metric 2: Exact Eye-Ray-to-AABB Hitbox Check
@@ -1599,7 +2821,7 @@ pub fn check_reach_and_hitbox(
         let hitbox_slack = hitbox_slack_for_protocol(player.protocol_version);
 
         let mut ray_hit = false;
-        'ray_loop: for aabb in std::iter::once(&latest_aabb).chain(victim_aabbs.iter().rev()) {
+        'ray_loop: for aabb in std::iter::once(&latest_aabb).chain(active_aabbs.iter().rev()) {
             let hitbox = aabb.expanded(hitbox_slack, hitbox_slack, hitbox_slack);
             for &eye in eyes.as_slice() {
                 for &look in looks {
@@ -1623,7 +2845,7 @@ pub fn check_reach_and_hitbox(
                 player.killaura_buffer += 1.0;
                 player.last_killaura_fov_counted_tick = player.client_tick_counter;
             }
-            record_pending_attack_fov(player, victim_aabbs, latest_aabb, now_ms, true, false);
+            record_pending_attack_fov(player, active_aabbs, latest_aabb, now_ms, true, false);
             if !same_tick_ray_dup && player.killaura_buffer >= 1.8 {
                 player.killaura_buffer = 1.15;
                 findings.push(CombatFinding {
@@ -1787,32 +3009,94 @@ pub fn check_killaura_attack(
         *last_atk_tick = player.client_tick_counter.max(1);
     }
 
-    // 1b. AutoBlock (attacking while actively using an item: eating/drinking/bow/sword-block)
-    //     and InvAttack (attacking while a container window is open, with RTT + 200ms grace).
-    if !matches!(player.gamemode, GameMode::Creative | GameMode::Spectator)
-        && player.using_item
-        && player.using_item_since_ms > 0
-        && now_ms.saturating_sub(player.using_item_since_ms) >= 120
-    {
+    // 1b. 3-Tier AutoBlock (AB-1 item/sword-block overlap, AB-2 1.8.9 same-tick RELEASE->Attack,
+    //     AB-3 robotic 1-tick sword-block cadence) and InvAttack (with RTT + 200ms grace).
+    let is_creative_or_spec = matches!(player.gamemode, GameMode::Creative | GameMode::Spectator);
+    let is_1_8_sword_block =
+        player.protocol_version < 107 && player.last_use_kind == ItemUseKind::SwordBlock;
+    let ab1_overlap = if is_1_8_sword_block {
+        (player.has_received_movement && player.client_tick_counter >= player.last_use_start_tick)
+            || player.client_tick_counter > player.last_use_start_tick
+            || (player.client_tick_counter == 0
+                && player.using_item_since_ms > 0
+                && now_ms.saturating_sub(player.using_item_since_ms) >= 50)
+    } else {
+        player.using_item_since_ms > 0 && now_ms.saturating_sub(player.using_item_since_ms) >= 120
+    };
+    if !is_creative_or_spec && player.using_item && ab1_overlap {
         player.autoblock_buffer = (player.autoblock_buffer + 1.0).min(8.0);
         if player.autoblock_buffer >= 2.0 {
             player.autoblock_buffer = 1.0;
+            let elapsed = now_ms.saturating_sub(player.using_item_since_ms);
             findings.push(CombatFinding {
                 check: CheckType::KillAura,
                 vl: 2.5,
-                detail_en: format!(
-                    "AutoBlock: attacked entity while using item ({}ms)",
-                    now_ms.saturating_sub(player.using_item_since_ms)
-                ),
-                detail_zh: format!(
-                    "使用物品/格挡同时攻击 (AutoBlock, 持续={}ms)",
-                    now_ms.saturating_sub(player.using_item_since_ms)
-                ),
+                detail_en: if is_1_8_sword_block {
+                    format!(
+                        "KillAura (AutoBlock): attacked entity while sword-blocking ({elapsed}ms)"
+                    )
+                } else {
+                    format!("AutoBlock: attacked entity while using item ({elapsed}ms)")
+                },
+                detail_zh: format!("使用物品/格挡同时攻击 (AutoBlock, 持续={elapsed}ms)"),
                 force_cancel: true,
             });
         }
     } else if player.autoblock_buffer > 0.0 {
         player.autoblock_buffer = (player.autoblock_buffer - 0.5).max(0.0);
+    }
+
+    // AB-2: Vanilla 1.8.9 `if/else` impossibility — `RELEASE_USE_ITEM -> Attack` on same tick.
+    let same_tick_ab2_dup = player.client_tick_counter > 0
+        && player.last_attack_for_reblock_tick == player.client_tick_counter
+        && player.last_attack_ms > 0
+        && now_ms.saturating_sub(player.last_attack_ms) < 45;
+    if !is_creative_or_spec
+        && player.protocol_version < 107
+        && player.has_received_movement
+        && player.timer_stall_grace_ticks == 0
+        && player.timer_pause_credit_ms < 50.0
+        && player.last_use_release_ms > 0
+    {
+        if player.last_use_release_tick == player.client_tick_counter
+            && now_ms.saturating_sub(player.last_use_release_ms) < 45
+        {
+            if !same_tick_ab2_dup {
+                player.autoblock_same_tick_buf = (player.autoblock_same_tick_buf + 1.0).min(8.0);
+                if player.autoblock_same_tick_buf >= 3.0 {
+                    player.autoblock_same_tick_buf = 1.5;
+                    let rel_dt = now_ms.saturating_sub(player.last_use_release_ms);
+                    findings.push(CombatFinding {
+                        check: CheckType::KillAura,
+                        vl: 2.5,
+                        detail_en: format!(
+                            "KillAura (AutoBlock-SameTick): attacked on same tick as RELEASE_USE_ITEM ({rel_dt}ms)"
+                        ),
+                        detail_zh: format!(
+                            "同Tick取消格挡并攻击 (AutoBlock-SameTick, {rel_dt}ms)"
+                        ),
+                        force_cancel: true,
+                    });
+                }
+            }
+        } else if player.client_tick_counter > player.last_use_release_tick
+            && player.autoblock_same_tick_buf > 0.0
+        {
+            player.autoblock_same_tick_buf = (player.autoblock_same_tick_buf - 0.5).max(0.0);
+        }
+    }
+
+    // AB-3 bookkeeping: break robotic reblock streak if prior attack did not reblock on same tick
+    // or after > 1.5s combat pause, then arm current tick for `record_autoblock_reblock`.
+    if dt_since_last_attack > 1_500
+        || (player.last_attack_for_reblock_tick > 0
+            && player.client_tick_counter > player.last_attack_for_reblock_tick)
+    {
+        player.autoblock_cycle_gaps.clear();
+    }
+    player.last_attack_for_reblock_tick = player.client_tick_counter;
+    if let Some(cadence_finding) = evaluate_autoblock_cadence(player) {
+        findings.push(cadence_finding);
     }
 
     if player.open_window_id.is_some() {
@@ -2036,6 +3320,10 @@ pub fn check_killaura_attack(
             player.switch_aura_buffer = (player.switch_aura_buffer - 0.35).max(0.0);
         }
     }
+    let target_switched = player
+        .last_switch_target
+        .is_some_and(|(prev_id, _, _, _)| prev_id != victim_entity_id);
+    player.aim_ml_ring.mark_pending_attack(target_switched);
     player.last_switch_target = Some((
         victim_entity_id,
         latest_aabb,
@@ -2186,43 +3474,88 @@ pub fn check_killaura_attack(
         player.snap_aim_buffer = (player.snap_aim_buffer - 0.15).max(0.0);
     }
 
-    // 5. 3D Multi-Box Wall Occlusion (skips overlapping bodies `<= 0.8`)
+    // 5. 3D Multi-Box Wall Occlusion (skips overlapping bodies `<= 0.8`), with per-tick dedup
+    //    gated strictly on `has_received_movement && client_tick_counter > 0`.
     if min_center_dist > 0.8 {
-        let filtered_lookup;
-        let occ_blocks: &dyn BlockLookup = match is_recent_place {
-            Some(pred) => {
-                filtered_lookup = RecentPlaceFilteredLookup {
-                    inner: blocks,
-                    is_recent_place: pred,
-                };
-                &filtered_lookup
-            }
-            None => blocks,
+        let can_dedup = player.has_received_movement && player.client_tick_counter > 0;
+        let cached_occluded = if can_dedup {
+            player.last_wall_occ_check.and_then(
+                |(prev_tick, prev_vid, prev_ms, prev_sneak, prev_occ)| {
+                    if prev_tick == player.client_tick_counter
+                        && prev_vid == victim_entity_id
+                        && prev_sneak == player.sneaking
+                        && now_ms.saturating_sub(prev_ms) < 45
+                    {
+                        Some(prev_occ)
+                    } else {
+                        None
+                    }
+                },
+            )
+        } else {
+            None
         };
 
-        let occluded = is_attack_occluded_3d(
-            &eyes,
-            victim_aabbs,
-            latest_aabb,
-            occ_blocks,
-            world,
-            player.protocol_version,
-        );
-
-        if occluded {
-            player.killaura_wall_buffer += 1.0;
-            if player.killaura_wall_buffer >= 1.8 {
-                player.killaura_wall_buffer = 1.15;
+        if let Some(prev_occ) = cached_occluded {
+            // Same-tick duplicate attack: never double-increment `killaura_wall_buffer` (prevents
+            // butterfly double-click instant FP) and never double-decay it (prevents 1-tick spam
+            // buffer-wipe bypass). Only return `force_cancel` if occluded and buffer >= 1.8.
+            if prev_occ && player.killaura_wall_buffer >= 1.8 {
                 findings.push(CombatFinding {
                     check: CheckType::KillAura,
-                    vl: 2.0,
-                    detail_en: "Attacked target through solid obstacle/wall".to_string(),
-                    detail_zh: "隔实体墙体攻击目标".to_string(),
+                    vl: 0.0,
+                    detail_en: "Attacked target through solid obstacle/wall (same-tick cancel)"
+                        .to_string(),
+                    detail_zh: "隔实体墙体攻击目标 (同Tick拦截)".to_string(),
                     force_cancel: true,
                 });
             }
-        } else if player.killaura_wall_buffer > 0.0 {
-            player.killaura_wall_buffer = (player.killaura_wall_buffer - 0.25).max(0.0);
+        } else {
+            let filtered_lookup;
+            let occ_blocks: &dyn BlockLookup = match is_recent_place {
+                Some(pred) => {
+                    filtered_lookup = RecentPlaceFilteredLookup {
+                        inner: blocks,
+                        is_recent_place: pred,
+                    };
+                    &filtered_lookup
+                }
+                None => blocks,
+            };
+
+            let occ = is_attack_occluded_3d(
+                &eyes,
+                victim_aabbs,
+                latest_aabb,
+                occ_blocks,
+                world,
+                player.protocol_version,
+            );
+            if can_dedup {
+                player.last_wall_occ_check = Some((
+                    player.client_tick_counter,
+                    victim_entity_id,
+                    now_ms,
+                    player.sneaking,
+                    occ,
+                ));
+            }
+
+            if occ {
+                player.killaura_wall_buffer += 1.0;
+                if player.killaura_wall_buffer >= 1.8 {
+                    player.killaura_wall_buffer = 1.15;
+                    findings.push(CombatFinding {
+                        check: CheckType::KillAura,
+                        vl: 2.0,
+                        detail_en: "Attacked target through solid obstacle/wall".to_string(),
+                        detail_zh: "隔实体墙体攻击目标".to_string(),
+                        force_cancel: true,
+                    });
+                }
+            } else if player.killaura_wall_buffer > 0.0 {
+                player.killaura_wall_buffer = (player.killaura_wall_buffer - 0.25).max(0.0);
+            }
         }
     }
 
@@ -2236,8 +3569,98 @@ pub fn check_killaura_attack(
     findings
 }
 
+/// Records a 1.8.9 `SwordBlock` start following a combat attack (called by `engine.rs` when
+/// `SwordBlock` starts on `client_tick_counter == last_attack_for_reblock_tick`) and evaluates
+/// AB-3 robotic 1-tick sword-block cadence (`AutoBlock-Cadence`).
+pub fn record_autoblock_reblock(
+    player: &mut PlayerCheckData,
+    now_ms: u64,
+) -> Option<CombatFinding> {
+    if matches!(player.gamemode, GameMode::Creative | GameMode::Spectator)
+        || player.protocol_version >= 107
+        || player.timer_stall_grace_ticks > 0
+        || player.timer_pause_credit_ms >= 50.0
+    {
+        return None;
+    }
+    if player.last_attack_for_reblock_tick == 0 || player.last_use_release_tick == 0 {
+        return None;
+    }
+
+    let reblock_same_tick = player.client_tick_counter == player.last_attack_for_reblock_tick
+        && (player.last_attack_ms == 0 || now_ms.saturating_sub(player.last_attack_ms) < 45);
+    let rel_to_atk = player
+        .last_attack_for_reblock_tick
+        .saturating_sub(player.last_use_release_tick)
+        .min(u16::MAX as u64) as u16;
+    let hold_ticks = player.last_use_hold_ticks;
+
+    // Consume `last_attack_for_reblock_tick` so duplicate same-tick BlockPlace packets cannot double-push.
+    player.last_attack_for_reblock_tick = 0;
+
+    while player.autoblock_cycle_gaps.len() >= 12 {
+        player.autoblock_cycle_gaps.pop_front();
+    }
+    player
+        .autoblock_cycle_gaps
+        .push_back((hold_ticks, rel_to_atk, reblock_same_tick));
+
+    evaluate_autoblock_cadence(player)
+}
+
+/// Evaluates `player.autoblock_cycle_gaps` for AB-3 robotic 1.8.9 1-tick AutoBlock cadence.
+fn evaluate_autoblock_cadence(player: &mut PlayerCheckData) -> Option<CombatFinding> {
+    if matches!(player.gamemode, GameMode::Creative | GameMode::Spectator)
+        || player.protocol_version >= 107
+        || player.autoblock_cycle_gaps.len() < 10
+    {
+        return None;
+    }
+
+    let start = player.autoblock_cycle_gaps.len() - 10;
+    let mut holds = [0.0_f64; 10];
+    let mut sum = 0.0_f64;
+    for (idx, &(hold_ticks, rel_to_atk, reblock_same_tick)) in player
+        .autoblock_cycle_gaps
+        .iter()
+        .skip(start)
+        .enumerate()
+    {
+        if rel_to_atk > 1 || !reblock_same_tick || hold_ticks > 1 {
+            return None;
+        }
+        let h = f64::from(hold_ticks);
+        holds[idx] = h;
+        sum += h;
+    }
+
+    let mean = sum / 10.0;
+    let var = holds.iter().map(|&h| (h - mean) * (h - mean)).sum::<f64>() / 10.0;
+    let std_dev = var.sqrt();
+    if std_dev < 0.25 {
+        player.autoblock_cycle_gaps.clear();
+        player.autoblock_cadence_buf = (player.autoblock_cadence_buf + 1.0).min(8.0);
+        if player.autoblock_cadence_buf >= 2.0 {
+            player.autoblock_cadence_buf = 0.0;
+            return Some(CombatFinding {
+                check: CheckType::KillAura,
+                vl: 2.0,
+                detail_en: format!(
+                    "KillAura (AutoBlock-Cadence): robotic 1-tick sword-block cadence (cycles=10, hold_std={std_dev:.3})"
+                ),
+                detail_zh: format!(
+                    "机械1Tick自动格挡节律 (AutoBlock-Cadence, 10周期, 持盾标准差={std_dev:.3})"
+                ),
+                force_cancel: false,
+            });
+        }
+    }
+    None
+}
+
 /// Checks whether ALL candidate attacker eyes are occluded from ALL deduplicated victim AABBs
-/// using exact 3D multi-box DDA traversal ([`segment_blocked_by_3d_boxes`]).
+/// using exact 3D multi-box DDA traversal ([`segment_blocked_by_3d_boxes`]) backed by a
+/// single-sample stack [`RaycastWorldCache`] (`<= 4` chunk locks total, zero heap allocations).
 ///
 /// Closes the legacy `eyes.is_empty()` bypass: if every candidate eye lies inside a solid block
 /// (or no eyes exist), returns `true` (occluded) rather than falsely returning clear.
@@ -2253,12 +3676,24 @@ fn is_attack_occluded_3d(
         return true;
     }
 
-    // Stack-cluster up to `MAX_OCCLUSION_AABBS` distinct AABBs (`latest_aabb` first, newest-first).
+    const MAX_OCCLUSION_BOX_RANGE: f64 = 6.0;
+    let in_melee_range = |aabb: &Aabb| {
+        eyes.as_slice()
+            .iter()
+            .any(|&(ex, ey, ez)| aabb.distance_to_point(ex, ey, ez) <= MAX_OCCLUSION_BOX_RANGE)
+    };
+
+    // Stack-cluster up to `MAX_OCCLUSION_AABBS` distinct in-range AABBs (`latest_aabb` first,
+    // newest-first), skipping any out-of-reach historical box (`> 6.0` blocks from every candidate
+    // eye) so a pre-teleport ghost cannot grant open-air LOS or blow up `RaycastWorldCache`.
     let mut clustered = [latest_aabb; MAX_OCCLUSION_AABBS];
-    let mut clustered_len = 1usize;
+    let mut clustered_len = usize::from(in_melee_range(&latest_aabb));
     for aabb in victim_aabbs.iter().rev() {
         if clustered_len >= MAX_OCCLUSION_AABBS {
             break;
+        }
+        if !in_melee_range(aabb) {
+            continue;
         }
         let c = aabb.center();
         let distinct = clustered[..clustered_len].iter().all(|ex| {
@@ -2273,7 +3708,58 @@ fn is_attack_occluded_3d(
             clustered_len += 1;
         }
     }
+    if clustered_len == 0 {
+        clustered[0] = latest_aabb;
+        clustered_len = 1;
+    }
     let boxes = &clustered[..clustered_len];
+
+    // Compute union bounding box of `eyes` and clustered victim `boxes` expanded by 1.0 block
+    // margin (plus Pass 3's 0.08/0.05 peek offset), then sample ONCE into the 3 KB stack cache.
+    let mut min_xf = f64::INFINITY;
+    let mut min_yf = f64::INFINITY;
+    let mut min_zf = f64::INFINITY;
+    let mut max_xf = f64::NEG_INFINITY;
+    let mut max_yf = f64::NEG_INFINITY;
+    let mut max_zf = f64::NEG_INFINITY;
+    for &(ex, ey, ez) in eyes.as_slice() {
+        min_xf = min_xf.min(ex);
+        min_yf = min_yf.min(ey);
+        min_zf = min_zf.min(ez);
+        max_xf = max_xf.max(ex);
+        max_yf = max_yf.max(ey);
+        max_zf = max_zf.max(ez);
+    }
+    for b in boxes {
+        min_xf = min_xf.min(b.min_x - 0.08);
+        min_yf = min_yf.min(b.min_y - 0.05);
+        min_zf = min_zf.min(b.min_z - 0.08);
+        max_xf = max_xf.max(b.max_x + 0.08);
+        max_yf = max_yf.max(b.max_y + 0.05);
+        max_zf = max_zf.max(b.max_z + 0.08);
+    }
+
+    let cache = if min_xf.is_finite()
+        && min_yf.is_finite()
+        && min_zf.is_finite()
+        && max_xf.is_finite()
+        && max_yf.is_finite()
+        && max_zf.is_finite()
+    {
+        let min_x = (min_xf - 1.0).floor() as i32;
+        let min_y = (min_yf - 1.0).floor() as i32;
+        let min_z = (min_zf - 1.0).floor() as i32;
+        let max_x = (max_xf + 1.0).floor() as i32;
+        let max_y = (max_yf + 1.0).floor() as i32;
+        let max_z = (max_zf + 1.0).floor() as i32;
+        RaycastWorldCache::sample_bounds(blocks, world, min_x, min_y, min_z, max_x, max_y, max_z)
+    } else {
+        RaycastWorldCache::empty()
+    };
+    let lookup = OverlayCacheLookup {
+        cache: &cache,
+        fallback: blocks,
+    };
 
     // Pass 1 (Coarse): 5 interior representative points per AABB (fast short-circuit for visible targets).
     for aabb in boxes {
@@ -2289,7 +3775,7 @@ fn is_attack_occluded_3d(
         ];
         for &eye in eyes.as_slice() {
             for &pt in &coarse_pts {
-                if !segment_blocked_by_3d_boxes(eye, pt, None, blocks, world, protocol) {
+                if !segment_blocked_by_3d_boxes(eye, pt, None, &lookup, world, protocol) {
                     return false;
                 }
             }
@@ -2314,7 +3800,8 @@ fn is_attack_occluded_3d(
                     ];
                     for &eye in eyes.as_slice() {
                         for &pt in &slit_pts {
-                            if !segment_blocked_by_3d_boxes(eye, pt, None, blocks, world, protocol) {
+                            if !segment_blocked_by_3d_boxes(eye, pt, None, &lookup, world, protocol)
+                            {
                                 return false;
                             }
                         }
@@ -2330,7 +3817,7 @@ fn is_attack_occluded_3d(
         let peek_pts = aabb.expanded(0.08, 0.05, 0.08).corners_and_face_centers();
         for &eye in eyes.as_slice() {
             for &pt in exact_pts.iter().chain(peek_pts.iter()) {
-                if !segment_blocked_by_3d_boxes(eye, pt, None, blocks, world, protocol) {
+                if !segment_blocked_by_3d_boxes(eye, pt, None, &lookup, world, protocol) {
                     return false;
                 }
             }
@@ -2525,13 +4012,15 @@ pub fn record_swing_and_check(
 }
 
 /// Records a click (from `UseEntity(Attack)` or `Animation`) into `click_timestamps_ms`,
-/// `click_history`, and `click_tick_gaps`, then evaluates all 3 `AutoClicker` detectors.
+/// `click_history`, and `click_tick_gaps`, increments `total_click_count`, then evaluates all
+/// 4 LMB `AutoClicker` detectors.
 pub fn record_click_and_check(
     player: &mut PlayerCheckData,
     now_ms: u64,
     max_ping_for_strict_checks_ms: u32,
 ) -> Vec<CombatFinding> {
     let client_tick = player.client_tick_counter;
+    player.total_click_count = player.total_click_count.saturating_add(1);
     player.click_timestamps_ms.push_back(now_ms);
     while player.click_timestamps_ms.len() > MAX_CLICK_HISTORY {
         player.click_timestamps_ms.pop_front();
@@ -2550,15 +4039,17 @@ pub fn record_click_and_check(
     check_autoclicker(player, now_ms, max_ping_for_strict_checks_ms)
 }
 
-/// Evaluates all 3 independent `AutoClicker` detectors on `player`'s recorded click stream:
+/// Evaluates all 4 independent LMB `AutoClicker` detectors on `player`'s recorded click stream:
 /// 1. **Client-Tick CPS & Buffered Wall CPS** (`client_tick_cps > 22` or buffered `wall_cps > 26`
 ///    via `wall_cps_buffer >= 3.0`, respecting `pause_credit_active` & TCP micro-stalls, zero FP
 ///    on 16–20 CPS human butterfly clicking).
-/// 2. **Sub-millisecond Zero-Variance Bot** (`>= 18` intervals, `20ms <= mean < 150ms`,
-///    `std_dev < 1.5ms`, NOT bypassed by spoofed high ping when client-tick gaps are constant).
-/// 3. **Zero-Entropy Constant-Tick Bot** (`>= 28` contiguous `click_tick_gaps` with
-///    `0.5 <= mean_gap <= 3.0`, `entropy < 0.15 bits` or `>= 95%` identical gaps with `H < 0.25`,
-///    closing the 50ms/100ms `near_50_multiple` bypass and immune to ping spoofing).
+/// 2. **Sub-millisecond Zero-Variance Bot** (last 45 timestamps, `>= 18` intervals,
+///    `20ms <= mean < 150ms`, `std_dev < 1.5ms`, NOT bypassed by spoofed high ping).
+/// 3. **Zero-Entropy Constant-Tick Bot** (last 40 tick gaps, `>= 28` contiguous gaps with
+///    `0.5 <= mean_gap <= 3.0`, `entropy < 0.15 bits` or `>= 95%` identical gaps with `H < 0.25`).
+/// 4. **50/100-Click Statistical Suite** (evaluated every 25 clicks once `total_click_count >= 50`
+///    on stack `[f64; 100]`): `UniformRandomizer`, `TickPattern`, `DuplicateBuckets`, and
+///    `DoubleClickMacro`.
 pub fn check_autoclicker(
     player: &mut PlayerCheckData,
     now_ms: u64,
@@ -2673,10 +4164,13 @@ pub fn check_autoclicker(
         return findings;
     }
 
-    // Precompute contiguous client-tick gap statistics on the stack (used by Detectors #2 and #3).
-    let tick_stats = compute_tick_gap_entropy(&player.click_tick_gaps);
+    // Precompute contiguous client-tick gap statistics on the stack over the last 40 gaps
+    // (preserving exact invariance for Detectors #2 and #3 with MAX_CLICK_TICK_GAPS = 110).
+    const SHORT_CLICK_WINDOW: usize = 45;
+    const SHORT_GAP_WINDOW: usize = 40;
+    let tick_stats = compute_tick_gap_entropy_window(&player.click_tick_gaps, SHORT_GAP_WINDOW);
 
-    // 2. Sub-millisecond Zero-Variance Bot (immune to spoofed/high ping and single-packet TCP jitter)
+    // 2. Sub-millisecond Zero-Variance Bot (sliced to last 45 timestamps)
     let mut variance_flagged = false;
     let eff_rtt = player.tx_tracker.effective_rtt_ms(player.ping_ms);
     let ping_ok = !player.has_ping_sample || eff_rtt <= max_ping_for_strict_checks_ms;
@@ -2688,16 +4182,16 @@ pub fn check_autoclicker(
     let mut stationary_const_bot: Option<(f64, f64, usize)> = None;
 
     if player.timer_stall_grace_ticks == 0 {
-        let mut intervals_buf = [0.0_f64; MAX_CLICK_HISTORY];
+        let mut intervals_buf = [0.0_f64; SHORT_CLICK_WINDOW];
         let mut interval_len = 0usize;
         let mut prev_ts: Option<u64> = None;
-        for &ts in player.click_timestamps_ms.iter().rev() {
+        for &ts in player.click_timestamps_ms.iter().rev().take(SHORT_CLICK_WINDOW) {
             if let Some(p) = prev_ts {
                 let dt = p.saturating_sub(ts);
                 if dt > 500 {
                     break;
                 }
-                if dt <= 250 && interval_len < MAX_CLICK_HISTORY {
+                if dt <= 250 && interval_len < SHORT_CLICK_WINDOW {
                     intervals_buf[interval_len] = dt as f64;
                     interval_len += 1;
                 }
@@ -2722,18 +4216,12 @@ pub fn check_autoclicker(
                 }
             }
             let std_dev = (sum_sq / n).sqrt();
-            // Trimmed std_dev drops the 2 largest outlier deviations so a single OS/TCP scheduling
-            // hiccup (e.g. +6ms/-6ms pair) cannot mask a constant-interval autoclicker, while
-            // human clicking (whose trimmed std_dev remains >= 6-15ms) never false-flags.
             let trimmed_std_dev = ((sum_sq - max1 - max2).max(0.0) / (n - 2.0)).sqrt();
 
-            // Stack-sorted robust statistics for >= 20 intervals: trims top-2 AND bottom-2 outliers
-            // so injected decoy hiccups (e.g. +/-28ms every 18 clicks) cannot defeat uniform
-            // detection, and also detects stationary 1.9+ 1Hz-movement 100ms bots.
             let mut trimmed_4_std_dev = f64::INFINITY;
             let mut within_2_5_ratio = 0.0_f64;
             if interval_len >= 20 {
-                let mut sorted_buf = [0.0_f64; MAX_CLICK_HISTORY];
+                let mut sorted_buf = [0.0_f64; SHORT_CLICK_WINDOW];
                 sorted_buf[..interval_len].copy_from_slice(intervals);
                 let sorted = &mut sorted_buf[..interval_len];
                 sorted.sort_unstable_by(f64::total_cmp);
@@ -2755,14 +4243,32 @@ pub fn check_autoclicker(
                     .count();
                 within_2_5_ratio = (within_2_5 as f64) / n;
 
-                if player.protocol_version >= 107
+                if interval_len >= 28
+                    && player.protocol_version >= 107
                     && player.has_received_movement
                     && tick_stats.mean_gap < 0.5
                     && (60.0..=140.0).contains(&mean)
                     && trimmed_4_std_dev < 1.5
                     && std_dev < 15.0
                 {
-                    stationary_const_bot = Some((mean, trimmed_4_std_dev, interval_len));
+                    // Compute Shannon entropy (bits) across 50ms-quantized bins (0, 50, 100, 150,
+                    // 200, 250ms) so low-ping 1.21.4 ~10 CPS humans stay 0 FP while exact constant
+                    // bots still flag.
+                    let mut bin_counts = [0u32; 6];
+                    for &dt in intervals {
+                        let bin = (((dt + 25.0) / 50.0).floor() as usize).min(5);
+                        bin_counts[bin] += 1;
+                    }
+                    let mut entropy_50ms_bins = 0.0_f64;
+                    for &c in &bin_counts {
+                        if c > 0 {
+                            let p = f64::from(c) / n;
+                            entropy_50ms_bins -= p * p.log2();
+                        }
+                    }
+                    if std_dev < 2.5 || entropy_50ms_bins < 0.15 {
+                        stationary_const_bot = Some((mean, trimmed_4_std_dev, interval_len));
+                    }
                 }
             }
 
@@ -2776,7 +4282,6 @@ pub fn check_autoclicker(
             let uniform_match = if ping_ok || tick_gaps_robotic {
                 std_dev < 1.5 || (trimmed_std_dev < 1.5 && std_dev < 4.5) || decoy_outlier_uniform
             } else {
-                // High-ping players experience *more* jitter, never < 1.2ms robotic precision.
                 std_dev < 1.2 || (trimmed_std_dev < 1.2 && std_dev < 3.0) || decoy_outlier_uniform
             };
 
@@ -2870,6 +4375,502 @@ pub fn check_autoclicker(
         player.click_consistency_buffer = (player.click_consistency_buffer - 0.5).max(0.0);
     }
 
+    // 4. 50/100-Click Long-Window Statistical Suite (evaluated every 25 clicks once n >= 50
+    //    using stack `[f64; 100]` buffers, zero heap allocations).
+    if player.timer_stall_grace_ticks == 0
+        && player.total_click_count >= 50
+        && player
+            .total_click_count
+            .saturating_sub(player.last_stat_eval_clicks)
+            >= 25
+    {
+        player.last_stat_eval_clicks = player.total_click_count;
+
+        let mut long_iv = [0.0_f64; 100];
+        let mut long_n = 0usize;
+        let mut prev_ts: Option<u64> = None;
+        for &ts in player.click_timestamps_ms.iter().rev() {
+            if let Some(p) = prev_ts {
+                let dt = p.saturating_sub(ts);
+                if dt > 500 {
+                    break;
+                }
+                if dt <= 250 {
+                    if long_n >= 100 {
+                        break;
+                    }
+                    long_iv[long_n] = dt as f64;
+                    long_n += 1;
+                }
+            }
+            prev_ts = Some(ts);
+        }
+        let intervals_long = &long_iv[..long_n];
+        let long_mean = if long_n > 0 {
+            intervals_long.iter().sum::<f64>() / (long_n as f64)
+        } else {
+            0.0
+        };
+
+        // 4a. UniformRandomizer (catches 12–18 CPS ±15ms Ghost autoclickers)
+        let mut uniform_rand_detail: Option<(String, String)> = None;
+        if long_n >= 80 && ping_ok && !pause_credit_active && (48.0..=100.0).contains(&long_mean) {
+            let nf = long_n as f64;
+            let mut m2 = 0.0_f64;
+            let mut m3 = 0.0_f64;
+            let mut m4 = 0.0_f64;
+            for &dt in intervals_long {
+                let d = dt - long_mean;
+                let d2 = d * d;
+                m2 += d2;
+                m3 += d2 * d;
+                m4 += d2 * d2;
+            }
+            m2 /= nf;
+            m3 /= nf;
+            m4 /= nf;
+            let std_dev = m2.sqrt();
+            if (3.0..=22.0).contains(&std_dev) {
+                let skewness = m3 / (std_dev * std_dev * std_dev);
+                let excess_kurtosis = (m4 / (m2 * m2)) - 3.0;
+                let outlier_thresh = 2.5 * std_dev;
+                let outliers = intervals_long
+                    .iter()
+                    .filter(|&&dt| (dt - long_mean).abs() > outlier_thresh)
+                    .count();
+                let outlier_ratio = (outliers as f64) / nf;
+                let central_count = intervals_long
+                    .iter()
+                    .filter(|&&dt| (dt - long_mean).abs() <= 0.5 * std_dev)
+                    .count();
+                let central_density = (central_count as f64) / nf;
+                let mut cov1 = 0.0_f64;
+                for i in 0..(long_n - 1) {
+                    cov1 += (intervals_long[i] - long_mean) * (intervals_long[i + 1] - long_mean);
+                }
+                let long_r1 = if m2 > 1e-9 {
+                    (cov1 / ((long_n - 1) as f64)) / m2
+                } else {
+                    0.0
+                };
+                if (-1.45..=-0.95).contains(&excess_kurtosis)
+                    && skewness.abs() < 0.20
+                    && outlier_ratio < 0.01
+                    && central_density >= 0.20
+                    && long_r1 > -0.35
+                {
+                    uniform_rand_detail = Some((
+                        format!(
+                            "UniformRandomizer: flat click distribution mean={long_mean:.1}ms std={std_dev:.2}ms kurt={excess_kurtosis:.2} skew={skewness:.2} (n={long_n})"
+                        ),
+                        format!(
+                            "均匀随机连点器 (UniformRandomizer) 均值={long_mean:.1}ms 标准差={std_dev:.2}ms 峰度={excess_kurtosis:.2}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 4b. TickPattern (ping-spoof immune, catches alternating [1,2,1,2] 13.3 CPS bots)
+        let mut tick_buf = [0u16; 100];
+        let mut tick_n = 0usize;
+        for &gap in player.click_tick_gaps.iter().rev() {
+            if gap > MAX_CONTIGUOUS_CLICK_GAP_TICKS || tick_n >= 100 {
+                break;
+            }
+            tick_buf[tick_n] = gap;
+            tick_n += 1;
+        }
+        let mut tick_pattern_detail: Option<(String, String)> = None;
+        if tick_n >= 100 {
+            let mut sum_g = 0u64;
+            let mut outliers = 0usize;
+            let mut counts = [0u32; (MAX_CONTIGUOUS_CLICK_GAP_TICKS as usize) + 1];
+            for &g in &tick_buf[..tick_n] {
+                sum_g += u64::from(g);
+                if g >= 4 {
+                    outliers += 1;
+                }
+                counts[g as usize] += 1;
+            }
+            let mean_gap = (sum_g as f64) / (tick_n as f64);
+            if (0.8..=2.2).contains(&mean_gap) && outliers == 0 {
+                let mut var_sum = 0.0_f64;
+                for &g in &tick_buf[..tick_n] {
+                    let d = f64::from(g) - mean_gap;
+                    var_sum += d * d;
+                }
+                let tick_var = var_sum / (tick_n as f64);
+                let tick_std = tick_var.sqrt();
+
+                let mut top1 = 0u32;
+                let mut top2 = 0u32;
+                for &c in &counts {
+                    if c >= top1 {
+                        top2 = top1;
+                        top1 = c;
+                    } else if c > top2 {
+                        top2 = c;
+                    }
+                }
+                let duplicate_ratio = f64::from(top1 + top2) / (tick_n as f64);
+
+                let mut cov_num = 0.0_f64;
+                for i in 0..(tick_n - 1) {
+                    cov_num += (f64::from(tick_buf[i]) - mean_gap)
+                        * (f64::from(tick_buf[i + 1]) - mean_gap);
+                }
+                let r1 = if tick_var > 1e-9 {
+                    (cov_num / ((tick_n - 1) as f64)) / tick_var
+                } else {
+                    0.0
+                };
+
+                // Note: exact `[1,2,1,2,...]` has `tick_std = sqrt(0.25) = 0.50` and `r1 = -1.0`.
+                if tick_std <= 0.55 && duplicate_ratio >= 0.96 && r1 < -0.85 {
+                    tick_pattern_detail = Some((
+                        format!(
+                            "TickPattern: alternating robotic tick cadence mean={mean_gap:.2} std={tick_std:.2} r1={r1:.2} dup={duplicate_ratio:.2}"
+                        ),
+                        format!(
+                            "交替节律连点机器人 (TickPattern) 均值={mean_gap:.2}tick 自相关={r1:.2} 集中度={:.0}%",
+                            duplicate_ratio * 100.0
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if let Some((detail_en, detail_zh)) = tick_pattern_detail.or(uniform_rand_detail) {
+            player.autoclicker_stat_buffer = (player.autoclicker_stat_buffer + 1.0).min(8.0);
+            if player.autoclicker_stat_buffer >= 2.0 {
+                if can_emit_autoclicker_vl(player, now_ms) {
+                    player.autoclicker_stat_buffer = 0.0;
+                    player.last_autoclicker_vl_ms = now_ms;
+                    findings.push(CombatFinding {
+                        check: CheckType::AutoClicker,
+                        vl: 2.0,
+                        detail_en,
+                        detail_zh,
+                        force_cancel: false,
+                    });
+                } else {
+                    player.autoclicker_stat_buffer = player.autoclicker_stat_buffer.min(2.0);
+                }
+            }
+        } else if (long_n >= 80 || tick_n >= 100) && player.autoclicker_stat_buffer > 0.0 {
+            player.autoclicker_stat_buffer = (player.autoclicker_stat_buffer - 0.5).max(0.0);
+        }
+
+        // 4c. DuplicateBuckets (n >= 60, mean ∈ [45, 130]ms, unique 1ms buckets <= 5)
+        if long_n >= 60 && !pause_credit_active && (45.0..=130.0).contains(&long_mean) {
+            let mut bucket_seen = [false; 251];
+            let mut unique_buckets = 0usize;
+            let mut quant_50_count = 0usize;
+            for &dt in intervals_long {
+                let b = (dt.round() as usize).min(250);
+                if !bucket_seen[b] {
+                    bucket_seen[b] = true;
+                    unique_buckets += 1;
+                }
+                let m50 = b % 50;
+                if m50 <= 2 || m50 >= 48 {
+                    quant_50_count += 1;
+                }
+            }
+            let mostly_50ms_quantized = (quant_50_count as f64) >= (long_n as f64) * 0.80;
+            if unique_buckets <= 5 && !mostly_50ms_quantized {
+                player.autoclicker_dup_buffer = (player.autoclicker_dup_buffer + 1.0).min(8.0);
+                if player.autoclicker_dup_buffer >= 2.0 {
+                    if can_emit_autoclicker_vl(player, now_ms) {
+                        player.autoclicker_dup_buffer = 0.0;
+                        player.last_autoclicker_vl_ms = now_ms;
+                        findings.push(CombatFinding {
+                            check: CheckType::AutoClicker,
+                            vl: 2.0,
+                            detail_en: format!(
+                                "DuplicateBuckets: only {unique_buckets} distinct 1ms click buckets (n={long_n}, mean={long_mean:.1}ms)"
+                            ),
+                            detail_zh: format!(
+                                "极少离散点击桶 (DuplicateBuckets) 桶数={unique_buckets} 均值={long_mean:.1}ms"
+                            ),
+                            force_cancel: false,
+                        });
+                    } else {
+                        player.autoclicker_dup_buffer = player.autoclicker_dup_buffer.min(2.0);
+                    }
+                }
+            } else if player.autoclicker_dup_buffer > 0.0 {
+                player.autoclicker_dup_buffer = (player.autoclicker_dup_buffer - 0.5).max(0.0);
+            }
+        }
+
+        // 4d. DoubleClickMacro (>= 15 double-click pairs in [2..=20]ms with intra_pair_std < 1.0ms)
+        if long_n >= 50 && !pause_credit_active {
+            let mut pair_dts = [0.0_f64; 100];
+            let mut pair_n = 0usize;
+            for &dt in intervals_long {
+                if (2.0..=20.0).contains(&dt) {
+                    pair_dts[pair_n] = dt;
+                    pair_n += 1;
+                }
+            }
+            if pair_n >= 15 {
+                let p_mean = pair_dts[..pair_n].iter().sum::<f64>() / (pair_n as f64);
+                let p_var = pair_dts[..pair_n]
+                    .iter()
+                    .map(|&d| (d - p_mean) * (d - p_mean))
+                    .sum::<f64>()
+                    / (pair_n as f64);
+                let p_std = p_var.sqrt();
+                if p_std < 1.0 {
+                    player.autoclicker_doubleclick_buffer =
+                        (player.autoclicker_doubleclick_buffer + 1.0).min(8.0);
+                    if player.autoclicker_doubleclick_buffer >= 2.0 {
+                        if can_emit_autoclicker_vl(player, now_ms) {
+                            player.autoclicker_doubleclick_buffer = 0.0;
+                            player.last_autoclicker_vl_ms = now_ms;
+                            findings.push(CombatFinding {
+                                check: CheckType::AutoClicker,
+                                vl: 2.0,
+                                detail_en: format!(
+                                    "DoubleClickMacro: {pair_n} uniform double-click pairs mean={p_mean:.1}ms std={p_std:.2}ms"
+                                ),
+                                detail_zh: format!(
+                                    "机械双击宏 (DoubleClickMacro) 次数={pair_n} 间隔={p_mean:.1}ms 标准差={p_std:.2}ms"
+                                ),
+                                force_cancel: false,
+                            });
+                        } else {
+                            player.autoclicker_doubleclick_buffer =
+                                player.autoclicker_doubleclick_buffer.min(2.0);
+                        }
+                    }
+                } else if player.autoclicker_doubleclick_buffer > 0.0 {
+                    player.autoclicker_doubleclick_buffer =
+                        (player.autoclicker_doubleclick_buffer - 0.5).max(0.0);
+                }
+            } else if player.autoclicker_doubleclick_buffer > 0.0 {
+                player.autoclicker_doubleclick_buffer =
+                    (player.autoclicker_doubleclick_buffer - 0.5).max(0.0);
+            }
+        }
+    }
+
+    findings
+}
+
+/// Detector #5: Right-Click (RMB) Bridging / Block-Place AutoClicker detector.
+///
+/// - Strictly excludes vanilla hold-RMB 4-tick auto-repeat (`mean_gap >= 3.5 || mean_ms >= 175.0`)
+///   from variance and entropy checks so holding right-click never false-flags.
+/// - Checks trimmed-4 variance (`< 1.5ms` for `n >= 24`) and Shannon entropy (`H < 0.15` for
+///   `n >= 32`) strictly within `mean_gap ∈ [0.5, 3.2] && mean_ms ∈ [25.0, 165.0]`.
+/// - Enforces a sustained `> 35` client-tick RMB CPS cap across `>= 3` consecutive seconds
+///   (`rmb_autoclicker_buffer >= 5.0`), leaving legit drag-click bursts 0 FP.
+pub fn check_rmb_autoclicker(player: &mut PlayerCheckData, now_ms: u64) -> Vec<CombatFinding> {
+    let mut findings = Vec::new();
+    if player
+        .rmb_click_timestamps_ms
+        .back()
+        .is_some_and(|&last_ts| now_ms < last_ts)
+    {
+        return findings;
+    }
+
+    let client_tick = player.client_tick_counter;
+    let had_prior = !player.rmb_click_timestamps_ms.is_empty();
+    player.rmb_click_timestamps_ms.push_back(now_ms);
+    while player.rmb_click_timestamps_ms.len() > MAX_RMB_CLICK_HISTORY {
+        player.rmb_click_timestamps_ms.pop_front();
+    }
+
+    if player.has_received_movement || client_tick > 0 {
+        if had_prior {
+            let gap = client_tick
+                .saturating_sub(player.last_rmb_click_tick)
+                .min(u16::MAX as u64) as u16;
+            while player.rmb_click_tick_gaps.len() >= MAX_RMB_CLICK_HISTORY {
+                player.rmb_click_tick_gaps.pop_front();
+            }
+            player.rmb_click_tick_gaps.push_back(gap);
+        }
+        player.last_rmb_click_tick = client_tick;
+    }
+
+    if player.timer_stall_grace_ticks > 0 {
+        return findings;
+    }
+
+    let pause_credit_active = player.timer_pause_credit_ms > 0.0
+        || (player.timer_pause_credit_expires_ms > 0
+            && now_ms <= player.timer_pause_credit_expires_ms);
+
+    // Compute contiguous RMB intervals on stack (keep `0 < dt <= 300ms`: skip same-ms `dt == 0`
+    // ONLY for variance while retaining full timestamps/tick gaps for CPS & entropy).
+    let mut rmb_iv = [0.0_f64; MAX_RMB_CLICK_HISTORY];
+    let mut rmb_iv_len = 0usize;
+    let mut prev_ts: Option<u64> = None;
+    for &ts in player.rmb_click_timestamps_ms.iter().rev() {
+        if let Some(p) = prev_ts {
+            let dt = p.saturating_sub(ts);
+            if dt > 500 {
+                break;
+            }
+            if dt > 0 && dt <= 300 && rmb_iv_len < MAX_RMB_CLICK_HISTORY {
+                rmb_iv[rmb_iv_len] = dt as f64;
+                rmb_iv_len += 1;
+            }
+        }
+        prev_ts = Some(ts);
+    }
+    let rmb_intervals = &rmb_iv[..rmb_iv_len];
+    let rmb_mean_ms = if rmb_iv_len > 0 {
+        rmb_intervals.iter().sum::<f64>() / (rmb_iv_len as f64)
+    } else {
+        0.0
+    };
+
+    let rmb_tick_stats =
+        compute_tick_gap_entropy_window(&player.rmb_click_tick_gaps, MAX_RMB_CLICK_HISTORY);
+
+    // Sustained > 35 client-tick RMB CPS cap across >= 3 consecutive seconds.
+    let wall_rmb_cutoff = now_ms.saturating_sub(1000);
+    let wall_rmb_cps = player
+        .rmb_click_timestamps_ms
+        .iter()
+        .filter(|&&ts| ts > wall_rmb_cutoff)
+        .count();
+    let rmb_tick_cps = if player.has_received_movement && !player.rmb_click_tick_gaps.is_empty() {
+        let mut tick_span = 0u32;
+        let mut count = 1usize;
+        for &g in player.rmb_click_tick_gaps.iter().rev() {
+            tick_span = tick_span.saturating_add(u32::from(g));
+            if tick_span >= 20 {
+                break;
+            }
+            count += 1;
+        }
+        count = count.min(player.rmb_click_timestamps_ms.len());
+        // Guard against sparse 1.9+ movement windows inflating client-tick CPS.
+        let oldest_idx = player.rmb_click_timestamps_ms.len().saturating_sub(count);
+        let wall_span_ok = player
+            .rmb_click_timestamps_ms
+            .get(oldest_idx)
+            .is_some_and(|&ts| now_ms.saturating_sub(ts) <= 1_400);
+        if wall_span_ok {
+            count
+        } else {
+            count.min(wall_rmb_cps)
+        }
+    } else if !pause_credit_active {
+        wall_rmb_cps
+    } else {
+        0
+    };
+
+    // CRITICAL 0-FP GUARD: strictly exclude vanilla hold-RMB 4-tick auto-repeat (200ms constant).
+    let is_vanilla_hold_repeat = (rmb_tick_stats.total >= 4 && rmb_tick_stats.mean_gap >= 3.5)
+        || (rmb_iv_len >= 4 && rmb_mean_ms >= 175.0);
+
+    let mut rmb_bot_detail: Option<(String, String, f64)> = None;
+    if !is_vanilla_hold_repeat {
+        let tick_band_ok =
+            rmb_tick_stats.total == 0 || (0.5..=3.2).contains(&rmb_tick_stats.mean_gap);
+        let ms_band_ok = (25.0..=165.0).contains(&rmb_mean_ms);
+        let rmb_mod50 = rmb_mean_ms % 50.0;
+        let rmb_near_50_multiple = rmb_mod50 <= 5.0 || rmb_mod50 >= 45.0;
+
+        // 5a. RMB Trimmed-4 Variance Check (`n >= 24`, `trimmed_4_std_dev < 1.5ms`, excluding 50ms multiples)
+        if tick_band_ok
+            && ms_band_ok
+            && !rmb_near_50_multiple
+            && !pause_credit_active
+            && rmb_iv_len >= 24
+        {
+            let mut sorted_buf = [0.0_f64; MAX_RMB_CLICK_HISTORY];
+            sorted_buf[..rmb_iv_len].copy_from_slice(rmb_intervals);
+            let sorted = &mut sorted_buf[..rmb_iv_len];
+            sorted.sort_unstable_by(f64::total_cmp);
+            let core = &sorted[2..rmb_iv_len - 2];
+            let core_n = core.len() as f64;
+            let core_mean = core.iter().sum::<f64>() / core_n;
+            let core_var = core
+                .iter()
+                .map(|&d| (d - core_mean) * (d - core_mean))
+                .sum::<f64>()
+                / core_n;
+            let trimmed_4_std = core_var.sqrt();
+            let raw_var = rmb_intervals
+                .iter()
+                .map(|&d| (d - rmb_mean_ms) * (d - rmb_mean_ms))
+                .sum::<f64>()
+                / (rmb_iv_len as f64);
+            let raw_std = raw_var.sqrt();
+            if trimmed_4_std < 1.5 && raw_std < 15.0 {
+                rmb_bot_detail = Some((
+                    format!(
+                        "AutoClicker (RMB-Variance): uniform right-click mean={rmb_mean_ms:.1}ms trimmed_std={trimmed_4_std:.2}ms (n={rmb_iv_len})"
+                    ),
+                    format!(
+                        "右键规律连点 (RMB-Variance) 均值={rmb_mean_ms:.1}ms 标准差={trimmed_4_std:.2}ms"
+                    ),
+                    1.7,
+                ));
+            }
+        }
+
+        // 5b. RMB Shannon Entropy Check (`n >= 32`, `H < 0.15 bits`)
+        if rmb_bot_detail.is_none()
+            && rmb_tick_stats.total >= 32
+            && (0.5..=3.2).contains(&rmb_tick_stats.mean_gap)
+            && ms_band_ok
+            && rmb_tick_stats.entropy_bits < 0.15
+        {
+            rmb_bot_detail = Some((
+                format!(
+                    "AutoClicker (RMB-Entropy): constant-tick right-click bot H={:.3}bits mean_gap={:.2} (n={})",
+                    rmb_tick_stats.entropy_bits, rmb_tick_stats.mean_gap, rmb_tick_stats.total
+                ),
+                format!(
+                    "右键恒定Tick连点 (RMB-Entropy) 熵={:.3}bit 均值={:.2}tick",
+                    rmb_tick_stats.entropy_bits, rmb_tick_stats.mean_gap
+                ),
+                1.7,
+            ));
+        }
+    }
+
+    // 5c. Sustained RMB CPS > 35 across >= 3 consecutive seconds (~70+ clicks past 1s fill -> +0.07/click >= 5.0)
+    if rmb_bot_detail.is_none() && rmb_tick_cps > 35 {
+        rmb_bot_detail = Some((
+            format!("AutoClicker (RMB-CPS): sustained right-click rate CPS={rmb_tick_cps}"),
+            format!("右键持续超高频率连点 (RMB-CPS) CPS={rmb_tick_cps}"),
+            0.07,
+        ));
+    }
+
+    if let Some((detail_en, detail_zh, inc)) = rmb_bot_detail {
+        player.rmb_autoclicker_buffer = (player.rmb_autoclicker_buffer + inc).min(10.0);
+        if player.rmb_autoclicker_buffer >= 5.0 {
+            if can_emit_autoclicker_vl(player, now_ms) {
+                player.rmb_autoclicker_buffer = 2.0;
+                player.last_autoclicker_vl_ms = now_ms;
+                findings.push(CombatFinding {
+                    check: CheckType::AutoClicker,
+                    vl: 2.0,
+                    detail_en,
+                    detail_zh,
+                    force_cancel: false,
+                });
+            } else {
+                player.rmb_autoclicker_buffer = player.rmb_autoclicker_buffer.min(5.0);
+            }
+        }
+    } else if player.rmb_autoclicker_buffer > 0.0 {
+        player.rmb_autoclicker_buffer = (player.rmb_autoclicker_buffer - 0.5).max(0.0);
+    }
+
     findings
 }
 
@@ -2888,13 +4889,23 @@ struct TickGapEntropyStats {
 }
 
 /// Computes exact Shannon entropy (bits), mean tick gap, and dominant-gap ratio over the most
-/// recent contiguous burst in `gaps` (`gap <= 10` ticks) using a stack histogram (zero allocations).
+/// recent contiguous burst (up to `40` gaps, `gap <= 10` ticks) using a stack histogram.
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_tick_gap_entropy(gaps: &std::collections::VecDeque<u16>) -> TickGapEntropyStats {
+    compute_tick_gap_entropy_window(gaps, 40)
+}
+
+/// Computes exact Shannon entropy (bits), mean tick gap, and dominant-gap ratio over up to
+/// `max_len` most recent contiguous gaps (`gap <= 10` ticks) using a stack histogram (zero allocs).
+fn compute_tick_gap_entropy_window(
+    gaps: &std::collections::VecDeque<u16>,
+    max_len: usize,
+) -> TickGapEntropyStats {
     let mut counts = [0u32; (MAX_CONTIGUOUS_CLICK_GAP_TICKS as usize) + 1];
     let mut total = 0usize;
     let mut sum_gaps = 0u64;
 
-    for &gap in gaps.iter().rev() {
+    for &gap in gaps.iter().rev().take(max_len) {
         if gap > MAX_CONTIGUOUS_CLICK_GAP_TICKS {
             break;
         }
@@ -3993,7 +6004,7 @@ mod tests {
         stat100.has_received_movement = true;
         let mut t = 1_000u64;
         let mut stat_caught = false;
-        for i in 0..28u64 {
+        for i in 0..32u64 {
             if i % 10 == 0 {
                 stat100.client_tick_counter += 1;
                 stat100.last_move_packet_ms = Some(t);
@@ -4632,8 +6643,10 @@ mod tests {
         ss.last_was_dup_posrot = false;
         let vic_loc = Location::new(0.5, 64.0, 2.5, 180.0, 0.0, true);
         let vic_aabb = Aabb::from_player_location(&vic_loc);
+        let ss_loc = ss.location;
         let _ = analyze_rotation_packet_with_target(
             &mut ss,
+            &ss_loc,
             0.0,
             0.0,
             2.0,
@@ -4683,8 +6696,10 @@ mod tests {
             strafer.location.x = 0.5 + (step as f64) * 0.20;
             let vc = vic_aabb.center();
             let ty = (-(vc.0 - strafer.location.x)).atan2(vc.2 - strafer.location.z).to_degrees() as f32;
+            let strafer_loc = strafer.location;
             let f = analyze_rotation_packet_with_target(
                 &mut strafer,
+                &strafer_loc,
                 prev_yaw,
                 0.0,
                 ty,
@@ -4711,8 +6726,10 @@ mod tests {
             let mv_aabb = Aabb::from_player_location(&mv_loc);
             let vc = mv_aabb.center();
             let ty = (-(vc.0 - 0.5)).atan2(vc.2 - 0.5).to_degrees() as f32;
+            let locker_loc = locker.location;
             let f = analyze_rotation_packet_with_target(
                 &mut locker,
+                &locker_loc,
                 ly,
                 0.0,
                 ty,
@@ -4985,6 +7002,1787 @@ mod tests {
             normal.snap_back_buffer.abs() < 1e-9,
             "expired recent_attack_snap_tick (> 3 ticks) must decay snap_back_buffer to 0.0, got {}",
             normal.snap_back_buffer
+        );
+    }
+
+    #[test]
+    fn raycast_world_cache_single_sample_and_per_tick_wall_occlusion_dedup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingWallLookup {
+            blocks: HashMap<BlockPos, BlockState>,
+            sample_box_calls: AtomicUsize,
+            get_block_calls: AtomicUsize,
+        }
+
+        impl BlockLookup for CountingWallLookup {
+            fn get_block(&self, _world: &str, pos: BlockPos) -> BlockState {
+                self.get_block_calls.fetch_add(1, Ordering::Relaxed);
+                self.blocks.get(&pos).copied().unwrap_or(BlockState::AIR)
+            }
+
+            fn sample_box(
+                &self,
+                _world: &str,
+                min_x: i32,
+                min_y: i32,
+                min_z: i32,
+                dx: usize,
+                dy: usize,
+                dz: usize,
+                out: &mut [BlockState],
+            ) {
+                self.sample_box_calls.fetch_add(1, Ordering::Relaxed);
+                for iy in 0..dy {
+                    let y = min_y + iy as i32;
+                    for iz in 0..dz {
+                        let z = min_z + iz as i32;
+                        let row = (iy * dz + iz) * dx;
+                        for ix in 0..dx {
+                            let x = min_x + ix as i32;
+                            out[row + ix] = self
+                                .blocks
+                                .get(&BlockPos::new(x, y, z))
+                                .copied()
+                                .unwrap_or(BlockState::AIR);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut wall = HashMap::new();
+        for x in -2..=2 {
+            for y in 64..=66 {
+                wall.insert(BlockPos::new(x, y, 2), BlockState::new(block::STONE, 0));
+            }
+        }
+        let lookup = CountingWallLookup {
+            blocks: wall,
+            sample_box_calls: AtomicUsize::new(0),
+            get_block_calls: AtomicUsize::new(0),
+        };
+
+        let mut p = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        p.has_received_movement = true;
+        p.client_tick_counter = 10;
+        let victim = Aabb::from_player_location(&Location::new(0.5, 64.0, 3.3, 180.0, 0.0, true));
+
+        // 1. First occluded attack samples the 3 KB stack cache ONCE with ZERO fallback get_block calls
+        //    during DDA traversal (candidate_attack_eyes only checks protocol >= 393/477, not 1.8.9).
+        let _ = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &lookup,
+            "world",
+            None,
+            1_000,
+            10,
+        );
+        assert_eq!(lookup.sample_box_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(lookup.get_block_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            p.last_wall_occ_check,
+            Some((10, EntityId(700), 1_000, false, true))
+        );
+        assert!((p.killaura_wall_buffer - 1.0).abs() < 1e-9);
+
+        // 2. Duplicate same-tick attack (< 45ms, same sneak state) reuses cached `occluded == true`
+        //    with ZERO extra sample_box and MUST NOT double-increment `killaura_wall_buffer`
+        //    (prevents butterfly double-click instant FP!).
+        let f2 = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &lookup,
+            "world",
+            None,
+            1_010,
+            10,
+        );
+        assert_eq!(lookup.sample_box_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            (p.killaura_wall_buffer - 1.0).abs() < 1e-9,
+            "same-tick duplicate attack must NOT double-increment killaura_wall_buffer: {}",
+            p.killaura_wall_buffer
+        );
+        assert!(
+            f2.iter().all(|x| !x.detail_en.contains("obstacle/wall")),
+            "same-tick butterfly duplicate below 1.8 buffer must stay 0 FP: {f2:?}"
+        );
+
+        // 2b. If buffer is already >= 1.8, same-tick cached occluded attack still returns force_cancel.
+        p.killaura_wall_buffer = 1.9;
+        let f2_cancel = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &lookup,
+            "world",
+            None,
+            1_020,
+            10,
+        );
+        assert_eq!(lookup.sample_box_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            f2_cancel
+                .iter()
+                .any(|x| x.check == CheckType::KillAura && x.force_cancel && x.vl == 0.0),
+            "cached occluded hit with buffer >= 1.8 must still force_cancel without double VL: {f2_cancel:?}"
+        );
+        p.killaura_wall_buffer = 1.0;
+
+        // 3. Next client tick re-casts once (sample_box_calls increments from 1 -> 2) and flags on 2nd tick.
+        p.client_tick_counter = 11;
+        let f3 = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &lookup,
+            "world",
+            None,
+            1_055,
+            11,
+        );
+        assert_eq!(lookup.sample_box_calls.load(Ordering::Relaxed), 2);
+        assert!(
+            f3.iter()
+                .any(|x| x.check == CheckType::KillAura && x.force_cancel && x.vl >= 2.0),
+            "2nd distinct tick through solid wall must emit 2.0 VL + force_cancel: {f3:?}"
+        );
+
+        // 4. Mid-tick sneak toggle invalidates cache key `(tick, vid, ms, sneaking, occ)` -> re-casts!
+        p.sneaking = true;
+        let _ = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &lookup,
+            "world",
+            None,
+            1_065,
+            11,
+        );
+        assert_eq!(
+            lookup.sample_box_calls.load(Ordering::Relaxed),
+            3,
+            "sneak toggle mid-tick must bypass wall occlusion cache"
+        );
+
+        // 5. Same-tick duplicate clear-LOS attack must NOT double-decay `killaura_wall_buffer`!
+        let open_world = EmptyBlockLookup;
+        p.sneaking = false;
+        p.client_tick_counter = 12;
+        p.killaura_wall_buffer = 1.0;
+        let _ = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &open_world,
+            "world",
+            None,
+            1_105,
+            12,
+        );
+        assert!((p.killaura_wall_buffer - 0.75).abs() < 1e-9);
+        let _ = check_killaura_attack(
+            &mut p,
+            EntityId(700),
+            &[victim],
+            victim,
+            &open_world,
+            "world",
+            None,
+            1_115,
+            12,
+        );
+        assert!(
+            (p.killaura_wall_buffer - 0.75).abs() < 1e-9,
+            "same-tick duplicate clear attack must NOT double-decay wall buffer: {}",
+            p.killaura_wall_buffer
+        );
+    }
+
+    #[test]
+    fn fair_reach_catches_tx_stall_backtrack_and_allows_legit_150ms_pvp() {
+        use crate::player::TrackedCombatEntity;
+
+        let empty = EmptyBlockLookup;
+
+        // 1. Blatant Backtrack during >= 1.5s transaction stall -> caught immediately + force_cancel!
+        let mut cheater = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut cheater, 40);
+        // Freeze transactions starting at t = 1_000 (oldest_age at t = 2_600 is 1_600ms >= 1_500ms).
+        let _ = cheater.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut tracked = TrackedCombatEntity::new_confirmed(77, (0.5, 64.0, 2.5), 1_000, false);
+        tracked.in_flight.push_back((-2, (0.5, 64.0, 4.5), 1_800, false));
+        tracked.in_flight.push_back((-3, (0.5, 64.0, 5.5), 2_100, false));
+        tracked.in_flight.push_back((-4, (0.5, 64.0, 6.2), 2_400, false));
+        tracked.in_flight.push_back((-5, (0.5, 64.0, 6.6), 2_550, false));
+        cheater.tracked_entities.push(tracked);
+
+        let latest_far = Aabb::from_player_location(&Location::new(0.5, 64.0, 6.6, 180.0, 0.0, true));
+        let f_bt = check_reach_and_hitbox_tx(
+            &mut cheater,
+            Some(EntityId(77)),
+            &[latest_far],
+            latest_far,
+            &empty,
+            "world",
+            2_600,
+        );
+        assert!(
+            f_bt.iter().any(|x| {
+                x.check == CheckType::Reach
+                    && x.force_cancel
+                    && x.vl >= 2.0
+                    && x.detail_en.contains("FairReach")
+            }),
+            "1.6s stalled Backtrack must flag FairReach + force_cancel immediately: {f_bt:?}"
+        );
+
+        // 2. Subtle stalled Backtrack (`fair_min_dist ~3.09 <= 3.41`, `live_min_dist ~3.57 <= 4.25`,
+        //    `tx_freeze_move_ticks = 6`, `oldest_age = 600ms`) -> Hit #1 cancels silently, Hit #2 emits 2.0 VL!
+        let mut subtle = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut subtle, 30);
+        subtle.tx_freeze_move_ticks = 6;
+        let _ = subtle.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut sub_ent = TrackedCombatEntity::new_confirmed(78, (0.5, 64.0, 2.8), 1_000, false);
+        sub_ent.in_flight.push_back((-2, (0.5, 64.0, 3.5), 1_100, false));
+        sub_ent.in_flight.push_back((-3, (0.5, 64.0, 4.1), 1_170, false));
+        sub_ent.in_flight.push_back((-4, (0.5, 64.0, 4.5), 1_550, false));
+        subtle.tracked_entities.push(sub_ent);
+
+        let sub_latest = Aabb::from_player_location(&Location::new(0.5, 64.0, 4.5, 180.0, 0.0, true));
+        let s1 = check_reach_and_hitbox_tx(
+            &mut subtle,
+            Some(EntityId(78)),
+            &[sub_latest],
+            sub_latest,
+            &empty,
+            "world",
+            1_600,
+        );
+        assert!(
+            s1.iter().any(|x| x.check == CheckType::Reach && x.force_cancel && x.vl == 0.0),
+            "1st subtle stalled Backtrack hit must force_cancel with 0 VL while buffering: {s1:?}"
+        );
+        assert!((subtle.backtrack_buffer - 1.0).abs() < 1e-9);
+        let s2 = check_reach_and_hitbox_tx(
+            &mut subtle,
+            Some(EntityId(78)),
+            &[sub_latest],
+            sub_latest,
+            &empty,
+            "world",
+            1_620,
+        );
+        assert!(
+            s2.iter().any(|x| {
+                x.check == CheckType::Reach
+                    && x.force_cancel
+                    && (x.vl - 2.0).abs() < 1e-9
+                    && x.detail_en.contains("FairReach")
+            }),
+            "2nd subtle stalled Backtrack hit must emit 2.0 VL FairReach + force_cancel: {s2:?}"
+        );
+
+        // 3. Legit 150ms PvP player (NO tx stall) hitting confirmed position while live moved to z=4.0 -> 0 FP!
+        let mut legit = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut legit, 150);
+        legit.backtrack_buffer = 0.70;
+        let _ = legit.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut legit_ent = TrackedCombatEntity::new_confirmed(79, (0.5, 64.0, 3.0), 1_000, false);
+        legit_ent.in_flight.push_back((-2, (0.5, 64.0, 3.5), 1_050, false));
+        legit_ent.in_flight.push_back((-3, (0.5, 64.0, 4.0), 1_100, false));
+        legit.tracked_entities.push(legit_ent);
+
+        let legit_latest =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 4.0, 180.0, 0.0, true));
+        let f_legit = check_reach_and_hitbox_tx(
+            &mut legit,
+            Some(EntityId(79)),
+            &[legit_latest],
+            legit_latest,
+            &empty,
+            "world",
+            1_150,
+        );
+        assert!(
+            f_legit.is_empty(),
+            "legit 150ms PvP hit must stay 0 FP: {f_legit:?}"
+        );
+        assert!(
+            (legit.backtrack_buffer - 0.35).abs() < 1e-9,
+            "clean un-stalled hit must decay backtrack_buffer by -0.35, got {}",
+            legit.backtrack_buffer
+        );
+    }
+
+    #[test]
+    fn autoblock_3_tier_catches_packet_autoblock_and_legit_blockhit_zero_fp() {
+        let empty = EmptyBlockLookup;
+        let victim = Aabb::from_player_location(&Location::new(0.5, 64.0, 2.5, 180.0, 0.0, true));
+
+        // 1. AB-1: 1.8.9 SwordBlock overlap tightened to >= 1 tick (50ms < 120ms) -> CAUGHT + force_cancel!
+        let mut ab1 = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        ab1.protocol_version = 47;
+        ab1.has_received_movement = true;
+        ab1.using_item = true;
+        ab1.last_use_kind = ItemUseKind::SwordBlock;
+        ab1.last_use_start_tick = 10;
+        ab1.using_item_since_ms = 1_000;
+        ab1.client_tick_counter = 11;
+        let _ = check_killaura_attack(
+            &mut ab1,
+            EntityId(801),
+            &[victim],
+            victim,
+            &empty,
+            "world",
+            None,
+            1_050,
+            11,
+        );
+        ab1.client_tick_counter = 12;
+        let f_ab1 = check_killaura_attack(
+            &mut ab1,
+            EntityId(801),
+            &[victim],
+            victim,
+            &empty,
+            "world",
+            None,
+            1_100,
+            12,
+        );
+        assert!(
+            f_ab1.iter().any(|x| {
+                x.check == CheckType::KillAura && x.force_cancel && x.detail_en.contains("AutoBlock")
+            }),
+            "1.8.9 SwordBlock overlap at 50-100ms must flag AB-1 AutoBlock: {f_ab1:?}"
+        );
+
+        // 2. AB-2: 1.8.9 same-tick `RELEASE_USE_ITEM -> Attack` -> CAUGHT at 3rd cycle!
+        let mut ab2 = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        ab2.protocol_version = 47;
+        ab2.has_received_movement = true;
+        let mut ab2_flagged = false;
+        for cycle in 0..3u64 {
+            let tick = 20 + cycle * 2;
+            let now = 2_000 + cycle * 100;
+            ab2.client_tick_counter = tick;
+            ab2.last_use_release_tick = tick;
+            ab2.last_use_release_ms = now;
+            let f = check_killaura_attack(
+                &mut ab2,
+                EntityId(802),
+                &[victim],
+                victim,
+                &empty,
+                "world",
+                None,
+                now + 5,
+                tick,
+            );
+            if f.iter().any(|x| {
+                x.check == CheckType::KillAura
+                    && x.force_cancel
+                    && x.detail_en.contains("AutoBlock-SameTick")
+            }) {
+                ab2_flagged = true;
+            }
+        }
+        assert!(
+            ab2_flagged,
+            "3 cycles of 1.8.9 same-tick RELEASE->Attack must trigger AutoBlock-SameTick"
+        );
+
+        // 3. AB-3: 1.8.9 robotic 1-tick sword-block cadence (10 cycles builds cadence_buf to 1.0
+        //    with 0 VL; 20 consecutive cycles reaches cadence_buf >= 2.0 -> CAUGHT & resets to 0.0!)
+        let mut ab3 = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        ab3.protocol_version = 47;
+        ab3.has_received_movement = true;
+        let mut ab3_flagged = false;
+        let mut tick = 10u64;
+        let mut now = 3_000u64;
+        for cycle in 0..20 {
+            // Release after exact 1-tick hold.
+            tick += 1;
+            now += 50;
+            ab3.using_item = false;
+            ab3.last_use_release_tick = tick;
+            ab3.last_use_release_ms = now;
+            ab3.last_use_hold_ticks = 1;
+
+            // Attack 1 tick later (`rel_to_atk = 1`, evades AB-2!).
+            tick += 1;
+            now += 50;
+            ab3.client_tick_counter = tick;
+            let f_atk = check_killaura_attack(
+                &mut ab3,
+                EntityId(803),
+                &[victim],
+                victim,
+                &empty,
+                "world",
+                None,
+                now,
+                tick,
+            );
+            assert!(
+                f_atk.iter().all(|x| !x.detail_en.contains("AutoBlock-SameTick")),
+                "1-tick post-release attack must not trigger AB-2: {f_atk:?}"
+            );
+
+            // Reblock on the exact same tick (`reblock_same_tick = true`).
+            ab3.using_item = true;
+            ab3.last_use_kind = ItemUseKind::SwordBlock;
+            ab3.last_use_start_tick = tick;
+            ab3.using_item_since_ms = now + 4;
+            if let Some(f_cad) = record_autoblock_reblock(&mut ab3, now + 4) {
+                if f_cad.check == CheckType::KillAura
+                    && f_cad.detail_en.contains("AutoBlock-Cadence")
+                {
+                    assert!(
+                        cycle >= 19,
+                        "AB-3 must wait for 2nd buffered 10-cycle streak (cycle={cycle})"
+                    );
+                    ab3_flagged = true;
+                }
+            }
+            if cycle == 9 {
+                assert!(
+                    (ab3.autoblock_cadence_buf - 1.0).abs() < 1e-9,
+                    "1st 10-cycle streak must only buffer autoblock_cadence_buf=1.0, got {}",
+                    ab3.autoblock_cadence_buf
+                );
+            }
+        }
+        assert!(
+            ab3_flagged,
+            "20 consecutive 1-tick robotic sword-block cycles must trigger AutoBlock-Cadence"
+        );
+        assert!(
+            ab3.autoblock_cycle_gaps.is_empty() && ab3.autoblock_cadence_buf.abs() < 1e-9,
+            "cycle buffer and autoblock_cadence_buf must reset to 0 after flagging AutoBlock-Cadence"
+        );
+
+        // 4. Legit 1.8.9 block-hitting (`Attack -> BlockPlace` same tick, varied 2–4 tick holds,
+        //    release before next attack) -> 0 FP across 12 cycles!
+        let mut legit = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        legit.protocol_version = 47;
+        legit.has_received_movement = true;
+        let hold_pattern = [3u16, 2, 4, 2, 3, 5, 2, 3, 4, 2, 3, 2];
+        let mut ltick = 10u64;
+        let mut lnow = 5_000u64;
+        for &hold in &hold_pattern {
+            ltick += 1;
+            lnow += 50;
+            legit.client_tick_counter = ltick;
+            legit.using_item = false;
+            let fa = check_killaura_attack(
+                &mut legit,
+                EntityId(804),
+                &[victim],
+                victim,
+                &empty,
+                "world",
+                None,
+                lnow,
+                ltick,
+            );
+            assert!(fa.is_empty(), "legit block-hit attack false-flagged: {fa:?}");
+
+            // Same-tick SwordBlock right after Attack (vanilla 1.8.9 block-hit!).
+            legit.using_item = true;
+            legit.last_use_kind = ItemUseKind::SwordBlock;
+            legit.last_use_start_tick = ltick;
+            legit.using_item_since_ms = lnow + 5;
+            let fc = record_autoblock_reblock(&mut legit, lnow + 5);
+            assert!(fc.is_none(), "legit block-hit reblock false-flagged: {fc:?}");
+
+            // Hold for 2–5 ticks, then release cleanly before the next attack.
+            ltick += u64::from(hold);
+            lnow += u64::from(hold) * 50;
+            legit.using_item = false;
+            legit.last_use_release_tick = ltick;
+            legit.last_use_release_ms = lnow;
+            legit.last_use_hold_ticks = hold;
+        }
+    }
+
+    #[test]
+    fn exponential_aimassist_not_exempted_by_cinematic_and_aim_track_reversal_scaffold_rot() {
+        // 1. Exponential-smoothing AimAssist (`r = 0.81`) converging onto a tracked victim with
+        //    `cinematic_pre_combat_ticks == 0` MUST NOT be exempted by cinematic filter -> Aim-GCD!
+        let mut aa = make_player(Location::new(0.5, 64.0, 0.5, -13.7, 0.0, true));
+        aa.fitted_mouse_q = Some(0.15);
+        let vic_loc = Location::new(0.5, 64.0, 3.0, 180.0, 0.0, true);
+        let vic_aabb = Aabb::from_player_location(&vic_loc);
+        let mut yaw = -13.7_f32;
+        let mut aa_flagged = false;
+        for i in 0..16u64 {
+            let now = 1_000 + i * 50;
+            aa.client_tick_counter = i + 1;
+            aa.last_attack_ms = now;
+            let ny = yaw + (0.0 - yaw) * 0.19;
+            let aa_loc = aa.location;
+            let f = analyze_rotation_packet_with_target(
+                &mut aa,
+                &aa_loc,
+                yaw,
+                0.0,
+                ny,
+                0.0,
+                now,
+                Some((vic_loc, vic_aabb)),
+            );
+            if f.iter()
+                .any(|x| x.check == CheckType::KillAura && x.detail_en.contains("Aim-GCD"))
+            {
+                aa_flagged = true;
+            }
+            yaw = ny;
+        }
+        assert!(
+            aa_flagged,
+            "exponential AimAssist converging on tracked victim must NOT be exempted by cinematic filter"
+        );
+
+        // 2. Same exponential decay WITH pre-combat cinematic ticks (`>= 6`) stays 0 Aim-GCD FP!
+        let mut cin = make_player(Location::new(0.5, 64.0, 0.5, -13.7, 0.0, true));
+        cin.fitted_mouse_q = Some(0.15);
+        cin.cinematic_pre_combat_ticks = 8;
+        let mut cyaw = -13.7_f32;
+        for i in 0..16u64 {
+            let now = 3_000 + i * 50;
+            cin.client_tick_counter = i + 1;
+            cin.last_attack_ms = now;
+            let ny = cyaw + (0.0 - cyaw) * 0.19;
+            let cin_loc = cin.location;
+            let f = analyze_rotation_packet_with_target(
+                &mut cin,
+                &cin_loc,
+                cyaw,
+                0.0,
+                ny,
+                0.0,
+                now,
+                Some((vic_loc, vic_aabb)),
+            );
+            assert!(
+                f.iter().all(|x| !x.detail_en.contains("Aim-GCD")),
+                "legit pre-combat cinematic camera must remain exempt: {f:?}"
+            );
+            cyaw = ny;
+        }
+
+        // 3. Offset-invariant `Aim-Track` (`3°` off center -> evades Aim-Lock's 0.75° cone, caught by Aim-Track!)
+        let mut tracker = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        tracker.last_switch_target = Some((EntityId(901), vic_aabb, 1, 5_000));
+        let mut ty_prev = 0.0_f32;
+        let mut track_flagged = false;
+        for step in 0..18u64 {
+            let now = 5_050 + step * 50;
+            tracker.client_tick_counter = step + 1;
+            tracker.last_attack_ms = now;
+            let mv_loc = Location::new(-2.0 + (step as f64) * 0.25, 64.0, 3.0, 180.0, 0.0, true);
+            let mv_aabb = Aabb::from_player_location(&mv_loc);
+            let vc = mv_aabb.center();
+            // Intentionally aim 3.0° offset from center (still inside expanded hitbox, outside Aim-Lock!)
+            let exact_ty = (-(vc.0 - 0.5)).atan2(vc.2 - 0.5).to_degrees() as f32;
+            let aim_y = exact_ty + 3.0;
+            if step == 0 {
+                ty_prev = aim_y;
+            }
+            let tracker_loc = tracker.location;
+            let f = analyze_rotation_packet_with_target(
+                &mut tracker,
+                &tracker_loc,
+                ty_prev,
+                14.0,
+                aim_y,
+                14.0,
+                now,
+                Some((mv_loc, mv_aabb)),
+            );
+            if f.iter().any(|x| x.detail_en.contains("Aim-Track")) {
+                track_flagged = true;
+            }
+            ty_prev = aim_y;
+        }
+        assert!(track_flagged, "offset-invariant 3°-offset tracker must trigger Aim-Track");
+
+        // 4. Sub-human `Aim-Reversal` (instant 1-tick lateral reversals on zig-zagging victim -> CAUGHT!)
+        let mut rev = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        rev.last_switch_target = Some((EntityId(902), vic_aabb, 1, 7_000));
+        let xs = [0.0_f64, 0.25, 0.50, 0.25, 0.0, 0.25, 0.50, 0.25, 0.0, 0.25];
+        let mut ry_prev = 0.0_f32;
+        let mut rev_flagged = false;
+        for (idx, &vx) in xs.iter().enumerate() {
+            let now = 7_050 + (idx as u64) * 50;
+            rev.client_tick_counter = (idx as u64) + 1;
+            rev.last_attack_ms = now;
+            let mv_loc = Location::new(0.5 + vx, 64.0, 3.0, 180.0, 0.0, true);
+            let mv_aabb = Aabb::from_player_location(&mv_loc);
+            let vc = mv_aabb.center();
+            let ty = (-(vc.0 - 0.5)).atan2(vc.2 - 0.5).to_degrees() as f32;
+            if idx == 0 {
+                ry_prev = ty;
+            }
+            let rev_loc = rev.location;
+            let f = analyze_rotation_packet_with_target(
+                &mut rev,
+                &rev_loc,
+                ry_prev,
+                14.0,
+                ty,
+                14.0,
+                now,
+                Some((mv_loc, mv_aabb)),
+            );
+            if f.iter().any(|x| x.detail_en.contains("Aim-Reversal")) {
+                rev_flagged = true;
+            }
+            ry_prev = ty;
+        }
+        assert!(rev_flagged, "instant 1-tick lateral reversals must trigger Aim-Reversal");
+
+        // 5. Out-of-combat bridging `Scaffold (RotGCD)` flags CheckType::Scaffold without touching `bad_gcd_buffer`!
+        let mut scaf = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 75.0, true));
+        scaf.recent_bridge_places = 4;
+        let irrationals: [f32; 8] = [
+            std::f32::consts::SQRT_2,
+            0.732_051,
+            1.637_034,
+            0.913_652,
+            1.271_828,
+            0.583_215,
+            std::f32::consts::FRAC_PI_3,
+            0.847_214,
+        ];
+        let mut sy = 0.0_f32;
+        let mut sp = 70.0_f32;
+        let mut scaf_gcd_flagged = false;
+        for i in 0..22usize {
+            let now = 10_000 + (i as u64) * 50;
+            scaf.last_bridge_place_ms = now;
+            let ny = sy + irrationals[(i + 2) % irrationals.len()] * 1.41;
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let np = (sp + sign * irrationals[i % irrationals.len()]).clamp(60.0, 82.0);
+            let f = analyze_rotation_packet(&mut scaf, sy, sp, ny, np, now);
+            assert_eq!(
+                scaf.bad_gcd_buffer, 0.0,
+                "out-of-combat bridging GCD must NEVER touch bad_gcd_buffer"
+            );
+            if f.iter()
+                .any(|x| x.check == CheckType::Scaffold && x.detail_en.contains("RotGCD"))
+            {
+                scaf_gcd_flagged = true;
+                break;
+            }
+            sy = ny;
+            sp = np;
+        }
+        assert!(scaf_gcd_flagged, "irrational bridging rotations must flag Scaffold (RotGCD)");
+
+        // 6. Out-of-combat bridging `Scaffold (SnapBack)` (`>= 45°` turn + place + snap back in 1 tick, 3x)!
+        let mut sb = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 75.0, true));
+        let mut sb_flagged = false;
+        for round in 0..3u64 {
+            let t0 = 20_000 + round * 400;
+            let tick0 = 10 + round * 6;
+            sb.client_tick_counter = tick0;
+            let _ = analyze_rotation_packet(&mut sb, 0.0, 75.0, 135.0, 75.0, t0);
+            sb.last_bridge_place_ms = t0 + 10;
+            sb.last_bridge_place_tick = tick0;
+            sb.client_tick_counter = tick0 + 1;
+            let f = analyze_rotation_packet(&mut sb, 135.0, 75.0, 0.5, 75.0, t0 + 50);
+            if f.iter()
+                .any(|x| x.check == CheckType::Scaffold && x.detail_en.contains("SnapBack"))
+            {
+                sb_flagged = true;
+            }
+        }
+        assert!(sb_flagged, "repeated 1-tick bridging snap-backs must flag Scaffold (SnapBack)");
+    }
+
+    #[test]
+    fn aim_ml_32_tick_ring_integration_marks_attack_and_evaluates_windows() {
+        let empty = EmptyBlockLookup;
+        let mut p = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        p.has_received_movement = true;
+        let vic_loc = Location::new(0.5, 64.0, 3.0, 180.0, 0.0, true);
+        let vic_aabb = Aabb::from_player_location(&vic_loc);
+
+        // Drive 36 ticks of realistic quantized human tracking with an attack at tick 18:
+        // must populate AimWindowRing, trigger evaluation at tick 34 (18 + 16), and yield 0 Aim-ML FP.
+        let mut yaw = -6.0_f32;
+        let mut pitch = 8.0_f32;
+        let steps_px: [i32; 8] = [4, 6, 3, -2, -4, 2, 5, -3];
+        for tick in 1..=38u64 {
+            let now = 1_000 + tick * 50;
+            p.client_tick_counter = tick;
+            if tick == 18 {
+                let _ = check_killaura_attack(
+                    &mut p,
+                    EntityId(950),
+                    &[vic_aabb],
+                    vic_aabb,
+                    &empty,
+                    "world",
+                    None,
+                    now,
+                    tick,
+                );
+                assert_eq!(p.aim_ml_ring.pending_eval_tick(), Some(34));
+            }
+            let dy = (steps_px[(tick as usize) % steps_px.len()] as f32) * 0.15;
+            let dp = if tick % 2 == 0 { 0.15_f32 } else { -0.15_f32 };
+            let ny = yaw + dy;
+            let np = pitch + dp;
+            p.location.yaw = ny;
+            p.location.pitch = np;
+            let p_loc = p.location;
+            let f = analyze_rotation_packet_with_target(
+                &mut p,
+                &p_loc,
+                yaw,
+                pitch,
+                ny,
+                np,
+                now,
+                Some((vic_loc, vic_aabb)),
+            );
+            assert!(
+                f.iter().all(|x| !x.detail_en.contains("Aim-ML")),
+                "clean human tracking must stay 0 Aim-ML FP at tick={tick}: {f:?}"
+            );
+            yaw = ny;
+            pitch = np;
+        }
+        assert!(
+            p.aim_ml_ring.last_eval_tick() >= 34,
+            "AimWindowRing must evaluate attack-centered 32-tick window at atk+16"
+        );
+    }
+
+    #[test]
+    fn autoclicker_long_window_stats_and_rmb_bridging_with_zero_fp_guards() {
+        // 1. Uniform ±15ms 15 CPS randomizer (`mean=67ms`, `std=9.2ms`, `γ₂=-1.21`, `|γ₁|=0`, `r1≈+0.11`) -> UniformRandomizer!
+        let mut unif = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        unif.has_received_movement = true;
+        let mut t = 1_000u64;
+        let mut unif_flagged = false;
+        let unif_perm: [u64; 16] = [1, 4, 12, 15, 7, 3, 11, 14, 6, 2, 10, 13, 5, 0, 8, 9];
+        for i in 0..135usize {
+            let slot = unif_perm[i % unif_perm.len()];
+            let dt = 52 + slot * 2; // uniform over [52..=82]ms
+            t += dt;
+            unif.client_tick_counter = (t - 1_000) / 50 + 1;
+            unif.last_move_packet_ms = Some(t);
+            let f = record_click_and_check(&mut unif, t, 250);
+            if f.iter()
+                .any(|x| x.check == CheckType::AutoClicker && x.detail_en.contains("UniformRandomizer"))
+            {
+                unif_flagged = true;
+                break;
+            }
+        }
+        assert!(unif_flagged, "±15ms 15 CPS uniform randomizer must trigger UniformRandomizer");
+
+        // 2. `[1, 2, 1, 2]` alternating 13.3 CPS bot at spoofed 400ms ping -> TickPattern!
+        let mut alt = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        alt.has_received_movement = true;
+        alt.ping_ms = 400;
+        alt.has_ping_sample = true;
+        let mut alt_tick = 1u64;
+        let mut alt_t = 5_000u64;
+        let mut alt_flagged = false;
+        for i in 0..160u64 {
+            let gap = if i % 2 == 0 { 1u64 } else { 2u64 };
+            let jitter = (i % 7) as i64 - 3; // +/-3ms jitter so unique_buckets > 5
+            alt_tick += gap;
+            alt_t = alt_t.saturating_add(gap * 50).saturating_add_signed(jitter);
+            alt.client_tick_counter = alt_tick;
+            alt.last_move_packet_ms = Some(alt_t);
+            let f = record_click_and_check(&mut alt, alt_t, 250);
+            if f.iter()
+                .any(|x| x.check == CheckType::AutoClicker && x.detail_en.contains("TickPattern"))
+            {
+                alt_flagged = true;
+                break;
+            }
+        }
+        assert!(
+            alt_flagged,
+            "[1,2,1,2] alternating 13.3 CPS bot at 400ms ping must trigger TickPattern"
+        );
+
+        // 3. Synthetic DoubleClickMacro (`12ms` constant intra-pair spacing) -> DoubleClickMacro!
+        let mut dcm = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        dcm.has_received_movement = true;
+        let mut dcm_t = 10_000u64;
+        let mut dcm_flagged = false;
+        let inter_pair = [96u64, 118, 134, 105, 142, 112, 128, 99, 138, 121];
+        for pair in 0..65usize {
+            // Click 1 of pair
+            dcm.client_tick_counter = (dcm_t - 10_000) / 50 + 1;
+            dcm.last_move_packet_ms = Some(dcm_t);
+            let f1 = record_click_and_check(&mut dcm, dcm_t, 250);
+            // Click 2 of pair: robotic 12ms spacing!
+            dcm_t += 12;
+            dcm.client_tick_counter = (dcm_t - 10_000) / 50 + 1;
+            dcm.last_move_packet_ms = Some(dcm_t);
+            let f2 = record_click_and_check(&mut dcm, dcm_t, 250);
+            if f1.iter().chain(f2.iter()).any(|x| {
+                x.check == CheckType::AutoClicker && x.detail_en.contains("DoubleClickMacro")
+            }) {
+                dcm_flagged = true;
+                break;
+            }
+            dcm_t += inter_pair[pair % inter_pair.len()];
+        }
+        assert!(dcm_flagged, "synthetic 12ms double-click macro must trigger DoubleClickMacro");
+
+        // 4. Legit Model O varied butterfly double-clicking (`3..19ms` bounce jitter, 130 clicks) -> 0 FP!
+        let mut legit_bf = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        legit_bf.has_received_movement = true;
+        let bounce_dts = [3u64, 16, 7, 19, 5, 13, 10, 18, 4, 15, 8, 17, 6, 14];
+        let bf_inter = [84u64, 145, 92, 168, 78, 126, 109, 195, 88, 137];
+        let mut bf_t = 20_000u64;
+        for pair in 0..65usize {
+            legit_bf.client_tick_counter = (bf_t - 20_000) / 50 + 1;
+            legit_bf.last_move_packet_ms = Some(bf_t);
+            let f1 = record_click_and_check(&mut legit_bf, bf_t, 250);
+            assert!(f1.is_empty(), "legit butterfly pair={pair} click 1 false-flagged: {f1:?}");
+            bf_t += bounce_dts[pair % bounce_dts.len()];
+            legit_bf.client_tick_counter = (bf_t - 20_000) / 50 + 1;
+            legit_bf.last_move_packet_ms = Some(bf_t);
+            let f2 = record_click_and_check(&mut legit_bf, bf_t, 250);
+            assert!(f2.is_empty(), "legit butterfly pair={pair} click 2 false-flagged: {f2:?}");
+            bf_t += bf_inter[pair % bf_inter.len()];
+        }
+
+        // 5. Legit human right-skewed jitter clicking (130 clicks, ~12 CPS with natural pauses) -> 0 FP!
+        let mut jitter = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        jitter.has_received_movement = true;
+        let human_dts = [
+            58u64, 71, 64, 83, 112, 61, 76, 94, 55, 69, 135, 66, 79, 88, 62, 74, 148, 59, 82, 97,
+        ];
+        let mut jt = 30_000u64;
+        for i in 0..130usize {
+            jt += human_dts[i % human_dts.len()] + ((i as u64 * 3) % 7);
+            jitter.client_tick_counter = (jt - 30_000) / 50 + 1;
+            jitter.last_move_packet_ms = Some(jt);
+            let f = record_click_and_check(&mut jitter, jt, 250);
+            assert!(f.is_empty(), "legit jitter click #{i} false-flagged: {f:?}");
+        }
+
+        // 6. RMB AutoClicker: Vanilla 4-tick hold-RMB (`200ms` constant for 60 clicks) -> 0 FP!
+        let mut hold_rmb = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        hold_rmb.has_received_movement = true;
+        for i in 0..60u64 {
+            let now = 40_000 + i * 200;
+            hold_rmb.client_tick_counter = i * 4 + 1;
+            let f = check_rmb_autoclicker(&mut hold_rmb, now);
+            assert!(
+                f.is_empty(),
+                "vanilla 4-tick hold-RMB (200ms constant) MUST NEVER false-flag at i={i}: {f:?}"
+            );
+        }
+
+        // 7. RMB AutoClicker: Legit 1.0s 42 CPS drag-click burst -> 0 FP!
+        let mut drag = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        drag.has_received_movement = true;
+        let drag_dts = [16u64, 28, 19, 34, 15, 25, 31, 18, 22, 29];
+        let mut dt_acc = 50_000u64;
+        for i in 0..42usize {
+            dt_acc += drag_dts[i % drag_dts.len()];
+            drag.client_tick_counter = (dt_acc - 50_000) / 50 + 1;
+            let f = check_rmb_autoclicker(&mut drag, dt_acc);
+            assert!(f.is_empty(), "legit 1.0s 42 CPS drag-click burst false-flagged: {f:?}");
+        }
+
+        // 8. RMB AutoClicker: Fast 65ms constant RMB bot -> CAUGHT (RMB-Variance)!
+        let mut rmb_bot = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        rmb_bot.has_received_movement = true;
+        let mut rmb_var_flagged = false;
+        for i in 0..36u64 {
+            let now = 60_000 + i * 65;
+            rmb_bot.client_tick_counter = (i * 65) / 50 + 1;
+            let f = check_rmb_autoclicker(&mut rmb_bot, now);
+            if f.iter()
+                .any(|x| x.check == CheckType::AutoClicker && x.detail_en.contains("RMB-Variance"))
+            {
+                rmb_var_flagged = true;
+                break;
+            }
+        }
+        assert!(rmb_var_flagged, "65ms constant RMB bot must trigger AutoClicker (RMB-Variance)");
+
+        // 9. RMB AutoClicker: Fast 2-tick (100ms +/- 5ms) constant-tick RMB bot -> CAUGHT (RMB-Entropy)!
+        let mut rmb_ent = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        rmb_ent.has_received_movement = true;
+        let mut rmb_ent_flagged = false;
+        let mut rmb_ent_t = 70_000u64;
+        for i in 0..42u64 {
+            let jitter = ((i % 5) as i64 - 2) * 3; // -6..+6ms so trimmed_4_std > 1.5ms
+            rmb_ent_t = rmb_ent_t.saturating_add(100).saturating_add_signed(jitter);
+            rmb_ent.client_tick_counter = i * 2 + 1;
+            let f = check_rmb_autoclicker(&mut rmb_ent, rmb_ent_t);
+            if f.iter()
+                .any(|x| x.check == CheckType::AutoClicker && x.detail_en.contains("RMB-Entropy"))
+            {
+                rmb_ent_flagged = true;
+                break;
+            }
+        }
+        assert!(
+            rmb_ent_flagged,
+            "2-tick constant-gap RMB bot must trigger AutoClicker (RMB-Entropy)"
+        );
+
+        // 10. RMB AutoClicker: Sustained 40 CPS randomized RMB bot across > 3s -> CAUGHT (RMB-CPS)!
+        let mut rmb_cps = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        rmb_cps.has_received_movement = true;
+        let mut rmb_cps_flagged = false;
+        let mut rc_t = 80_000u64;
+        let jitter_40 = [15u64, 34, 18, 31, 14, 36, 20, 29]; // mean ~24.6ms (~40.6 CPS), high std!
+        for i in 0..135usize {
+            rc_t += jitter_40[i % jitter_40.len()];
+            rmb_cps.client_tick_counter = (rc_t - 80_000) / 50 + 1;
+            let f = check_rmb_autoclicker(&mut rmb_cps, rc_t);
+            if f.iter()
+                .any(|x| x.check == CheckType::AutoClicker && x.detail_en.contains("RMB-CPS"))
+            {
+                rmb_cps_flagged = true;
+                break;
+            }
+        }
+        assert!(
+            rmb_cps_flagged,
+            "sustained >35 CPS RMB bot over >3s must trigger AutoClicker (RMB-CPS)"
+        );
+    }
+
+    #[test]
+    fn fair_reach_low_ping_overdue_teleport_in_flight_clamps_to_destination() {
+        use crate::player::TrackedCombatEntity;
+
+        let empty = EmptyBlockLookup;
+
+        // 1. Low-ping (2ms RTT) attacker: victim was confirmed at (0.5, 4.0, 0.5), then server
+        //    teleported victim 3.75 blocks away to (0.5, 4.0, 4.25). Attacker holds the teleport
+        //    tx for 110ms (> 95ms teleport FairReach limit for 2ms RTT, even though < 300ms
+        //    normal limit and tx_freeze_move_ticks == 0) and attacks at 3.35-block reach!
+        let mut atk = make_player(Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut atk, 2);
+        let tp_tx = atk.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut ent = TrackedCombatEntity::new_confirmed(91, (0.5, 4.0, 0.5), 1_000, false);
+        ent.in_flight
+            .push_back((tp_tx, (0.5, 4.0, 4.25), 1_000, true));
+        atk.tracked_entities.push(ent);
+
+        let latest_tp =
+            Aabb::from_player_location(&Location::new(0.5, 4.0, 4.25, 180.0, 0.0, true));
+
+        let td = collect_tx_entity_aabbs(&atk, EntityId(91), latest_tp, 1_110)
+            .expect("tracked entity must return Some");
+        assert!(
+            td.is_backtrack_stalled,
+            "2ms RTT unconfirmed teleport aged 110ms (> 95ms) must engage FairReach stall clamping"
+        );
+        assert_eq!(td.fair_max_in_flight_age_ms, 300);
+        let fair_boxes = td
+            .fair_aabbs
+            .as_ref()
+            .expect("stalled FairReach must populate fair_aabbs");
+        assert!(
+            fair_boxes.iter().all(|b| b.min_z > 3.5),
+            "fair_aabbs must evict stale pre-teleport confirmed_pos (z=0.5) and clamp to z=4.25: {fair_boxes:?}"
+        );
+
+        // Hit #1 at age=110ms cancels immediately; Hit #2 at age=160ms emits 2.0 VL FairReach!
+        let f1 = check_reach_and_hitbox_tx(
+            &mut atk,
+            Some(EntityId(91)),
+            &[latest_tp],
+            latest_tp,
+            &empty,
+            "world",
+            1_110,
+        );
+        assert!(
+            f1.iter().any(|x| {
+                x.check == CheckType::Reach
+                    && x.force_cancel
+                    && x.detail_en.contains("FairReach")
+            }),
+            "1st hit on overdue pre-teleport ghost must cancel via FairReach: {f1:?}"
+        );
+        let f2 = check_reach_and_hitbox_tx(
+            &mut atk,
+            Some(EntityId(91)),
+            &[latest_tp],
+            latest_tp,
+            &empty,
+            "world",
+            1_160,
+        );
+        assert!(
+            f2.iter().any(|x| {
+                x.check == CheckType::Reach
+                    && x.force_cancel
+                    && x.vl >= 2.0
+                    && x.detail_en.contains("FairReach")
+            }),
+            "2nd hit on overdue pre-teleport ghost must flag FairReach with VL >= 2.0: {f2:?}"
+        );
+
+        // 2. 0-FP control: legit 150ms RTT player with unconfirmed teleport aged 220ms
+        //    (<= 150 + 165 = 315ms) must NOT be clamped or flagged.
+        let mut legit = make_player(Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut legit, 150);
+        let legit_tp_tx = legit.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut legit_ent = TrackedCombatEntity::new_confirmed(92, (0.5, 4.0, 2.5), 1_000, false);
+        legit_ent
+            .in_flight
+            .push_back((legit_tp_tx, (0.5, 4.0, 4.25), 1_000, true));
+        legit.tracked_entities.push(legit_ent);
+
+        let td_legit = collect_tx_entity_aabbs(&legit, EntityId(92), latest_tp, 1_220)
+            .expect("legit tracked entity must return Some");
+        assert!(
+            !td_legit.is_backtrack_stalled,
+            "legit 150ms RTT teleport aged 220ms (<= 315ms) must stay unstalled"
+        );
+        let f_legit = check_reach_and_hitbox_tx(
+            &mut legit,
+            Some(EntityId(92)),
+            &[latest_tp],
+            latest_tp,
+            &empty,
+            "world",
+            1_220,
+        );
+        assert!(
+            f_legit.is_empty(),
+            "legit 150ms RTT player hitting pre-teleport within 315ms must stay 0 FP: {f_legit:?}"
+        );
+
+        // 3. Tx-EWMA inflation guard: attacker with 40ms physical KeepAlive ping whose
+        //    `smoothed_tx_rtt_ms` inflated to 235ms (e.g., idle burst or Backtrack tx stall)
+        //    must still clamp an overdue teleport at age=230ms (> 40 + 110 = 150ms).
+        let mut inflated = make_player(Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut inflated, 235);
+        inflated.has_ping_sample = true;
+        inflated.ping_ms = 40;
+        let inf_tp_tx = inflated
+            .tx_tracker
+            .send_and_record(1_000, TxEvent::PingMarker);
+        let mut inf_ent = TrackedCombatEntity::new_confirmed(93, (0.5, 4.0, 0.5), 1_000, false);
+        inf_ent
+            .in_flight
+            .push_back((inf_tp_tx, (0.5, 4.0, 4.25), 1_000, true));
+        inflated.tracked_entities.push(inf_ent);
+
+        let td_inf = collect_tx_entity_aabbs(&inflated, EntityId(93), latest_tp, 1_230)
+            .expect("tx-inflated tracked entity must return Some");
+        assert!(
+            td_inf.is_backtrack_stalled,
+            "40ms physical ping with inflated 235ms tx EWMA must clamp overdue teleport at 230ms (> 150ms)"
+        );
+    }
+
+    #[test]
+    fn collect_tx_entity_aabbs_returns_none_for_stale_dropped_tx_far_from_latest() {
+        use crate::player::TrackedCombatEntity;
+
+        let mut p = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut p, 20);
+
+        // Empty `in_flight` (simulating a dropped outbound EntityPosBatch under channel backpressure),
+        // confirmed at z = 0.5 at t = 1_000.
+        let ent = TrackedCombatEntity::new_confirmed(95, (0.5, 64.0, 0.5), 1_000, false);
+        p.tracked_entities.push(ent);
+
+        let latest_1b =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 1.5, 180.0, 0.0, true));
+        let latest_stationary =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 0.9, 180.0, 0.0, true));
+
+        // Within `250ms` (age = 100ms <= 250ms): still tracked.
+        assert!(
+            collect_tx_entity_aabbs(&p, EntityId(95), latest_1b, 1_100).is_some(),
+            "fresh entry within 250ms must stay tracked"
+        );
+
+        // Stale (age = 260ms > 250ms) AND > 0.6 blocks away (dist = 1.0, dist_sq = 1.0 > 0.36):
+        // must return `None` for clean `collect_lag_comp_aabbs` fallback!
+        assert!(
+            collect_tx_entity_aabbs(&p, EntityId(95), latest_1b, 1_260).is_none(),
+            "stale empty in_flight > 0.6 blocks from latest_aabb must return None"
+        );
+        assert!(
+            !has_usable_tx_entity_tracking(&p, EntityId(95), latest_1b, 1_260),
+            "has_usable_tx_entity_tracking must also fall back for stale dropped-tx ghost"
+        );
+
+        // Stationary / nearby entity (dist = 0.4 <= 0.6 blocks): remains tracked even after 260ms.
+        assert!(
+            collect_tx_entity_aabbs(&p, EntityId(95), latest_stationary, 1_260).is_some(),
+            "entity within 0.6 blocks of latest_aabb must stay tracked"
+        );
+    }
+
+    #[test]
+    fn wall_occlusion_ignores_stale_historical_box_20_blocks_away_in_open_air() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BoundedCacheLookup {
+            blocks: HashMap<BlockPos, BlockState>,
+            sample_box_calls: AtomicUsize,
+            get_block_calls: AtomicUsize,
+        }
+
+        impl BlockLookup for BoundedCacheLookup {
+            fn get_block(&self, _world: &str, pos: BlockPos) -> BlockState {
+                self.get_block_calls.fetch_add(1, Ordering::Relaxed);
+                self.blocks.get(&pos).copied().unwrap_or(BlockState::AIR)
+            }
+
+            fn sample_box(
+                &self,
+                _world: &str,
+                min_x: i32,
+                min_y: i32,
+                min_z: i32,
+                dx: usize,
+                dy: usize,
+                dz: usize,
+                out: &mut [BlockState],
+            ) {
+                self.sample_box_calls.fetch_add(1, Ordering::Relaxed);
+                for iy in 0..dy {
+                    let y = min_y + iy as i32;
+                    for iz in 0..dz {
+                        let z = min_z + iz as i32;
+                        let row = (iy * dz + iz) * dx;
+                        for ix in 0..dx {
+                            let x = min_x + ix as i32;
+                            out[row + ix] = self
+                                .blocks
+                                .get(&BlockPos::new(x, y, z))
+                                .copied()
+                                .unwrap_or(BlockState::AIR);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Solid stone wall at x = 10 ([10.0, 11.0]), spanning y = 63..=67 and z = 17..=24.
+        let mut wall = HashMap::new();
+        for y in 63..=67 {
+            for z in 17..=24 {
+                wall.insert(BlockPos::new(10, y, z), BlockState::new(block::STONE, 0));
+            }
+        }
+        let lookup = BoundedCacheLookup {
+            blocks: wall,
+            sample_box_calls: AtomicUsize::new(0),
+            get_block_calls: AtomicUsize::new(0),
+        };
+
+        // Attacker standing in front of wall at x = 9.5 (eye at y = 65.62).
+        let mut eyes = EyeList::new();
+        eyes.push_unique((9.5, 65.62, 20.5));
+
+        // Victim standing 1.4 blocks behind the solid wall (x = 12.4 vs wall back face 11.0).
+        let victim_behind_wall =
+            Aabb::from_player_location(&Location::new(12.4, 64.0, 20.5, 90.0, 0.0, true));
+        // Stale pre-teleport historical box ~20 blocks away in open air on the attacker's side.
+        let stale_open_air =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true));
+
+        let occluded = is_attack_occluded_3d(
+            &eyes,
+            &[stale_open_air, victim_behind_wall],
+            victim_behind_wall,
+            &lookup,
+            "world",
+            47,
+        );
+        assert!(
+            occluded,
+            "victim 1.4 blocks behind solid wall must remain occluded despite stale 20-block-away open-air historical box"
+        );
+        assert_eq!(
+            lookup.sample_box_calls.load(Ordering::Relaxed),
+            1,
+            "excluding out-of-range box must keep RaycastWorldCache within a single bounded sample_box"
+        );
+        assert_eq!(
+            lookup.get_block_calls.load(Ordering::Relaxed),
+            0,
+            "bounded RaycastWorldCache must avoid fallback get_block calls"
+        );
+
+        // Fallback when ALL boxes exceed 6.0 blocks: must still test `latest_aabb` (behind wall),
+        // NOT the 20-block-away open-air historical box.
+        let far_victim_behind_wall =
+            Aabb::from_player_location(&Location::new(18.0, 64.0, 20.5, 90.0, 0.0, true));
+        assert!(
+            is_attack_occluded_3d(
+                &eyes,
+                &[stale_open_air, far_victim_behind_wall],
+                far_victim_behind_wall,
+                &lookup,
+                "world",
+                47,
+            ),
+            "when all boxes exceed 6.0 blocks, occlusion must fall back to latest_aabb behind the wall"
+        );
+    }
+
+    #[test]
+    fn fair_reach_unconfirmed_entry_hk_relay_jitter_and_sprint_lerp_hull() {
+        use crate::player::TrackedCombatEntity;
+
+        let empty = EmptyBlockLookup;
+
+        // 1. Unconfirmed `TrackedCombatEntity::new` (`has_confirmed == false`, e.g., Ender Pearl
+        //    / first combat-entry RTT) MUST return `None` / `false` and fall back cleanly!
+        let mut pearl = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut pearl, 80);
+        let unconfirmed = TrackedCombatEntity::new(110, (0.5, 64.0, 2.5), 1_000, true);
+        assert!(!unconfirmed.has_confirmed);
+        pearl.tracked_entities.push(unconfirmed);
+        let latest_2_5 =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 2.5, 180.0, 0.0, true));
+        assert!(
+            collect_tx_entity_aabbs(&pearl, EntityId(110), latest_2_5, 1_050).is_none(),
+            "unconfirmed TrackedCombatEntity must return None to fall back to lag-comp"
+        );
+        assert!(
+            !has_usable_tx_entity_tracking(&pearl, EntityId(110), latest_2_5, 1_050),
+            "has_usable_tx_entity_tracking must return false for unconfirmed entry"
+        );
+
+        // 2. HK TCP L4 relay (180ms RTT + 260ms transient jitter spike => in_flight age 440ms,
+        //    `tx_freeze_move_ticks == 1 < 3`, `440 <= severe 660ms`): 0 FairReach FP!
+        let mut hk = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut hk, 180);
+        hk.tx_freeze_move_ticks = 1;
+        let _ = hk.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut hk_ent = TrackedCombatEntity::new_confirmed(111, (0.5, 64.0, 3.0), 1_000, false);
+        hk_ent.in_flight.push_back((-2, (0.5, 64.0, 3.6), 1_000, false));
+        hk_ent.in_flight.push_back((-3, (0.5, 64.0, 4.1), 1_250, false));
+        hk.tracked_entities.push(hk_ent);
+
+        let hk_latest =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 4.1, 180.0, 0.0, true));
+        let td_hk = collect_tx_entity_aabbs(&hk, EntityId(111), hk_latest, 1_440)
+            .expect("confirmed HK relay entity must return Some");
+        assert_eq!(td_hk.fair_max_in_flight_age_ms, 430);
+        assert!(
+            !td_hk.is_backtrack_stalled,
+            "single transient 260ms jitter spike over 180ms HK relay (age=440ms, freeze_ticks=1) must NOT engage FairReach"
+        );
+        let f_hk = check_reach_and_hitbox_tx(
+            &mut hk,
+            Some(EntityId(111)),
+            &[hk_latest],
+            hk_latest,
+            &empty,
+            "world",
+            1_440,
+        );
+        assert!(
+            f_hk.is_empty(),
+            "HK relay 180ms RTT + 260ms jitter spike must stay 0 FairReach FP: {f_hk:?}"
+        );
+
+        // 3. Sprinting victim (`0.28 b/tick` along +Z) when FairReach engages: `fair_aabbs` MUST
+        //    preserve the ~0.56-block trailing 3-tick vanilla lerp hull behind `anchor_pos`!
+        let mut spr = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        activate_tx_rtt(&mut spr, 100); // fair_max = 350ms
+        spr.tx_freeze_move_ticks = 3;
+        let _ = spr.tx_tracker.send_and_record(1_000, TxEvent::PingMarker);
+        let mut spr_ent = TrackedCombatEntity::new_confirmed(112, (0.5, 64.0, 3.00), 1_000, false);
+        // 20Hz sprinting updates (+0.28 b/tick): at now=1_460, idx=2 (t=1_100, z=3.84) has
+        // age=360ms >= 350ms (`anchor_idx = 2`), with `prev_anchor` 2 ticks earlier at z=3.28!
+        spr_ent.in_flight.push_back((-2, (0.5, 64.0, 3.28), 1_000, false));
+        spr_ent.in_flight.push_back((-3, (0.5, 64.0, 3.56), 1_050, false));
+        spr_ent.in_flight.push_back((-4, (0.5, 64.0, 3.84), 1_100, false));
+        spr_ent.in_flight.push_back((-5, (0.5, 64.0, 4.12), 1_150, false));
+        spr.tracked_entities.push(spr_ent);
+
+        let spr_latest =
+            Aabb::from_player_location(&Location::new(0.5, 64.0, 4.12, 180.0, 0.0, true));
+        let td_spr = collect_tx_entity_aabbs(&spr, EntityId(112), spr_latest, 1_460)
+            .expect("confirmed sprinting entity must return Some");
+        assert!(td_spr.is_backtrack_stalled);
+        let fair_boxes = td_spr
+            .fair_aabbs
+            .as_ref()
+            .expect("stalled sprinting entity must build fair_aabbs");
+        let min_fair_z = fair_boxes
+            .iter()
+            .map(|b| b.min_z)
+            .fold(f64::INFINITY, f64::min);
+        // Without the trailing 3-tick lerp hull, min_z would be ~3.51 (3.84 - 0.33125);
+        // with the lerp hull from z=3.28 toward z=3.84 (t=10/150), min_z reaches ~2.98!
+        assert!(
+            min_fair_z < 3.05,
+            "fair_aabbs must include the 3-tick trailing lerp hull behind anchor_pos (z=3.84), got min_z={min_fair_z:.3}"
+        );
+    }
+
+    #[test]
+    fn autoblock_ab1_catches_same_tick_c08_swordblock_before_c02_attack() {
+        let empty = EmptyBlockLookup;
+        let victim = Aabb::from_player_location(&Location::new(0.5, 64.0, 2.5, 180.0, 0.0, true));
+
+        let mut cheater = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        cheater.protocol_version = 47;
+        cheater.has_received_movement = true;
+        let mut caught = false;
+        for cycle in 0..2u64 {
+            let tick = 10 + cycle;
+            let now = 2_000 + cycle * 50;
+            cheater.client_tick_counter = tick;
+            // Cheater sends `C08(SwordBlock)` BEFORE `C02(Attack)` on the exact same tick!
+            cheater.using_item = true;
+            cheater.last_use_kind = ItemUseKind::SwordBlock;
+            cheater.last_use_start_tick = tick;
+            cheater.using_item_since_ms = now;
+            let f = check_killaura_attack(
+                &mut cheater,
+                EntityId(120),
+                &[victim],
+                victim,
+                &empty,
+                "world",
+                None,
+                now + 2,
+                tick,
+            );
+            if f.iter().any(|x| {
+                x.check == CheckType::KillAura && x.force_cancel && x.detail_en.contains("AutoBlock")
+            }) {
+                caught = true;
+            }
+        }
+        assert!(
+            caught,
+            "same-tick 1.8.9 C08(SwordBlock) -> C02(Attack) must be caught by AB-1"
+        );
+    }
+
+    #[test]
+    fn aim_track_noisy_human_and_aim_reversal_self_strafe_zero_fp_and_cinematic_hardening() {
+        let vic_loc0 = Location::new(0.5, 64.0, 3.0, 180.0, 0.0, true);
+        let vic_aabb0 = Aabb::from_player_location(&vic_loc0);
+
+        // 1. Legit noisy human tracking (`σ ≈ 0.80°/tick` around true bearing on moving victim,
+        //    mixing occasional tight matches with realistic human velocity noise) -> 0 Aim-Track FP!
+        let mut human = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        human.last_switch_target = Some((EntityId(130), vic_aabb0, 1, 1_000));
+        let noise_deg: [f64; 16] = [
+            0.00, 0.15, -0.05, 0.90, -0.20, 0.05, 0.65, -0.20,
+            -0.10, -1.30, -0.75, -0.55, -1.45, -0.40, -0.85, -1.10,
+        ];
+        let mut prev_y = 0.0_f32;
+        for step in 0..48usize {
+            let now = 1_050 + (step as u64) * 50;
+            human.client_tick_counter = (step as u64) + 1;
+            human.last_attack_ms = now;
+            let vx = -2.0 + ((step % 16) as f64) * 0.25;
+            let mv_loc = Location::new(vx, 64.0, 3.0, 180.0, 0.0, true);
+            let mv_aabb = Aabb::from_player_location(&mv_loc);
+            let vc = mv_aabb.center();
+            let exact_ty = (-(vc.0 - 0.5)).atan2(vc.2 - 0.5).to_degrees();
+            let ny = (exact_ty + noise_deg[step % noise_deg.len()]) as f32;
+            if step == 0 {
+                prev_y = ny;
+            }
+            let h_loc = human.location;
+            let f = analyze_rotation_packet_with_target(
+                &mut human,
+                &h_loc,
+                prev_y,
+                14.0,
+                ny,
+                14.0,
+                now,
+                Some((mv_loc, mv_aabb)),
+            );
+            assert!(
+                f.iter().all(|x| !x.detail_en.contains("Aim-Track")),
+                "legit σ=0.80°/tick noisy human tracking must stay 0 Aim-Track FP at step={step}: {f:?}"
+            );
+            prev_y = ny;
+        }
+
+        // 2. Legit self-strafe A/D switch (attacker alternates left/right while victim either
+        //    reverses simultaneously OR moves steadily in one direction) -> 0 Aim-Reversal FP!
+        let mut strafer = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        strafer.last_switch_target = Some((EntityId(131), vic_aabb0, 1, 5_000));
+        let atk_xs = [0.5_f64, 0.72, 0.94, 0.72, 0.50, 0.72, 0.94, 0.72, 0.50, 0.72];
+        let vic_xs = [0.5_f64, 0.62, 0.74, 0.62, 0.50, 0.62, 0.74, 0.62, 0.50, 0.62];
+        let mut sy_prev = 0.0_f32;
+        for idx in 0..atk_xs.len() {
+            let now = 5_050 + (idx as u64) * 50;
+            strafer.client_tick_counter = (idx as u64) + 1;
+            strafer.last_attack_ms = now;
+            let next_atk_loc = Location::new(atk_xs[idx], 64.0, 0.5, 0.0, 0.0, true);
+            let mv_loc = Location::new(vic_xs[idx], 64.0, 3.0, 180.0, 0.0, true);
+            let mv_aabb = Aabb::from_player_location(&mv_loc);
+            let vc = mv_aabb.center();
+            let ty = (-(vc.0 - next_atk_loc.x))
+                .atan2(vc.2 - next_atk_loc.z)
+                .to_degrees() as f32;
+            if idx == 0 {
+                sy_prev = ty;
+            }
+            let f = analyze_rotation_packet_with_target(
+                &mut strafer,
+                &next_atk_loc,
+                sy_prev,
+                14.0,
+                ty,
+                14.0,
+                now,
+                Some((mv_loc, mv_aabb)),
+            );
+            assert!(
+                f.iter().all(|x| !x.detail_en.contains("Aim-Reversal")),
+                "legit attacker A/D strafe switch must stay 0 Aim-Reversal FP at idx={idx}: {f:?}"
+            );
+            strafer.prev_location = Some(strafer.location);
+            strafer.location = next_atk_loc;
+            sy_prev = ty;
+        }
+        assert_eq!(
+            strafer.aim_reversal_buffer, 0.0,
+            "attacker A/D strafe switches must never accumulate aim_reversal_buffer"
+        );
+
+        // 2b. Attacker A/D switch while victim moves steadily (+0.10 b/t, NO world-space reversal):
+        //     bearing flips purely due to attacker strafe -> 0 Aim-Reversal FP!
+        let mut strafer2 = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        strafer2.last_switch_target = Some((EntityId(132), vic_aabb0, 1, 8_000));
+        let atk2_xs = [0.5_f64, 0.78, 1.06, 0.78, 0.50, 0.78, 1.06, 0.78, 0.50, 0.78];
+        let mut s2_prev = 0.0_f32;
+        for (idx, &ax) in atk2_xs.iter().enumerate() {
+            let now = 8_050 + (idx as u64) * 50;
+            strafer2.client_tick_counter = (idx as u64) + 1;
+            strafer2.last_attack_ms = now;
+            let next_atk_loc = Location::new(ax, 64.0, 0.5, 0.0, 0.0, true);
+            let mv_loc = Location::new(0.2 + (idx as f64) * 0.10, 64.0, 3.0, 180.0, 0.0, true);
+            let mv_aabb = Aabb::from_player_location(&mv_loc);
+            let vc = mv_aabb.center();
+            let ty = (-(vc.0 - next_atk_loc.x))
+                .atan2(vc.2 - next_atk_loc.z)
+                .to_degrees() as f32;
+            if idx == 0 {
+                s2_prev = ty;
+            }
+            let f = analyze_rotation_packet_with_target(
+                &mut strafer2,
+                &next_atk_loc,
+                s2_prev,
+                14.0,
+                ty,
+                14.0,
+                now,
+                Some((mv_loc, mv_aabb)),
+            );
+            assert!(
+                f.iter().all(|x| !x.detail_en.contains("Aim-Reversal")),
+                "steady-victim attacker A/D switch must stay 0 Aim-Reversal FP at idx={idx}: {f:?}"
+            );
+            strafer2.prev_location = Some(strafer2.location);
+            strafer2.location = next_atk_loc;
+            s2_prev = ty;
+        }
+        assert_eq!(strafer2.aim_reversal_buffer, 0.0);
+
+        // 3. `cinematic_pre_combat_ticks` decays on ANY non-smooth tick (even `< 3.0°`) AND
+        //    bridging does NOT grant cinematic exemption when `cinematic_pre_combat_ticks < 6`!
+        let mut cin_farm = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 20.0, true));
+        cin_farm.cinematic_pre_combat_ticks = 4;
+        cin_farm.client_tick_counter = 1;
+        // Small non-smooth mouse step (0.9° < 3.0°) must still decay `cinematic_pre_combat_ticks`!
+        let _ = analyze_rotation_packet(&mut cin_farm, 0.0, 20.0, 0.9, 20.3, 1_000);
+        assert_eq!(
+            cin_farm.cinematic_pre_combat_ticks, 3,
+            "non-smooth < 3° tick out of combat must decay cinematic_pre_combat_ticks"
+        );
+
+        // Exponential-smoothing Scaffold bot during `in_bridging` (`cinematic_pre_combat_ticks == 0`)
+        // must NOT receive cinematic exemption and must flag `Scaffold (RotGCD)`!
+        let mut scaf_exp = make_player(Location::new(0.5, 64.0, 0.5, -13.7, 75.0, true));
+        scaf_exp.fitted_mouse_q = Some(0.15);
+        scaf_exp.recent_bridge_places = 4;
+        let mut sy = -13.7_f32;
+        let mut scaf_exp_flagged = false;
+        for i in 0..16u64 {
+            let now = 2_000 + i * 50;
+            scaf_exp.client_tick_counter = i + 1;
+            scaf_exp.last_bridge_place_ms = now;
+            let ny = sy + (0.0 - sy) * 0.19;
+            let f = analyze_rotation_packet(&mut scaf_exp, sy, 75.0, ny, 75.0, now);
+            if f.iter()
+                .any(|x| x.check == CheckType::Scaffold && x.detail_en.contains("RotGCD"))
+            {
+                scaf_exp_flagged = true;
+            }
+            sy = ny;
+        }
+        assert!(
+            scaf_exp_flagged,
+            "exponential-smoothing Scaffold bot during bridging must NOT be exempted by cinematic filter"
+        );
+    }
+
+    #[test]
+    fn autoclicker_hardening_zero_fp_and_40_cps_same_ms_rmb_caught() {
+        // 1. Legit bimodal butterfly clicking (`42ms / 78ms ± 5ms`, 140 clicks) -> 0 AutoClicker FP!
+        let mut bf = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        bf.has_received_movement = true;
+        let jitter5: [i64; 10] = [-4, 3, -1, 5, -3, 2, -5, 4, -2, 1];
+        let mut t = 1_000u64;
+        for i in 0..140usize {
+            let base = if i % 2 == 0 { 42i64 } else { 78i64 };
+            let dt = (base + jitter5[i % jitter5.len()]) as u64;
+            t += dt;
+            bf.client_tick_counter = (t - 1_000) / 50 + 1;
+            bf.last_move_packet_ms = Some(t);
+            let f = record_click_and_check(&mut bf, t, 250);
+            assert!(
+                f.is_empty(),
+                "legit bimodal butterfly clicking (42/78 ± 5ms) must stay 0 AutoClicker FP at i={i}: {f:?}"
+            );
+        }
+
+        // 2. Legit 13.3 CPS human (`75ms ± 8ms` bell-shaped jitter, 160 clicks) -> 0 TickPattern / AutoClicker FP!
+        let mut c13 = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        c13.has_received_movement = true;
+        let jitter8: [i64; 16] = [-4, 2, -7, 6, -1, 3, -12, 9, -2, 4, -5, 1, 14, -3, 0, -5];
+        let mut t13 = 20_000u64;
+        for i in 0..160usize {
+            let dt = (75i64 + jitter8[i % jitter8.len()]) as u64;
+            t13 += dt;
+            c13.client_tick_counter = (t13 - 20_000) / 50 + 1;
+            c13.last_move_packet_ms = Some(t13);
+            let f = record_click_and_check(&mut c13, t13, 250);
+            assert!(
+                f.is_empty(),
+                "legit 13.3 CPS (75 ± 8ms) must stay 0 AutoClicker FP at i={i}: {f:?}"
+            );
+        }
+
+        // 3. Low-ping (15ms) 1.8.9 50ms-quantized clicks (`50 / 100 / 150ms`) -> 0 DuplicateBuckets FP!
+        let mut q18 = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        q18.protocol_version = 47;
+        q18.has_received_movement = true;
+        activate_tx_rtt(&mut q18, 15);
+        let q50_dts: [u64; 10] = [50, 100, 50, 100, 150, 50, 100, 50, 150, 100];
+        let mut tq = 40_000u64;
+        for i in 0..120usize {
+            tq += q50_dts[i % q50_dts.len()];
+            q18.client_tick_counter = (tq - 40_000) / 50 + 1;
+            q18.last_move_packet_ms = Some(tq);
+            let f = record_click_and_check(&mut q18, tq, 250);
+            assert!(
+                f.is_empty(),
+                "low-ping 1.8.9 50ms-quantized clicks must stay 0 DuplicateBuckets FP at i={i}: {f:?}"
+            );
+        }
+
+        // 4. Low-ping 1.21.4 stationary ~10 CPS human (`26x 100ms + 1x 50ms + 1x 150ms`) -> 0 ConstantTickBot FP!
+        let mut st_human = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+        st_human.protocol_version = 769;
+        st_human.has_received_movement = true;
+        activate_tx_rtt(&mut st_human, 15);
+        let mut ts = 60_000u64;
+        for i in 0..42u64 {
+            if i % 10 == 0 {
+                st_human.client_tick_counter += 1;
+                st_human.last_move_packet_ms = Some(ts);
+            }
+            let f = record_click_and_check(&mut st_human, ts, 250);
+            assert!(
+                f.is_empty(),
+                "low-ping 1.21.4 stationary 10-CPS human must stay 0 ConstantTickBot FP at i={i}: {f:?}"
+            );
+            let step = match i % 28 {
+                7 => 50,
+                19 => 150,
+                _ => 100,
+            };
+            ts += step;
+        }
+
+        // 5. Legit 1.8.9 ~18-20 CPS 50ms-quantized bridging (mean ≈ 50ms with occasional same-tick
+        //    double & 2-tick gap -> exercises `!rmb_near_50_multiple` guard) -> 0 RMB FP!
+        let mut bridge = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 75.0, true));
+        bridge.protocol_version = 47;
+        bridge.has_received_movement = true;
+        let bridge_pattern: [u64; 12] = [50, 50, 0, 50, 50, 50, 50, 50, 0, 50, 100, 50];
+        let mut tb = 80_000u64;
+        for i in 0..64usize {
+            tb += bridge_pattern[i % bridge_pattern.len()];
+            bridge.client_tick_counter = (tb - 80_000) / 50 + 1;
+            let f = check_rmb_autoclicker(&mut bridge, tb);
+            assert!(
+                f.is_empty(),
+                "legit 1.8.9 18-CPS 50ms-quantized bridging must stay 0 RMB AutoClicker FP at i={i}: {f:?}"
+            );
+        }
+
+        // 6. 40-CPS same-ms RMB burst bot (2 packets at identical `now_ms` every 50ms tick) -> CAUGHT by RMB-CPS!
+        let mut burst_bot = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 75.0, true));
+        burst_bot.protocol_version = 47;
+        burst_bot.has_received_movement = true;
+        let mut rmb_burst_caught = false;
+        for tick in 1..=70u64 {
+            let now = 100_000 + tick * 50;
+            burst_bot.client_tick_counter = tick;
+            let f1 = check_rmb_autoclicker(&mut burst_bot, now);
+            let f2 = check_rmb_autoclicker(&mut burst_bot, now);
+            if f1.iter().chain(f2.iter()).any(|x| {
+                x.check == CheckType::AutoClicker && x.detail_en.contains("RMB-CPS")
+            }) {
+                rmb_burst_caught = true;
+                break;
+            }
+        }
+        assert!(
+            rmb_burst_caught,
+            "40-CPS same-ms RMB burst bot (2 packets/tick at identical now_ms) must be caught by RMB-CPS"
+        );
+    }
+
+    #[test]
+    fn aim_snap_stop_1_21_4_stationary_1hz_heartbeat_zero_fp_and_truncates_aim_ml() {
+        let mut p = make_player(Location::new(0.5, 64.0, 0.5, -55.0, 0.0, true));
+        p.protocol_version = 769;
+        p.has_received_movement = true;
+        let vic_loc = Location::new(0.5, 64.0, 3.0, 180.0, 0.0, true);
+        let vic_aabb = Aabb::from_player_location(&vic_loc);
+        let p_loc = p.location;
+
+        for round in 0..5u64 {
+            let t_flick = 1_000 + round * 1_500;
+            p.client_tick_counter = round * 2 + 1;
+            p.last_attack_ms = t_flick;
+            p.last_movement_packet_ms = t_flick.saturating_sub(50);
+            p.prev_move_packet_dt_ms = 50;
+            // Legit fast >= 45° flick onto victim -> arms `snap_stop_armed = true`.
+            let f_flick = analyze_rotation_packet_with_target(
+                &mut p,
+                &p_loc,
+                -55.0,
+                0.0,
+                0.0,
+                14.0,
+                t_flick,
+                Some((vic_loc, vic_aabb)),
+            );
+            assert!(f_flick.is_empty());
+            assert!(p.snap_stop_armed);
+            p.aim_ml_ring.mark_pending_attack(false);
+
+            // 1.21.4 stationary 1Hz heartbeat 1000ms later (`idle_rot_gap == true`, `dyaw=0, dpitch=0`):
+            // MUST clear `snap_stop_armed`, stay 0 `Aim-SnapStop` FP, and truncate `aim_ml_ring`!
+            let t_hb = t_flick + 1_000;
+            p.client_tick_counter = round * 2 + 2;
+            p.last_movement_packet_ms = t_flick;
+            p.prev_move_packet_dt_ms = 1_000;
+            let f_hb = analyze_rotation_packet_with_target(
+                &mut p,
+                &p_loc,
+                0.0,
+                14.0,
+                0.0,
+                14.0,
+                t_hb,
+                Some((vic_loc, vic_aabb)),
+            );
+            assert!(
+                f_hb.iter().all(|x| !x.detail_en.contains("Aim-SnapStop")),
+                "1.21.4 1Hz stationary heartbeat after flick must stay 0 Aim-SnapStop FP: {f_hb:?}"
+            );
+            assert!(!p.snap_stop_armed);
+            assert_eq!(p.snap_stop_buffer, 0.0);
+            assert_eq!(
+                p.aim_ml_ring.pending_eval_tick(),
+                None,
+                "idle_rot_gap > 120ms must call aim_ml_ring.mark_truncation()"
+            );
+        }
+    }
+
+    #[test]
+    fn scaffold_snapback_telly_pitch_change_zero_fp_and_86_deg_pitch_down_caught() {
+        // 1. Telly/clutch yaw-only return WITH pitch change (`20° -> 78° -> 35°`, pitch_err=15° > 1.5°) -> 0 FP!
+        let mut telly = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 20.0, true));
+        for round in 0..5u64 {
+            let t0 = 1_000 + round * 400;
+            let tick0 = 10 + round * 6;
+            telly.client_tick_counter = tick0;
+            let _ = analyze_rotation_packet(&mut telly, 0.0, 20.0, 135.0, 78.0, t0);
+            telly.last_bridge_place_ms = t0 + 5;
+            telly.last_bridge_place_tick = tick0;
+            telly.client_tick_counter = tick0 + 1;
+            let f = analyze_rotation_packet(&mut telly, 135.0, 78.0, 0.5, 35.0, t0 + 50);
+            assert!(
+                f.iter().all(|x| !x.detail_en.contains("SnapBack")),
+                "Telly yaw-only return with pitch change must stay 0 Scaffold (SnapBack) FP: {f:?}"
+            );
+        }
+        assert_eq!(telly.scaffold_snapback_buffer, 0.0);
+
+        // 2. Pitch-down `86°` Scaffold snap-back (`20° -> 86° -> 20.4°`) with Vanilla 1.8.9
+        //    `C08`-before-`C03` tick ordering (`last_bridge_place_tick == armed_tick - 1`) -> CAUGHT!
+        let mut scaf = make_player(Location::new(0.5, 64.0, 0.5, 0.0, 20.0, true));
+        let mut caught = false;
+        for round in 0..3u64 {
+            let t0 = 10_000 + round * 400;
+            let tick0 = 20 + round * 6;
+            // C08 arrives BEFORE C03 on tick `tick0`, so `last_bridge_place_tick == tick0 - 1`.
+            scaf.last_bridge_place_ms = t0.saturating_sub(5);
+            scaf.last_bridge_place_tick = tick0 - 1;
+            scaf.client_tick_counter = tick0;
+            // Turn-in looks straight down at `pitch = 86°` (>= 85°) — must STILL arm!
+            let _ = analyze_rotation_packet(&mut scaf, 0.0, 20.0, 135.0, 86.0, t0);
+            assert!(
+                scaf.scaffold_snapback_arm.is_some(),
+                "looking down to 86° on intermediate place tick must still arm scaffold_snapback_arm"
+            );
+            scaf.client_tick_counter = tick0 + 1;
+            let f = analyze_rotation_packet(&mut scaf, 135.0, 86.0, 0.5, 20.4, t0 + 50);
+            if f.iter()
+                .any(|x| x.check == CheckType::Scaffold && x.detail_en.contains("SnapBack"))
+            {
+                caught = true;
+            }
+        }
+        assert!(
+            caught,
+            "pitch-down 86° Scaffold snap-back with 1.8.9 C08-before-C03 ordering must be caught"
         );
     }
 }

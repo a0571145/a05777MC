@@ -6,6 +6,7 @@
 //! compensation, raycast Reach/Hitbox, rotation GCD analysis, and exact tick-based mining.
 
 pub mod aabb;
+pub mod aim_ml;
 pub mod blocks;
 pub mod checks;
 pub mod checks_combat;
@@ -13,6 +14,7 @@ pub mod checks_protocol;
 pub mod checks_world;
 pub mod collision;
 pub mod engine;
+pub mod math_lut;
 pub mod player;
 pub mod prediction;
 pub mod transaction;
@@ -21,6 +23,7 @@ pub use aabb::{
     eye_position, look_vector, resolve_entity_collision, resolve_entity_collision_versioned, Aabb,
     CollisionResult,
 };
+pub use aim_ml::{AimInferenceResult, AimTickSample, AimWindowRing, LocalAimModel};
 pub use blocks::{
     block_collision_heights_for_protocol, block_collision_top_y, block_collision_top_y_for_protocol,
     block_hardness, expected_break_ticks, expected_break_time_ms, is_bouncy_surface, is_climbable,
@@ -35,11 +38,16 @@ pub use checks::{
 };
 pub use collision::{
     block_slipperiness, collect_collision_boxes, is_soul_sand, push_block_collision_boxes,
-    segment_blocked_by_3d_boxes, BoxList, LocalWorldCache,
+    segment_blocked_by_3d_boxes, BoxList, ExemptBlockOverlayLookup, FixedWorldCache,
+    LocalWorldCache, OverlayCacheLookup, RaycastWorldCache, RAYCAST_WORLD_CACHE_CAP,
 };
 pub use engine::{AnticheatEngine, MovementCheckResult};
+pub use math_lut::TrigMode;
 pub use player::{
-    AabbSample, PendingAttackFov, PendingKnockback, PendingScaffoldPlace, PlayerCheckData,
-    MAX_POSITION_HISTORY,
+    AabbSample, ItemUseKind, PendingAttackFov, PendingKnockback, PendingScaffoldPlace,
+    PlayerCheckData, TrackedCombatEntity, MAX_POSITION_HISTORY,
 };
-pub use transaction::{PendingTx, TransactionTracker, TxEvent, TxPongAnomaly, TxPongResult};
+pub use transaction::{
+    ConfirmedTxEvents, EntityPosUpdate, PendingTx, TransactionTracker, TxEvent, TxPongAnomaly,
+    TxPongResult,
+};

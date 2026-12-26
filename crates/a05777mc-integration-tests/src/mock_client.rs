@@ -867,7 +867,17 @@ impl MockMcClient {
     /// Sends a Grim-style transaction pong (`ConfirmTransaction(0, id as i16, true)` on `< 755`,
     /// `Pong(id: i32)` on `1.17+` / `>= 755`).
     pub async fn send_transaction_pong(&mut self, id: i32) -> anyhow::Result<()> {
-        self.send_play(&PlayServerbound::TransactionPong { id })
+        self.send_transaction_pong_with_accepted(id, true).await
+    }
+
+    /// Sends a Grim-style transaction pong with an explicit `accepted` flag
+    /// (`ConfirmTransaction(0, id as i16, accepted)` on `< 755`; `Pong(id: i32)` on `>= 755`).
+    pub async fn send_transaction_pong_with_accepted(
+        &mut self,
+        id: i32,
+        accepted: bool,
+    ) -> anyhow::Result<()> {
+        self.send_play(&PlayServerbound::TransactionPong { id, accepted })
             .await
     }
 

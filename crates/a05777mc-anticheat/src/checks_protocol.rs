@@ -3,26 +3,29 @@
 //! Clean-room Rust implementation inspired by vanilla Minecraft tick/protocol semantics:
 //!
 //! - Exact `50.0ms` vanilla client-tick balance bucket with bounded GC-freeze/WiFi pause credit
-//!   (`1800ms` cap) and gentle `+0.4ms` steady-tick clock-skew leak (protects `+0.5%` fast clocks
-//!   while catching `>= 1.03x` Timer cheats and blocking Blink balance-banking).
+//!   (`1900ms` idle / `900ms` combat-bridging cap) and gentle `+0.4ms` steady-tick clock-skew leak
+//!   (protects `+0.5%` fast clocks while catching `>= 1.03x` Timer cheats and blocking Blink
+//!   balance-banking).
 //! - 1.17+ (`protocol >= 755`) right-click duplicate `PosRot` filter supporting both same-tick
 //!   (`Move -> PosRot`) and inverted start-of-tick (`PosRot -> UseItem -> Move`) vanilla timings
 //!   with zero Timer balance drift while still catching stationary 1.17+ Timer cheats.
 //! - Blink / freeze-burst detector catching unpaused packet floods (`>= 25` packets in `100ms`),
-//!   unpaused moving bursts (`>= 20` position packets in `100ms`), paused moving bursts (`>= 38`),
-//!   instant oversized freeze bursts (`> 2000ms`), and repeated medium freeze bursts (`700..=2000ms`
-//!   buffered at `>= 2.0`).
+//!   unpaused moving bursts (`>= 20` position packets in `100ms`), paused moving bursts (`>= 55`
+//!   idle / `>= 28` combat-bridging), instant oversized freeze bursts (`> 3000ms`), and repeated
+//!   medium freeze bursts (`700..=3000ms` buffered at `>= 1.9`).
 //! - Protocol sanity checks: movement NaN/Inf/bounds/pitch, hotbar slot bounds & buffered
 //!   `DuplicateSlot`, Survival flight-ability spoofing, self-attack, version-aware digging
 //!   status/face validation, block-place face & Shulker-aware cursor validation, transaction pong
-//!   anomalies (`UnknownOrDuplicateId`, `OutOfOrder`, `PingSpoof`), `ClickWindow` bounds &
-//!   active-input `InventoryMove`, `1.8.9–1.20.4` deferred next-move `PostPacket` validation
-//!   (with `1.13+` LWJGL3 `ClickWindow` exemption), and `NoSlow-SprintUse` protocol enforcement.
+//!   anomalies (`UnknownOrDuplicateId`, `OutOfOrder`, `PingSpoof`, `UnacceptedTransaction`),
+//!   `ClickWindow` bounds & active-input `InventoryMove`, `1.8.9–1.20.4` deferred next-move
+//!   `PostPacket` validation (with `1.13+` LWJGL3 `ClickWindow` and `1.17+` right-click
+//!   `PlayerBlockPlacement`/`UseEntityInteract` exemptions), and `NoSlow-SprintUse` /
+//!   `NoSlow-SprintStart` / `NoSlow-PacketCycle` protocol enforcement.
 
 use crate::checks::{dig_status, CheckType};
-use crate::player::PlayerCheckData;
+use crate::player::{ItemUseKind, PlayerCheckData};
 use crate::transaction::TxPongAnomaly;
-use a05777mc_types::{Location, ServerLanguage};
+use a05777mc_types::{GameMode, Location, ServerLanguage};
 use std::collections::VecDeque;
 use uuid::Uuid;
 
@@ -40,8 +43,12 @@ pub const TIMER_TRIGGER_BALANCE_MS: f64 = 220.0;
 pub const TIMER_DRAIN_MS: f64 = 140.0;
 /// Minimum inter-packet silence (ms) recognized as a client GC freeze or network stall.
 pub const TIMER_PAUSE_GAP_MS: u64 = 150;
-/// Hard cap on accumulated GC-freeze / WiFi-RTO / TCP-relay pause credit (ms), blocking multi-second Blink banking.
+/// Hard cap on accumulated GC-freeze / WiFi-RTO / TCP-relay pause credit (ms) while idle / lobby /
+/// post-teleport, blocking multi-second Blink banking while preserving HK TCP-relay tolerance.
 pub const TIMER_MAX_PAUSE_CREDIT_MS: f64 = 1900.0;
+/// Tighter pause credit cap (ms) enforced during active combat, bridging, or knockback windows
+/// so combat Blink stalls cannot bank > 900ms of catch-up bursts.
+pub const TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS: f64 = 900.0;
 /// Maximum uncredited RTT-drop spillover (ms) tolerated at the tail of a pause-covered burst
 /// before Blink's unpaused packet-count check engages (`timer_balance_ms` still charges every ms).
 const BLINK_PAUSE_TAIL_JITTER_MS: f64 = 150.0;
@@ -57,7 +64,9 @@ const TIMER_CLOCK_SKEW_LEAK_MS: f64 = 0.4;
 
 /// First protocol version (`1.13`) with LWJGL3 render-frame input polling and underwater swimming.
 pub const PROTO_1_13: i32 = 393;
-/// Minimum protocol version (`1.17`) where vanilla emits duplicate `PosRot` on right-click.
+/// Minimum protocol version (`1.17`) where vanilla emits a synthetic `PosRot` immediately before
+/// right-click `UseItem` / `BlockPlace` / `UseEntityInteract` (enabling the duplicate `PosRot`
+/// Timer filter and exempting `PlayerBlockPlacement` / `UseEntityInteract` from legacy `PostPacket`).
 pub const PROTO_1_17: i32 = 755;
 /// First protocol version (`1.20.5`) where vanilla packet ordering changed (`PostPacket` exempt).
 pub const PROTO_1_20_5: i32 = 766;
@@ -81,8 +90,10 @@ pub const BLINK_WINDOW_MS: u64 = 100;
 pub const BLINK_MAX_PACKETS_IN_WINDOW: usize = 25;
 /// Position-bearing packet count inside [`BLINK_WINDOW_MS`] without pause credit that triggers Blink.
 pub const BLINK_MAX_MOVING_PACKETS_IN_WINDOW: usize = 20;
-/// Position-bearing packet count inside [`BLINK_WINDOW_MS`] that triggers Blink even under pause credit.
+/// Position-bearing packet count inside [`BLINK_WINDOW_MS`] that triggers Blink even under idle pause credit.
 const BLINK_MAX_PAUSED_MOVING_PACKETS_IN_WINDOW: usize = 55;
+/// Tighter paused moving packet cap inside [`BLINK_WINDOW_MS`] enforced during active combat/bridging/KB.
+const BLINK_ACTIVE_MAX_PAUSED_MOVING_PKTS: usize = 28;
 /// Accumulated excess burst tick-time (ms) triggering instant zero-buffer Blink detection.
 pub const BLINK_MAX_BURST_EXCESS_MS: f64 = 3000.0;
 /// Lower bound (ms) of medium uncredited burst excess tracked in `blink_burst_buffer` (requires repeated bursts).
@@ -139,6 +150,24 @@ const NOSLOW_MIN_USE_MS: u64 = 150;
 const NOSLOW_CONSUMABLE_TICKS: u64 = 32;
 /// Accumulated `noslow_proto_buffer` threshold triggering `Speed (NoSlow-SprintUse)`.
 const NOSLOW_TRIGGER_BUFFER: f64 = 3.0;
+/// Minimum item-use duration (ms) before a `StartSprinting` packet flags `NoSlow-SprintStart`.
+const NOSLOW_SPRINT_START_MIN_USE_MS: u64 = 50;
+/// Accumulated `noslow_cycle_buffer` threshold triggering `Speed (NoSlow-SprintStart)`.
+const NOSLOW_SPRINT_START_TRIGGER_BUFFER: f64 = 2.0;
+/// Reset value for `noslow_cycle_buffer` after emitting `Speed (NoSlow-SprintStart)`.
+const NOSLOW_SPRINT_START_RESET_BUFFER: f64 = 1.0;
+/// Minimum item-use pulse duration (ms) classified as a short-window `NoSlow-PacketCycle`.
+const NOSLOW_CYCLE_MIN_USE_MS: u64 = 40;
+/// Maximum item-use pulse duration (ms) classified as a short-window `NoSlow-PacketCycle`.
+const NOSLOW_CYCLE_MAX_USE_MS: u64 = 220;
+/// Minimum horizontal speed (blocks/tick) during a sprint-maintained item-use pulse to count as `NoSlow-PacketCycle`.
+const NOSLOW_CYCLE_MIN_HORIZ_SPEED: f64 = 0.18;
+/// Accumulated `noslow_cycle_buffer` threshold triggering `Speed (NoSlow-PacketCycle)`.
+const NOSLOW_CYCLE_TRIGGER_BUFFER: f64 = 4.0;
+/// Amount drained from `noslow_cycle_buffer` when `Speed (NoSlow-PacketCycle)` fires.
+const NOSLOW_CYCLE_DRAIN: f64 = 2.0;
+/// Minimum non-sprinting item-use duration (ms) that decays `noslow_cycle_buffer`.
+const NOSLOW_CYCLE_DECAY_MIN_USE_MS: u64 = 50;
 
 /// Normalized finding produced by protocol, Timer, Blink, or packet-order checks.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +198,10 @@ impl ProtocolFinding {
 /// - If `player.pending_dup_posrot_ms` was recorded within `120ms` (vanilla `1.17–1.20.6`
 ///   start-of-tick `PosRot -> UseItem -> Move` ordering), arms `player.dup_posrot_refund_credit`
 ///   so the immediately following real `Move` (`< 25ms`) credits back `TIMER_TICK_MS`.
+/// - When a synthetic pre-`UseItem` `PosRot` is confirmed (`has_pending` or recently billed dup),
+///   clears `saw_movement_this_tick` and `pending_post_action_ms` so subsequent in-tick
+///   `sendPosition()` packets (`EntityAction`, `PlayerDigging`, `Animation`, etc.) on
+///   `1.17–1.20.4` are never falsely flagged as `PostPacket`.
 #[inline]
 pub fn confirm_dup_posrot_use_item(player: &mut PlayerCheckData, now_ms: u64) {
     player.last_right_click_ms = player.last_right_click_ms.max(now_ms);
@@ -178,11 +211,10 @@ pub fn confirm_dup_posrot_use_item(player: &mut PlayerCheckData, now_ms: u64) {
     let has_pending = player
         .pending_dup_posrot_ms
         .is_some_and(|ts| now_ms.saturating_sub(ts) <= DUP_POSROT_CONFIRM_WINDOW_MS);
+    let had_billed = player.last_dup_posrot_billed_ms > 0
+        && now_ms.saturating_sub(player.last_dup_posrot_billed_ms) <= DUP_POSROT_CONFIRM_WINDOW_MS;
 
-    if player.last_dup_posrot_billed_ms > 0
-        && now_ms.saturating_sub(player.last_dup_posrot_billed_ms) <= DUP_POSROT_CONFIRM_WINDOW_MS
-        && player.last_dup_posrot_billed_delta > 0.0
-    {
+    if had_billed && player.last_dup_posrot_billed_delta > 0.0 {
         player.timer_balance_ms = (player.timer_balance_ms - player.last_dup_posrot_billed_delta)
             .max(TIMER_INITIAL_BALANCE_MS);
         player.last_dup_posrot_billed_ms = 0;
@@ -193,6 +225,11 @@ pub fn confirm_dup_posrot_use_item(player: &mut PlayerCheckData, now_ms: u64) {
 
     if has_pending {
         player.dup_posrot_refund_credit = true;
+    }
+
+    if has_pending || had_billed {
+        player.saw_movement_this_tick = false;
+        player.pending_post_action_ms = None;
     }
 }
 
@@ -340,8 +377,37 @@ pub fn check_timer(
         player.timer_pause_credit_expires_ms = 0;
     }
 
+    // Contextual Blink tightening: keep 1900ms / 55-pkt tolerance for idle/lobby/post-TP TCP relay
+    // stalls, while tightening pause credit to 900ms and paused moving bursts to 28 pkts during
+    // active combat, bridging, or knockback windows.
+    let combat_or_bridging =
+        (player.last_attack_ms > 0 && now_ms.saturating_sub(player.last_attack_ms) <= 3_500)
+            || (player.last_bridge_place_ms > 0
+                && now_ms.saturating_sub(player.last_bridge_place_ms) <= 2_500)
+            || player.kb_grace_ticks > 0
+            || !player.pending_knockbacks.is_empty();
+    let pause_cap = if combat_or_bridging {
+        TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS
+    } else {
+        TIMER_MAX_PAUSE_CREDIT_MS
+    };
+    let paused_moving_cap = if combat_or_bridging {
+        BLINK_ACTIVE_MAX_PAUSED_MOVING_PKTS
+    } else {
+        BLINK_MAX_PAUSED_MOVING_PACKETS_IN_WINDOW
+    };
+    // Clamp pre-banked idle credit when entering combat/bridging, without retroactively
+    // destroying legitimately earned pause credit while an idle burst is already draining.
+    if combat_or_bridging
+        && player.timer_pause_burst_covered_ms == 0.0
+        && player.timer_pause_credit_ms > pause_cap
+    {
+        player.timer_pause_credit_ms = pause_cap;
+    }
+
     let mut pause_credit_covered = false;
     let prev_balance = player.timer_balance_ms;
+    let prev_uncredited_burst_ms = player.timer_uncredited_burst_ms;
 
     // 3. Exact 50.0ms vanilla baseline with bounded non-double-dipping pause credit,
     //    inverted 1.17+ duplicate PosRot refund credit, and +0.4ms steady clock-skew leak.
@@ -351,9 +417,8 @@ pub fn check_timer(
         player.timer_balance_ms =
             (player.timer_balance_ms + delta).clamp(TIMER_BALANCE_MIN_MS, TIMER_BALANCE_MAX_MS);
     } else if elapsed >= TIMER_PAUSE_GAP_MS {
-        let credit = ((elapsed - 50) as f64).min(TIMER_MAX_PAUSE_CREDIT_MS);
-        player.timer_pause_credit_ms =
-            (player.timer_pause_credit_ms + credit).min(TIMER_MAX_PAUSE_CREDIT_MS);
+        let credit = ((elapsed - 50) as f64).min(pause_cap);
+        player.timer_pause_credit_ms = (player.timer_pause_credit_ms + credit).min(pause_cap);
         player.timer_pause_credit_expires_ms = now_ms.saturating_add(TIMER_PAUSE_CREDIT_TTL_MS);
         player.timer_pause_burst_covered_ms = 0.0;
         player.timer_uncredited_burst_ms = 0.0;
@@ -423,8 +488,11 @@ pub fn check_timer(
     //    (a) >= 25 movement packets in 100ms without pause credit covering the burst, OR
     //    (b) > 3000ms accumulated excess burst tick-time (instant trigger), OR
     //    (c) repeated uncredited (`!pause_covers`) 700..=3000ms burst episodes (`blink_burst_buffer >= 1.9`), OR
-    //    (d) moving burst: >= 20 position packets in 100ms when unpaused, or >= 55 (or
-    //        `blink_burst_buffer >= 1.9`) while pause credit covers the catch-up.
+    //    (d) moving burst: >= 20 position packets in 100ms when unpaused (no pause coverage), or
+    //        >= `paused_moving_cap` (55 idle / 28 combat-bridging; or `>= 20` with
+    //        `blink_burst_buffer >= 1.9`) when backed by pause credit (prevents a single 1150ms
+    //        HK TCP-relay RTO stall during combat from firing zero-buffer Blink while still
+    //        catching repeated combat Blinks and single >= 28-pkt combat Blinks immediately).
     let (count_100ms, burst_excess_ms) =
         inspect_blink_window(&player.move_tick_timestamps_ms, now_ms);
     if !dup_posrot_credited
@@ -440,11 +508,14 @@ pub fn check_timer(
         || pause_tail_grace
         || (player.timer_pause_credit_ms > 0.0 && now_ms <= player.timer_pause_credit_expires_ms);
     let in_burst_tick = !dup_posrot_credited && elapsed < 35;
+    let crossed_pause_tail = player.timer_pause_burst_covered_ms > 0.0
+        && prev_uncredited_burst_ms <= BLINK_PAUSE_TAIL_JITTER_MS
+        && player.timer_uncredited_burst_ms > BLINK_PAUSE_TAIL_JITTER_MS;
     let crossed_soft_blink = in_burst_tick
         && !pause_covers
         && count_100ms >= 4
         && (BLINK_SOFT_BURST_EXCESS_MS..=BLINK_MAX_BURST_EXCESS_MS).contains(&burst_excess_ms)
-        && prev_burst_excess_ms < BLINK_SOFT_BURST_EXCESS_MS;
+        && (prev_burst_excess_ms < BLINK_SOFT_BURST_EXCESS_MS || crossed_pause_tail);
     if crossed_soft_blink {
         player.blink_burst_buffer = (player.blink_burst_buffer + 1.0).min(10.0);
     } else if (40..TIMER_PAUSE_GAP_MS).contains(&elapsed)
@@ -460,10 +531,11 @@ pub fn check_timer(
     let oversized_burst = in_burst_tick && burst_excess_ms > BLINK_MAX_BURST_EXCESS_MS;
     let soft_blink_triggered =
         crossed_soft_blink && player.blink_burst_buffer >= BLINK_BURST_TRIGGER_BUFFER;
+    let pause_backed = pause_covers || player.timer_pause_burst_covered_ms > 0.0;
     let moving_burst = in_burst_tick
         && has_position
-        && if pause_covers {
-            count_100ms >= BLINK_MAX_PAUSED_MOVING_PACKETS_IN_WINDOW
+        && if pause_backed {
+            count_100ms >= paused_moving_cap
                 || (count_100ms >= BLINK_MAX_MOVING_PACKETS_IN_WINDOW
                     && player.blink_burst_buffer >= BLINK_BURST_TRIGGER_BUFFER)
         } else {
@@ -726,6 +798,13 @@ pub fn check_transaction_anomaly(anomaly: &TxPongAnomaly) -> Option<ProtocolFind
             ),
             force_cancel: false,
         }),
+        TxPongAnomaly::UnacceptedTransaction(id) => Some(ProtocolFinding {
+            check: CheckType::BadPackets,
+            vl: 2.0,
+            detail_en: format!("Unaccepted transaction pong (id={id}, accepted=false)"),
+            detail_zh: format!("事务确认包被客户端拒绝 (id={id}, accepted=false)"),
+            force_cancel: false,
+        }),
     }
 }
 
@@ -832,21 +911,33 @@ pub fn check_inventory_click_bad_packets(
 /// [`resolve_pending_post_packet_on_move`].
 ///
 /// Vanilla `1.8.9–1.20.4` clients send action packets (`UseEntity`, `EntityAction`,
-/// `HeldItemChange`, `Animation`) *before* the tick's movement packet, except `ClickWindow`
-/// on `1.13+` (`protocol >= 393`) where LWJGL3 `glfwPollEvents()` runs on render frames
-/// legitimately after `tick()`. Deferring buffer increment until the next `Move` arrives
-/// eliminates frame-hitch (`elapsedTicks >= 2`) and WiFi TCP-coalescing false positives.
+/// `HeldItemChange`, `Animation`, `PlayerDigging`, plus `< 1.17` `PlayerBlockPlacement` and
+/// `UseEntityInteract`, and `< 1.13` `ClickWindow`) *before* the tick's movement packet:
+/// - `ClickWindow` is exempt on `1.13+` (`protocol >= 393`) where LWJGL3 `glfwPollEvents()` runs
+///   on render frames legitimately after `tick()`.
+/// - `PlayerBlockPlacement` and `UseEntityInteract` are exempt on `1.17+` (`protocol >= 755`)
+///   because vanilla `1.17–1.20.4` `useItem` emits a synthetic `PosRot` immediately before
+///   right-click placement / entity interaction.
+/// - `PlayerDigging` and `EntityAction` remain enforced across all `< 1.20.5` (`< 766`) clients.
+///
+/// Deferring buffer increment until the next `Move` arrives eliminates frame-hitch
+/// (`elapsedTicks >= 2`) and WiFi TCP-coalescing false positives.
 pub fn check_post_packet(
     player: &mut PlayerCheckData,
     now_ms: u64,
     protocol: i32,
     packet_name: &'static str,
 ) -> Option<ProtocolFinding> {
-    if protocol >= PROTO_1_20_5 {
+    if protocol >= PROTO_1_20_5 || player.protocol_version >= PROTO_1_20_5 {
         return None;
     }
     if packet_name == "ClickWindow"
         && (protocol >= PROTO_1_13 || player.protocol_version >= PROTO_1_13)
+    {
+        return None;
+    }
+    if matches!(packet_name, "PlayerBlockPlacement" | "UseEntityInteract")
+        && (protocol >= PROTO_1_17 || player.protocol_version >= PROTO_1_17)
     {
         return None;
     }
@@ -944,9 +1035,19 @@ pub fn resolve_pending_post_packet_on_move(
     None
 }
 
+/// Returns `true` on protocol versions where vanilla strictly cancels active sprint when
+/// using an item (`< 1.14` and `1.21.4`; excludes `1.14–1.21.3` MC-152728 & `1.21.5+` 25w04a revert).
+#[inline]
+fn protocol_cancels_sprint_on_item_use(protocol: i32) -> bool {
+    protocol < 477 || protocol == 769
+}
+
 /// Detects protocol-level `NoSlow-SprintUse`: maintaining sprint state while continuously
 /// using an item (eating, drinking, drawing a bow, blocking) for `>= 150ms`.
 ///
+/// Active only on protocol versions where vanilla strictly cancels sprint on item use
+/// (`< 1.14` and `1.21.4`; returns `None` on `1.14–1.21.3` MC-152728 and `1.21.5+` 25w04a
+/// revert where vanilla clients keep `sprinting == true` while slowed to `0.2x`).
 /// Uses `player.noslow_proto_buffer` independently of prediction's `noslow_buffer`, exempts
 /// `1.13+` underwater swimming (`START_SPRINTING` required to hold swim pose), and exempts
 /// the RTT-adjusted 32-tick consume-end transition for consumables.
@@ -954,6 +1055,10 @@ pub fn check_noslow_protocol(
     player: &mut PlayerCheckData,
     now_ms: u64,
 ) -> Option<ProtocolFinding> {
+    if !protocol_cancels_sprint_on_item_use(player.protocol_version) {
+        return None;
+    }
+
     let use_duration_ms = now_ms.saturating_sub(player.using_item_since_ms);
     let underwater_113_swim =
         player.protocol_version >= PROTO_1_13 && player.pred_was_in_water;
@@ -989,6 +1094,128 @@ pub fn check_noslow_protocol(
         }
     } else {
         player.noslow_proto_buffer = (player.noslow_proto_buffer - 0.5).max(0.0);
+    }
+
+    None
+}
+
+/// Detects protocol-level `NoSlow-SprintStart`: receiving `EntityAction(StartSprinting)` while
+/// the player is actively using an item (`player.using_item`).
+///
+/// Vanilla clients cannot initiate sprint while using an item except during `1.13+` underwater
+/// swimming, Creative/Spectator/flying states, the first `< 50ms` packet-ordering boundary, or
+/// the RTT-adjusted `>= 1500ms` 32-tick consumable finish transition.
+pub fn check_noslow_sprint_start(
+    player: &mut PlayerCheckData,
+    now_ms: u64,
+    underwater_113_swim: bool,
+) -> Option<ProtocolFinding> {
+    if !player.using_item
+        || player.exempt
+        || player.exempt_ticks > 0
+        || player.timer_stall_grace_ticks > 0
+    {
+        return None;
+    }
+    let is_creative_or_spectator =
+        player.is_flying || matches!(player.gamemode, GameMode::Creative | GameMode::Spectator);
+    let is_underwater_113 =
+        underwater_113_swim || (player.protocol_version >= PROTO_1_13 && player.pred_was_in_water);
+    if is_underwater_113 || is_creative_or_spectator {
+        return None;
+    }
+
+    let use_dur = now_ms.saturating_sub(player.using_item_since_ms);
+    if use_dur < NOSLOW_SPRINT_START_MIN_USE_MS {
+        return None;
+    }
+
+    let is_consumable =
+        player.last_use_kind == ItemUseKind::Consumable || player.last_using_item_is_consumable;
+    if is_consumable {
+        let rtt_margin =
+            (player.tx_tracker.effective_rtt_ms(player.ping_ms) as u64).saturating_add(100);
+        let finish_cutoff_ms = (NOSLOW_CONSUMABLE_TICKS * 50u64).saturating_sub(rtt_margin);
+        if use_dur >= finish_cutoff_ms {
+            return None;
+        }
+    }
+
+    player.noslow_cycle_buffer = (player.noslow_cycle_buffer + 1.0).min(10.0);
+    if player.noslow_cycle_buffer >= NOSLOW_SPRINT_START_TRIGGER_BUFFER {
+        player.noslow_cycle_buffer = NOSLOW_SPRINT_START_RESET_BUFFER;
+        return Some(ProtocolFinding {
+            check: CheckType::Speed,
+            vl: 2.0,
+            detail_en: format!(
+                "Speed (NoSlow-SprintStart): started sprinting while using item ({use_dur}ms)"
+            ),
+            detail_zh: format!(
+                "使用物品期间重新疾跑 (NoSlow-SprintStart, 持续={use_dur}ms)"
+            ),
+            force_cancel: false,
+        });
+    }
+
+    None
+}
+
+/// Detects short-window `NoSlow-PacketCycle` when an item-use pulse ends (`set_using_item(false)`),
+/// catching hacked clients that rapidly toggle item use every 1–4 ticks (`40..=220ms`) while
+/// maintaining sprint and horizontal speed `> 0.18` blocks/tick to evade the `150ms` sustained
+/// `NoSlow-SprintUse` gate.
+///
+/// Active only on protocol versions where vanilla strictly cancels sprint on item use
+/// (`< 1.14` and `1.21.4`; returns `None` on `1.14–1.21.3` MC-152728 and `1.21.5+` 25w04a revert).
+/// Must be called from `set_using_item(false)` BEFORE resetting `player.using_item`,
+/// `player.using_item_since_ms`, and `player.use_pulse_*`.
+pub fn check_noslow_packet_cycle_on_release(
+    player: &mut PlayerCheckData,
+    now_ms: u64,
+    underwater_113_swim: bool,
+) -> Option<ProtocolFinding> {
+    if !protocol_cancels_sprint_on_item_use(player.protocol_version) {
+        return None;
+    }
+    if !player.using_item
+        || player.exempt
+        || player.exempt_ticks > 0
+        || player.timer_stall_grace_ticks > 0
+    {
+        return None;
+    }
+    let is_creative_or_spectator =
+        player.is_flying || matches!(player.gamemode, GameMode::Creative | GameMode::Spectator);
+    let is_underwater_113 =
+        underwater_113_swim || (player.protocol_version >= PROTO_1_13 && player.pred_was_in_water);
+    let use_dur = now_ms.saturating_sub(player.using_item_since_ms);
+
+    if !is_underwater_113
+        && !is_creative_or_spectator
+        && player.use_pulse_kept_sprint
+        && player.use_pulse_move_ticks >= 1
+        && player.use_pulse_max_horiz > NOSLOW_CYCLE_MIN_HORIZ_SPEED
+        && (NOSLOW_CYCLE_MIN_USE_MS..=NOSLOW_CYCLE_MAX_USE_MS).contains(&use_dur)
+    {
+        player.noslow_cycle_buffer = (player.noslow_cycle_buffer + 1.0).min(10.0);
+        if player.noslow_cycle_buffer >= NOSLOW_CYCLE_TRIGGER_BUFFER {
+            player.noslow_cycle_buffer = (player.noslow_cycle_buffer - NOSLOW_CYCLE_DRAIN).max(0.0);
+            return Some(ProtocolFinding {
+                check: CheckType::Speed,
+                vl: 2.0,
+                detail_en: format!(
+                    "Speed (NoSlow-PacketCycle): rapid sprint item-use pulse ({use_dur}ms, ticks={}, speed={:.3})",
+                    player.use_pulse_move_ticks, player.use_pulse_max_horiz
+                ),
+                detail_zh: format!(
+                    "高频使用物品保疾跑循环 (NoSlow-PacketCycle, 持续={use_dur}ms, ticks={}, 速度={:.3})",
+                    player.use_pulse_move_ticks, player.use_pulse_max_horiz
+                ),
+                force_cancel: false,
+            });
+        }
+    } else if !player.use_pulse_kept_sprint && use_dur >= NOSLOW_CYCLE_DECAY_MIN_USE_MS {
+        player.noslow_cycle_buffer = (player.noslow_cycle_buffer - 0.5).max(0.0);
     }
 
     None
@@ -1064,7 +1291,6 @@ fn inspect_blink_window(timestamps: &VecDeque<u64>, now_ms: u64) -> (usize, f64)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a05777mc_types::GameMode;
 
     fn make_player(protocol: i32) -> PlayerCheckData {
         let mut p = PlayerCheckData::new(
@@ -1106,7 +1332,7 @@ mod tests {
         }
         p.timer_balance_ms = 0.0;
 
-        // 700ms GC freeze silence -> grants 650ms pause credit (under 1800ms cap)
+        // 700ms GC freeze silence -> grants 650ms pause credit (under 1900ms idle cap)
         // without double-dipping balance.
         t += 650; // total gap = 700ms from last packet (t - 50)
         assert!(check_timer(&mut p, t, true, false, 765).is_none());
@@ -1254,15 +1480,15 @@ mod tests {
         assert!(saw_timer, "slow-timer-then-burst must trip balance Timer");
         assert!(saw_blink, "25+ unpaused packets in 100ms must trip Blink (vl=3.0)");
 
-        // 2. Oversized 4000ms freeze Blink (> 650ms accumulated burst packets)
+        // 2. Oversized 4000ms freeze Blink (> 3000ms instant excess / >= 55 idle paused pkts)
         let mut b = make_player(769);
         let mut bt = 1000u64;
         assert!(check_timer(&mut b, bt, true, false, 769).is_none());
-        bt += 4000; // 4000ms freeze -> pause credit strictly capped at 600ms!
+        bt += 4000; // 4000ms freeze -> pause credit strictly capped at 1900ms (idle)!
         assert!(check_timer(&mut b, bt, true, false, 769).is_none());
         assert!(
             (b.timer_pause_credit_ms - TIMER_MAX_PAUSE_CREDIT_MS).abs() < 1e-6,
-            "pause credit must be capped at 600ms, got {}",
+            "pause credit must be capped at 1900ms (idle), got {}",
             b.timer_pause_credit_ms
         );
         let mut saw_oversized_blink = false;
@@ -1279,7 +1505,7 @@ mod tests {
         }
         assert!(
             saw_oversized_blink,
-            "4000ms freeze followed by 60-packet burst (>2500ms) must trigger Blink"
+            "4000ms freeze followed by 60-packet burst (>3000ms / >=55 pkts) must trigger Blink"
         );
     }
 
@@ -1573,7 +1799,7 @@ mod tests {
             );
         }
 
-        // 1b. Balance-banking Blink: 2500ms freeze + 50-packet burst (>2000ms excess / >=38 pkts) -> BLOCKED!
+        // 1b. Balance-banking Blink: 2500ms freeze + 50-packet burst (>1900ms credit cap + tail grace) -> BLOCKED!
         let mut blink = make_player(769);
         assert!(check_timer(&mut blink, 1000, true, false, 769).is_none());
         let mut bt = 3500u64;
@@ -1592,7 +1818,7 @@ mod tests {
         }
         assert!(
             caught_blink,
-            "2500ms pause + 50-packet moving Blink burst (>2000ms excess / >=38 pkts) must be caught"
+            "2500ms pause + 50-packet moving Blink burst (>1900ms credit cap + tail grace) must be caught"
         );
 
         // 2. 1.17+ right-click stationary packet flood (>4 dups in one tick) MUST NOT re-arm skip budget
@@ -2018,7 +2244,7 @@ mod tests {
             "repeated uncredited (!pause_covers) soft Blink bursts must still trigger Blink"
         );
 
-        // 3. Single 2500ms Blink freeze (> 2000ms pause credit cap) -> STILL FLAGGED immediately!
+        // 3. Single 2500ms Blink freeze (> 1900ms idle pause credit cap) -> STILL FLAGGED immediately!
         let mut big = make_player(765);
         let mut bt = 1000u64;
         assert!(check_timer(&mut big, bt, true, false, 765).is_none());
@@ -2230,8 +2456,8 @@ mod tests {
 
     #[test]
     fn c5_noslow_consume_end_and_1_13_underwater_swim_zero_fp() {
-        // 1. 32-tick consumable finish transition (ping=80ms -> cutoff = 1600 - 230 = 1370ms) -> 0 FP!
-        let mut eat = make_player(765);
+        // 1. 32-tick consumable finish transition on 1.21.4 (769, ping=80ms -> cutoff = 1370ms) -> 0 FP!
+        let mut eat = make_player(769);
         eat.ping_ms = 80;
         eat.using_item = true;
         eat.sprinting = true;
@@ -2253,8 +2479,8 @@ mod tests {
         assert_eq!(f_mid.check, CheckType::Speed);
         assert_eq!(eat.noslow_buffer, 0.0);
 
-        // 2. 1.13+ underwater swim-eating -> 0 FP!
-        for proto in [393, 765] {
+        // 2. 1.13+ underwater swim-eating on sprint-cancelling versions (1.13 & 1.21.4) -> 0 FP!
+        for proto in [393, 769] {
             let mut swim = make_player(proto);
             swim.using_item = true;
             swim.sprinting = true;
@@ -2332,5 +2558,528 @@ mod tests {
         assert!(is_confirmed_dup_posrot_followup(&p, 1_002));
         assert!(is_confirmed_dup_posrot_followup(&p, 1_024));
         assert!(!is_confirmed_dup_posrot_followup(&p, 1_025));
+    }
+
+    #[test]
+    fn unaccepted_transaction_pong_flags_bad_packets() {
+        let f = check_transaction_anomaly(&TxPongAnomaly::UnacceptedTransaction(-42))
+            .expect("UnacceptedTransaction(-42) must flag BadPackets");
+        assert_eq!(f.check, CheckType::BadPackets);
+        assert!((f.vl - 2.0).abs() < 1e-9);
+        assert!(!f.force_cancel);
+        assert_eq!(
+            f.detail_en,
+            "Unaccepted transaction pong (id=-42, accepted=false)"
+        );
+        assert_eq!(
+            f.detail_zh,
+            "事务确认包被客户端拒绝 (id=-42, accepted=false)"
+        );
+    }
+
+    #[test]
+    fn contextual_blink_idle_1500ms_zero_fp_and_combat_bridging_tightened() {
+        // 1. Out-of-combat 1500ms HK TCP-relay stall + 30 catch-up packets -> 0 FP!
+        let mut idle = make_player(769);
+        let mut t = 1_000u64;
+        assert!(check_timer(&mut idle, t, true, false, 769).is_none());
+        idle.timer_balance_ms = 0.0;
+        t += 1_500; // 1500ms stall -> 1450ms credit (under 1900ms idle cap)
+        assert!(check_timer(&mut idle, t, true, false, 769).is_none());
+        assert!(
+            (idle.timer_pause_credit_ms - 1_450.0).abs() < 1e-6,
+            "idle 1500ms stall should earn 1450ms pause credit, got {}",
+            idle.timer_pause_credit_ms
+        );
+        for i in 0..30 {
+            t += 1;
+            let res = check_timer(&mut idle, t, true, false, 769);
+            assert!(
+                res.is_none(),
+                "out-of-combat 1500ms stall catch-up false-flagged at pkt #{i}: {res:?}"
+            );
+        }
+
+        // 2. Active-combat 1200ms stall + 30-packet dump -> credit clamped to 900ms & flags Timer (Blink)!
+        let mut combat = make_player(47);
+        let mut ct = 10_000u64;
+        assert!(check_timer(&mut combat, ct, true, false, 47).is_none());
+        combat.timer_balance_ms = 0.0;
+        combat.last_attack_ms = ct; // active combat within 3500ms window
+        ct += 1_200; // 1200ms stall -> credit strictly capped at 900ms!
+        assert!(check_timer(&mut combat, ct, true, false, 47).is_none());
+        assert!(
+            (combat.timer_pause_credit_ms - TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS).abs() < 1e-6,
+            "active-combat pause credit must clamp at 900ms, got {}",
+            combat.timer_pause_credit_ms
+        );
+        let mut saw_combat_blink = false;
+        for _ in 0..30 {
+            ct += 1;
+            if let Some(f) = check_timer(&mut combat, ct, true, false, 47) {
+                if f.detail_en.contains("Blink") {
+                    assert_eq!(f.check, CheckType::Timer);
+                    assert!((f.vl - 3.0).abs() < 1e-9);
+                    saw_combat_blink = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_combat_blink,
+            "active-combat 1200ms stall + 30-packet dump must flag Timer (Blink)"
+        );
+
+        // 3. Active bridging clamps previously banked idle 1900ms credit down to 900ms and
+        //    enforces the tightened 28-packet paused moving burst cap.
+        let mut bridge = make_player(47);
+        let mut bt = 20_000u64;
+        assert!(check_timer(&mut bridge, bt, true, false, 47).is_none());
+        bt += 2_000; // idle stall -> banks full 1900ms
+        assert!(check_timer(&mut bridge, bt, true, false, 47).is_none());
+        assert!((bridge.timer_pause_credit_ms - TIMER_MAX_PAUSE_CREDIT_MS).abs() < 1e-6);
+        bridge.last_bridge_place_ms = bt; // enters active bridging window (<= 2500ms)
+        bt += 1;
+        assert!(check_timer(&mut bridge, bt, true, false, 47).is_none());
+        assert!(
+            bridge.timer_pause_credit_ms <= TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS,
+            "entering bridging must clamp banked idle credit to <= 900ms, got {}",
+            bridge.timer_pause_credit_ms
+        );
+    }
+
+    #[test]
+    fn noslow_sprint_start_and_packet_cycle_short_window_detection() {
+        // 1. NoSlow-SprintStart exemptions (<50ms, underwater 1.13+, Creative, stall grace,
+        //    exempt_ticks, and Consumable finish >= 1500ms) -> 0 FP!
+        let mut p = make_player(765);
+        p.using_item = true;
+        p.using_item_since_ms = 10_000;
+        p.last_use_kind = ItemUseKind::Consumable;
+
+        // Default exempt_ticks == 5 must exempt.
+        assert!(check_noslow_sprint_start(&mut p, 10_200, false).is_none());
+        assert_eq!(p.noslow_cycle_buffer, 0.0);
+
+        p.exempt_ticks = 0;
+        // < 50ms boundary must exempt.
+        assert!(check_noslow_sprint_start(&mut p, 10_049, false).is_none());
+        // Underwater 1.13+ swim must exempt.
+        assert!(check_noslow_sprint_start(&mut p, 10_200, true).is_none());
+        // Timer stall grace must exempt.
+        p.timer_stall_grace_ticks = 2;
+        assert!(check_noslow_sprint_start(&mut p, 10_200, false).is_none());
+        p.timer_stall_grace_ticks = 0;
+        // Creative / Spectator must exempt.
+        p.gamemode = GameMode::Creative;
+        assert!(check_noslow_sprint_start(&mut p, 10_200, false).is_none());
+        p.gamemode = GameMode::Survival;
+        // Consumable finish RTT grace (>= 1500ms at 0 ping) must exempt.
+        assert!(check_noslow_sprint_start(&mut p, 11_500, false).is_none());
+        assert_eq!(p.noslow_cycle_buffer, 0.0);
+
+        // 2. Repeated StartSprinting while using item (>= 50ms) flags Speed (NoSlow-SprintStart)
+        //    on the 2nd attempt and drains buffer to 1.0!
+        assert!(check_noslow_sprint_start(&mut p, 10_080, false).is_none());
+        assert!((p.noslow_cycle_buffer - 1.0).abs() < 1e-9);
+        let f_start = check_noslow_sprint_start(&mut p, 10_130, false)
+            .expect("2nd StartSprinting while using item must flag NoSlow-SprintStart");
+        assert_eq!(f_start.check, CheckType::Speed);
+        assert!((f_start.vl - 2.0).abs() < 1e-9);
+        assert!(!f_start.force_cancel);
+        assert!(f_start.detail_en.contains("Speed (NoSlow-SprintStart)"));
+        assert!((p.noslow_cycle_buffer - 1.0).abs() < 1e-9);
+
+        // 3. Short-window 1-2 tick NoSlow-PacketCycle catches 4 rapid sprint-maintained pulses!
+        let mut cyc = make_player(47);
+        cyc.exempt_ticks = 0;
+        let mut flagged_cycle = None;
+        for pulse in 1..=4u64 {
+            let start = 20_000 + pulse * 300;
+            cyc.using_item = true;
+            cyc.using_item_since_ms = start;
+            cyc.use_pulse_kept_sprint = true;
+            cyc.use_pulse_move_ticks = if pulse % 2 == 0 { 2 } else { 1 };
+            cyc.use_pulse_max_horiz = 0.28;
+            let res = check_noslow_packet_cycle_on_release(&mut cyc, start + 100, false);
+            if pulse < 4 {
+                assert!(res.is_none(), "pulse #{pulse} should buffer before 4.0");
+            } else {
+                flagged_cycle = res;
+            }
+        }
+        let f_cyc = flagged_cycle.expect("4th 1-2 tick sprint item-use pulse must flag PacketCycle");
+        assert_eq!(f_cyc.check, CheckType::Speed);
+        assert!((f_cyc.vl - 2.0).abs() < 1e-9);
+        assert!(!f_cyc.force_cancel);
+        assert!(f_cyc.detail_en.contains("Speed (NoSlow-PacketCycle)"));
+        assert!((cyc.noslow_cycle_buffer - 2.0).abs() < 1e-9);
+
+        // 4. Legitimate non-sprinting item use gets 0 FP and decays noslow_cycle_buffer by 0.5!
+        for pulse in 0..4u64 {
+            let start = 30_000 + pulse * 400;
+            cyc.using_item = true;
+            cyc.using_item_since_ms = start;
+            cyc.use_pulse_kept_sprint = false;
+            cyc.use_pulse_move_ticks = 2;
+            cyc.use_pulse_max_horiz = 0.08;
+            assert!(
+                check_noslow_packet_cycle_on_release(&mut cyc, start + 100, false).is_none(),
+                "legitimate non-sprinting item use must never flag NoSlow-PacketCycle"
+            );
+        }
+        assert_eq!(cyc.noslow_cycle_buffer, 0.0);
+    }
+
+    #[test]
+    fn post_packet_four_new_kinds_version_gating() {
+        // 1. On 1.8.9 (47), ALL 4 new PostPacket kinds must trigger BadPackets (PostPacket).
+        for packet_name in [
+            "PlayerBlockPlacement",
+            "PlayerDigging",
+            "EntityAction",
+            "UseEntityInteract",
+        ] {
+            let mut p = make_player(47);
+            let mut caught = false;
+            for tick in 1..=8u64 {
+                let move_ts = 5_000 + tick * 50;
+                if let Some(f) = resolve_pending_post_packet_on_move(&mut p, move_ts) {
+                    assert_eq!(f.check, CheckType::BadPackets);
+                    assert!(f.detail_en.contains("PostPacket"));
+                    caught = true;
+                    break;
+                }
+                p.client_tick_counter = tick;
+                p.last_movement_packet_ms = move_ts;
+                p.prev_move_packet_dt_ms = 50;
+                p.saw_movement_this_tick = true;
+                assert!(check_post_packet(&mut p, move_ts + 2, 47, packet_name).is_none());
+            }
+            assert!(
+                caught,
+                "1.8.9 (47) PostPacket must flag '{packet_name}' sent right after Move"
+            );
+        }
+
+        // 2. On 1.17+ (755, 765), PlayerBlockPlacement & UseEntityInteract MUST be exempt (0 FP)!
+        for proto in [PROTO_1_17, 765] {
+            for packet_name in ["PlayerBlockPlacement", "UseEntityInteract"] {
+                let mut p = make_player(proto);
+                for tick in 1..=12u64 {
+                    let move_ts = 6_000 + tick * 50;
+                    assert!(
+                        resolve_pending_post_packet_on_move(&mut p, move_ts).is_none(),
+                        "proto={proto} '{packet_name}' must never flag PostPacket"
+                    );
+                    p.client_tick_counter = tick;
+                    p.last_movement_packet_ms = move_ts;
+                    p.prev_move_packet_dt_ms = 50;
+                    p.saw_movement_this_tick = true;
+                    assert!(check_post_packet(&mut p, move_ts + 2, proto, packet_name).is_none());
+                }
+                assert!(resolve_pending_post_packet_on_move(&mut p, 7_000).is_none());
+                assert_eq!(p.post_packet_buffer, 0.0);
+            }
+        }
+
+        // 3. On 1.17 (755) / 1.20.4 (765), PlayerDigging & EntityAction remain enforced,
+        //    while 1.20.5+ (766) exempts them via global >= PROTO_1_20_5 guard.
+        for packet_name in ["PlayerDigging", "EntityAction"] {
+            let mut p755 = make_player(PROTO_1_17);
+            let mut caught_755 = false;
+            for tick in 1..=8u64 {
+                let move_ts = 8_000 + tick * 50;
+                if let Some(f) = resolve_pending_post_packet_on_move(&mut p755, move_ts) {
+                    assert_eq!(f.check, CheckType::BadPackets);
+                    caught_755 = true;
+                    break;
+                }
+                p755.client_tick_counter = tick;
+                p755.last_movement_packet_ms = move_ts;
+                p755.prev_move_packet_dt_ms = 50;
+                p755.saw_movement_this_tick = true;
+                assert!(check_post_packet(&mut p755, move_ts + 2, PROTO_1_17, packet_name).is_none());
+            }
+            assert!(
+                caught_755,
+                "1.17 (755) PostPacket must still enforce '{packet_name}'"
+            );
+
+            let mut p766 = make_player(PROTO_1_20_5);
+            for tick in 1..=10u64 {
+                let move_ts = 9_000 + tick * 50;
+                assert!(resolve_pending_post_packet_on_move(&mut p766, move_ts).is_none());
+                p766.client_tick_counter = tick;
+                p766.last_movement_packet_ms = move_ts;
+                p766.prev_move_packet_dt_ms = 50;
+                p766.saw_movement_this_tick = true;
+                assert!(check_post_packet(&mut p766, move_ts + 2, PROTO_1_20_5, packet_name).is_none());
+            }
+            assert_eq!(p766.post_packet_buffer, 0.0);
+        }
+    }
+
+    #[test]
+    fn noslow_mc_152728_and_25w04a_protocol_gating() {
+        // 1. MC-152728 (1.14–1.21.3: 477..=768) & 25w04a revert (1.21.5+: >= 770):
+        //    unmodified vanilla clients keep sprinting=true while using an item -> 0 FP for
+        //    BOTH NoSlow-SprintUse and NoSlow-PacketCycle, while NoSlow-SprintStart stays active.
+        for proto in [477, 765, 768, 770, 779] {
+            assert!(!protocol_cancels_sprint_on_item_use(proto));
+
+            let mut eat = make_player(proto);
+            eat.using_item = true;
+            eat.sprinting = true;
+            eat.using_item_since_ms = 10_000;
+            for i in 0..8u64 {
+                assert!(
+                    check_noslow_protocol(&mut eat, 10_200 + i * 50).is_none(),
+                    "proto={proto} vanilla sprint-eating must not flag NoSlow-SprintUse"
+                );
+            }
+            assert_eq!(eat.noslow_proto_buffer, 0.0);
+
+            let mut pulse = make_player(proto);
+            pulse.exempt_ticks = 0;
+            for p_idx in 1..=6u64 {
+                let start = 20_000 + p_idx * 300;
+                pulse.using_item = true;
+                pulse.using_item_since_ms = start;
+                pulse.use_pulse_kept_sprint = true;
+                pulse.use_pulse_move_ticks = 2;
+                pulse.use_pulse_max_horiz = 0.28;
+                assert!(
+                    check_noslow_packet_cycle_on_release(&mut pulse, start + 100, false).is_none(),
+                    "proto={proto} sprint-pulsing must not flag NoSlow-PacketCycle"
+                );
+            }
+            assert_eq!(pulse.noslow_cycle_buffer, 0.0);
+
+            // Active StartSprinting during item use STILL flags NoSlow-SprintStart on ALL versions.
+            let mut ss = make_player(proto);
+            ss.exempt_ticks = 0;
+            ss.using_item = true;
+            ss.using_item_since_ms = 30_000;
+            assert!(check_noslow_sprint_start(&mut ss, 30_100, false).is_none());
+            let f_ss = check_noslow_sprint_start(&mut ss, 30_150, false)
+                .expect("NoSlow-SprintStart must remain active on all versions");
+            assert_eq!(f_ss.check, CheckType::Speed);
+            assert!(f_ss.detail_en.contains("NoSlow-SprintStart"));
+        }
+
+        // 2. Pre-1.14 (1.8.9 = 47, 1.13 = 393) & 1.21.4 (769) where vanilla strictly cancels
+        //    sprint on item use -> STILL flag BOTH NoSlow-SprintUse and NoSlow-PacketCycle!
+        for proto in [47, 393, 769] {
+            assert!(protocol_cancels_sprint_on_item_use(proto));
+
+            let mut eat = make_player(proto);
+            eat.using_item = true;
+            eat.sprinting = true;
+            eat.using_item_since_ms = 10_000;
+            assert!(check_noslow_protocol(&mut eat, 10_200).is_none());
+            assert!(check_noslow_protocol(&mut eat, 10_250).is_none());
+            let f_use = check_noslow_protocol(&mut eat, 10_300)
+                .expect("sprint-cancelling protocol must still flag NoSlow-SprintUse");
+            assert_eq!(f_use.check, CheckType::Speed);
+            assert!(f_use.detail_en.contains("NoSlow-SprintUse"));
+
+            let mut pulse = make_player(proto);
+            pulse.exempt_ticks = 0;
+            let mut flagged = None;
+            for p_idx in 1..=4u64 {
+                let start = 20_000 + p_idx * 300;
+                pulse.using_item = true;
+                pulse.using_item_since_ms = start;
+                pulse.use_pulse_kept_sprint = true;
+                pulse.use_pulse_move_ticks = 2;
+                pulse.use_pulse_max_horiz = 0.28;
+                flagged = check_noslow_packet_cycle_on_release(&mut pulse, start + 100, false);
+            }
+            let f_cyc = flagged.expect("sprint-cancelling protocol must still flag NoSlow-PacketCycle");
+            assert_eq!(f_cyc.check, CheckType::Speed);
+            assert!(f_cyc.detail_en.contains("NoSlow-PacketCycle"));
+        }
+    }
+
+    #[test]
+    fn post_packet_1_20_4_synthetic_pre_use_item_posrot_zero_fp() {
+        // 1. Vanilla 1.20.4 (765): handleKeybinds() sends synthetic PosRot -> UseItem ->
+        //    EntityAction (0ms later in sendPosition()) -> next Move (50ms later) -> 0 PostPacket FP!
+        let mut p = make_player(765);
+        let mut t = 10_000u64;
+        assert!(check_timer(&mut p, t, true, false, 765).is_none());
+        p.timer_balance_ms = 0.0;
+
+        for tick in 1..=15u64 {
+            t += 50;
+            assert!(
+                resolve_pending_post_packet_on_move(&mut p, t).is_none(),
+                "1.20.4 synthetic pre-UseItem PosRot sequence false-flagged PostPacket at tick={tick}"
+            );
+            // Synthetic pre-UseItem stationary PosRot at start of tick T
+            assert!(check_timer(&mut p, t, true, true, 765).is_none());
+            assert_eq!(p.pending_dup_posrot_ms, Some(t));
+            p.client_tick_counter = tick;
+            p.last_movement_packet_ms = t;
+            p.prev_move_packet_dt_ms = 50;
+            p.saw_movement_this_tick = true;
+
+            // UseItem immediately confirms synthetic PosRot and clears PostPacket latch
+            confirm_dup_posrot_use_item(&mut p, t);
+            assert!(!p.saw_movement_this_tick);
+            assert_eq!(p.pending_post_action_ms, None);
+
+            // EntityAction arrives 0ms later (from sendPosition() in the same tick)
+            assert!(check_post_packet(&mut p, t, 765, "EntityAction").is_none());
+            assert_eq!(p.pending_post_action_ms, None);
+        }
+        // Final next Move 50ms later
+        assert!(resolve_pending_post_packet_on_move(&mut p, t + 50).is_none());
+        assert_eq!(p.post_packet_buffer, 0.0);
+
+        // 2. Billed same-tick duplicate PosRot confirmed by UseItem also clears PostPacket latch
+        //    even when `pending_dup_posrot_ms` is absent (`had_billed` path).
+        let mut billed = make_player(765);
+        assert!(check_timer(&mut billed, 20_000, true, false, 765).is_none());
+        billed.timer_balance_ms = 0.0;
+        assert!(check_timer(&mut billed, 20_010, true, true, 765).is_none()); // unconfirmed skip
+        assert!(check_timer(&mut billed, 20_020, true, true, 765).is_none()); // billed dup
+        assert_eq!(billed.last_dup_posrot_billed_ms, 20_020);
+        billed.pending_dup_posrot_ms = None;
+        billed.saw_movement_this_tick = true;
+        billed.pending_post_action_ms = Some(20_020);
+        confirm_dup_posrot_use_item(&mut billed, 20_021);
+        assert!(!billed.saw_movement_this_tick);
+        assert_eq!(billed.pending_post_action_ms, None);
+
+        // 3. Genuine 1.20.4 PostPacket (real Move -> EntityAction 2ms later without UseItem) STILL flags!
+        let mut cheat = make_player(765);
+        let mut caught = false;
+        for tick in 1..=8u64 {
+            let move_ts = 30_000 + tick * 50;
+            if let Some(f) = resolve_pending_post_packet_on_move(&mut cheat, move_ts) {
+                assert_eq!(f.check, CheckType::BadPackets);
+                assert!(f.detail_en.contains("PostPacket"));
+                caught = true;
+                break;
+            }
+            cheat.client_tick_counter = tick;
+            cheat.last_movement_packet_ms = move_ts;
+            cheat.prev_move_packet_dt_ms = 50;
+            cheat.saw_movement_this_tick = true;
+            assert!(check_post_packet(&mut cheat, move_ts + 2, 765, "EntityAction").is_none());
+        }
+        assert!(caught, "genuine 1.20.4 PostPacket EntityAction must still flag");
+    }
+
+    #[test]
+    fn combat_single_1150ms_hk_rto_zero_fp_and_repeated_or_1500ms_blink_caught() {
+        // 1. Single 1150ms (23-packet: 1 stall-ending + 22 catch-up @ 1ms) HK TCP L4 relay RTO
+        //    stall during active combat -> 0 FP (increments blink_burst_buffer instead of vl=3.0).
+        let mut hk = make_player(765);
+        let mut t = 10_000u64;
+        for _ in 0..5 {
+            assert!(check_timer(&mut hk, t, true, false, 765).is_none());
+            t += 50;
+        }
+        hk.timer_balance_ms = 0.0;
+        hk.last_attack_ms = t - 50; // active combat
+
+        // 1150ms stall (23 total packets = 1 stall-ending packet + 22 catch-up packets @ 1ms)
+        t += 1_100; // total elapsed from last pkt (t - 50) = 1150ms -> 900ms combat credit cap
+        assert!(check_timer(&mut hk, t, true, false, 765).is_none());
+        for i in 0..22 {
+            t += 1;
+            let res = check_timer(&mut hk, t, true, false, 765);
+            assert!(
+                res.is_none(),
+                "single 1150ms (23-pkt) HK combat RTO stall false-flagged at pkt #{i}: {res:?}"
+            );
+        }
+        assert!(
+            hk.blink_burst_buffer >= 1.0 && hk.blink_burst_buffer < BLINK_BURST_TRIGGER_BUFFER,
+            "single 1150ms combat stall should buffer 1.0 without instant Blink, got {}",
+            hk.blink_burst_buffer
+        );
+
+        // 2. Repeated 1150ms (23-packet) combat stalls -> flags Timer (Blink, vl=3.0) on 2nd stall!
+        for _ in 0..6 {
+            t += 50;
+            let _ = check_timer(&mut hk, t, true, false, 765);
+        }
+        hk.last_attack_ms = t; // still in active combat
+        t += 1_150;
+        assert!(check_timer(&mut hk, t, true, false, 765).is_none());
+        let mut caught_repeated = false;
+        for _ in 0..22 {
+            t += 1;
+            if let Some(f) = check_timer(&mut hk, t, true, false, 765) {
+                if f.detail_en.contains("Blink") {
+                    assert_eq!(f.check, CheckType::Timer);
+                    assert!((f.vl - 3.0).abs() < 1e-9);
+                    caught_repeated = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            caught_repeated,
+            "repeated 1150ms combat stalls must flag Timer (Blink)"
+        );
+
+        // 3. Single 1500ms (30-packet) combat Blink -> flags Timer (Blink, vl=3.0) immediately!
+        let mut big = make_player(765);
+        let mut bt = 30_000u64;
+        assert!(check_timer(&mut big, bt, true, false, 765).is_none());
+        big.timer_balance_ms = 0.0;
+        big.last_attack_ms = bt;
+        bt += 1_500;
+        assert!(check_timer(&mut big, bt, true, false, 765).is_none());
+        let mut caught_1500 = false;
+        for _ in 0..29 {
+            bt += 1;
+            if let Some(f) = check_timer(&mut big, bt, true, false, 765) {
+                if f.detail_en.contains("Blink") {
+                    assert_eq!(f.check, CheckType::Timer);
+                    assert!((f.vl - 3.0).abs() < 1e-9);
+                    caught_1500 = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            caught_1500,
+            "single 1500ms (30-pkt) combat Blink must flag Timer (Blink) immediately"
+        );
+
+        // 4. Entering combat mid-drain of a pre-combat idle stall must NOT retroactively destroy
+        //    legitimately earned idle pause credit while `timer_pause_burst_covered_ms > 0.0`.
+        let mut mid = make_player(765);
+        let mut mt = 40_000u64;
+        assert!(check_timer(&mut mid, mt, true, false, 765).is_none());
+        mid.timer_balance_ms = 0.0;
+        mt += 1_400; // idle stall -> 1350ms pause credit
+        assert!(check_timer(&mut mid, mt, true, false, 765).is_none());
+        assert!((mid.timer_pause_credit_ms - 1_350.0).abs() < 1e-6);
+        // Drain first 3 packets while still idle -> timer_pause_burst_covered_ms == 147.0 > 0.0
+        for _ in 0..3 {
+            mt += 1;
+            assert!(check_timer(&mut mid, mt, true, false, 765).is_none());
+        }
+        assert!(mid.timer_pause_burst_covered_ms > 0.0);
+        let credit_before_kb = mid.timer_pause_credit_ms;
+        assert!(credit_before_kb > TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS);
+
+        // Enemy hits player mid-drain -> enters combat/KB window, credit must NOT drop to 900ms!
+        mid.kb_grace_ticks = 4;
+        mt += 1;
+        assert!(check_timer(&mut mid, mt, true, false, 765).is_none());
+        assert!(
+            (mid.timer_pause_credit_ms - (credit_before_kb - 49.0)).abs() < 1e-6,
+            "entering combat mid-drain must not retroactively clamp idle pause credit (expected {}, got {})",
+            credit_before_kb - 49.0,
+            mid.timer_pause_credit_ms
+        );
     }
 }

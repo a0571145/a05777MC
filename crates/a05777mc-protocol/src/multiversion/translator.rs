@@ -3361,7 +3361,7 @@ impl VersionTranslator {
                 0x0F => {
                     let window_id = r.read_i8()?;
                     let action_number = r.read_i16()?;
-                    let _accepted = r.read_bool()?;
+                    let accepted = r.read_bool()?;
                     if !r.is_empty() {
                         return Err(ProtocolError::InvalidFrame(format!(
                             "trailing {} bytes in 1.8.9 ConfirmTransaction",
@@ -3371,6 +3371,7 @@ impl VersionTranslator {
                     if window_id == 0 && (-32000..0).contains(&action_number) {
                         return Ok(Some(PlayServerbound::TransactionPong {
                             id: i32::from(action_number),
+                            accepted,
                         }));
                     }
                     return Ok(None);
@@ -3524,7 +3525,7 @@ impl VersionTranslator {
         if ids.confirm_transaction != NO_PACKET_ID && packet_id == ids.confirm_transaction {
             let window_id = r.read_i8()?;
             let action_number = r.read_i16()?;
-            let _accepted = r.read_bool()?;
+            let accepted = r.read_bool()?;
             if !r.is_empty() {
                 return Err(ProtocolError::InvalidFrame(format!(
                     "trailing {} bytes in ConfirmTransaction for {ver}",
@@ -3534,6 +3535,7 @@ impl VersionTranslator {
             if window_id == 0 && (-32000..0).contains(&action_number) {
                 return Ok(Some(PlayServerbound::TransactionPong {
                     id: i32::from(action_number),
+                    accepted,
                 }));
             }
             return Ok(None);
@@ -3547,7 +3549,10 @@ impl VersionTranslator {
                     r.remaining()
                 )));
             }
-            return Ok(Some(PlayServerbound::TransactionPong { id }));
+            return Ok(Some(PlayServerbound::TransactionPong {
+                id,
+                accepted: true,
+            }));
         }
 
         if (ids.chunk_batch_received != NO_PACKET_ID && packet_id == ids.chunk_batch_received)
@@ -3807,9 +3812,9 @@ impl VersionTranslator {
                     });
                 }
                 let face = raw_face as i8;
-                let cx = encode_modern_cursor(r.read_f32()?);
-                let cy = encode_modern_cursor(r.read_f32()?);
-                let cz = encode_modern_cursor(r.read_f32()?);
+                let cx = encode_modern_cursor_xz(r.read_f32()?);
+                let cy = encode_modern_cursor_y(r.read_f32()?);
+                let cz = encode_modern_cursor_xz(r.read_f32()?);
                 let _inside_block = r.read_bool()?;
                 if ver.protocol >= 768 {
                     let _world_border_hit = r.read_bool()?;
@@ -3845,17 +3850,17 @@ impl VersionTranslator {
                 let face = raw_face as i8;
                 let hand = r.read_varint()?;
                 let cx = if ver.protocol >= 315 {
-                    encode_modern_cursor(r.read_f32()?)
+                    encode_modern_cursor_xz(r.read_f32()?)
                 } else {
                     r.read_u8()?
                 };
                 let cy = if ver.protocol >= 315 {
-                    encode_modern_cursor(r.read_f32()?)
+                    encode_modern_cursor_y(r.read_f32()?)
                 } else {
                     r.read_u8()?
                 };
                 let cz = if ver.protocol >= 315 {
-                    encode_modern_cursor(r.read_f32()?)
+                    encode_modern_cursor_xz(r.read_f32()?)
                 } else {
                     r.read_u8()?
                 };
@@ -5880,15 +5885,29 @@ fn encode_teams_modern(
     }
 }
 
-/// Quantizes a `1.11+` (`>= 315`) `PlayerBlockPlacement` float cursor coordinate into `1.8.9`'s
-/// `0..=16` scale (`1.0 -> 16`), encoding non-finite or out-of-range values as `255` so downstream
-/// `BadPackets` validation rejects malformed floats instead of silently clamping them.
+/// Quantizes a `1.11+` (`>= 315`) `PlayerBlockPlacement` float cursor X/Z coordinate into `1.8.9`'s
+/// `0..=16` scale (`1.0 -> 16`), encoding non-finite or out-of-range (`< -0.01` or `> 1.01`) values
+/// as `255` so downstream `BadPackets` validation rejects malformed floats instead of silently
+/// clamping them.
 #[inline]
-fn encode_modern_cursor(f: f32) -> u8 {
+fn encode_modern_cursor_xz(f: f32) -> u8 {
     if !f.is_finite() || !(-0.01..=1.01).contains(&f) {
         255
     } else {
-        (f * 16.0).round().clamp(0.0, 16.0) as u8
+        (f.clamp(0.0, 1.0) * 16.0).round() as u8
+    }
+}
+
+/// Quantizes a `1.11+` (`>= 315`) `PlayerBlockPlacement` float cursor Y coordinate into `1.8.9`'s
+/// `1/16`-block scale (`0..=24`), preserving valid `1.11+` open Shulker Box clicks (`cy` up to
+/// `1.50` -> `24`) while encoding non-finite or out-of-range (`< -0.01` or `> 1.51`) values as
+/// `255` so downstream `BadPackets` validation rejects malformed floats.
+#[inline]
+fn encode_modern_cursor_y(f: f32) -> u8 {
+    if !f.is_finite() || !(-0.01..=1.51).contains(&f) {
+        255
+    } else {
+        (f.clamp(0.0, 1.5) * 16.0).round() as u8
     }
 }
 
@@ -13168,7 +13187,10 @@ mod tests {
                 assert_eq!(
                     tr.decode_play_serverbound(sb.confirm_transaction, &pong_payload)
                         .unwrap(),
-                    Some(PlayServerbound::TransactionPong { id: ping_id }),
+                    Some(PlayServerbound::TransactionPong {
+                        id: ping_id,
+                        accepted: true,
+                    }),
                     "sb pong decode on {ver}"
                 );
 
@@ -13204,7 +13226,10 @@ mod tests {
                 let pong_payload = ping_id.to_be_bytes();
                 assert_eq!(
                     tr.decode_play_serverbound(sb.pong, &pong_payload).unwrap(),
-                    Some(PlayServerbound::TransactionPong { id: ping_id }),
+                    Some(PlayServerbound::TransactionPong {
+                        id: ping_id,
+                        accepted: true,
+                    }),
                     "sb pong decode on {ver}"
                 );
 
@@ -13221,15 +13246,27 @@ mod tests {
 
     #[test]
     fn modern_cursor_quantization_and_confirm_transaction_range() {
-        // 1. Direct helper checks
-        assert_eq!(encode_modern_cursor(0.0), 0);
-        assert_eq!(encode_modern_cursor(0.5), 8);
-        assert_eq!(encode_modern_cursor(1.0), 16);
-        assert_eq!(encode_modern_cursor(1.25), 255);
-        assert_eq!(encode_modern_cursor(-0.5), 255);
-        assert_eq!(encode_modern_cursor(f32::NAN), 255);
-        assert_eq!(encode_modern_cursor(f32::INFINITY), 255);
-        assert_eq!(encode_modern_cursor(f32::NEG_INFINITY), 255);
+        // 1. Direct helper checks (XZ: [-0.01, 1.01] -> 0..=16; Y: [-0.01, 1.51] -> 0..=24)
+        assert_eq!(encode_modern_cursor_xz(0.0), 0);
+        assert_eq!(encode_modern_cursor_xz(0.5), 8);
+        assert_eq!(encode_modern_cursor_xz(1.0), 16);
+        assert_eq!(encode_modern_cursor_xz(1.25), 255);
+        assert_eq!(encode_modern_cursor_xz(-0.5), 255);
+        assert_eq!(encode_modern_cursor_xz(f32::NAN), 255);
+        assert_eq!(encode_modern_cursor_xz(f32::INFINITY), 255);
+        assert_eq!(encode_modern_cursor_xz(f32::NEG_INFINITY), 255);
+
+        assert_eq!(encode_modern_cursor_y(0.0), 0);
+        assert_eq!(encode_modern_cursor_y(0.5), 8);
+        assert_eq!(encode_modern_cursor_y(1.0), 16);
+        assert_eq!(encode_modern_cursor_y(1.25), 20);
+        assert_eq!(encode_modern_cursor_y(1.45), 23);
+        assert_eq!(encode_modern_cursor_y(1.50), 24);
+        assert_eq!(encode_modern_cursor_y(1.60), 255);
+        assert_eq!(encode_modern_cursor_y(-0.5), 255);
+        assert_eq!(encode_modern_cursor_y(f32::NAN), 255);
+        assert_eq!(encode_modern_cursor_y(f32::INFINITY), 255);
+        assert_eq!(encode_modern_cursor_y(f32::NEG_INFINITY), 255);
 
         // 2. Wire PlayerBlockPlacement across 1.12.2 (340), 1.14.4 (498), 1.21.4 (769), 26.3 (777)
         for ver in [
@@ -13284,6 +13321,40 @@ mod tests {
                 "1.0f32 cursor must map to 16 on {ver}"
             );
 
+            // Open Shulker Box click (0.5, 1.45, 0.5) -> (8, 23, 8)
+            let shulker_pkt = tr
+                .decode_play_serverbound(sb.player_block_placement, &build_place(0.5, 1.45, 0.5))
+                .unwrap();
+            assert_eq!(
+                shulker_pkt,
+                Some(PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(10, 64, 10),
+                    face: 1,
+                    held_item: None,
+                    cursor_x: 8,
+                    cursor_y: 23,
+                    cursor_z: 8,
+                }),
+                "1.45f32 shulker cursor_y must map to 23 on {ver}"
+            );
+
+            // Out-of-range cursor_y 1.60f32 -> (8, 255, 8)
+            let oob_y_pkt = tr
+                .decode_play_serverbound(sb.player_block_placement, &build_place(0.5, 1.60, 0.5))
+                .unwrap();
+            assert_eq!(
+                oob_y_pkt,
+                Some(PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(10, 64, 10),
+                    face: 1,
+                    held_item: None,
+                    cursor_x: 8,
+                    cursor_y: 255,
+                    cursor_z: 8,
+                }),
+                "1.60f32 cursor_y must map to 255 on {ver}"
+            );
+
             // Out-of-range 1.25f32 & NaN -> 255
             let oob_pkt = tr
                 .decode_play_serverbound(
@@ -13322,17 +13393,37 @@ mod tests {
                     "action_number={ignored} must be ignored on {ver}"
                 );
             }
-            for accepted in [-32000i16, -1i16] {
-                let [hi, lo] = accepted.to_be_bytes();
+            for action_id in [-32000i16, -1i16] {
+                let [hi, lo] = action_id.to_be_bytes();
                 assert_eq!(
                     tr.decode_play_serverbound(sb.confirm_transaction, &[0, hi, lo, 1])
                         .unwrap(),
                     Some(PlayServerbound::TransactionPong {
-                        id: i32::from(accepted),
+                        id: i32::from(action_id),
+                        accepted: true,
                     }),
-                    "action_number={accepted} must decode as TransactionPong on {ver}"
+                    "action_number={action_id} must decode as TransactionPong on {ver}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn confirm_transaction_preserves_unaccepted_flag() {
+        for ver in [ProtocolVersion::V1_8_9, ProtocolVersion::V1_16_4] {
+            let sb = ver.serverbound_ids();
+            let mut tr = VersionTranslator::new(ver);
+            let action_id: i16 = -42;
+            let [hi, lo] = action_id.to_be_bytes();
+            assert_eq!(
+                tr.decode_play_serverbound(sb.confirm_transaction, &[0, hi, lo, 0])
+                    .unwrap(),
+                Some(PlayServerbound::TransactionPong {
+                    id: i32::from(action_id),
+                    accepted: false,
+                }),
+                "accepted=false must be preserved on {ver}"
+            );
         }
     }
 

@@ -88,32 +88,34 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled` | `bool` | `true` | 基础内置反作弊总开关。 |
+| `enabled` | `bool` | `true` | 内置反作弊总开关（`a05777mc-anticheat`）。 |
 | `alert_permission` | `String` | `"a05777mc.anticheat.alerts"` | 接收实时反作弊警报所需权限节点。 |
-| `bypass_permission` | `String` | `"a05777mc.anticheat.bypass"` | 完全豁免检测的权限节点。 |
-| `vl_decay_interval_secs` | `u64` | `30` | VL 周期衰减间隔秒数。 |
-| `vl_decay_amount` | `f64` | `1.0` | 每次衰减扣减的 VL 值。 |
+| `bypass_permission` | `String` | `"a05777mc.anticheat.bypass"` | 跳过反作弊严格检测的权限节点。 |
+| `vl_decay_interval_secs` | `u64` | `15` | VL 惰性衰减间隔秒数。 |
+| `vl_decay_amount` | `f64` | `1.5` | 每次衰减扣减的 VL 值。 |
 | `lag_compensation_ms` | `u64` | `500` | 战斗延迟补偿回溯窗口毫秒数，内部历史上限 1000 ms。 |
-| `max_ping_for_strict_checks_ms` | `u32` | `250` | 玩家 Ping 超过该值时跳过对抖动敏感的严格判定。 |
+| `max_ping_for_strict_checks_ms` | `u32` | `250` | 玩家 Ping 超过该值时放宽对抖动敏感的回退判定（事务同步类检测保持生效）。 |
 | `auto_kick_enabled` | `bool` | `true` | 设为 `"kick"` 的检测达到 `max_vl` 时是否自动踢出玩家。 |
+| `hide_enemy_health_and_enchants` | `bool` | `false` | 开启后对敌对玩家下行实体元数据（存活血量 → `20.0`、吸收盾 → `0.0`）与装备（耐久 → `0`、堆叠数 → `1`、附魔等级替换为纯发光效果）做防透视伪装，保留自身、队友、生物与队伍皮革染色。 |
+| `disabled_worlds` | `Vec<String>` | `[]` | 跳过反作弊检测的世界名称列表（如建筑大厅）。 |
 
 以下为全部 14 项检测在 `[anticheat.checks.<name>]` 下的默认阈值，均可在 `server.toml` 中覆写，检测原理与局限性见 [ANTICHEAT.md](./ANTICHEAT.md)：
 
 | 检测键 (`<name>`) | `enabled` | `setback_vl` | `max_vl` | `punish_action` |
 | :--- | :--- | :--- | :--- | :--- |
-| `fly` | `true` | `3.0` | `15.0` | `"kick"` |
-| `speed` | `true` | `4.0` | `20.0` | `"setback"` |
-| `nofall` | `true` | `3.0` | `15.0` | `"setback"` |
-| `phase` | `true` | `1.0` | `10.0` | `"setback"` |
-| `timer` | `true` | `5.0` | `15.0` | `"setback"` |
-| `step` | `true` | `2.0` | `12.0` | `"setback"` |
-| `velocity` | `true` | `5.0` | `15.0` | `"alert"` |
+| `fly` | `true` | `5.0` | `25.0` | `"kick"` |
+| `speed` | `true` | `6.0` | `24.0` | `"setback"` |
+| `nofall` | `true` | `5.0` | `20.0` | `"setback"` |
+| `phase` | `true` | `2.0` | `12.0` | `"setback"` |
+| `timer` | `true` | `6.0` | `18.0` | `"setback"` |
+| `step` | `true` | `2.0` | `15.0` | `"setback"` |
+| `velocity` | `true` | `5.0` | `15.0` | `"kick"` |
 | `reach` | `true` | `3.0` | `12.0` | `"cancel"` |
-| `killaura` | `true` | `3.0` | `12.0` | `"kick"` |
+| `killaura` | `true` | `3.0` | `15.0` | `"kick"` |
 | `autoclicker` | `true` | `6.0` | `20.0` | `"cancel"` |
-| `scaffold` | `true` | `3.0` | `12.0` | `"cancel"` |
-| `fastbreak` | `true` | `2.0` | `10.0` | `"cancel"` |
-| `bedfucker` | `true` | `1.0` | `6.0` | `"kick"` |
+| `scaffold` | `true` | `4.0` | `15.0` | `"cancel"` |
+| `fastbreak` | `true` | `2.0` | `12.0` | `"cancel"` |
+| `bedfucker` | `true` | `1.0` | `10.0` | `"kick"` |
 | `badpackets` | `true` | `1.0` | `5.0` | `"kick"` |
 
 ## 2. 官方插件配置文件

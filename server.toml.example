@@ -168,6 +168,10 @@ max_ping_for_strict_checks_ms = 250
 # 当 punish_action = "kick" 的检测项达到 max_vl 时是否自动踢出玩家。
 auto_kick_enabled = true
 
+# 是否对敌对玩家隐藏真实生命值与装备附魔/耐久详情（防显血 / 防透视附魔）。
+# 开启后会将存活敌人的生命值伪装为 20.0、吸收盾伪装为 0.0，并将敌人装备耐久归零、数量归 1、附魔替换为纯发光标记（保留己方、队友、怪物与队伍皮革护甲染色）。
+hide_enemy_health_and_enchants = false
+
 # 各检测项独立开关与阈值配置（punish_action 可选：alert / cancel / setback / kick / ban）
 [anticheat.checks.fly]
 enabled = true
@@ -209,7 +213,7 @@ punish_action = "setback"
 enabled = true
 max_vl = 15.0
 setback_vl = 5.0
-punish_action = "alert"
+punish_action = "kick"
 
 [anticheat.checks.reach]
 enabled = true

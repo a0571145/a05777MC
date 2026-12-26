@@ -191,7 +191,10 @@ pub enum PlayServerbound {
         clicked_item: Slot,
     },
     /// `0x0F` (`< 755` `ConfirmTransaction`) / `Pong` (`1.17+` / `>= 755`) — Grim-style transaction pong.
-    TransactionPong { id: i32 },
+    ///
+    /// `accepted` preserves the wire `accepted` bool on `< 755` (`ConfirmTransaction`), and is
+    /// always `true` on `>= 755` (`Pong`).
+    TransactionPong { id: i32, accepted: bool },
     /// `0x10` — Creative inventory slot assignment.
     CreativeInventoryAction { slot: i16, clicked_item: Slot },
     /// `0x13` — Client abilities update (e.g. toggling flight).
@@ -387,10 +390,10 @@ impl PacketEncode for PlayServerbound {
                 writer.write_i8(*mode);
                 writer.write_slot(clicked_item);
             }
-            Self::TransactionPong { id } => {
+            Self::TransactionPong { id, accepted } => {
                 writer.write_i8(0);
                 writer.write_i16(*id as i16);
-                writer.write_bool(true);
+                writer.write_bool(*accepted);
             }
             Self::CreativeInventoryAction { slot, clicked_item } => {
                 writer.write_i16(*slot);
@@ -549,10 +552,11 @@ impl PacketDecode for PlayServerbound {
             0x0F => {
                 let window_id = reader.read_i8()?;
                 let action_number = reader.read_i16()?;
-                let _accepted = reader.read_bool()?;
+                let accepted = reader.read_bool()?;
                 if window_id == 0 && action_number < 0 {
                     Ok(Self::TransactionPong {
                         id: i32::from(action_number),
+                        accepted,
                     })
                 } else {
                     Err(ProtocolError::UnknownPacketId {
@@ -740,7 +744,10 @@ mod tests {
                 mode: 0,
                 clicked_item: item.clone(),
             },
-            PlayServerbound::TransactionPong { id: -42 },
+            PlayServerbound::TransactionPong {
+                id: -42,
+                accepted: true,
+            },
             PlayServerbound::CreativeInventoryAction {
                 slot: 36,
                 clicked_item: item,
@@ -822,7 +829,10 @@ mod tests {
 
     #[test]
     fn transaction_pong_wire_format_and_inventory_filter() {
-        let pong = PlayServerbound::TransactionPong { id: -1234 };
+        let pong = PlayServerbound::TransactionPong {
+            id: -1234,
+            accepted: true,
+        };
         assert_eq!(pong.packet_id(), 0x0F);
         let [hi, lo] = (-1234i16).to_be_bytes();
         assert_eq!(pong.encode_payload(), vec![0, hi, lo, 1]);
@@ -830,6 +840,17 @@ mod tests {
         // Positive action_number or non-zero window_id are inventory acks, not TransactionPong
         assert!(PlayServerbound::decode(0x0F, &mut PacketReader::new(&[0, 0, 1, 1])).is_err());
         assert!(PlayServerbound::decode(0x0F, &mut PacketReader::new(&[2, hi, lo, 1])).is_err());
+    }
+
+    #[test]
+    fn transaction_pong_unaccepted_round_trip() {
+        let pong = PlayServerbound::TransactionPong {
+            id: -42,
+            accepted: false,
+        };
+        let [hi, lo] = (-42i16).to_be_bytes();
+        assert_eq!(pong.encode_payload(), vec![0, hi, lo, 0]);
+        round_trip(&pong);
     }
 
     #[test]

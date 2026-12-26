@@ -266,27 +266,30 @@ pub fn process_violations_with_movement(
             continue;
         }
 
-        tracing::warn!(
-            player = %v.player_name,
-            check = %v.check.localized_name(lang),
-            vl = v.vl,
-            max_vl = v.max_vl,
-            detail = %v.detail,
-            "{}",
-            lang.tr("触发反作弊检测", "Anticheat violation triggered")
-        );
+        if v.added_vl > 0.0 {
+            tracing::warn!(
+                player = %v.player_name,
+                check = %v.check.localized_name(lang),
+                vl = v.vl,
+                max_vl = v.max_vl,
+                detail = %v.detail,
+                "{}",
+                lang.tr("触发反作弊检测", "Anticheat violation triggered")
+            );
 
-        if !subscribers.is_empty() {
-            let alert_msg = ChatComponent::from_legacy_str(&v.format_staff_alert_localized(lang));
-            for &suuid in &subscribers {
-                if server.alerts_muted.contains(&suuid) {
-                    continue;
+            if !subscribers.is_empty() {
+                let alert_msg =
+                    ChatComponent::from_legacy_str(&v.format_staff_alert_localized(lang));
+                for &suuid in &subscribers {
+                    if server.alerts_muted.contains(&suuid) {
+                        continue;
+                    }
+                    if !server.permissions.player_has_permission(suuid, &alert_perm) {
+                        server.anticheat.set_alerts(suuid, false);
+                        continue;
+                    }
+                    let _ = server.send_message(suuid, alert_msg.clone());
                 }
-                if !server.permissions.player_has_permission(suuid, &alert_perm) {
-                    server.anticheat.set_alerts(suuid, false);
-                    continue;
-                }
-                let _ = server.send_message(suuid, alert_msg.clone());
             }
         }
 
@@ -393,6 +396,7 @@ pub fn process_violations_with_movement(
                         // sync until `PlayerPositionAndLook` is enqueued (or this guard drops).
                         tp_guard = Some(OutboundTeleportGuard::new(player));
                         st.location = safe_loc;
+                        player.update_last_fixed_pos(safe_loc);
                         let setback_seq = player
                             .teleport_seq
                             .fetch_add(1, Ordering::AcqRel)
@@ -491,6 +495,9 @@ pub fn process_violations_with_movement(
                         head_yaw: yaw_b,
                     },
                 );
+                if server.is_anticheat_enabled() {
+                    server.emit_nearby_entity_teleport_tx(player, fx, fy, fz);
+                }
                 server.sync_carried_passenger(player.profile.uuid, &world_name, safe_loc);
             }
         } else if had_setback_violation && !outcome.cancelled && !teleported_by_listener {

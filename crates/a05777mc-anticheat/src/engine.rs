@@ -13,8 +13,11 @@ use crate::checks::{
 use crate::checks_combat::{self, CombatFinding};
 use crate::checks_protocol::{self, ProtocolFinding};
 use crate::checks_world::{self, WorldFinding};
-use crate::collision::{collect_collision_boxes, BoxList, LocalWorldCache};
-use crate::player::{PendingKnockback, PendingVerticalKb, PlayerCheckData};
+use crate::collision::{collect_collision_boxes, BoxList, LocalWorldCache, RaycastWorldCache};
+use crate::player::{
+    ItemUseKind, PendingKnockback, PendingVerticalKb, PlayerCheckData, TrackedCombatEntity,
+    MAX_ENTITY_IN_FLIGHT_UPDATES, MAX_TRACKED_COMBAT_ENTITIES,
+};
 use crate::prediction::{self, MovementViolationKind, Phase3dOutcome, PredictionInput};
 use crate::transaction::{TxEvent, TxPongAnomaly};
 use a05777mc_types::{
@@ -23,11 +26,30 @@ use a05777mc_types::{
 use a05777mc_world::block;
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CFG_CACHE: RefCell<(u64, u64, Option<Arc<CompiledAnticheatConfig>>)> =
+        const { RefCell::new((0, 0, None)) };
+}
+
+impl From<bool> for ItemUseKind {
+    #[inline]
+    fn from(is_consumable: bool) -> Self {
+        if is_consumable {
+            ItemUseKind::Consumable
+        } else {
+            ItemUseKind::None
+        }
+    }
+}
 
 #[cfg(test)]
 use crate::blocks::{
@@ -589,6 +611,8 @@ struct PredKinematicsSnapshot {
     skipped_apex_dy: f64,
     skipped_apex_ticks: u8,
     pending_attack_slowdown: bool,
+    must_attack_slow: bool,
+    pred_sneak_clamped: bool,
     entity_push_hint_ticks: u8,
     ghost_air_ticks: u8,
     ghost_up_ticks: u8,
@@ -597,6 +621,9 @@ struct PredKinematicsSnapshot {
     prev_tick_unloaded_chunk: bool,
     prev_tick_unloaded_vy: f64,
     prev_was_high_speed_graze: bool,
+    ice_ticks: u32,
+    air_ice_ticks: u8,
+    attack_kb_enchant_level: u8,
 }
 
 impl PredKinematicsSnapshot {
@@ -637,6 +664,8 @@ impl PredKinematicsSnapshot {
             skipped_apex_dy: data.skipped_apex_dy,
             skipped_apex_ticks: data.skipped_apex_ticks,
             pending_attack_slowdown: data.pending_attack_slowdown,
+            must_attack_slow: data.must_attack_slow,
+            pred_sneak_clamped: data.pred_sneak_clamped,
             entity_push_hint_ticks: data.entity_push_hint_ticks,
             ghost_air_ticks: data.ghost_air_ticks,
             ghost_up_ticks: data.ghost_up_ticks,
@@ -645,6 +674,9 @@ impl PredKinematicsSnapshot {
             prev_tick_unloaded_chunk: data.prev_tick_unloaded_chunk,
             prev_tick_unloaded_vy: data.prev_tick_unloaded_vy,
             prev_was_high_speed_graze: data.prev_was_high_speed_graze,
+            ice_ticks: data.ice_ticks,
+            air_ice_ticks: data.air_ice_ticks,
+            attack_kb_enchant_level: data.attack_kb_enchant_level,
         }
     }
 
@@ -684,6 +716,8 @@ impl PredKinematicsSnapshot {
         data.skipped_apex_dy = self.skipped_apex_dy;
         data.skipped_apex_ticks = self.skipped_apex_ticks;
         data.pending_attack_slowdown = self.pending_attack_slowdown;
+        data.must_attack_slow = self.must_attack_slow;
+        data.pred_sneak_clamped = self.pred_sneak_clamped;
         data.entity_push_hint_ticks = self.entity_push_hint_ticks;
         data.ghost_air_ticks = self.ghost_air_ticks;
         data.ghost_up_ticks = self.ghost_up_ticks;
@@ -692,12 +726,18 @@ impl PredKinematicsSnapshot {
         data.prev_tick_unloaded_chunk = self.prev_tick_unloaded_chunk;
         data.prev_tick_unloaded_vy = self.prev_tick_unloaded_vy;
         data.prev_was_high_speed_graze = self.prev_was_high_speed_graze;
+        data.ice_ticks = self.ice_ticks;
+        data.air_ice_ticks = self.air_ice_ticks;
+        data.attack_kb_enchant_level = self.attack_kb_enchant_level;
     }
 }
 
-/// Zero-allocation stack snapshot preserving pre-`PosRot` prediction & tracking state across
+/// Stack snapshot preserving pre-`PosRot` prediction, tracking, and knockback state across
 /// a `1.17–1.20.6` start-of-tick `PosRot(same_xyz) -> UseItem -> <25ms Move` sequence.
-#[derive(Copy, Clone, Debug)]
+///
+/// The knockback queues (`confirmed_kbs`, `pending_knockbacks`, `recently_consumed_kbs`) are
+/// captured lazily (`Option`) only when non-empty, staying zero-allocation on 99%+ of ticks.
+#[derive(Clone, Debug)]
 struct DupPosRotKinematicsSnapshot {
     pred: PredKinematicsSnapshot,
     velocity: (f64, f64, f64),
@@ -709,6 +749,13 @@ struct DupPosRotKinematicsSnapshot {
     prev_supported_last: bool,
     prev_ceiling: bool,
     prev_tick_in_liquid: bool,
+    kb_horiz_allowance: f64,
+    kb_vy_allowance: f64,
+    kb_envelope_wait_ticks: u32,
+    kb_grace_ticks: u32,
+    confirmed_kbs: Option<VecDeque<PendingKnockback>>,
+    pending_knockbacks: Option<VecDeque<PendingKnockback>>,
+    recently_consumed_kbs: Option<VecDeque<(f64, f64, f64, u64)>>,
 }
 
 impl DupPosRotKinematicsSnapshot {
@@ -725,6 +772,15 @@ impl DupPosRotKinematicsSnapshot {
             prev_supported_last: data.prev_supported_last,
             prev_ceiling: data.prev_ceiling,
             prev_tick_in_liquid: data.prev_tick_in_liquid,
+            kb_horiz_allowance: data.kb_horiz_allowance,
+            kb_vy_allowance: data.kb_vy_allowance,
+            kb_envelope_wait_ticks: data.kb_envelope_wait_ticks,
+            kb_grace_ticks: data.kb_grace_ticks,
+            confirmed_kbs: (!data.confirmed_kbs.is_empty()).then(|| data.confirmed_kbs.clone()),
+            pending_knockbacks: (!data.pending_knockbacks.is_empty())
+                .then(|| data.pending_knockbacks.clone()),
+            recently_consumed_kbs: (!data.recently_consumed_kbs.is_empty())
+                .then(|| data.recently_consumed_kbs.clone()),
         }
     }
 
@@ -740,6 +796,23 @@ impl DupPosRotKinematicsSnapshot {
         data.prev_supported_last = self.prev_supported_last;
         data.prev_ceiling = self.prev_ceiling;
         data.prev_tick_in_liquid = self.prev_tick_in_liquid;
+        data.kb_horiz_allowance = self.kb_horiz_allowance;
+        data.kb_vy_allowance = self.kb_vy_allowance;
+        data.kb_envelope_wait_ticks = self.kb_envelope_wait_ticks;
+        data.kb_grace_ticks = self.kb_grace_ticks;
+        if let Some(ckb) = self.confirmed_kbs {
+            data.confirmed_kbs = ckb;
+        }
+        if let Some(pkb) = self.pending_knockbacks {
+            data.pending_knockbacks = pkb;
+            if let Some(rckb) = self.recently_consumed_kbs {
+                data.recently_consumed_kbs = rckb;
+            } else {
+                data.recently_consumed_kbs.clear();
+            }
+        } else if let Some(rckb) = self.recently_consumed_kbs {
+            data.recently_consumed_kbs = rckb;
+        }
     }
 }
 
@@ -799,6 +872,7 @@ impl BlockLookup for AirOnlyBlockLookup {
 
 /// Thread-safe prediction-based anticheat engine embedded directly in `a05777mc-server`.
 pub struct AnticheatEngine {
+    engine_id: u64,
     players: DashMap<Uuid, Arc<Mutex<PlayerCheckData>>>,
     alert_subscribers: DashSet<Uuid>,
     /// Lock-free snapshot of each player's latest `(world, location, timestamp_ms)` for
@@ -811,11 +885,17 @@ pub struct AnticheatEngine {
     pending_dup_posrot_kinematics: DashMap<Uuid, (u64, DupPosRotKinematicsSnapshot)>,
     config: RwLock<AnticheatConfig>,
     compiled_config: RwLock<Arc<CompiledAnticheatConfig>>,
+    config_gen: AtomicU64,
     enabled: AtomicBool,
+    hide_enemy_health_and_enchants: AtomicBool,
     language: AtomicU8,
     recent_world_places: RecentWorldPlaces,
     recent_world_breaks: RecentWorldBreaks,
     started_at: Instant,
+    server_tick: AtomicU64,
+    decay_seq: AtomicU64,
+    /// Packed `(stall_decay_seq << 16) | (stall_grace_ticks & 0xFFFF)` for O(1) lazy stall grace.
+    last_stall_packed: AtomicU64,
     last_tick_decay_at_ms: AtomicU64,
     last_seen_now_ms: AtomicU64,
 }
@@ -828,9 +908,12 @@ impl AnticheatEngine {
 
     /// Creates a new [`AnticheatEngine`] with an explicit [`ServerLanguage`].
     pub fn with_language(config: AnticheatConfig, language: ServerLanguage) -> Self {
+        let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         let enabled = config.enabled;
+        let hide_enemy = config.hide_enemy_health_and_enchants;
         let compiled = Arc::new(CompiledAnticheatConfig::compile(&config));
         Self {
+            engine_id,
             players: DashMap::new(),
             alert_subscribers: DashSet::new(),
             latest_player_locations: DashMap::new(),
@@ -838,11 +921,16 @@ impl AnticheatEngine {
             pending_dup_posrot_kinematics: DashMap::new(),
             config: RwLock::new(config),
             compiled_config: RwLock::new(compiled),
+            config_gen: AtomicU64::new(1),
             enabled: AtomicBool::new(enabled),
+            hide_enemy_health_and_enchants: AtomicBool::new(hide_enemy),
             language: AtomicU8::new(encode_language(language)),
             recent_world_places: RecentWorldPlaces::new(),
             recent_world_breaks: RecentWorldBreaks::new(),
             started_at: Instant::now(),
+            server_tick: AtomicU64::new(0),
+            decay_seq: AtomicU64::new(0),
+            last_stall_packed: AtomicU64::new(0),
             last_tick_decay_at_ms: AtomicU64::new(0),
             last_seen_now_ms: AtomicU64::new(0),
         }
@@ -853,9 +941,29 @@ impl AnticheatEngine {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    /// Returns whether enemy health/enchantment metadata obfuscation is enabled in the active config.
+    #[inline]
+    pub fn hide_enemy_health_and_enchants(&self) -> bool {
+        self.hide_enemy_health_and_enchants.load(Ordering::Relaxed)
+    }
+
     #[inline]
     fn compiled_config(&self) -> Arc<CompiledAnticheatConfig> {
-        Arc::clone(&self.compiled_config.read())
+        let id = self.engine_id;
+        let gen = self.config_gen.load(Ordering::Acquire);
+        CFG_CACHE.with(|cell| {
+            {
+                let cache = cell.borrow();
+                if cache.0 == id && cache.1 == gen {
+                    if let Some(ref arc) = cache.2 {
+                        return Arc::clone(arc);
+                    }
+                }
+            }
+            let arc = Arc::clone(&self.compiled_config.read());
+            *cell.borrow_mut() = (id, gen, Some(Arc::clone(&arc)));
+            arc
+        })
     }
 
     #[inline]
@@ -886,6 +994,15 @@ impl AnticheatEngine {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    /// Coarsely advances the engine-wide `last_seen_now_ms` clock at 25ms resolution to prevent
+    /// cross-core cache-line bouncing on every inbound packet.
+    #[inline]
+    fn bump_last_seen_now_ms(&self, now_ms: u64) {
+        if now_ms > self.last_seen_now_ms.load(Ordering::Relaxed).saturating_add(25) {
+            self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        }
+    }
+
     /// Returns a snapshot of the active [`AnticheatConfig`].
     pub fn config(&self) -> AnticheatConfig {
         self.config.read().clone()
@@ -895,10 +1012,14 @@ impl AnticheatEngine {
     pub fn update_config(&self, config: AnticheatConfig) {
         let mut cfg_guard = self.config.write();
         let enabled = config.enabled;
+        let hide_enemy = config.hide_enemy_health_and_enchants;
         let compiled = Arc::new(CompiledAnticheatConfig::compile(&config));
         *cfg_guard = config;
         *self.compiled_config.write() = compiled;
         self.enabled.store(enabled, Ordering::Release);
+        self.hide_enemy_health_and_enchants
+            .store(hide_enemy, Ordering::Release);
+        self.config_gen.fetch_add(1, Ordering::Release);
     }
 
     // -----------------------------------------------------------------------
@@ -914,7 +1035,9 @@ impl AnticheatEngine {
         location: Location,
         gamemode: GameMode,
     ) {
-        let data = PlayerCheckData::new(uuid, name.into(), world.into(), location, gamemode);
+        let mut data = PlayerCheckData::new(uuid, name.into(), world.into(), location, gamemode);
+        data.last_decayed_tick = self.decay_seq.load(Ordering::Acquire);
+        data.last_vl_decay_tick = self.server_tick.load(Ordering::Acquire);
         let world_arc = Arc::clone(&data.world);
         self.alert_subscribers.remove(&uuid);
         self.last_attack_target.remove(&uuid);
@@ -938,6 +1061,7 @@ impl AnticheatEngine {
         self.pending_dup_posrot_kinematics.remove(&uuid);
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             let world = world.into();
             if data.world.as_ref() != world {
                 data.world = Arc::from(world);
@@ -971,6 +1095,7 @@ impl AnticheatEngine {
     pub fn on_player_gamemode_change(&self, uuid: Uuid, gamemode: GameMode) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             let prev_gm = data.gamemode;
             let was_allowed = data.allow_flying;
             let was_flying = data.is_flying;
@@ -1007,6 +1132,8 @@ impl AnticheatEngine {
             data.ping_ms = ping_ms;
             data.has_ping_sample = true;
             data.ping_sample_seq = data.ping_sample_seq.saturating_add(1);
+            let now_ms = data.last_seen_now_ms.max(self.elapsed_ms());
+            data.last_keepalive_pong_ms = data.last_keepalive_pong_ms.max(now_ms);
         }
     }
 
@@ -1032,9 +1159,11 @@ impl AnticheatEngine {
         confirmed_loc: Option<Location>,
     ) {
         self.pending_dup_posrot_kinematics.remove(&uuid);
-        let lag_win = self.compiled_config().lag_compensation_ms;
+        let cfg = self.compiled_config();
+        let lag_win = cfg.lag_compensation_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             let Some(tp) = data.pending_teleport else {
                 return;
             };
@@ -1048,6 +1177,7 @@ impl AnticheatEngine {
                 }
                 data.pending_teleport = None;
                 data.pending_teleport_ticks = 0;
+                data.pending_teleport_tx_confirmed = false;
                 data.post_tp_zero_vy_pending = true;
                 data.movement_exempt_ticks = data.movement_exempt_ticks.min(1);
                 data.last_was_dup_posrot = false;
@@ -1079,6 +1209,7 @@ impl AnticheatEngine {
         let lag_win = cfg.lag_compensation_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             data.reset_on_teleport(&world, location);
             if !enabled {
                 data.pending_teleport = None;
@@ -1098,9 +1229,11 @@ impl AnticheatEngine {
     pub fn on_player_setback(&self, uuid: Uuid, world: impl Into<String>, location: Location) {
         self.pending_dup_posrot_kinematics.remove(&uuid);
         let world = world.into();
-        let lag_win = self.compiled_config().lag_compensation_ms;
+        let cfg = self.compiled_config();
+        let lag_win = cfg.lag_compensation_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             data.reset_on_teleport(&world, location);
             let grace_ticks = if data.protocol_version >= 107 {
                 effective_rtt_ticks(&data).saturating_add(6).clamp(12, 40)
@@ -1119,9 +1252,11 @@ impl AnticheatEngine {
     /// Restores tracked player location to `to` when a plugin cancels an `AnticheatViolationEvent`
     /// that would otherwise have applied a setback.
     pub fn revert_cancelled_setback(&self, uuid: Uuid, to: Location) {
-        let lag_win = self.compiled_config().lag_compensation_ms;
+        let cfg = self.compiled_config();
+        let lag_win = cfg.lag_compensation_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             data.location = to;
             data.prev_location = Some(to);
             if let Some((vel, pred_vy, prev_horiz)) = data.pre_setback_kinematics.take() {
@@ -1144,6 +1279,7 @@ impl AnticheatEngine {
     pub fn set_player_flight(&self, uuid: Uuid, allow_flying: bool, is_flying: bool) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             let was_allowed = data.allow_flying;
             let was_flying = data.is_flying;
             data.allow_flying = allow_flying;
@@ -1178,6 +1314,7 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
         let allowed_now = data.allow_flying
             || matches!(data.gamemode, GameMode::Creative | GameMode::Spectator);
         if cfg.is_world_disabled(&data.world) {
@@ -1218,9 +1355,11 @@ impl AnticheatEngine {
         now_ms: u64,
     ) {
         self.pending_dup_posrot_kinematics.remove(&uuid);
-        let lag_win = self.compiled_config().lag_compensation_ms;
+        let cfg = self.compiled_config();
+        let lag_win = cfg.lag_compensation_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             let world_changed = data.world.as_ref() != world;
             let disp_sq = data.location.distance_squared(&location);
             if world_changed || disp_sq > 64.0 {
@@ -1229,6 +1368,8 @@ impl AnticheatEngine {
             if world_changed {
                 data.world = Arc::from(world);
                 data.tx_tracker.clear_on_world_or_respawn();
+                data.tracked_entities.clear();
+                data.aim_ml_ring.reset();
                 data.open_window_id = None;
                 data.open_window_since_ms = 0;
                 data.pending_server_slot_change = false;
@@ -1401,7 +1542,8 @@ impl AnticheatEngine {
         }
         self.player_mutex(uuid)
             .map(|player| {
-                let d = player.lock();
+                let mut d = player.lock();
+                self.catch_up_decay_auto(&mut d);
                 d.pending_teleport.is_some() && d.pending_teleport_ticks > 0
             })
             .unwrap_or(false)
@@ -1412,6 +1554,7 @@ impl AnticheatEngine {
         self.pending_dup_posrot_kinematics.remove(&uuid);
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             data.sneaking = false;
             data.sneak_ticks = 0;
             data.sprinting = false;
@@ -1419,6 +1562,14 @@ impl AnticheatEngine {
             data.using_item = false;
             data.using_item_since_ms = 0;
             data.last_using_item_is_consumable = false;
+            data.last_use_kind = ItemUseKind::None;
+            data.last_use_hold_ticks = 0;
+            data.autoblock_cycle_gaps.clear();
+            data.last_attack_for_reblock_tick = 0;
+            data.use_pulse_kept_sprint = false;
+            data.use_pulse_move_ticks = 0;
+            data.use_pulse_max_horiz = 0.0;
+            data.noslow_cycle_buffer = 0.0;
             data.last_held_slot = None;
             data.dup_slot_buffer = 0.0;
             data.pending_server_slot_change = false;
@@ -1432,6 +1583,9 @@ impl AnticheatEngine {
             data.pending_post_action_tick = 0;
             data.same_tick_attack_count = 0;
             data.was_sprinting_on_attack = false;
+            data.must_attack_slow = false;
+            data.pred_sneak_clamped = false;
+            data.attack_kb_enchant_level = 0;
             data.flight_revoke_tx_pending = false;
             data.speed_amplifier = 0;
             data.jump_amplifier = 0;
@@ -1472,6 +1626,25 @@ impl AnticheatEngine {
             data.recently_consumed_kbs.clear();
             data.pending_vertical_kbs.clear();
             data.tx_tracker.clear_on_world_or_respawn();
+            data.tracked_entities.clear();
+            data.pending_teleport_tx_confirmed = false;
+            data.tx_freeze_move_ticks = 0;
+            data.last_tx_freeze_soft_alert_ms = 0;
+            data.last_wall_occ_check = None;
+            data.last_bed_occ_check = None;
+            data.aim_ml_ring.reset();
+            data.recent_bridge_places = 0;
+            data.scaffold_snapback_arm = None;
+            data.places_this_client_tick = 0;
+            data.recent_place_events.clear();
+            data.last_fastplace_counted_tick = 0;
+            data.tower_last_pos = None;
+            data.tower_streak = 0;
+            data.tower_start_tick = 0;
+            data.tower_start_ms = 0;
+            data.tower_start_y = 0.0;
+            data.eagle_samples.clear();
+            data.safewalk_edge_streak = 0;
             data.slime_grace_ticks = 0;
             data.kb_grace_ticks = 0;
             data.unconfirmed_dup_posrot_ms = None;
@@ -1495,6 +1668,7 @@ impl AnticheatEngine {
     pub fn set_player_sprinting(&self, uuid: Uuid, sprinting: bool) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             if sprinting || data.sprinting {
                 data.last_sprinted_tick = data.client_tick_counter.max(1);
             }
@@ -1504,15 +1678,48 @@ impl AnticheatEngine {
 
     /// Updates sneak state for eye height and movement calculation.
     pub fn set_player_sneaking(&self, uuid: Uuid, sneaking: bool) {
+        let _ = self.set_player_sneaking_checked(uuid, sneaking);
+    }
+
+    /// Updates sneak state for eye height / movement calculation and evaluates bridging
+    /// `Eagle / AutoSneak` timing cadence.
+    pub fn set_player_sneaking_checked(&self, uuid: Uuid, sneaking: bool) -> Vec<CheckViolation> {
+        let Some(player) = self.player_mutex(uuid) else {
+            return Vec::new();
+        };
+        let mut data = player.lock();
+        self.catch_up_decay_auto(&mut data);
+        let prev_sneaking = data.sneaking;
+        if prev_sneaking != sneaking {
+            data.prev_sneaking_changed_ms = data.last_seen_now_ms.max(self.elapsed_ms());
+        }
+        data.sneaking = sneaking;
+        if !sneaking {
+            data.sneak_ticks = 0;
+        }
+        if prev_sneaking == sneaking || !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
+        if !cfg.enabled || cfg.is_world_disabled(&data.world) {
+            return Vec::new();
+        }
+        let mut violations = Vec::new();
+        if let Some(wf) = checks_world::on_sneak_change_for_eagle(&mut data, sneaking) {
+            if let Some(v) = self.record_world_finding(&cfg, &mut data, wf) {
+                violations.push(v);
+            }
+        }
+        violations
+    }
+
+    /// Records the Knockback enchantment level (`0` = none, `1..=2` = KB I/II) on the attacker's
+    /// weapon for the upcoming movement tick's 0.6x KeepSprint / hit-slowdown verification.
+    pub fn set_attack_kb_enchant(&self, uuid: Uuid, level: u8) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
-            if data.sneaking != sneaking {
-                data.prev_sneaking_changed_ms = data.last_seen_now_ms.max(self.elapsed_ms());
-            }
-            data.sneaking = sneaking;
-            if !sneaking {
-                data.sneak_ticks = 0;
-            }
+            self.catch_up_decay_auto(&mut data);
+            data.attack_kb_enchant_level = level;
         }
     }
 
@@ -1520,6 +1727,7 @@ impl AnticheatEngine {
     pub fn set_player_potion_effects(&self, uuid: Uuid, speed_amplifier: u8, jump_amplifier: u8) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             data.speed_amplifier = speed_amplifier;
             data.speed_ticks = if speed_amplifier > 0 { u32::MAX } else { 0 };
             data.pending_speed_downgrade = None;
@@ -1540,6 +1748,7 @@ impl AnticheatEngine {
     ) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             let now_ms = data.last_seen_now_ms.max(self.elapsed_ms());
             apply_potion_to_player(&mut data, effect_id, amplifier, duration_ticks, now_ms, false);
         }
@@ -1549,6 +1758,7 @@ impl AnticheatEngine {
     pub fn remove_potion_effect(&self, uuid: Uuid, effect_id: i8) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             remove_potion_from_player(&mut data, effect_id, false);
         }
     }
@@ -1572,9 +1782,11 @@ impl AnticheatEngine {
             return;
         }
         let now_ms = self.elapsed_ms();
-        let strict_ping_threshold = self.compiled_config().max_ping_for_strict_checks_ms;
+        let cfg = self.compiled_config();
+        let strict_ping_threshold = cfg.max_ping_for_strict_checks_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             let expected_horiz = (vx * vx + vz * vz).sqrt();
             let capped_ping = effective_ping_u32(&data, 200);
             let rtt_ticks = capped_ping.div_ceil(50).min(12);
@@ -1660,9 +1872,11 @@ impl AnticheatEngine {
             return;
         }
         let now_ms = self.elapsed_ms();
-        let strict_ping_threshold = self.compiled_config().max_ping_for_strict_checks_ms;
+        let cfg = self.compiled_config();
+        let strict_ping_threshold = cfg.max_ping_for_strict_checks_ms;
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay(&cfg, &mut data);
             let (cur_vx, cur_vy, cur_vz) = data.velocity;
             let exp_vx = cur_vx + vx;
             let exp_vy = cur_vy + vy;
@@ -1746,6 +1960,7 @@ impl AnticheatEngine {
     pub fn exempt_player_ticks(&self, uuid: Uuid, ticks: u32) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             data.exempt_ticks = data.exempt_ticks.max(ticks);
         }
     }
@@ -1754,6 +1969,7 @@ impl AnticheatEngine {
     pub fn grant_movement_exempt_ticks(&self, uuid: Uuid, ticks: u32) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             data.plugin_movement_exempt_ticks = data.plugin_movement_exempt_ticks.max(ticks);
             if ticks > 0 {
                 let now_ms = data.last_seen_now_ms.max(self.elapsed_ms());
@@ -1786,6 +2002,7 @@ impl AnticheatEngine {
         entry.enabled = enabled;
         let compiled = Arc::new(CompiledAnticheatConfig::compile(&cfg));
         *self.compiled_config.write() = compiled;
+        self.config_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Refunds `amount` of accumulated violation level for `check` on `uuid`.
@@ -1795,6 +2012,7 @@ impl AnticheatEngine {
         }
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             decay_check_vl(&mut data, check, amount);
         }
     }
@@ -1803,6 +2021,7 @@ impl AnticheatEngine {
     pub fn reset_violations(&self, uuid: Uuid) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
+            self.catch_up_decay_auto(&mut data);
             data.clear_vl();
             data.fly_buffer = 0.0;
             data.speed_buffer = 0.0;
@@ -1860,13 +2079,35 @@ impl AnticheatEngine {
             data.last_killaura_vl_ms = 0;
             data.killaura_suppress_until_ms = 0;
             data.click_consistency_buffer = 0.0;
+            data.backtrack_buffer = 0.0;
+            data.autoblock_same_tick_buf = 0.0;
+            data.autoblock_cadence_buf = 0.0;
+            data.aim_track_buffer = 0.0;
+            data.aim_reversal_buffer = 0.0;
+            data.scaffold_rot_gcd_buffer = 0.0;
+            data.scaffold_snapback_buffer = 0.0;
+            data.aim_ml_ring.ml_aim_buffer = 0.0;
+            data.autoclicker_stat_buffer = 0.0;
+            data.autoclicker_dup_buffer = 0.0;
+            data.autoclicker_doubleclick_buffer = 0.0;
+            data.rmb_autoclicker_buffer = 0.0;
+            data.fastplace_buffer = 0.0;
+            data.tower_buffer = 0.0;
+            data.eagle_buffer = 0.0;
+            data.safewalk_buffer = 0.0;
+            data.noslow_cycle_buffer = 0.0;
         }
     }
 
     /// Returns a snapshot of accumulated violation levels per check for `uuid`.
     pub fn get_violations(&self, uuid: Uuid) -> HashMap<CheckType, f64> {
+        let cfg = self.compiled_config();
         self.player_mutex(uuid)
-            .map(|player| player.lock().vl_map_snapshot())
+            .map(|player| {
+                let mut data = player.lock();
+                self.catch_up_decay(&cfg, &mut data);
+                data.vl_map_snapshot()
+            })
             .unwrap_or_default()
     }
 
@@ -1922,6 +2163,21 @@ impl AnticheatEngine {
         Some(data.tx_tracker.allocate_id())
     }
 
+    /// Allocates the next strictly negative transaction ID and records `event` on `uuid`'s TCP
+    /// timeline in a single player lock (including `EntityPosBatch` in-flight tracking).
+    pub fn allocate_and_record_outbound_tx(&self, uuid: Uuid, event: TxEvent) -> Option<i32> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let player = self.player_mutex(uuid)?;
+        let mut data = player.lock();
+        self.catch_up_decay_auto(&mut data);
+        let tx_id = data.tx_tracker.allocate_id();
+        let now_ms = data.last_seen_now_ms.max(self.elapsed_ms());
+        record_outbound_tx_locked(&mut data, tx_id, event, now_ms);
+        Some(tx_id)
+    }
+
     /// Records an outbound server-to-client transaction event on `uuid`'s TCP timeline.
     pub fn record_outbound_transaction(&self, uuid: Uuid, id: i32, event: TxEvent) {
         if !self.is_enabled() {
@@ -1929,21 +2185,9 @@ impl AnticheatEngine {
         }
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
-            match &event {
-                TxEvent::HeldSlot(_) => {
-                    data.pending_server_slot_change = true;
-                }
-                TxEvent::Abilities {
-                    allow_flying: false,
-                    ..
-                } => {
-                    data.flight_revoke_tx_pending = true;
-                    data.flight_revoke_grace_ticks = data.flight_revoke_grace_ticks.max(60);
-                }
-                _ => {}
-            }
+            self.catch_up_decay_auto(&mut data);
             let sent_ms = data.last_seen_now_ms.max(self.elapsed_ms());
-            data.tx_tracker.record_sent(id, sent_ms, event);
+            record_outbound_tx_locked(&mut data, id, event, sent_ms);
         }
     }
 
@@ -1977,8 +2221,10 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.catch_up_decay(&cfg, &mut data);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
+        data.last_keepalive_pong_ms = data.last_keepalive_pong_ms.max(now_ms);
 
         let mut violations = Vec::new();
         if let Some((ka_ms, tx_ms)) = data.tx_tracker.record_raw_keepalive_rtt(raw_rtt_ms, now_ms) {
@@ -2005,6 +2251,19 @@ impl AnticheatEngine {
         id: i32,
         now_ms: u64,
     ) -> Vec<CheckViolation> {
+        self.on_transaction_response_checked(uuid, id, true, now_ms)
+    }
+
+    /// Processes a client transaction pong (`1.8.9–1.16.5` `ConfirmTransaction` with explicit
+    /// `accepted` flag, or `1.17+` `Pong` with `accepted = true`), confirming queued server state
+    /// transitions on the client's exact TCP timeline and flagging anomalies.
+    pub fn on_transaction_response_checked(
+        &self,
+        uuid: Uuid,
+        id: i32,
+        accepted: bool,
+        now_ms: u64,
+    ) -> Vec<CheckViolation> {
         if !self.is_enabled() {
             return Vec::new();
         }
@@ -2016,7 +2275,8 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.catch_up_decay(&cfg, &mut data);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
         let using_paired_ka = data.tx_tracker.last_paired_tx_rtt_ms.is_some()
@@ -2027,9 +2287,13 @@ impl AnticheatEngine {
             && had_prior_pong
             && data.has_ping_sample
             && data.ping_sample_seq != data.last_ping_spoof_sample_seq;
-        let res = data
-            .tx_tracker
-            .on_pong_checked(id, now_ms, keepalive_ms, evaluate_ping_spoof);
+        let res = data.tx_tracker.on_pong_with_accepted(
+            id,
+            accepted,
+            now_ms,
+            keepalive_ms,
+            evaluate_ping_spoof,
+        );
         if evaluate_ping_spoof && res.rtt_ms.is_some() {
             data.last_ping_spoof_sample_seq = data.ping_sample_seq;
         }
@@ -2152,12 +2416,127 @@ impl AnticheatEngine {
                     data.recent_cancelled_place
                         .retain(|&(cpos, _)| cpos != pos);
                 }
+                TxEvent::BlockChangeBatch(positions) => {
+                    if !positions.is_empty() && !data.recent_cancelled_place.is_empty() {
+                        data.recent_cancelled_place
+                            .retain(|&(cpos, _)| !positions.contains(&cpos));
+                    }
+                }
                 TxEvent::HeldSlot(slot) => {
                     data.pending_server_slot_change = false;
                     data.last_held_slot = if slot >= 0 { Some(slot) } else { None };
                 }
-                TxEvent::Teleport { .. } | TxEvent::EntityPos { .. } | TxEvent::PingMarker => {}
+                TxEvent::Teleport { location, .. } => {
+                    if let Some(tp) = data.pending_teleport {
+                        if (tp.x - location.x).abs() <= 0.1
+                            && (tp.y - location.y).abs() <= 0.1
+                            && (tp.z - location.z).abs() <= 0.1
+                        {
+                            data.pending_teleport_tx_confirmed = true;
+                            data.pending_teleport_ticks = data.pending_teleport_ticks.min(4);
+                        }
+                    }
+                }
+                TxEvent::EntityPosBatch(updates) => {
+                    let player_ref: &mut PlayerCheckData = &mut data;
+                    let pending_tx = &player_ref.tx_tracker.pending;
+                    let tracked = &mut player_ref.tracked_entities;
+                    for u in updates {
+                        let target = (
+                            f64::from(u.fx) / 32.0,
+                            f64::from(u.fy) / 32.0,
+                            f64::from(u.fz) / 32.0,
+                        );
+                        if let Some(ent) = tracked.iter_mut().find(|e| e.entity_id == u.entity_id) {
+                            if let Some(match_pos) =
+                                ent.in_flight.iter().position(|&(etx, epos, _, etp)| {
+                                    (epos.0 - target.0).abs() < 1e-6
+                                        && (epos.1 - target.1).abs() < 1e-6
+                                        && (epos.2 - target.2).abs() < 1e-6
+                                        && etp == u.is_teleport
+                                        && !pending_tx.iter().any(|ptx| ptx.id == etx)
+                                })
+                            {
+                                ent.in_flight.drain(..=match_pos);
+                            }
+                            let prev_c = ent.confirmed_pos;
+                            let dx = target.0 - prev_c.0;
+                            let dy = target.1 - prev_c.1;
+                            let dz = target.2 - prev_c.2;
+                            let dist_sq = dx * dx + dy * dy + dz * dz;
+                            if u.is_teleport && dist_sq > 64.0 {
+                                ent.interp_min = target;
+                                ent.interp_max = target;
+                                ent.lerp_steps = 0;
+                            } else {
+                                // Exact 1-step Vanilla/GrimAC arrival-order envelope: do NOT jump
+                                // `interp_max` straight to `target`; expand only to include the
+                                // 1-tick interpolated step `prev_c + (target - prev_c) / 3.0`.
+                                let step_pos = (
+                                    prev_c.0 + dx / 3.0,
+                                    prev_c.1 + dy / 3.0,
+                                    prev_c.2 + dz / 3.0,
+                                );
+                                ent.interp_min = (
+                                    ent.interp_min.0.min(step_pos.0),
+                                    ent.interp_min.1.min(step_pos.1),
+                                    ent.interp_min.2.min(step_pos.2),
+                                );
+                                ent.interp_max = (
+                                    ent.interp_max.0.max(step_pos.0),
+                                    ent.interp_max.1.max(step_pos.1),
+                                    ent.interp_max.2.max(step_pos.2),
+                                );
+                                ent.lerp_steps = 3;
+                            }
+                            ent.confirmed_pos = target;
+                            ent.confirmed_at_ms = now_ms;
+                            ent.has_confirmed = true;
+                            ent.last_was_teleport = u.is_teleport;
+                            ent.last_updated_ms = now_ms;
+                        } else {
+                            if tracked.len() >= MAX_TRACKED_COMBAT_ENTITIES {
+                                if let Some((oldest_idx, _)) = tracked
+                                    .iter()
+                                    .enumerate()
+                                    .min_by_key(|(_, e)| e.last_updated_ms)
+                                {
+                                    tracked.swap_remove(oldest_idx);
+                                }
+                            }
+                            let mut ent = TrackedCombatEntity::new_confirmed(
+                                u.entity_id,
+                                target,
+                                now_ms,
+                                u.is_teleport,
+                            );
+                            ent.lerp_steps = if u.is_teleport { 0 } else { 3 };
+                            tracked.push(ent);
+                        }
+                    }
+                    tracked.retain(|e| now_ms.saturating_sub(e.last_updated_ms) <= 5_000);
+                }
+                TxEvent::EntityDestroy(eids) => {
+                    if !eids.is_empty() {
+                        data.tracked_entities
+                            .retain(|e| !eids.contains(&e.entity_id));
+                    }
+                }
+                TxEvent::ClearTrackedEntities => {
+                    data.tracked_entities.clear();
+                }
+                TxEvent::EntityPos { .. } | TxEvent::PingMarker => {}
             }
+        }
+
+        let stall_thresh_ms = tx_stall_threshold_ms(&data);
+        if data
+            .tx_tracker
+            .oldest_unconfirmed_age_ms(now_ms)
+            .unwrap_or(0)
+            < stall_thresh_ms
+        {
+            data.tx_freeze_move_ticks = 0;
         }
 
         let mut violations = Vec::new();
@@ -2184,7 +2563,8 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.catch_up_decay(&cfg, &mut data);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
         let mut violations = Vec::new();
@@ -2219,7 +2599,8 @@ impl AnticheatEngine {
     pub fn on_arm_swing_digging(&self, uuid: Uuid, now_ms: u64) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
-            self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+            self.catch_up_decay_auto(&mut data);
+            self.bump_last_seen_now_ms(now_ms);
             data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
             data.last_swing_ms = now_ms;
             data.swing_since_last_attack = true;
@@ -2249,7 +2630,8 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.catch_up_decay(&cfg, &mut data);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
         if data.exempt || data.exempt_ticks > 0 || cfg.is_world_disabled(&data.world) {
@@ -2307,67 +2689,282 @@ impl AnticheatEngine {
     }
 
     /// Tracks continuous item-use state (eating, drinking, bow draw, sword block) and evaluates
-    /// protocol-level `NoSlow-SprintUse` if the player sprints while using an item.
+    /// protocol-level `NoSlow-SprintUse` / `NoSlow-PacketCycle`.
     pub fn set_using_item(&self, uuid: Uuid, using: bool, now_ms: u64) -> Vec<CheckViolation> {
         self.set_using_item_inner(uuid, using, None, now_ms)
     }
 
-    /// Extended item-use tracker that also records whether the active item is a consumable
-    /// (food/potion/milk) so `NoSlow` honors the RTT-adjusted 32-tick consume-end transition.
+    /// Extended item-use tracker accepting an [`ItemUseKind`] (or legacy `bool` `is_consumable`),
+    /// driving 1.8.9 `AutoBlock-Cadence` (`SwordBlock`), 32-tick `Consumable` finish grace,
+    /// `NoSlow-SprintUse`, and short-window `NoSlow-PacketCycle`.
     pub fn set_using_item_ext(
         &self,
         uuid: Uuid,
         using: bool,
-        is_consumable: bool,
+        kind: impl Into<ItemUseKind>,
         now_ms: u64,
     ) -> Vec<CheckViolation> {
-        self.set_using_item_inner(uuid, using, Some(is_consumable), now_ms)
+        self.set_using_item_inner(uuid, using, Some(kind.into()), now_ms)
+    }
+
+    /// Handles an explicit client `PlayerDigging(RELEASE_USE_ITEM, status == 5)` packet.
+    ///
+    /// Must be called ONLY on `PlayerDigging status == 5` (NOT on `HeldItemChange` / `Drop` /
+    /// `EntityStatus(9)` / `OpenWindow` / `clear_active_item_use`, which call `set_using_item(_, false, _)`).
+    /// Stamps `last_use_release_tick` / `last_use_release_ms` / `last_use_hold_ticks` for 1.8.9
+    /// `AutoBlock-SameTick` / `AutoBlock-Cadence`, evaluates short-window `NoSlow-PacketCycle`,
+    /// decays `noslow_buffer` / `noslow_proto_buffer` strictly once when transitioning out of an
+    /// active item use, and clears active item-use tracking state.
+    pub fn on_release_use_item(&self, uuid: Uuid, now_ms: u64) -> Vec<CheckViolation> {
+        let Some(player) = self.player_mutex(uuid) else {
+            return Vec::new();
+        };
+        let mut data = player.lock();
+        self.catch_up_decay_auto(&mut data);
+        self.bump_last_seen_now_ms(now_ms);
+        data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
+        self.clear_using_item_locked(&mut data, true, now_ms)
     }
 
     fn set_using_item_inner(
         &self,
         uuid: Uuid,
         using: bool,
-        is_consumable_opt: Option<bool>,
+        kind_opt: Option<ItemUseKind>,
         now_ms: u64,
     ) -> Vec<CheckViolation> {
         let Some(player) = self.player_mutex(uuid) else {
             return Vec::new();
         };
         let mut data = player.lock();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.catch_up_decay_auto(&mut data);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
+        let mut violations = Vec::new();
         if using {
             checks_protocol::confirm_dup_posrot_use_item(&mut data, now_ms);
-            if let Some(is_consumable) = is_consumable_opt {
-                data.last_using_item_is_consumable = is_consumable;
-            }
-            if !data.using_item {
+            let was_using = data.using_item;
+            let eff_kind = kind_opt.unwrap_or(ItemUseKind::None);
+            if !was_using {
                 data.using_item = true;
                 data.using_item_since_ms = now_ms;
+                data.last_use_start_tick = data.client_tick_counter;
+                data.last_use_kind = eff_kind;
+                data.last_using_item_is_consumable = eff_kind == ItemUseKind::Consumable;
+                data.use_pulse_kept_sprint = data.sprinting;
+                data.use_pulse_move_ticks = 0;
+                data.use_pulse_max_horiz = 0.0;
+            } else if let Some(kind) = kind_opt {
+                if kind != ItemUseKind::None || data.last_use_kind == ItemUseKind::None {
+                    data.last_use_kind = kind;
+                    data.last_using_item_is_consumable = kind == ItemUseKind::Consumable;
+                }
             }
-        } else {
-            data.using_item = false;
-            data.using_item_since_ms = 0;
-            data.last_using_item_is_consumable = false;
-            data.noslow_buffer = (data.noslow_buffer - 0.5).max(0.0);
-            data.noslow_proto_buffer = (data.noslow_proto_buffer - 0.5).max(0.0);
-            return Vec::new();
+
+            let is_flying_or_creative =
+                data.is_flying || matches!(data.gamemode, GameMode::Creative | GameMode::Spectator);
+            if !self.is_enabled() || data.exempt || data.exempt_ticks > 0 || is_flying_or_creative {
+                return violations;
+            }
+            let cfg = self.compiled_config();
+            if !cfg.enabled || cfg.is_world_disabled(&data.world) {
+                return violations;
+            }
+
+            if data.last_use_kind == ItemUseKind::SwordBlock {
+                if let Some(ab_finding) = checks_combat::record_autoblock_reblock(&mut data, now_ms)
+                {
+                    let is_ka = ab_finding.check == CheckType::KillAura;
+                    if let Some(v) = self.record_combat_finding(&cfg, &mut data, ab_finding) {
+                        if is_ka {
+                            data.last_killaura_vl_ms = now_ms;
+                        }
+                        violations.push(v);
+                    }
+                }
+            }
+
+            if data.sprinting {
+                if let Some(finding) = checks_protocol::check_noslow_protocol(&mut data, now_ms) {
+                    if let Some(v) = self.record_protocol_finding(&cfg, &mut data, finding, false) {
+                        violations.push(v);
+                    }
+                }
+            }
+            return violations;
         }
 
-        let is_flying_or_creative =
-            data.is_flying || matches!(data.gamemode, GameMode::Creative | GameMode::Spectator);
-        if !self.is_enabled() || data.exempt || data.exempt_ticks > 0 || is_flying_or_creative {
+        // Non-RELEASE item-use termination (`HeldItemChange` / `Drop` / `EntityStatus(9)` /
+        // `OpenWindow` / `clear_active_item_use`): do NOT stamp `last_use_release_tick` /
+        // `last_use_release_ms`, and remain a strict no-op when `!data.using_item`.
+        self.clear_using_item_locked(&mut data, false, now_ms)
+    }
+
+    fn clear_using_item_locked(
+        &self,
+        data: &mut PlayerCheckData,
+        stamp_release: bool,
+        now_ms: u64,
+    ) -> Vec<CheckViolation> {
+        let mut violations = Vec::new();
+        if !data.using_item {
+            return violations;
+        }
+        if stamp_release {
+            data.last_use_release_tick = data.client_tick_counter;
+            data.last_use_release_ms = now_ms;
+            data.last_use_hold_ticks = data
+                .client_tick_counter
+                .saturating_sub(data.last_use_start_tick)
+                .min(u64::from(u16::MAX)) as u16;
+        }
+        if self.is_enabled() && !data.exempt && data.exempt_ticks == 0 {
+            let cfg = self.compiled_config();
+            if cfg.enabled && !cfg.is_world_disabled(&data.world) {
+                let underwater_113 =
+                    data.protocol_version >= checks_protocol::PROTO_1_13 && data.pred_was_in_water;
+                if let Some(finding) = checks_protocol::check_noslow_packet_cycle_on_release(
+                    data,
+                    now_ms,
+                    underwater_113,
+                ) {
+                    if let Some(v) = self.record_protocol_finding(&cfg, data, finding, false) {
+                        violations.push(v);
+                    }
+                }
+            }
+        }
+        data.noslow_buffer = (data.noslow_buffer - 0.5).max(0.0);
+        data.noslow_proto_buffer = (data.noslow_proto_buffer - 0.5).max(0.0);
+        data.using_item = false;
+        data.using_item_since_ms = 0;
+        data.last_using_item_is_consumable = false;
+        data.last_use_kind = ItemUseKind::None;
+        data.use_pulse_kept_sprint = false;
+        data.use_pulse_move_ticks = 0;
+        data.use_pulse_max_horiz = 0.0;
+        violations
+    }
+
+    /// Evaluates an inbound `EntityAction` packet (`StartSneaking`, `StopSneaking`,
+    /// `StartSprinting`, `StopSprinting`, etc.) for `1.8.9–1.20.4` `PostPacket` ordering
+    /// and `NoSlow-SprintStart` (initiating sprint while actively using an item).
+    pub fn on_entity_action_post(
+        &self,
+        uuid: Uuid,
+        is_start_sprinting: bool,
+    ) -> Vec<CheckViolation> {
+        self.on_entity_action_post_inner(uuid, is_start_sprinting, None)
+    }
+
+    /// Timestamped variant of [`Self::on_entity_action_post`].
+    pub fn on_entity_action_post_at(
+        &self,
+        uuid: Uuid,
+        is_start_sprinting: bool,
+        now_ms: u64,
+    ) -> Vec<CheckViolation> {
+        self.on_entity_action_post_inner(uuid, is_start_sprinting, Some(now_ms))
+    }
+
+    fn on_entity_action_post_inner(
+        &self,
+        uuid: Uuid,
+        is_start_sprinting: bool,
+        explicit_now_ms: Option<u64>,
+    ) -> Vec<CheckViolation> {
+        if !self.is_enabled() {
             return Vec::new();
         }
         let cfg = self.compiled_config();
-        if !cfg.enabled || !data.sprinting || cfg.is_world_disabled(&data.world) {
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        let Some(player) = self.player_mutex(uuid) else {
+            return Vec::new();
+        };
+        let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
+        let now_ms = match explicit_now_ms {
+            Some(ts) => {
+                self.bump_last_seen_now_ms(ts);
+                data.last_seen_now_ms = data.last_seen_now_ms.max(ts);
+                ts
+            }
+            None => data.last_seen_now_ms.max(self.elapsed_ms()),
+        };
+        if data.exempt || data.exempt_ticks > 0 || cfg.is_world_disabled(&data.world) {
+            return Vec::new();
+        }
+
+        let mut violations = Vec::new();
+        let proto = data.protocol_version;
+        if let Some(post_finding) =
+            checks_protocol::check_post_packet(&mut data, now_ms, proto, "EntityAction")
+        {
+            if let Some(v) = self.record_protocol_finding(&cfg, &mut data, post_finding, false) {
+                violations.push(v);
+            }
+        }
+        if is_start_sprinting && data.using_item {
+            let underwater_113 = proto >= checks_protocol::PROTO_1_13 && data.pred_was_in_water;
+            if let Some(ns_finding) =
+                checks_protocol::check_noslow_sprint_start(&mut data, now_ms, underwater_113)
+            {
+                if let Some(v) = self.record_protocol_finding(&cfg, &mut data, ns_finding, false) {
+                    violations.push(v);
+                }
+            }
+        }
+        violations
+    }
+
+    /// Evaluates an inbound `UseEntity(Interact / InteractAt)` packet for `1.8.9–1.16.5`
+    /// `PostPacket` ordering (exempt on `1.17+` inside `checks_protocol::check_post_packet`).
+    pub fn on_entity_interact(&self, uuid: Uuid) -> Vec<CheckViolation> {
+        self.on_entity_interact_inner(uuid, None)
+    }
+
+    /// Timestamped variant of [`Self::on_entity_interact`].
+    pub fn on_entity_interact_at(&self, uuid: Uuid, now_ms: u64) -> Vec<CheckViolation> {
+        self.on_entity_interact_inner(uuid, Some(now_ms))
+    }
+
+    fn on_entity_interact_inner(
+        &self,
+        uuid: Uuid,
+        explicit_now_ms: Option<u64>,
+    ) -> Vec<CheckViolation> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cfg = self.compiled_config();
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        let Some(player) = self.player_mutex(uuid) else {
+            return Vec::new();
+        };
+        let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
+        let now_ms = match explicit_now_ms {
+            Some(ts) => {
+                self.bump_last_seen_now_ms(ts);
+                data.last_seen_now_ms = data.last_seen_now_ms.max(ts);
+                ts
+            }
+            None => data.last_seen_now_ms.max(self.elapsed_ms()),
+        };
+        if data.exempt || data.exempt_ticks > 0 || cfg.is_world_disabled(&data.world) {
             return Vec::new();
         }
         let mut violations = Vec::new();
-        if let Some(finding) = checks_protocol::check_noslow_protocol(&mut data, now_ms) {
-            if let Some(v) = self.record_protocol_finding(&cfg, &mut data, finding, false) {
+        let proto = data.protocol_version;
+        if let Some(post_finding) =
+            checks_protocol::check_post_packet(&mut data, now_ms, proto, "UseEntityInteract")
+        {
+            if let Some(v) = self.record_protocol_finding(&cfg, &mut data, post_finding, false) {
                 violations.push(v);
             }
         }
@@ -2421,15 +3018,12 @@ impl AnticheatEngine {
     }
 
     // -----------------------------------------------------------------------
-    // Periodic Tick Maintenance & VL Decay
+    // Periodic Tick Maintenance & O(1) Lazy Per-Player VL Decay
     // -----------------------------------------------------------------------
 
-    /// Advances tick-based exempt/potion/stall timers and periodically decays accumulated VL levels.
+    /// O(1) server-tick heartbeat advancing global decay sequence, stall detection, and periodic
+    /// transient recent-world map pruning without locking or iterating online players.
     pub fn tick_decay(&self, current_tick: u64) {
-        let cfg = self.compiled_config();
-        let decay_interval_ticks = cfg.vl_decay_interval_secs.saturating_mul(20);
-        let decay_amount = cfg.vl_decay_amount.max(0.0);
-
         let now_ms = self.elapsed_ms();
         let prev_decay_ms = self.last_tick_decay_at_ms.swap(now_ms, Ordering::Relaxed);
         let stall_grace = if prev_decay_ms > 0 {
@@ -2443,194 +3037,255 @@ impl AnticheatEngine {
             0
         };
 
-        let player_handles: Vec<Arc<Mutex<PlayerCheckData>>> = self
-            .players
-            .iter()
-            .map(|entry| Arc::clone(entry.value()))
-            .collect();
+        self.server_tick.store(current_tick, Ordering::Release);
+        let new_seq = self.decay_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if stall_grace > 0 {
+            let prev_packed = self.last_stall_packed.load(Ordering::Acquire);
+            let prev_seq = prev_packed >> 16;
+            let prev_ticks = (prev_packed & 0xFFFF) as u32;
+            let prev_rem = if prev_ticks > 0 && new_seq >= prev_seq {
+                let elapsed = new_seq.saturating_sub(prev_seq).min(u64::from(u32::MAX)) as u32;
+                prev_ticks.saturating_sub(elapsed)
+            } else {
+                0
+            };
+            let merged_grace = stall_grace.max(prev_rem).min(0xFFFF);
+            let packed = (new_seq << 16) | u64::from(merged_grace);
+            self.last_stall_packed.store(packed, Ordering::Release);
+        }
 
-        for player in player_handles {
+        let prune_now = self.last_seen_now_ms.load(Ordering::Relaxed).max(now_ms);
+        self.recent_world_places.maybe_prune(prune_now);
+        self.recent_world_breaks.maybe_prune(prune_now);
+    }
+
+    /// Explicitly applies any pending lazy server-tick decay to `uuid`.
+    pub fn flush_player_decay(&self, uuid: Uuid) {
+        let cfg = self.compiled_config();
+        if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
-            if data.exempt_ticks > 0 {
-                data.exempt_ticks -= 1;
-            }
-            if data.movement_exempt_ticks > 0 {
-                data.movement_exempt_ticks -= 1;
-            }
-            if data.plugin_movement_exempt_ticks > 0 {
-                data.plugin_movement_exempt_ticks -= 1;
-            }
-            if data.pending_teleport_ticks > 0 {
-                data.pending_teleport_ticks -= 1;
-            }
-            if !data.pending_vertical_kbs.is_empty() {
-                for vkb in &mut data.pending_vertical_kbs {
-                    vkb.remaining_ticks = vkb.remaining_ticks.saturating_sub(1);
-                }
-                data.pending_vertical_kbs
-                    .retain(|vkb| vkb.remaining_ticks > 0);
-            }
-            if data.kb_grace_ticks > 0 {
-                data.kb_grace_ticks -= 1;
-                if data.kb_grace_ticks == 0
-                    && data.pending_knockbacks.is_empty()
-                    && data.confirmed_kbs.is_empty()
-                    && data.pending_vertical_kbs.is_empty()
-                {
-                    if data.air_ticks == 0 && data.location.on_ground {
-                        data.kb_horiz_allowance = 0.0;
-                    }
-                    data.kb_vy_allowance = 0.0;
-                    data.kb_envelope_wait_ticks = 0;
-                    data.kb_impulse_applied = false;
-                }
-            }
-            if data.timer_stall_grace_ticks > 0 {
-                data.timer_stall_grace_ticks -= 1;
-            }
-            if stall_grace > 0 {
-                data.timer_stall_grace_ticks = data.timer_stall_grace_ticks.max(stall_grace);
-            }
-            if data.step_up_ticks > 0 {
-                data.step_up_ticks -= 1;
-                if data.step_up_ticks == 0 {
-                    data.step_up_accum = 0.0;
-                }
-            }
-            if data.flight_revoke_grace_ticks > 0 {
-                data.flight_revoke_grace_ticks -= 1;
-                if data.flight_revoke_grace_ticks == 0 {
-                    data.flight_revoke_tx_pending = false;
-                }
-            }
+            self.catch_up_decay(&cfg, &mut data);
+        }
+    }
 
-            // Expire independent potion effect durations (applying deferred downgrades after RTT tail)
-            if data.speed_ticks > 0 && data.speed_ticks != u32::MAX {
-                data.speed_ticks -= 1;
-                if data.speed_ticks == 0 {
-                    if let Some((next_amp, next_ticks)) = data.pending_speed_downgrade.take() {
-                        if next_amp > 0 && next_ticks > 0 {
-                            data.speed_amplifier = next_amp;
-                            data.speed_ticks = next_ticks;
-                        } else {
-                            data.speed_amplifier = 0;
-                        }
-                    } else {
-                        data.speed_amplifier = 0;
-                    }
-                }
-            }
-            if data.jump_ticks > 0 && data.jump_ticks != u32::MAX {
-                data.jump_ticks -= 1;
-                if data.jump_ticks == 0 {
-                    if let Some((next_amp, next_ticks)) = data.pending_jump_downgrade.take() {
-                        if next_amp > 0 && next_ticks > 0 {
-                            data.jump_amplifier = next_amp;
-                            data.jump_ticks = next_ticks;
-                        } else {
-                            data.jump_amplifier = 0;
-                        }
-                    } else {
-                        data.jump_amplifier = 0;
-                    }
-                }
-            }
-            if data.slowness_ticks > 0 && data.slowness_ticks != u32::MAX {
-                data.slowness_ticks -= 1;
-                if data.slowness_ticks == 0 {
-                    data.slowness_amplifier = 0;
-                    data.slowness_active_after_ms = 0;
-                }
-            }
-            if data.haste_ticks > 0 && data.haste_ticks != u32::MAX {
-                data.haste_ticks -= 1;
-                if data.haste_ticks == 0 {
-                    if let Some((next_amp, next_ticks)) = data.pending_haste_downgrade.take() {
-                        if next_amp > 0 && next_ticks > 0 {
-                            data.haste_amplifier = next_amp;
-                            data.haste_ticks = next_ticks;
-                        } else {
-                            data.haste_amplifier = 0;
-                        }
-                    } else {
-                        data.haste_amplifier = 0;
-                    }
-                }
-            }
-            if data.fatigue_ticks > 0 && data.fatigue_ticks != u32::MAX {
-                data.fatigue_ticks -= 1;
-                if data.fatigue_ticks == 0 {
-                    data.mining_fatigue_amplifier = 0;
-                    data.mining_fatigue_active_after_ms = 0;
-                }
-            }
-            if data.levitation_ticks > 0 && data.levitation_ticks != u32::MAX {
-                data.levitation_ticks -= 1;
-                if data.levitation_ticks == 0 {
-                    data.levitation_amplifier = 0;
-                }
-            }
-            if data.slow_falling_ticks > 0 && data.slow_falling_ticks != u32::MAX {
-                data.slow_falling_ticks -= 1;
-                if data.slow_falling_ticks == 0 {
-                    data.slow_falling_amplifier = 0;
-                }
-            }
+    #[inline]
+    fn catch_up_decay(&self, cfg: &CompiledAnticheatConfig, data: &mut PlayerCheckData) {
+        let cur_seq = self.decay_seq.load(Ordering::Acquire);
+        let prev_seq = data.last_decayed_tick;
+        if cur_seq <= prev_seq {
+            return;
+        }
+        self.catch_up_decay_slow(cfg, data, prev_seq, cur_seq);
+    }
 
-            // Gentle passive decay on sensitivity buffers
-            decay_buf(&mut data.killaura_buffer, 0.02);
-            decay_buf(&mut data.killaura_fov_buffer, 0.005);
-            decay_buf(&mut data.killaura_wall_buffer, 0.005);
-            decay_buf(&mut data.killaura_multi_buffer, 0.005);
-            decay_buf(&mut data.reach_buffer, 0.002);
-            decay_buf(&mut data.autoclicker_buffer, 0.005);
-            decay_buf(&mut data.fastbreak_buffer, 0.002);
-            decay_buf(&mut data.scaffold_angle_buffer, 0.05);
-            decay_buf(&mut data.phase_buffer, 0.05);
-            decay_buf(&mut data.pred_offset_buffer, 0.005);
-            decay_buf(&mut data.ground_spoof_buffer, 0.05);
-            decay_buf(&mut data.velocity_pred_buffer, 0.01);
-            decay_buf(&mut data.bad_gcd_buffer, 0.02);
-            decay_buf(&mut data.constant_aim_buffer, 0.02);
-            decay_buf(&mut data.snap_aim_buffer, 0.02);
-            decay_buf(&mut data.snap_back_buffer, 0.02);
-            decay_buf(&mut data.post_look_desync_buffer, 0.02);
-            decay_buf(&mut data.silent_v_return_buffer, 0.02);
-            decay_buf(&mut data.aim_lock_buffer, 0.02);
-            if data.aim_lock_buffer == 0.0 {
-                data.aim_lock_total_angle = 0.0;
-            }
-            decay_buf(&mut data.snap_stop_buffer, 0.02);
-            decay_buf(&mut data.switch_aura_buffer, 0.02);
-            decay_buf(&mut data.autoblock_buffer, 0.02);
-            decay_buf(&mut data.inv_attack_buffer, 0.02);
-            decay_buf(&mut data.silent_strafe_buffer, 0.02);
-            decay_buf(&mut data.wall_cps_buffer, 0.02);
-            decay_buf(&mut data.blink_burst_buffer, 0.02);
-            decay_buf(&mut data.dup_slot_buffer, 0.02);
-            decay_buf(&mut data.noslow_proto_buffer, 0.02);
-            decay_buf(&mut data.post_packet_buffer, 0.02);
-            decay_buf(&mut data.inv_move_buffer, 0.02);
-            decay_buf(&mut data.no_swing_buffer, 0.01);
-            decay_buf(&mut data.click_consistency_buffer, 0.01);
+    #[inline]
+    fn catch_up_decay_auto(&self, data: &mut PlayerCheckData) {
+        let cur_seq = self.decay_seq.load(Ordering::Acquire);
+        let prev_seq = data.last_decayed_tick;
+        if cur_seq <= prev_seq {
+            return;
+        }
+        let cfg = self.compiled_config();
+        self.catch_up_decay_slow(&cfg, data, prev_seq, cur_seq);
+    }
 
-            if decay_interval_ticks > 0
-                && current_tick.saturating_sub(data.last_vl_decay_tick) >= decay_interval_ticks
+    fn catch_up_decay_slow(
+        &self,
+        cfg: &CompiledAnticheatConfig,
+        data: &mut PlayerCheckData,
+        prev_seq: u64,
+        cur_seq: u64,
+    ) {
+        let dt = cur_seq.saturating_sub(prev_seq);
+        if dt == 0 {
+            return;
+        }
+        let dt_u32 = dt.min(u64::from(u32::MAX)) as u32;
+        let dt_f64 = dt as f64;
+
+        data.exempt_ticks = data.exempt_ticks.saturating_sub(dt_u32);
+        data.movement_exempt_ticks = data.movement_exempt_ticks.saturating_sub(dt_u32);
+        data.plugin_movement_exempt_ticks =
+            data.plugin_movement_exempt_ticks.saturating_sub(dt_u32);
+        data.pending_teleport_ticks = data.pending_teleport_ticks.saturating_sub(dt_u32);
+        if !data.pending_vertical_kbs.is_empty() {
+            for vkb in &mut data.pending_vertical_kbs {
+                vkb.remaining_ticks = vkb.remaining_ticks.saturating_sub(dt_u32);
+            }
+            data.pending_vertical_kbs
+                .retain(|vkb| vkb.remaining_ticks > 0);
+        }
+        if data.kb_grace_ticks > 0 {
+            data.kb_grace_ticks = data.kb_grace_ticks.saturating_sub(dt_u32);
+            if data.kb_grace_ticks == 0
+                && data.pending_knockbacks.is_empty()
+                && data.confirmed_kbs.is_empty()
+                && data.pending_vertical_kbs.is_empty()
             {
-                data.last_vl_decay_tick = current_tick;
+                if data.air_ticks == 0 && data.location.on_ground {
+                    data.kb_horiz_allowance = 0.0;
+                }
+                data.kb_vy_allowance = 0.0;
+                data.kb_envelope_wait_ticks = 0;
+                data.kb_impulse_applied = false;
+            }
+        }
+        data.timer_stall_grace_ticks = data.timer_stall_grace_ticks.saturating_sub(dt_u32);
+        let stall_packed = self.last_stall_packed.load(Ordering::Acquire);
+        let stall_seq = stall_packed >> 16;
+        let stall_ticks = (stall_packed & 0xFFFF) as u32;
+        if stall_ticks > 0 && stall_seq > prev_seq && stall_seq <= cur_seq {
+            let elapsed_since_stall = cur_seq
+                .saturating_sub(stall_seq)
+                .min(u64::from(u32::MAX)) as u32;
+            let rem_stall = stall_ticks.saturating_sub(elapsed_since_stall);
+            data.timer_stall_grace_ticks = data.timer_stall_grace_ticks.max(rem_stall);
+        }
+        if data.step_up_ticks > 0 {
+            data.step_up_ticks = data.step_up_ticks.saturating_sub(dt_u32);
+            if data.step_up_ticks == 0 {
+                data.step_up_accum = 0.0;
+            }
+        }
+        if data.flight_revoke_grace_ticks > 0 {
+            data.flight_revoke_grace_ticks = data.flight_revoke_grace_ticks.saturating_sub(dt_u32);
+            if data.flight_revoke_grace_ticks == 0 {
+                data.flight_revoke_tx_pending = false;
+            }
+        }
+
+        // Expire independent potion effect durations (exact closed-form deferred downgrades).
+        advance_potion_with_downgrade(
+            &mut data.speed_amplifier,
+            &mut data.speed_ticks,
+            &mut data.pending_speed_downgrade,
+            dt_u32,
+        );
+        advance_potion_with_downgrade(
+            &mut data.jump_amplifier,
+            &mut data.jump_ticks,
+            &mut data.pending_jump_downgrade,
+            dt_u32,
+        );
+        if data.slowness_ticks > 0 && data.slowness_ticks != u32::MAX {
+            data.slowness_ticks = data.slowness_ticks.saturating_sub(dt_u32);
+            if data.slowness_ticks == 0 {
+                data.slowness_amplifier = 0;
+                data.slowness_active_after_ms = 0;
+            }
+        }
+        advance_potion_with_downgrade(
+            &mut data.haste_amplifier,
+            &mut data.haste_ticks,
+            &mut data.pending_haste_downgrade,
+            dt_u32,
+        );
+        if data.fatigue_ticks > 0 && data.fatigue_ticks != u32::MAX {
+            data.fatigue_ticks = data.fatigue_ticks.saturating_sub(dt_u32);
+            if data.fatigue_ticks == 0 {
+                data.mining_fatigue_amplifier = 0;
+                data.mining_fatigue_active_after_ms = 0;
+            }
+        }
+        if data.levitation_ticks > 0 && data.levitation_ticks != u32::MAX {
+            data.levitation_ticks = data.levitation_ticks.saturating_sub(dt_u32);
+            if data.levitation_ticks == 0 {
+                data.levitation_amplifier = 0;
+            }
+        }
+        if data.slow_falling_ticks > 0 && data.slow_falling_ticks != u32::MAX {
+            data.slow_falling_ticks = data.slow_falling_ticks.saturating_sub(dt_u32);
+            if data.slow_falling_ticks == 0 {
+                data.slow_falling_amplifier = 0;
+            }
+        }
+
+        // Gentle passive closed-form decay on sensitivity buffers.
+        decay_buf(&mut data.killaura_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.killaura_fov_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.killaura_wall_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.killaura_multi_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.reach_buffer, 0.002 * dt_f64);
+        decay_buf(&mut data.autoclicker_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.fastbreak_buffer, 0.002 * dt_f64);
+        decay_buf(&mut data.scaffold_angle_buffer, 0.05 * dt_f64);
+        decay_buf(&mut data.phase_buffer, 0.05 * dt_f64);
+        decay_buf(&mut data.pred_offset_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.ground_spoof_buffer, 0.05 * dt_f64);
+        decay_buf(&mut data.velocity_pred_buffer, 0.002 * dt_f64);
+        decay_buf(&mut data.keepsprint_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.nofall_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.noslow_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.omni_sprint_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.bad_gcd_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.constant_aim_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.snap_aim_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.snap_back_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.post_look_desync_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.silent_v_return_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.aim_lock_buffer, 0.02 * dt_f64);
+        if data.aim_lock_buffer == 0.0 {
+            data.aim_lock_total_angle = 0.0;
+        }
+        decay_buf(&mut data.snap_stop_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.switch_aura_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.autoblock_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.inv_attack_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.silent_strafe_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.wall_cps_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.blink_burst_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.dup_slot_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.noslow_proto_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.post_packet_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.inv_move_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.no_swing_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.click_consistency_buffer, 0.01 * dt_f64);
+        // Wave 3A/3B sensitivity buffers
+        decay_buf(&mut data.backtrack_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.autoblock_same_tick_buf, 0.02 * dt_f64);
+        decay_buf(&mut data.autoblock_cadence_buf, 0.01 * dt_f64);
+        decay_buf(&mut data.aim_track_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.aim_reversal_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.scaffold_rot_gcd_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.scaffold_snapback_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.aim_ml_ring.ml_aim_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.autoclicker_stat_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.autoclicker_dup_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.autoclicker_doubleclick_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.rmb_autoclicker_buffer, 0.005 * dt_f64);
+        decay_buf(&mut data.fastplace_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.tower_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.eagle_buffer, 0.01 * dt_f64);
+        decay_buf(&mut data.safewalk_buffer, 0.02 * dt_f64);
+        decay_buf(&mut data.noslow_cycle_buffer, 0.005 * dt_f64);
+
+        let decay_interval_ticks = cfg.vl_decay_interval_secs.saturating_mul(20);
+        let decay_amount = cfg.vl_decay_amount.max(0.0);
+        let current_server_tick = self.server_tick.load(Ordering::Acquire);
+        let elapsed_vl_ticks = current_server_tick.saturating_sub(data.last_vl_decay_tick);
+        if let Some(raw_intervals) = elapsed_vl_ticks.checked_div(decay_interval_ticks) {
+            let intervals = raw_intervals.min(dt);
+            if intervals > 0 {
+                if dt == 1 {
+                    data.last_vl_decay_tick = current_server_tick;
+                } else {
+                    data.last_vl_decay_tick = data
+                        .last_vl_decay_tick
+                        .saturating_add(intervals.saturating_mul(decay_interval_ticks))
+                        .min(current_server_tick);
+                }
                 if decay_amount > 0.0 {
+                    let total_decay = decay_amount * (intervals as f64);
                     for vl in &mut data.vl_map {
                         if *vl > 0.0 {
-                            *vl = (*vl - decay_amount).max(0.0);
+                            *vl = (*vl - total_decay).max(0.0);
                         }
                     }
                 }
             }
         }
 
-        let prune_now = self.last_seen_now_ms.load(Ordering::Relaxed).max(now_ms);
-        self.recent_world_places.maybe_prune(prune_now);
-        self.recent_world_breaks.maybe_prune(prune_now);
+        data.last_decayed_tick = cur_seq;
     }
 
     // -----------------------------------------------------------------------
@@ -2745,14 +3400,16 @@ impl AnticheatEngine {
                     }
                 })
             });
-        let saved_dup_kin: Option<(u64, DupPosRotKinematicsSnapshot)> = self
+        let mut saved_dup_kin: Option<(u64, DupPosRotKinematicsSnapshot)> = self
             .pending_dup_posrot_kinematics
             .get(&uuid)
-            .map(|entry| *entry.value());
+            .map(|entry| entry.value().clone());
+        let had_saved_dup_kin = saved_dup_kin.is_some();
         let mut clear_dup_kin = false;
         let mut save_dup_kin: Option<(u64, DupPosRotKinematicsSnapshot)> = None;
         let (res, post_loc_snapshot) = (|| {
         let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
         let mut violations = Vec::new();
         let finish_keep_dup = |violations: Vec<CheckViolation>, data: &PlayerCheckData| {
             let loc_snap = if data.location.x.is_finite()
@@ -2773,7 +3430,7 @@ impl AnticheatEngine {
             )
         };
         let mut finish = |violations: Vec<CheckViolation>, data: &PlayerCheckData| {
-            if saved_dup_kin.is_some() {
+            if had_saved_dup_kin {
                 clear_dup_kin = true;
             }
             finish_keep_dup(violations, data)
@@ -2842,7 +3499,7 @@ impl AnticheatEngine {
             return finish(violations, &data);
         }
 
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
         // 2. Cross-world packet guard.
@@ -2873,6 +3530,7 @@ impl AnticheatEngine {
             if confirmed {
                 data.pending_teleport = None;
                 data.pending_teleport_ticks = 0;
+                data.pending_teleport_tx_confirmed = false;
                 data.post_tp_zero_vy_pending = true;
                 data.movement_exempt_ticks = data.movement_exempt_ticks.min(1);
                 data.last_was_dup_posrot = false;
@@ -2963,6 +3621,7 @@ impl AnticheatEngine {
                 if rot_changed {
                     let rot_findings = checks_combat::analyze_rotation_packet_with_target(
                         &mut data,
+                        &to,
                         prev.yaw,
                         prev.pitch,
                         to.yaw,
@@ -3020,7 +3679,7 @@ impl AnticheatEngine {
             // Restore pre-`PosRot` prediction kinematics when a `1.17–1.20.6` start-of-tick
             // `PosRot(same_xyz) -> UseItem -> <25ms Move` sequence is confirmed, so the stationary
             // pre-UseItem `PosRot` never wipes carried velocity or double-advances the client tick.
-            if let Some((saved_ts, snap)) = saved_dup_kin {
+            if let Some((saved_ts, snap)) = saved_dup_kin.take() {
                 if pending_dup_ts == Some(saved_ts) {
                     snap.restore(&mut data);
                 }
@@ -3029,6 +3688,29 @@ impl AnticheatEngine {
             data.client_tick_counter = data.client_tick_counter.saturating_add(1);
             data.attacks_this_client_tick.clear();
             data.blocks_broken_this_client_tick = 0;
+            // Advance 3-tick vanilla `EntityOtherPlayerMP` interpolation hull for tracked combat targets.
+            for ent in &mut data.tracked_entities {
+                if ent.lerp_steps > 0 {
+                    let n = f64::from(ent.lerp_steps);
+                    ent.interp_min.0 += (ent.confirmed_pos.0 - ent.interp_min.0) / n;
+                    ent.interp_min.1 += (ent.confirmed_pos.1 - ent.interp_min.1) / n;
+                    ent.interp_min.2 += (ent.confirmed_pos.2 - ent.interp_min.2) / n;
+                    ent.interp_max.0 += (ent.confirmed_pos.0 - ent.interp_max.0) / n;
+                    ent.interp_max.1 += (ent.confirmed_pos.1 - ent.interp_max.1) / n;
+                    ent.interp_max.2 += (ent.confirmed_pos.2 - ent.interp_max.2) / n;
+                    ent.lerp_steps -= 1;
+                }
+            }
+            let stall_thresh_ms = tx_stall_threshold_ms(&data);
+            let oldest_age = data
+                .tx_tracker
+                .oldest_unconfirmed_age_ms(now_ms)
+                .unwrap_or(0);
+            if oldest_age >= stall_thresh_ms {
+                data.tx_freeze_move_ticks = data.tx_freeze_move_ticks.saturating_add(1);
+            } else {
+                data.tx_freeze_move_ticks = 0;
+            }
         }
         data.has_received_movement = true;
 
@@ -3049,6 +3731,7 @@ impl AnticheatEngine {
         if !data.exempt && data.exempt_ticks == 0 {
             let rot_findings = checks_combat::analyze_rotation_packet_with_target(
                 &mut data,
+                &to,
                 prev.yaw,
                 prev.pitch,
                 to.yaw,
@@ -3076,12 +3759,13 @@ impl AnticheatEngine {
             inner: blocks,
         };
 
-        // Integrate per-tick FastBreak dig progress using L1-cached eye water submersion.
+        // Integrate per-tick FastBreak dig progress using L1-cached exact vanilla eye water surface height.
         if data.digging_target.is_some() || data.digging_start_ms.is_some() {
             let eye_h = eye_height_for_pose(pose_height, data.sneaking, proto);
+            let eye_y = to.y + eye_h;
             let eye_pos = BlockPos::new(
                 to.x.floor() as i32,
-                (to.y + eye_h).floor() as i32,
+                eye_y.floor() as i32,
                 to.z.floor() as i32,
             );
             let eye_state = if cache.contains(eye_pos) {
@@ -3089,10 +3773,30 @@ impl AnticheatEngine {
             } else {
                 blocks.get_block(world, eye_pos)
             };
-            let eye_in_water = matches!(
+            let eye_in_water = if matches!(
                 eye_state.block_id(),
                 block::WATER | block::FLOWING_WATER
-            );
+            ) {
+                let above_pos = BlockPos::new(eye_pos.x, eye_pos.y.saturating_add(1), eye_pos.z);
+                let above_state = if cache.contains(above_pos) {
+                    cache.get_or_air(above_pos)
+                } else {
+                    blocks.get_block(world, above_pos)
+                };
+                let above_is_water = matches!(
+                    above_state.block_id(),
+                    block::WATER | block::FLOWING_WATER
+                );
+                let surface_y = if above_is_water || (eye_state.metadata() & 0x08) != 0 {
+                    (eye_pos.y as f64) + 1.0
+                } else {
+                    let level = f64::from(eye_state.metadata() & 0x07);
+                    (eye_pos.y as f64) + 1.0 - (level + 1.0) / 9.0
+                };
+                eye_y < surface_y
+            } else {
+                false
+            };
             checks_world::tick_active_dig_progress(&mut data, to.on_ground, eye_in_water);
         }
 
@@ -3126,15 +3830,61 @@ impl AnticheatEngine {
         }
         if let Some(ref pending_bed) = data.pending_bed_break {
             let bp = pending_bed.bed_pos;
-            let span_aabb = Aabb::new(
-                swept_aabb.min_x.min(f64::from(bp.x)),
-                swept_aabb.min_y.min(f64::from(bp.y)),
-                swept_aabb.min_z.min(f64::from(bp.z)),
-                swept_aabb.max_x.max(f64::from(bp.x) + 1.0),
-                swept_aabb.max_y.max(f64::from(bp.y) + 1.0),
-                swept_aabb.max_z.max(f64::from(bp.z) + 1.0),
+            let pre_eye = pending_bed.pre_eye_pos;
+            let mut min_x = bp.x.saturating_sub(2);
+            let mut max_x = bp.x.saturating_add(2);
+            let mut min_y = bp.y.saturating_sub(2);
+            let mut max_y = bp.y.saturating_add(2);
+            let mut min_z = bp.z.saturating_sub(2);
+            let mut max_z = bp.z.saturating_add(2);
+
+            let pred_loc = Location::new(
+                data.location.x + data.pred_vx.clamp(-1.0, 1.0),
+                data.location.y + data.pred_vy.clamp(-1.0, 1.0),
+                data.location.z + data.pred_vz.clamp(-1.0, 1.0),
+                to.yaw,
+                to.pitch,
+                to.on_ground,
             );
-            let bed_cache = LocalWorldCache::sample(blocks, world, span_aabb);
+            let prev_loc = data
+                .prev_location
+                .filter(|p| p.distance_squared(&data.location) <= 4.0);
+            for loc in [Some(data.location), prev_loc, Some(to), Some(pred_loc)]
+                .into_iter()
+                .flatten()
+            {
+                if loc.x.is_finite()
+                    && loc.y.is_finite()
+                    && loc.z.is_finite()
+                    && loc.x.abs() <= 30_000_000.0
+                    && loc.y.abs() <= 30_000_000.0
+                    && loc.z.abs() <= 30_000_000.0
+                {
+                    min_x = min_x.min(((loc.x - 0.3).floor() as i32).saturating_sub(1));
+                    max_x = max_x.max(((loc.x + 0.3).floor() as i32).saturating_add(1));
+                    min_y = min_y.min((loc.y.floor() as i32).saturating_sub(1));
+                    max_y = max_y.max(((loc.y + 1.8).floor() as i32).saturating_add(1));
+                    min_z = min_z.min(((loc.z - 0.3).floor() as i32).saturating_sub(1));
+                    max_z = max_z.max(((loc.z + 0.3).floor() as i32).saturating_add(1));
+                }
+            }
+            if pre_eye.0.is_finite()
+                && pre_eye.1.is_finite()
+                && pre_eye.2.is_finite()
+                && pre_eye.0.abs() <= 30_000_000.0
+                && pre_eye.1.abs() <= 30_000_000.0
+                && pre_eye.2.abs() <= 30_000_000.0
+            {
+                min_x = min_x.min((pre_eye.0.floor() as i32).saturating_sub(1));
+                max_x = max_x.max((pre_eye.0.floor() as i32).saturating_add(1));
+                min_y = min_y.min((pre_eye.1.floor() as i32).saturating_sub(1));
+                max_y = max_y.max((pre_eye.1.floor() as i32).saturating_add(1));
+                min_z = min_z.min((pre_eye.2.floor() as i32).saturating_sub(1));
+                max_z = max_z.max((pre_eye.2.floor() as i32).saturating_add(1));
+            }
+            let bed_cache = RaycastWorldCache::sample_bounds(
+                blocks, world, min_x, min_y, min_z, max_x, max_y, max_z,
+            );
             if let Some((vl, detail)) = checks_world::resolve_pending_bed_break(
                 &mut data,
                 &bed_cache,
@@ -3148,6 +3898,7 @@ impl AnticheatEngine {
                         &mut data,
                         CheckType::BedFucker,
                         vl,
+                        false,
                         false,
                         detail,
                     ) {
@@ -3215,9 +3966,12 @@ impl AnticheatEngine {
             return finish(violations, &data);
         }
 
-        // 8b. Protocol NoSlow-SprintUse check (runs AFTER Creative/Spectator/flying/movement_exempt
-        //     early return so Creative/flying players never false-flag).
+        // 8b. Protocol NoSlow-SprintUse & short-window pulse tracking (runs AFTER Creative/Spectator/
+        //     flying/movement_exempt early return so Creative/flying players never false-flag).
         if data.using_item {
+            data.use_pulse_kept_sprint &= data.sprinting;
+            data.use_pulse_move_ticks = data.use_pulse_move_ticks.saturating_add(1);
+            data.use_pulse_max_horiz = data.use_pulse_max_horiz.max(horiz_dist);
             if let Some(ns_finding) = checks_protocol::check_noslow_protocol(&mut data, now_ms) {
                 if let Some(v) = self.record_protocol_finding(&cfg, &mut data, ns_finding, true) {
                     if v.setback_to.is_some() {
@@ -3284,6 +4038,7 @@ impl AnticheatEngine {
                     CheckType::Fly,
                     vl,
                     true,
+                    false,
                     if self.is_en() {
                         format!("Ascending inside unloaded chunk (dy={dy:.3})")
                     } else {
@@ -3308,6 +4063,7 @@ impl AnticheatEngine {
                     CheckType::Speed,
                     vl,
                     true,
+                    false,
                     if self.is_en() {
                         format!("Horizontal burst inside unloaded chunk (h={horiz_dist:.3})")
                     } else {
@@ -3426,7 +4182,8 @@ impl AnticheatEngine {
 
         // 10b. 1-RTT Recent-Break / Cancelled-Ghost-Place overlay rescue (spleef, TNT, sponge, broken ladder, ghost block).
         let mut used_ghost_overlay = false;
-        if (!pred_out.findings.is_empty() || pred_out.best_residual > 0.015)
+        if (!pred_out.findings.is_empty()
+            || pred_out.best_residual > crate::prediction::BASE_RESIDUAL_TOL)
             && (!had_active_kb || pre_kb_snap.is_some())
         {
             let breaks_shard = self.recent_world_breaks.world_shard(world);
@@ -3514,35 +4271,39 @@ impl AnticheatEngine {
                 }
 
                 if patched_break || patched_ghost {
-                    let mut alt_player = data.clone();
-                    pre_pred_snap.restore(&mut alt_player);
-                    if let Some((ckb, pkb, rckb)) = pre_kb_snap {
-                        alt_player.confirmed_kbs = ckb;
-                        alt_player.pending_knockbacks = pkb;
-                        alt_player.recently_consumed_kbs = rckb;
-                    }
+                    let post_pred_snap = PredKinematicsSnapshot::capture(&data);
+                    let mut saved_post_kb = pre_kb_snap.map(|(mut ckb, mut pkb, mut rckb)| {
+                        std::mem::swap(&mut data.confirmed_kbs, &mut ckb);
+                        std::mem::swap(&mut data.pending_knockbacks, &mut pkb);
+                        std::mem::swap(&mut data.recently_consumed_kbs, &mut rckb);
+                        (ckb, pkb, rckb)
+                    });
+                    pre_pred_snap.restore(&mut data);
                     let mut alt_input = PredictionInput::new(
                         prev,
                         to,
                         has_position,
                         proto,
-                        alt_player.client_tick_counter,
+                        data.client_tick_counter,
                         now_ms,
                         &alt_cache,
                     );
                     alt_input.pose_height = pose_height;
                     alt_input.recent_world_places = recent_places_guard.as_deref();
                     alt_input.recent_place_grace_ms = place_win_ms;
-                    let mut alt_out = prediction::predict_movement_tick(&mut alt_player, &alt_input);
+                    let mut alt_out = prediction::predict_movement_tick(&mut data, &alt_input);
                     // Suppress synthetic Phase triggered solely by the restored ghost/broken block itself.
                     let orig_had_phase = pred_out
                         .findings
                         .iter()
                         .any(|f| matches!(f, MovementViolationKind::Phase { .. }));
+                    let mut stripped_phase = false;
                     if !orig_had_phase {
+                        let before_len = alt_out.findings.len();
                         alt_out
                             .findings
                             .retain(|f| !matches!(f, MovementViolationKind::Phase { .. }));
+                        stripped_phase = alt_out.findings.len() < before_len;
                     }
                     // When reverting downward back onto a recently cancelled ghost block within 1 RTT,
                     // allow the clean landing without false-flagging Fly.
@@ -3557,24 +4318,33 @@ impl AnticheatEngine {
                             .retain(|f| !matches!(f, MovementViolationKind::Fly { .. }));
                         alt_out.collided_ground = true;
                         alt_out.next_vy = prediction::MC_GROUND_CARRIED_VY;
-                        alt_player.pred_vy = prediction::MC_GROUND_CARRIED_VY;
-                        alt_player.pred_was_on_ground = true;
-                        alt_player.pred_collided_ground = true;
+                        data.pred_vy = prediction::MC_GROUND_CARRIED_VY;
+                        data.pred_was_on_ground = true;
+                        data.pred_collided_ground = true;
                     }
                     if alt_out.findings.len() < pred_out.findings.len()
                         || (alt_out.findings.is_empty() && alt_out.best_residual < pred_out.best_residual)
                     {
+                        if stripped_phase
+                            || (!orig_had_phase && data.phase_buffer > post_pred_snap.phase_buffer)
+                        {
+                            data.phase_buffer = post_pred_snap.phase_buffer;
+                        }
                         if patched_ghost && !patched_break {
                             used_ghost_overlay = true;
-                            alt_player.ghost_air_ticks =
-                                alt_player.ghost_air_ticks.saturating_add(1);
+                            data.ghost_air_ticks = data.ghost_air_ticks.saturating_add(1);
                             if dy > 0.05 {
-                                alt_player.ghost_up_ticks =
-                                    alt_player.ghost_up_ticks.saturating_add(1);
+                                data.ghost_up_ticks = data.ghost_up_ticks.saturating_add(1);
                             }
                         }
-                        *data = alt_player;
                         pred_out = alt_out;
+                    } else {
+                        post_pred_snap.restore(&mut data);
+                        if let Some((mut ckb, mut pkb, mut rckb)) = saved_post_kb.take() {
+                            std::mem::swap(&mut data.confirmed_kbs, &mut ckb);
+                            std::mem::swap(&mut data.pending_knockbacks, &mut pkb);
+                            std::mem::swap(&mut data.recently_consumed_kbs, &mut rckb);
+                        }
                     }
                 }
             }
@@ -3605,6 +4375,7 @@ impl AnticheatEngine {
                 check,
                 finding.vl_weight(),
                 is_movement_check,
+                false,
                 detail,
             ) {
                 if check == CheckType::KillAura {
@@ -3648,6 +4419,7 @@ impl AnticheatEngine {
                         | CheckType::KillAura
                         | CheckType::BedFucker
                         | CheckType::BadPackets
+                        | CheckType::Scaffold
                 )
             });
             let to_real_supported = (!used_ghost_overlay && pred_out.collided_ground)
@@ -3676,6 +4448,7 @@ impl AnticheatEngine {
                     }
                 }
             }
+            let prev_horiz = data.prev_horiz_speed;
             update_tracking_after_clean_move(
                 &mut data,
                 world,
@@ -3698,32 +4471,128 @@ impl AnticheatEngine {
             data.prev_tick_in_liquid = pred_out.in_water || pred_out.in_lava;
             data.prev_tick_unloaded_chunk = false;
             data.prev_tick_unloaded_vy = 0.0;
+
+            if let Some(sw_finding) = checks_world::check_safewalk_edge_clamp(
+                &mut data,
+                &cache,
+                has_position,
+                prev_horiz,
+                horiz_dist,
+                now_ms,
+            ) {
+                if let Some(mut v) = self.record_world_finding(&cfg, &mut data, sw_finding) {
+                    if matches!(v.action, ViolationAction::Cancel) {
+                        v.cancelled = false;
+                        v.action = ViolationAction::Alert;
+                    }
+                    violations.push(v);
+                }
+            }
         }
 
-        // 12. TransactionFreeze enforcement: flag clients withholding TransactionPong for >= 18s.
+        // 12. 4-Tier Layered Downstream-RTO-Safe TransactionFreeze enforcement:
+        //   - Tier 1 (age >= 1.5s, active_ticks >= 10, tx_active): FairReach clamp in `checks_combat.rs`
+        //   - Tier 2 (age >= 3.0s, active_ticks >= 25, tx_active): Soft alert (vl=1.0, shared 3s cooldown)
+        //   - Tier 3 (tx_active && ((age >= 8.0s && active_ticks >= 80) || (age >= 5.0s && active_ticks >= 45 && live KeepAlive))):
+        //             Hard freeze (vl=2.0, shared 3s cooldown with Tier 2)
+        //   - Tier 4 (age >= 18.0s, any active_ticks / tx_active): Legacy idle-stall fallback (vl=2.5, 2s cooldown)
         if !data.exempt && data.exempt_ticks == 0 && data.client_tick_counter > 40 {
-            if let Some(age_ms) = data.tx_tracker.oldest_unconfirmed_age_ms(now_ms) {
-                if age_ms >= 18_000
-                    && now_ms.saturating_sub(data.last_tx_freeze_alert_ms) >= 2_000
+            if let Some(oldest_tx) = data.tx_tracker.pending.front() {
+                let oldest_sent_ms = oldest_tx.sent_ms;
+                let age_ms = now_ms.saturating_sub(oldest_sent_ms);
+                let tx_active = data.tx_tracker.is_active();
+                let active_ticks = data.tx_freeze_move_ticks;
+                let ka_alive_during_freeze =
+                    data.last_keepalive_pong_ms > oldest_sent_ms.saturating_add(500);
+                let tier4_legacy = age_ms >= 18_000;
+                let tier3_hard = tx_active
+                    && ((age_ms >= 8_000 && active_ticks >= 80)
+                        || (age_ms >= 5_000 && active_ticks >= 45 && ka_alive_during_freeze));
+                let tier2_soft = tx_active && age_ms >= 3_000 && active_ticks >= 25;
+
+                if tier4_legacy {
+                    if now_ms.saturating_sub(data.last_tx_freeze_alert_ms) >= 2_000 {
+                        data.last_tx_freeze_alert_ms = now_ms;
+                        let detail = if self.is_en() {
+                            format!(
+                                "Transaction synchronization unresponsive (TransactionFreeze age={age_ms}ms)"
+                            )
+                        } else {
+                            format!(
+                                "事务同步包长时间无应答 (TransactionFreeze 延迟={age_ms}ms)"
+                            )
+                        };
+                        if let Some(mut v) = self.record_violation(
+                            &cfg,
+                            &mut data,
+                            CheckType::BadPackets,
+                            2.5,
+                            false,
+                            false,
+                            detail,
+                        ) {
+                            if matches!(v.action, ViolationAction::Cancel) {
+                                v.cancelled = false;
+                                v.action = ViolationAction::Alert;
+                            }
+                            violations.push(v);
+                        }
+                    }
+                } else if tier3_hard {
+                    if now_ms.saturating_sub(data.last_tx_freeze_alert_ms) >= 3_000 {
+                        data.last_tx_freeze_alert_ms = now_ms;
+                        let detail = if self.is_en() {
+                            format!(
+                                "TransactionFreeze (age={age_ms}ms, active_ticks={active_ticks})"
+                            )
+                        } else {
+                            format!(
+                                "事务同步包持续冻结 (TransactionFreeze age={age_ms}ms, active_ticks={active_ticks})"
+                            )
+                        };
+                        if let Some(mut v) = self.record_violation(
+                            &cfg,
+                            &mut data,
+                            CheckType::BadPackets,
+                            2.0,
+                            false,
+                            false,
+                            detail,
+                        ) {
+                            if matches!(v.action, ViolationAction::Cancel) {
+                                v.cancelled = false;
+                                v.action = ViolationAction::Alert;
+                            }
+                            violations.push(v);
+                        }
+                    }
+                } else if tier2_soft
+                    && now_ms.saturating_sub(data.last_tx_freeze_alert_ms) >= 3_000
                 {
                     data.last_tx_freeze_alert_ms = now_ms;
+                    data.last_tx_freeze_soft_alert_ms = now_ms;
                     let detail = if self.is_en() {
                         format!(
-                            "Transaction synchronization unresponsive (TransactionFreeze age={age_ms}ms)"
+                            "TransactionFreeze-Soft (age={age_ms}ms, active_ticks={active_ticks})"
                         )
                     } else {
                         format!(
-                            "事务同步包长时间无应答 (TransactionFreeze 延迟={age_ms}ms)"
+                            "事务同步包软告警 (TransactionFreeze-Soft age={age_ms}ms, active_ticks={active_ticks})"
                         )
                     };
-                    if let Some(v) = self.record_violation(
+                    if let Some(mut v) = self.record_violation(
                         &cfg,
                         &mut data,
                         CheckType::BadPackets,
-                        2.5,
+                        1.0,
+                        false,
                         false,
                         detail,
                     ) {
+                        if matches!(v.action, ViolationAction::Cancel) {
+                            v.cancelled = false;
+                            v.action = ViolationAction::Alert;
+                        }
                         violations.push(v);
                     }
                 }
@@ -3733,10 +4602,10 @@ impl AnticheatEngine {
         if !any_setback {
             if let Some(snap) = pre_dup_snap {
                 save_dup_kin = Some((now_ms, snap));
-            } else if saved_dup_kin.is_some() {
+            } else if had_saved_dup_kin {
                 clear_dup_kin = true;
             }
-        } else if saved_dup_kin.is_some() {
+        } else if had_saved_dup_kin {
             clear_dup_kin = true;
         }
         finish_keep_dup(violations, &data)
@@ -3804,25 +4673,63 @@ impl AnticheatEngine {
         let Some(attacker_player) = self.player_mutex(attacker_uuid) else {
             return Vec::new();
         };
-        let (attacker_world, attacker_eff_rtt) = {
-            let d = attacker_player.lock();
-            (Arc::clone(&d.world), effective_ping_u32(&d, 100))
-        };
-        if cfg.is_world_disabled(&attacker_world) {
-            return Vec::new();
-        }
-
         let latest_aabb =
             victim_aabb.unwrap_or_else(|| Aabb::from_player_location(&victim_location));
 
-        // Snapshot lag-compensated victim AABBs BEFORE locking attacker (no lock inversion).
-        if let Some(v_uuid) = victim_uuid {
-            if v_uuid != attacker_uuid {
-                self.last_attack_target.insert(attacker_uuid, (v_uuid, now_ms));
-                self.latest_player_locations
-                    .insert(v_uuid, (Arc::clone(&attacker_world), victim_location, now_ms));
+        let (attacker_world, attacker_eff_rtt) = {
+            let mut d = attacker_player.lock();
+            self.catch_up_decay(&cfg, &mut d);
+            let world = Arc::clone(&d.world);
+            if cfg.is_world_disabled(&world) {
+                return Vec::new();
             }
-        }
+            if let Some(v_uuid) = victim_uuid {
+                if v_uuid != attacker_uuid {
+                    self.last_attack_target.insert(attacker_uuid, (v_uuid, now_ms));
+                    self.latest_player_locations
+                        .insert(v_uuid, (Arc::clone(&world), victim_location, now_ms));
+                }
+            } else {
+                self.last_attack_target.remove(&attacker_uuid);
+            }
+            // Fast-path: when transaction sync is active and `victim_entity_id` has a usable
+            // (non-stale) entry in `tracked_entities` (or there is no distinct victim player
+            // mutex to lock), evaluate directly inside the single attacker lock with ZERO victim
+            // lock! If a dropped outbound tx left `confirmed_pos` stale > 4.0 blocks away,
+            // fall through to `collect_lag_comp_aabbs`.
+            let tx_tracked = checks_combat::has_usable_tx_entity_tracking(
+                &d,
+                victim_entity_id,
+                latest_aabb,
+                now_ms,
+            );
+            let needs_victim_lock =
+                !tx_tracked && victim_uuid.is_some_and(|v_uuid| v_uuid != attacker_uuid);
+            if !needs_victim_lock {
+                let fallback = if tx_tracked {
+                    &[][..]
+                } else {
+                    std::slice::from_ref(&latest_aabb)
+                };
+                return self.check_attack_inner_locked(
+                    &cfg,
+                    &mut d,
+                    &world,
+                    attacker_uuid,
+                    victim_uuid,
+                    victim_entity_id,
+                    fallback,
+                    latest_aabb,
+                    blocks,
+                    now_ms,
+                    current_tick,
+                );
+            }
+            (world, effective_ping_u32(&d, 100))
+        };
+
+        // Fallback for untracked victims: snapshot lag-compensated victim AABBs BEFORE re-locking
+        // attacker (no lock inversion).
         let victim_aabbs: Vec<Aabb> = if let Some(v_uuid) = victim_uuid {
             if v_uuid == attacker_uuid {
                 vec![latest_aabb]
@@ -3884,19 +4791,18 @@ impl AnticheatEngine {
         let Some(attacker_player) = self.player_mutex(uuid) else {
             return Vec::new();
         };
-        let attacker_world = {
-            let d = attacker_player.lock();
-            Arc::clone(&d.world)
-        };
+        let mut data = attacker_player.lock();
+        self.catch_up_decay(&cfg, &mut data);
+        let attacker_world = Arc::clone(&data.world);
         if cfg.is_world_disabled(&attacker_world) {
             return Vec::new();
         }
 
         let latest_aabb = target_aabbs[0];
         let lookup = AirOnlyBlockLookup;
-        self.check_attack_inner(
+        self.check_attack_inner_locked(
             &cfg,
-            &attacker_player,
+            &mut data,
             &attacker_world,
             uuid,
             None,
@@ -3925,12 +4831,55 @@ impl AnticheatEngine {
         current_tick: u64,
     ) -> Vec<CheckViolation> {
         let mut data = attacker_player.lock();
+        self.catch_up_decay(cfg, &mut data);
+        if cfg.is_world_disabled(&data.world) {
+            return Vec::new();
+        }
+        self.check_attack_inner_locked(
+            cfg,
+            &mut data,
+            attacker_world,
+            attacker_uuid,
+            victim_uuid,
+            victim_entity_id,
+            victim_aabbs,
+            latest_aabb,
+            blocks,
+            now_ms,
+            current_tick,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_attack_inner_locked(
+        &self,
+        cfg: &CompiledAnticheatConfig,
+        data: &mut PlayerCheckData,
+        attacker_world: &Arc<str>,
+        attacker_uuid: Uuid,
+        victim_uuid: Option<Uuid>,
+        victim_entity_id: EntityId,
+        victim_aabbs: &[Aabb],
+        latest_aabb: Aabb,
+        blocks: &dyn BlockLookup,
+        now_ms: u64,
+        current_tick: u64,
+    ) -> Vec<CheckViolation> {
         if cfg.is_world_disabled(&data.world) {
             return Vec::new();
         }
         let mut violations = Vec::new();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
+        if victim_uuid.is_none() {
+            // Clear tracked PvP target on non-player (mob) hits so `tracked_victim` never stays
+            // pinned to a previous player during BedWars Iron Golem / Silverfish fights.
+            self.last_attack_target.remove(&attacker_uuid);
+        }
+        // Clamp pause credit on every combat engagement to close pre-fight Blink banking.
+        data.timer_pause_credit_ms = data
+            .timer_pause_credit_ms
+            .min(checks_protocol::TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS);
 
         // 1. Self-attack BadPackets (enforced even during pending_teleport!).
         if let Some(self_finding) =
@@ -3938,7 +4887,7 @@ impl AnticheatEngine {
         {
             if !data.exempt {
                 if let Some(v) =
-                    self.record_protocol_finding(cfg, &mut data, self_finding, false)
+                    self.record_protocol_finding(cfg, data, self_finding, false)
                 {
                     violations.push(v);
                 }
@@ -3949,12 +4898,18 @@ impl AnticheatEngine {
         if data.exempt || data.exempt_ticks > 0 {
             data.last_attack_tick = current_tick;
             data.last_attack_client_tick = data.client_tick_counter;
-            if data.sprinting
-                || (data.last_sprinted_tick > 0
-                    && data.client_tick_counter.saturating_sub(data.last_sprinted_tick) <= 1)
-            {
-                data.pending_attack_slowdown = true;
-                data.was_sprinting_on_attack = true;
+            if victim_uuid.is_some() {
+                if data.sprinting {
+                    data.pending_attack_slowdown = true;
+                    data.was_sprinting_on_attack = true;
+                } else if data.last_sprinted_tick > 0
+                    && data.client_tick_counter.saturating_sub(data.last_sprinted_tick) <= 1
+                {
+                    data.pending_attack_slowdown = true;
+                }
+                if data.sprinting || data.attack_kb_enchant_level > 0 {
+                    data.must_attack_slow = true;
+                }
             }
             data.same_tick_attack_count = data.same_tick_attack_count.saturating_add(1);
             data.last_attack_ms = now_ms;
@@ -3964,9 +4919,9 @@ impl AnticheatEngine {
         // 2. PostPacket ordering validation (1.8.9–1.20.4).
         let attacker_proto = data.protocol_version;
         if let Some(post_finding) =
-            checks_protocol::check_post_packet(&mut data, now_ms, attacker_proto, "UseEntity")
+            checks_protocol::check_post_packet(data, now_ms, attacker_proto, "UseEntity")
         {
-            if let Some(v) = self.record_protocol_finding(cfg, &mut data, post_finding, false) {
+            if let Some(v) = self.record_protocol_finding(cfg, data, post_finding, false) {
                 violations.push(v);
             }
         }
@@ -3982,20 +4937,21 @@ impl AnticheatEngine {
             });
         if !paired_with_recent_swing {
             let click_findings = checks_combat::record_click_and_check(
-                &mut data,
+                data,
                 now_ms,
                 cfg.max_ping_for_strict_checks_ms,
             );
             for cf in click_findings {
-                if let Some(v) = self.record_combat_finding(cfg, &mut data, cf) {
+                if let Some(v) = self.record_combat_finding(cfg, data, cf) {
                     violations.push(v);
                 }
             }
         }
 
-        // 4. Reach & Hitbox (automatically skips when pending_teleport is active).
-        let reach_findings = checks_combat::check_reach_and_hitbox(
-            &mut data,
+        // 4. Reach, FairReach (anti-Backtrack), & Hitbox (automatically skips when pending_teleport is active).
+        let reach_findings = checks_combat::check_reach_and_hitbox_tx(
+            data,
+            Some(victim_entity_id),
             victim_aabbs,
             latest_aabb,
             blocks,
@@ -4004,23 +4960,38 @@ impl AnticheatEngine {
         );
         let had_reach_finding = !reach_findings.is_empty();
         for rf in reach_findings {
-            if let Some(v) = self.record_combat_finding(cfg, &mut data, rf) {
+            if let Some(v) = self.record_combat_finding(cfg, data, rf) {
                 violations.push(v);
             }
         }
 
         // 5. KillAura suite (MultiAura + NoSwing run even during pending_teleport; FOV/Snap/Wall
         //    guard pending_teleport internally).
-        let eff_ping_ms = u64::from(effective_ping_u32(&data, 150));
+        let tx_ka_aabbs = if victim_aabbs.is_empty() {
+            checks_combat::collect_tx_entity_aabbs(data, victim_entity_id, latest_aabb, now_ms)
+                .map(|td| {
+                    let prolonged_freeze = td.oldest_unconfirmed_age_ms >= 1_500
+                        && data.tx_freeze_move_ticks >= 10;
+                    if prolonged_freeze {
+                        td.fair_aabbs.unwrap_or(td.normal_aabbs)
+                    } else {
+                        td.normal_aabbs
+                    }
+                })
+        } else {
+            None
+        };
+        let ka_victim_aabbs: &[Aabb] = tx_ka_aabbs.as_deref().unwrap_or(victim_aabbs);
+        let eff_ping_ms = u64::from(effective_ping_u32(data, 150));
         let recent_place_grace = eff_ping_ms + 300;
         let recent_places_shard = self.recent_world_places.world_shard(attacker_world);
         let ka_findings = if let Some(shard) = recent_places_shard {
             let guard = shard.map.read();
             let pred = |pos: BlockPos| is_recent_place_in_world(&guard, pos, now_ms, recent_place_grace);
             checks_combat::check_killaura_attack(
-                &mut data,
+                data,
                 victim_entity_id,
-                victim_aabbs,
+                ka_victim_aabbs,
                 latest_aabb,
                 blocks,
                 attacker_world,
@@ -4030,9 +5001,9 @@ impl AnticheatEngine {
             )
         } else {
             checks_combat::check_killaura_attack(
-                &mut data,
+                data,
                 victim_entity_id,
-                victim_aabbs,
+                ka_victim_aabbs,
                 latest_aabb,
                 blocks,
                 attacker_world,
@@ -4044,7 +5015,7 @@ impl AnticheatEngine {
         let had_ka_finding = !ka_findings.is_empty();
         for kf in ka_findings {
             let is_ka = kf.check == CheckType::KillAura;
-            if let Some(v) = self.record_combat_finding(cfg, &mut data, kf) {
+            if let Some(v) = self.record_combat_finding(cfg, data, kf) {
                 if is_ka {
                     data.last_killaura_vl_ms = now_ms;
                 }
@@ -4053,15 +5024,23 @@ impl AnticheatEngine {
         }
 
         // Ensure KeepSprint tick tracker & next-tick 0.6x attack slowdown latch are updated ONLY
-        // when the player was actually sprinting on attack (captured before handler.rs clears
-        // `sprinting = false`), plus count same-tick hits for 1.8.9 stacked 0.6x^N slowdown.
+        // on remote player targets (`victim_uuid.is_some()` — NEVER on BedWars mobs like Iron Golem
+        // or Silverfish!). Strict `must_attack_slow` requires `data.sprinting == true` at attack
+        // packet time or a Knockback-enchanted weapon (never the 1-tick W-tap grace, which applies
+        // ONLY to permissive `pending_attack_slowdown`).
         data.last_attack_client_tick = data.client_tick_counter;
-        let was_sprinting_for_attack = data.sprinting
-            || (data.last_sprinted_tick > 0
-                && data.client_tick_counter.saturating_sub(data.last_sprinted_tick) <= 1);
-        if was_sprinting_for_attack {
-            data.pending_attack_slowdown = true;
-            data.was_sprinting_on_attack = true;
+        if victim_uuid.is_some() {
+            if data.sprinting {
+                data.pending_attack_slowdown = true;
+                data.was_sprinting_on_attack = true;
+            } else if data.last_sprinted_tick > 0
+                && data.client_tick_counter.saturating_sub(data.last_sprinted_tick) <= 1
+            {
+                data.pending_attack_slowdown = true;
+            }
+            if data.sprinting || data.attack_kb_enchant_level > 0 {
+                data.must_attack_slow = true;
+            }
         }
         data.same_tick_attack_count = data.same_tick_attack_count.saturating_add(1);
 
@@ -4077,16 +5056,24 @@ impl AnticheatEngine {
         let pending_tp = data.pending_teleport.is_some() && data.pending_teleport_ticks > 0;
         if !pending_tp {
             if !had_reach_finding {
-                decay_check_vl(&mut data, CheckType::Reach, 0.20);
+                decay_check_vl(data, CheckType::Reach, 0.20);
             }
             let rotation_aim_quiet = now_ms.saturating_sub(data.last_killaura_vl_ms) >= 3_000
                 && data.bad_gcd_buffer < 1.0
                 && data.silent_strafe_buffer < 1.0
                 && data.snap_back_buffer < 1.0
                 && data.post_look_desync_buffer < 1.0
-                && data.aim_lock_buffer < 2.0;
+                && data.aim_lock_buffer < 2.0
+                && data.aim_track_buffer < 1.0
+                && data.aim_reversal_buffer < 1.0
+                && data.aim_ml_ring.ml_aim_buffer < 1.0
+                && data.autoblock_same_tick_buf < 1.0;
             if !had_ka_finding && data.pending_attack_fov.is_none() && rotation_aim_quiet {
-                decay_check_vl(&mut data, CheckType::KillAura, 0.05);
+                decay_check_vl(data, CheckType::KillAura, 0.05);
+                decay_buf(&mut data.aim_track_buffer, 0.05);
+                decay_buf(&mut data.aim_reversal_buffer, 0.05);
+                decay_buf(&mut data.aim_ml_ring.ml_aim_buffer, 0.05);
+                decay_buf(&mut data.autoblock_same_tick_buf, 0.05);
             }
         }
 
@@ -4183,11 +5170,12 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
         if cfg.is_world_disabled(world) || cfg.is_world_disabled(&data.world) {
             return Vec::new();
         }
         let mut violations = Vec::new();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
 
         // 1. BadPackets validation (zero get_block calls).
@@ -4209,12 +5197,30 @@ impl AnticheatEngine {
             return violations;
         }
 
+        // 1b. PostPacket ordering validation for `PlayerDigging` (`status <= 2`, `< 1.20.5`).
+        if !data.exempt && data.exempt_ticks == 0 {
+            let proto = data.protocol_version;
+            if let Some(post_finding) =
+                checks_protocol::check_post_packet(&mut data, now_ms, proto, "PlayerDigging")
+            {
+                if let Some(v) = self.record_protocol_finding(&cfg, &mut data, post_finding, false)
+                {
+                    violations.push(v);
+                }
+            }
+        }
+
         // 2. Fast-path for CANCEL (1): strictly ZERO `blocks.get_block()` queries!
         if status == dig_status::CANCEL {
             if data.gamemode != GameMode::Creative && data.digging_target == Some(pos) {
                 data.dig_airborne_ticks = 0;
                 data.dig_total_ticks = 0;
                 data.dig_accum_progress = 0.0;
+            }
+            if data.dig_start_defense_pos == Some(pos) {
+                data.dig_start_defense_pos = None;
+                data.dig_start_defense_los_clear = false;
+                data.dig_start_defense_flagged = false;
             }
             let _ = checks_world::check_fastbreak_dig_ext(
                 &mut data,
@@ -4244,28 +5250,21 @@ impl AnticheatEngine {
         let mut bedfucker_triggered = false;
         if target_state.block_id() == block::BED {
             let recent_places_shard = self.recent_world_places.world_shard(world);
-            let bed_finding = if let Some(shard) = recent_places_shard {
-                let guard = shard.map.read();
-                checks_world::check_bedfucker(
-                    &mut data,
-                    world,
-                    pos,
-                    status,
-                    blocks,
-                    |p| guard.get(&p).copied(),
-                    now_ms,
-                )
-            } else {
-                checks_world::check_bedfucker(
-                    &mut data,
-                    world,
-                    pos,
-                    status,
-                    blocks,
-                    |_| None,
-                    now_ms,
-                )
-            };
+            let recent_breaks_shard = self.recent_world_breaks.world_shard(world);
+            let places_guard = recent_places_shard.as_deref().map(|s| s.map.read());
+            let breaks_guard = recent_breaks_shard.as_deref().map(|s| s.map.read());
+            let bed_finding = checks_world::check_bedfucker(
+                &mut data,
+                world,
+                pos,
+                status,
+                blocks,
+                |p| places_guard.as_deref().and_then(|g| g.get(&p).copied()),
+                |p| breaks_guard.as_deref().and_then(|g| g.get(&p).map(|&(_, ts, _)| ts)),
+                now_ms,
+            );
+            drop(breaks_guard);
+            drop(places_guard);
             if let Some(bf) = bed_finding {
                 bedfucker_triggered = true;
                 if !data.exempt && data.exempt_ticks == 0 {
@@ -4282,6 +5281,43 @@ impl AnticheatEngine {
                     data.pending_teleport.is_some() && data.pending_teleport_ticks > 0;
                 if !pending_tp {
                     decay_check_vl(&mut data, CheckType::BedFucker, 0.20);
+                }
+            }
+        }
+
+        // 3b. BedWars 1–2 block defense shell 3D occlusion check (scans nearby beds inside its
+        //     single `RaycastWorldCache` and passes BOTH recent places AND recent breaks INCLUDING
+        //     self-breaks so outer->inner layer mining stays 0 FP).
+        let mut defense_occluded_triggered = false;
+        if data.gamemode == GameMode::Survival
+            && (status == dig_status::START || status == dig_status::FINISH)
+            && checks_world::is_bedwars_defense_block(target_state.block_id())
+        {
+            let recent_places_shard = self.recent_world_places.world_shard(world);
+            let recent_breaks_shard = self.recent_world_breaks.world_shard(world);
+            let places_guard = recent_places_shard.as_deref().map(|s| s.map.read());
+            let breaks_guard = recent_breaks_shard.as_deref().map(|s| s.map.read());
+            let def_findings = checks_world::check_bed_defense_occlusion(
+                &mut data,
+                blocks,
+                world,
+                pos,
+                status,
+                face,
+                now_ms,
+                |p| places_guard.as_deref().and_then(|g| g.get(&p).copied()),
+                |p| breaks_guard.as_deref().and_then(|g| g.get(&p).map(|&(_, ts, _)| ts)),
+            );
+            drop(breaks_guard);
+            drop(places_guard);
+            if !def_findings.is_empty() {
+                defense_occluded_triggered = true;
+                if !data.exempt && data.exempt_ticks == 0 {
+                    for df in def_findings {
+                        if let Some(v) = self.record_world_finding(&cfg, &mut data, df) {
+                            violations.push(v);
+                        }
+                    }
                 }
             }
         }
@@ -4312,6 +5348,7 @@ impl AnticheatEngine {
         }
         if !had_fb_finding
             && !bedfucker_triggered
+            && !defense_occluded_triggered
             && status == dig_status::FINISH
             && !data.exempt
             && data.exempt_ticks == 0
@@ -4449,11 +5486,12 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
         if cfg.is_world_disabled(world) || cfg.is_world_disabled(&data.world) {
             return Vec::new();
         }
         let mut violations = Vec::new();
-        self.last_seen_now_ms.store(now_ms, Ordering::Relaxed);
+        self.bump_last_seen_now_ms(now_ms);
         data.last_seen_now_ms = data.last_seen_now_ms.max(now_ms);
         checks_protocol::confirm_dup_posrot_use_item(&mut data, now_ms);
 
@@ -4467,6 +5505,39 @@ impl AnticheatEngine {
                 }
             }
             return violations;
+        }
+
+        // 1b. Bridging pause-credit tightening, `< 1.17` PostPacket ordering, and RMB AutoClicker.
+        if face <= 5 {
+            let feet_y = data.location.y.floor() as i32;
+            if placed_pos.y <= feet_y && data.timer_pause_burst_covered_ms == 0.0 {
+                data.timer_pause_credit_ms = data
+                    .timer_pause_credit_ms
+                    .min(checks_protocol::TIMER_COMBAT_BRIDGE_MAX_PAUSE_CREDIT_MS);
+            }
+            if !data.exempt && data.exempt_ticks == 0 {
+                let proto = data.protocol_version;
+                if let Some(post_finding) = checks_protocol::check_post_packet(
+                    &mut data,
+                    now_ms,
+                    proto,
+                    "PlayerBlockPlacement",
+                ) {
+                    if let Some(v) =
+                        self.record_protocol_finding(&cfg, &mut data, post_finding, false)
+                    {
+                        violations.push(v);
+                    }
+                }
+                if !matches!(data.gamemode, GameMode::Creative | GameMode::Spectator) {
+                    let rmb_findings = checks_combat::check_rmb_autoclicker(&mut data, now_ms);
+                    for rf in rmb_findings {
+                        if let Some(v) = self.record_combat_finding(&cfg, &mut data, rf) {
+                            violations.push(v);
+                        }
+                    }
+                }
+            }
         }
 
         // 2. Scaffold & InvalidPlace world check.
@@ -4541,6 +5612,7 @@ impl AnticheatEngine {
             return Vec::new();
         };
         let mut data = player.lock();
+        self.catch_up_decay(&cfg, &mut data);
         let is_valid_slot = (0..=8).contains(&slot);
         if cfg.is_world_disabled(&data.world) {
             if is_valid_slot {
@@ -4616,21 +5688,15 @@ impl AnticheatEngine {
         is_movement_check: bool,
     ) -> Option<CheckViolation> {
         let detail = finding.localized_detail(self.language()).to_string();
-        let mut v = self.record_violation(
+        self.record_violation(
             cfg,
             data,
             finding.check,
             finding.vl,
             is_movement_check,
+            finding.force_cancel,
             detail,
-        )?;
-        if finding.force_cancel {
-            v.cancelled = true;
-            if matches!(v.action, ViolationAction::Alert) {
-                v.action = ViolationAction::Cancel;
-            }
-        }
-        Some(v)
+        )
     }
 
     fn record_combat_finding(
@@ -4644,14 +5710,15 @@ impl AnticheatEngine {
         } else {
             finding.detail_zh
         };
-        let mut v = self.record_violation(cfg, data, finding.check, finding.vl, false, detail)?;
-        if finding.force_cancel {
-            v.cancelled = true;
-            if matches!(v.action, ViolationAction::Alert) {
-                v.action = ViolationAction::Cancel;
-            }
-        }
-        Some(v)
+        self.record_violation(
+            cfg,
+            data,
+            finding.check,
+            finding.vl,
+            false,
+            finding.force_cancel,
+            detail,
+        )
     }
 
     /// Records a combat/rotation finding emitted during movement evaluation (`analyze_rotation_packet`,
@@ -4665,9 +5732,9 @@ impl AnticheatEngine {
         finding: CombatFinding,
         now_ms: u64,
     ) -> Option<CheckViolation> {
-        let is_ka = finding.check == CheckType::KillAura;
+        let check = finding.check;
         let mut v = self.record_combat_finding(cfg, data, finding)?;
-        if is_ka {
+        if check == CheckType::KillAura {
             data.last_killaura_vl_ms = now_ms;
             if matches!(v.action, ViolationAction::Cancel) {
                 let ka_suppress_vl = cfg.check(CheckType::KillAura).setback_vl.max(6.0);
@@ -4677,6 +5744,9 @@ impl AnticheatEngine {
                 v.cancelled = false;
                 v.action = ViolationAction::Alert;
             }
+        } else if check == CheckType::Scaffold && matches!(v.action, ViolationAction::Cancel) {
+            v.cancelled = false;
+            v.action = ViolationAction::Alert;
         }
         Some(v)
     }
@@ -4692,16 +5762,18 @@ impl AnticheatEngine {
         } else {
             finding.detail_zh
         };
-        let mut v = self.record_violation(cfg, data, finding.check, finding.vl, false, detail)?;
-        if finding.force_cancel {
-            v.cancelled = true;
-            if matches!(v.action, ViolationAction::Alert) {
-                v.action = ViolationAction::Cancel;
-            }
-        }
-        Some(v)
+        self.record_violation(
+            cfg,
+            data,
+            finding.check,
+            finding.vl,
+            false,
+            finding.force_cancel,
+            detail,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_violation(
         &self,
         cfg: &CompiledAnticheatConfig,
@@ -4709,6 +5781,7 @@ impl AnticheatEngine {
         check: CheckType,
         added_vl: f64,
         is_movement_check: bool,
+        force_cancel: bool,
         detail: String,
     ) -> Option<CheckViolation> {
         let check_cfg = cfg.check(check);
@@ -4717,7 +5790,8 @@ impl AnticheatEngine {
         }
 
         let vl_slot = &mut data.vl_map[check.index()];
-        *vl_slot += added_vl;
+        let effective_added_vl = added_vl.max(0.0);
+        *vl_slot += effective_added_vl;
         let new_vl = *vl_slot;
 
         let safe_ground = data.last_safe_ground;
@@ -4732,7 +5806,11 @@ impl AnticheatEngine {
                 | CheckType::Step
         );
 
-        let (action, cancelled, setback_to) = if new_vl >= check_cfg.max_vl {
+        let (mut action, mut cancelled, setback_to) = if added_vl <= 0.0 && force_cancel {
+            // Silent cancel (e.g., FairReach hit #1 or BedFucker FINISH after START VL):
+            // NEVER escalate to Kick/Ban even if prior accumulated VL >= max_vl!
+            (ViolationAction::Cancel, true, None)
+        } else if new_vl >= check_cfg.max_vl {
             let lang = self.language();
             match punish {
                 PunishAction::Ban if cfg.auto_kick_enabled => (
@@ -4803,6 +5881,13 @@ impl AnticheatEngine {
             (ViolationAction::Alert, false, None)
         };
 
+        if force_cancel {
+            cancelled = true;
+            if matches!(action, ViolationAction::Alert) {
+                action = ViolationAction::Cancel;
+            }
+        }
+
         tracing::debug!(
             player = %data.name,
             uuid = %data.uuid,
@@ -4818,7 +5903,7 @@ impl AnticheatEngine {
             player_name: data.name.clone(),
             check,
             vl: new_vl,
-            added_vl,
+            added_vl: effective_added_vl,
             max_vl: check_cfg.max_vl,
             detail,
             action,
@@ -4831,6 +5916,97 @@ impl AnticheatEngine {
 // ---------------------------------------------------------------------------
 // Internal Orchestration Helpers
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn tx_stall_threshold_ms(data: &PlayerCheckData) -> u64 {
+    let eff_rtt = data.tx_tracker.effective_rtt_ms(data.ping_ms);
+    (u64::from(eff_rtt).saturating_mul(2).saturating_add(250)).max(450)
+}
+
+#[inline]
+fn record_outbound_tx_locked(data: &mut PlayerCheckData, tx_id: i32, event: TxEvent, now_ms: u64) {
+    match &event {
+        TxEvent::HeldSlot(_) => {
+            data.pending_server_slot_change = true;
+        }
+        TxEvent::Abilities {
+            allow_flying: false,
+            ..
+        } => {
+            data.flight_revoke_tx_pending = true;
+            data.flight_revoke_grace_ticks = data.flight_revoke_grace_ticks.max(60);
+        }
+        TxEvent::EntityPosBatch(updates) => {
+            for u in updates {
+                let target = (
+                    f64::from(u.fx) / 32.0,
+                    f64::from(u.fy) / 32.0,
+                    f64::from(u.fz) / 32.0,
+                );
+                if let Some(ent) = data
+                    .tracked_entities
+                    .iter_mut()
+                    .find(|e| e.entity_id == u.entity_id)
+                {
+                    while ent.in_flight.len() >= MAX_ENTITY_IN_FLIGHT_UPDATES {
+                        ent.in_flight.pop_front();
+                    }
+                    ent.in_flight
+                        .push_back((tx_id, target, now_ms, u.is_teleport));
+                    ent.last_updated_ms = now_ms;
+                } else {
+                    if data.tracked_entities.len() >= MAX_TRACKED_COMBAT_ENTITIES {
+                        if let Some((oldest_idx, _)) = data
+                            .tracked_entities
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, e)| e.last_updated_ms)
+                        {
+                            data.tracked_entities.swap_remove(oldest_idx);
+                        }
+                    }
+                    let mut ent =
+                        TrackedCombatEntity::new(u.entity_id, target, now_ms, u.is_teleport);
+                    ent.in_flight
+                        .push_back((tx_id, target, now_ms, u.is_teleport));
+                    data.tracked_entities.push(ent);
+                }
+            }
+        }
+        TxEvent::ClearTrackedEntities => {
+            data.tracked_entities.clear();
+        }
+        _ => {}
+    }
+    data.tx_tracker.record_sent(tx_id, now_ms, event);
+}
+
+#[inline]
+fn advance_potion_with_downgrade(
+    amp: &mut u8,
+    ticks: &mut u32,
+    pending: &mut Option<(u8, u32)>,
+    mut rem: u32,
+) {
+    while rem > 0 && *ticks > 0 && *ticks != u32::MAX {
+        if rem < *ticks {
+            *ticks -= rem;
+            break;
+        }
+        rem -= *ticks;
+        *ticks = 0;
+        if let Some((next_amp, next_ticks)) = pending.take() {
+            if next_amp > 0 && next_ticks > 0 {
+                *amp = next_amp;
+                *ticks = next_ticks;
+            } else {
+                *amp = 0;
+            }
+        } else {
+            *amp = 0;
+        }
+    }
+}
 
 #[inline]
 fn decay_buf(buf: &mut f64, amount: f64) {
@@ -4903,6 +6079,47 @@ fn eye_height_for_pose(pose_height: f64, sneaking: bool, protocol: i32) -> f64 {
     }
 }
 
+/// Fast O(1) L1 cache check testing whether any non-air/non-liquid block (or tall fence/wall below
+/// `query.min_y`) overlaps `query`, skipping the 4.6 KB `BoxList` zero-init on open ground/water.
+#[inline]
+fn has_potential_body_obstacle(cache: &LocalWorldCache, query: Aabb) -> bool {
+    let bx0 = query.min_x.floor() as i32;
+    let bx1 = query.max_x.floor() as i32;
+    let by0 = query.min_y.floor() as i32;
+    let by1 = query.max_y.floor() as i32;
+    let bz0 = query.min_z.floor() as i32;
+    let bz1 = query.max_z.floor() as i32;
+    for by in by0..=by1 {
+        for bz in bz0..=bz1 {
+            for bx in bx0..=bx1 {
+                let id = cache.get_or_air(BlockPos::new(bx, by, bz)).block_id();
+                if !matches!(
+                    id,
+                    block::AIR
+                        | block::WATER
+                        | block::FLOWING_WATER
+                        | block::LAVA
+                        | block::FLOWING_LAVA
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    if query.min_y < (by0 as f64) + 0.5 {
+        let below_y = by0.saturating_sub(1);
+        for bz in bz0..=bz1 {
+            for bx in bx0..=bx1 {
+                let state = cache.get_or_air(BlockPos::new(bx, below_y, bz));
+                if crate::blocks::is_tall_fence_like(state) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Resolves MC 1.13+ sprint-swim (`0.6`) and MC 1.14+ auto-crouch (`1.5`) / crawl (`0.6`)
 /// pose height directly from L1 `cache` with zero extra `BlockLookup` calls.
 fn effective_pose_height_in_cache(
@@ -4924,53 +6141,49 @@ fn effective_pose_height_in_cache(
         cache.get_or_air(feet_pos).block_id(),
         block::WATER | block::FLOWING_WATER
     );
-    // 1.13+ open-water sprint-swimming OR swimming in a 1-block water tunnel uses 0.6-tall swimming pose.
-    if in_water_at_feet {
-        if data.sprinting {
-            return 0.6;
-        }
-        let stand_head = Aabb::new(
-            loc.x - 0.30,
-            loc.y + 0.65,
-            loc.z - 0.30,
-            loc.x + 0.30,
-            loc.y + 1.78,
-            loc.z + 0.30,
-        );
-        let mut boxes = BoxList::new();
-        collect_collision_boxes(cache, stand_head, proto, &mut boxes);
-        if boxes.as_slice().iter().any(|b| b.intersects(&stand_head)) {
-            return 0.6;
-        }
+    // 1.13+ open-water sprint-swimming uses 0.6-tall swimming pose immediately.
+    if in_water_at_feet && data.sprinting {
+        return 0.6;
     }
-    // 1.14+ forced auto-crouch (1.5) / crawl (0.6) under low ceilings even when sneaking == false.
+    if !in_water_at_feet && proto < 477 {
+        return base;
+    }
+    // Deflate horizontally by `1e-4` so touching an adjacent wall or ladder within 1 ULP
+    // never falsely triggers crawl (`0.6`) or auto-crouch (`1.5`) pose.
+    let stand_body = Aabb::new(
+        loc.x - 0.30 + 1e-4,
+        loc.y + 0.65,
+        loc.z - 0.30 + 1e-4,
+        loc.x + 0.30 - 1e-4,
+        loc.y + 1.78,
+        loc.z + 0.30 - 1e-4,
+    );
+    // Fast-path: check cached head/body cells (`2..=8` cells) before zero-initializing 4.6 KB `BoxList`.
+    if !has_potential_body_obstacle(cache, stand_body) {
+        return base;
+    }
     // Check the full standing body clearance `[0.65, 1.78]` (not only `[1.48, 1.78]`) so a single
     // closed top-half trapdoor (`[0.8125, 1.0]`) with air above it still triggers crawl pose (0.6).
-    if proto >= 477 {
-        let stand_body = Aabb::new(
-            loc.x - 0.30,
-            loc.y + 0.65,
-            loc.z - 0.30,
-            loc.x + 0.30,
-            loc.y + 1.78,
-            loc.z + 0.30,
-        );
-        let mut boxes = BoxList::new();
-        collect_collision_boxes(cache, stand_body, proto, &mut boxes);
-        if boxes.as_slice().iter().any(|b| b.intersects(&stand_body)) {
-            let mid_crouch = Aabb::new(
-                loc.x - 0.30,
-                loc.y + 0.65,
-                loc.z - 0.30,
-                loc.x + 0.30,
-                loc.y + 1.45,
-                loc.z + 0.30,
-            );
-            if boxes.as_slice().iter().any(|b| b.intersects(&mid_crouch)) {
-                return 0.6;
-            }
-            return base.min(1.5);
+    let mut boxes = BoxList::new();
+    collect_collision_boxes(cache, stand_body, proto, &mut boxes);
+    if boxes.as_slice().iter().any(|b| b.intersects(&stand_body)) {
+        // 1.13+ swimming in a 1-block water tunnel uses 0.6-tall swimming pose.
+        if in_water_at_feet {
+            return 0.6;
         }
+        // 1.14+ forced auto-crouch (1.5) / crawl (0.6) under low ceilings even when sneaking == false.
+        let mid_crouch = Aabb::new(
+            loc.x - 0.30 + 1e-4,
+            loc.y + 0.65,
+            loc.z - 0.30 + 1e-4,
+            loc.x + 0.30 - 1e-4,
+            loc.y + 1.45,
+            loc.z + 0.30 - 1e-4,
+        );
+        if boxes.as_slice().iter().any(|b| b.intersects(&mid_crouch)) {
+            return 0.6;
+        }
+        return base.min(1.5);
     }
     base
 }
@@ -4991,6 +6204,9 @@ fn clear_dig_state(data: &mut PlayerCheckData) {
     data.dig_start_bed_pos = None;
     data.dig_start_bed_los_clear = false;
     data.dig_start_bed_flagged = false;
+    data.dig_start_defense_pos = None;
+    data.dig_start_defense_los_clear = false;
+    data.dig_start_defense_flagged = false;
     data.pending_bed_break = None;
 }
 
@@ -5015,6 +6231,9 @@ fn reset_prediction_kinematics(data: &mut PlayerCheckData, on_ground: bool) {
     data.pred_was_on_ice = false;
     data.last_pre_col_vy = 0.0;
     data.pending_attack_slowdown = false;
+    data.was_sprinting_on_attack = false;
+    data.must_attack_slow = false;
+    data.pred_sneak_clamped = false;
     data.pred_offset_buffer = 0.0;
     data.ground_spoof_buffer = 0.0;
     data.omni_sprint_buffer = 0.0;

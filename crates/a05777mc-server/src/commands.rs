@@ -2146,7 +2146,10 @@ impl CommandHandler for AnticheatCommand {
                 let next = !current;
                 ac.set_check_enabled(check, next);
                 if let Some(srv) = self.server.as_ref().and_then(Weak::upgrade) {
-                    srv.runtime_config.write().anticheat = ac.config();
+                    let updated_ac = ac.config();
+                    srv.anticheat_enabled
+                        .store(updated_ac.enabled, std::sync::atomic::Ordering::Release);
+                    srv.runtime_config.write().anticheat = updated_ac;
                 }
                 let code = if next { "§a" } else { "§e" };
                 ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
@@ -2219,6 +2222,8 @@ impl CommandHandler for AnticheatCommand {
                         srv.runtime_config.read().clone()
                     };
                     ac.update_config(cfg.anticheat.clone());
+                    srv.anticheat_enabled
+                        .store(cfg.anticheat.enabled, std::sync::atomic::Ordering::Release);
                     // Only update the anticheat section so startup CLI overrides (--bind, --bungeecord,
                     // --world-gen, --plugins-dir, lobby_world, etc.) are never clobbered.
                     srv.runtime_config.write().anticheat = cfg.anticheat;

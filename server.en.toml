@@ -170,6 +170,10 @@ max_ping_for_strict_checks_ms = 250
 # Automatically kick players when a check with punish_action = "kick" reaches max_vl.
 auto_kick_enabled = true
 
+# Spoof enemy players' entity health/absorption and equipment durability/stack/exact enchant levels (anti-health-ESP).
+# Preserves self, teammates, mobs, and dyed team leather armor colors; defaults to `false`.
+hide_enemy_health_and_enchants = false
+
 # Per-check toggles and thresholds (punish_action: alert / cancel / setback / kick / ban)
 [anticheat.checks.fly]
 enabled = true
@@ -211,7 +215,7 @@ punish_action = "setback"
 enabled = true
 max_vl = 15.0
 setback_vl = 5.0
-punish_action = "alert"
+punish_action = "kick"
 
 [anticheat.checks.reach]
 enabled = true

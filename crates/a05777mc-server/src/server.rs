@@ -17,7 +17,7 @@ use bytes::{Bytes, BytesMut};
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, RwLock};
 use rand::Rng;
-use a05777mc_anticheat::AnticheatEngine;
+use a05777mc_anticheat::{AnticheatEngine, EntityPosUpdate, TxEvent};
 use a05777mc_plugin::{
     BungeeApi, CommandRegistry, DamageCause, DefaultPermissionManager, EventBus,
     PermissionProvider, PlayerDamageEvent, PlayerDeathEvent, PlayerDropItemEvent,
@@ -86,6 +86,15 @@ pub(crate) const MAX_DROPPED_ITEMS_PER_WORLD: usize = 256;
 /// Maximum dropped item entities permitted server-wide for player-initiated drops.
 pub(crate) const MAX_DROPPED_ITEMS_GLOBAL: usize = 512;
 
+/// Maximum combat-scoped per-viewer entity position updates batched per 20 Hz movement tick.
+const MAX_COMBAT_ENTITY_UPDATES_PER_TICK: usize = 16;
+
+/// Squared fixed-point (`1/32` block) radius (`12` blocks) for 20 Hz combat movement tx boundaries.
+const COMBAT_TX_MOVE_RADIUS_FX_SQ: i64 = (12 * 32) * (12 * 32);
+
+/// Squared fixed-point (`1/32` block) radius (`16` blocks) for Spawn/Teleport/Destroy tx boundaries.
+const COMBAT_TX_EVENT_RADIUS_FX_SQ: i64 = (16 * 32) * (16 * 32);
+
 /// Compact outbound packet enqueued onto a player's bounded channel (`size_of <= 32` bytes).
 #[derive(Clone, Debug)]
 pub enum OutboundPacket {
@@ -96,9 +105,108 @@ pub enum OutboundPacket {
     PreFramedLowPriority(Arc<Bytes>),
     /// Standard canonical `PlayClientbound` boxed so channel slots stay compact (`<= 32` B vs 912 B).
     Play(Box<PlayClientbound>),
+    /// Drop-safe anticheat transaction boundary whose ID is allocated atomically by the socket
+    /// writer right before encoding `PlayClientbound::TransactionPing`.
+    TxBoundary(Box<TxEvent>),
 }
 
 const _: () = assert!(std::mem::size_of::<OutboundPacket>() <= 32);
+
+/// Returns `true` if `(fx, fy, fz)` (fixed-point `1/32` blocks) is within `max_dist_sq` of `viewer`.
+#[inline]
+fn is_within_fx_radius_sq(
+    viewer: &ConnectedPlayer,
+    fx: i32,
+    fy: i32,
+    fz: i32,
+    max_dist_sq: i64,
+) -> bool {
+    let dx = i64::from(fx) - i64::from(viewer.last_fx.load(Ordering::Relaxed));
+    let dy = i64::from(fy) - i64::from(viewer.last_fy.load(Ordering::Relaxed));
+    let dz = i64::from(fz) - i64::from(viewer.last_fz.load(Ordering::Relaxed));
+    dx * dx + dy * dy + dz * dz <= max_dist_sq
+}
+
+/// Returns `true` for Minecraft 1.8.9–1.21+ damageable tools/weapons/armor whose `damage` field
+/// represents durability (safe to zero when spoofing enemy equipment). Never matches block/item
+/// subtype metadata items (wool `35`, stained glass/clay `95/159/160`, potions `373`, gapple `322`,
+/// planks `5`, player heads `397`, etc.).
+#[inline]
+const fn is_damageable_equipment_item(item_id: i16) -> bool {
+    matches!(
+        item_id,
+        256..=259 // iron shovel, iron pickaxe, iron axe, flint & steel
+            | 261 // bow
+            | 267..=279 // iron/wood/stone/diamond swords & tools
+            | 283..=286 // gold sword & tools
+            | 290..=294 // hoes
+            | 298..=317 // leather/chain/iron/diamond/gold armor
+            | 346 // fishing rod
+            | 359 // shears
+            | 398 // carrot on a stick
+            | 442 // shield
+            | 443 // elytra
+    )
+}
+
+/// Spoofs an enemy's equipped/held item slot when `anticheat.hide_enemy_health_and_enchants` is
+/// enabled: preserves `None` (invisible hidden armor), zeroes durability ONLY on damageable
+/// tools/weapons/armor, clamps `count = 1`, replaces exact `ench` / modern `Enchantments` lists
+/// with dummy Unbreaking I (`[(34, 1)]`) to preserve purple glint across `1.8.9–26.4.1`, strips
+/// sensitive tooltip/repair/damage/hideflags/attribute tags, and strictly preserves `display.color`
+/// (dyed leather armor) and `SkullOwner`.
+pub(crate) fn spoof_enemy_equipment_slot(slot: &Slot) -> Slot {
+    let Some(stack) = slot else {
+        return None;
+    };
+    if stack.is_empty() {
+        return Some(stack.clone());
+    }
+    let damage = if is_damageable_equipment_item(stack.item_id) {
+        0
+    } else {
+        stack.damage
+    };
+    let mut out = ItemStack::new(stack.item_id, 1, damage);
+    let Some(mut root) = stack.nbt_compound() else {
+        return Some(out);
+    };
+    let has_modern_enchants = matches!(
+        root.get("Enchantments"),
+        Some(a05777mc_nbt::NbtTag::List(list)) if !list.is_empty()
+    );
+    let has_enchants = !stack.enchants().is_empty() || has_modern_enchants;
+    root.remove("ench");
+    root.remove("Enchantments");
+    root.remove("Damage");
+    root.remove("HideFlags");
+    root.remove("StoredEnchantments");
+    root.remove("RepairCost");
+    root.remove("AttributeModifiers");
+    root.remove("Unbreakable");
+    if let Some(a05777mc_nbt::NbtTag::Compound(disp)) = root.get_mut("display") {
+        disp.remove("Name");
+        disp.remove("Lore");
+        if disp.is_empty() {
+            root.remove("display");
+        }
+    }
+    if has_enchants {
+        let mut entry = a05777mc_nbt::NbtCompound::new();
+        entry.insert("id", a05777mc_nbt::NbtTag::Short(34));
+        entry.insert("lvl", a05777mc_nbt::NbtTag::Short(1));
+        root.insert(
+            "ench",
+            a05777mc_nbt::NbtTag::List(vec![a05777mc_nbt::NbtTag::Compound(entry)]),
+        );
+    }
+    if !root.is_empty() {
+        if let Ok(bytes) = a05777mc_nbt::to_bytes("", &root) {
+            out.nbt_bytes = Some(bytes);
+        }
+    }
+    Some(out)
+}
 
 /// Cached scoreboard team metadata for diffing `set_tablist_team_ex` updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -657,6 +765,8 @@ pub struct ConnectedPlayer {
     pub state: RwLock<PlayerState>,
     pub invisible: AtomicBool,
     pub is_dead: AtomicBool,
+    /// Lock-free mirror of `state.gamemode == GameMode::Spectator` for 20 Hz movement flush gating.
+    pub(crate) is_spectator: AtomicBool,
     pub(crate) death_in_progress: AtomicBool,
     pub awaiting_client_respawn: AtomicBool,
     pub teleport_seq: AtomicU64,
@@ -697,6 +807,12 @@ pub struct ConnectedPlayer {
     pub(crate) move_sync_counter: AtomicU32,
     pub(crate) movement_dirty: AtomicBool,
     pub(crate) last_synced_move: Mutex<SyncedMoveState>,
+    /// Lock-free fixed-point (`1/32` blocks) position cache for combat-scoped anticheat tx distance checks.
+    pub(crate) last_fx: AtomicI32,
+    pub(crate) last_fy: AtomicI32,
+    pub(crate) last_fz: AtomicI32,
+    /// Server tick counter of the most recent combat-scoped `EntityPosBatch` tx boundary emitted to this viewer.
+    pub(crate) last_entity_tx_tick: AtomicU64,
     pub(crate) last_swing_broadcast_tick: AtomicU64,
     pub(crate) swing_dirty: AtomicBool,
     pub(crate) last_metadata_broadcast_tick: AtomicU64,
@@ -749,6 +865,7 @@ impl ConnectedPlayer {
             pitch_b,
             force_teleport: false,
         };
+        let is_spectator = state.gamemode == GameMode::Spectator;
         let player = Self {
             entity_id,
             profile,
@@ -760,6 +877,7 @@ impl ConnectedPlayer {
             state: RwLock::new(state),
             invisible: AtomicBool::new(false),
             is_dead: AtomicBool::new(false),
+            is_spectator: AtomicBool::new(is_spectator),
             death_in_progress: AtomicBool::new(false),
             awaiting_client_respawn: AtomicBool::new(false),
             teleport_seq: AtomicU64::new(0),
@@ -797,6 +915,10 @@ impl ConnectedPlayer {
             move_sync_counter: AtomicU32::new(0),
             movement_dirty: AtomicBool::new(false),
             last_synced_move: Mutex::new(initial_sync),
+            last_fx: AtomicI32::new(fx),
+            last_fy: AtomicI32::new(fy),
+            last_fz: AtomicI32::new(fz),
+            last_entity_tx_tick: AtomicU64::new(u64::MAX),
             last_swing_broadcast_tick: AtomicU64::new(u64::MAX),
             swing_dirty: AtomicBool::new(false),
             last_metadata_broadcast_tick: AtomicU64::new(u64::MAX),
@@ -875,15 +997,51 @@ impl ConnectedPlayer {
         Some(written_at)
     }
 
+    /// Updates the lock-free fixed-point (`1/32` blocks) position cache when `state.location` mutates.
+    #[inline]
+    pub(crate) fn update_last_fixed_pos(&self, loc: Location) {
+        let (fx, fy, fz) = loc.fixed_point_xyz();
+        self.last_fx.store(fx, Ordering::Relaxed);
+        self.last_fy.store(fy, Ordering::Relaxed);
+        self.last_fz.store(fz, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if `self` and `target_name` share a cooperative scoreboard team on `self`'s
+    /// client (`see_friendly_invisibles`: `friendly_fire & 0x02 != 0`), distinguishing BedWars/team
+    /// allies from cosmetic rank-prefix teams.
+    pub(crate) fn is_cooperative_teammate(&self, target_name: &str) -> bool {
+        self.created_teams.lock().values().any(|s| {
+            (s.meta.friendly_fire & 0x02) != 0
+                && s.members.contains(&self.profile.name)
+                && s.members.contains(target_name)
+        })
+    }
+
     /// Updates the player's last-broadcast movement anchor (e.g. after teleport/setback/world switch)
     /// and clears the pending movement dirty flag.
     pub(crate) fn mark_movement_synced(&self, world: &str, loc: Location) {
+        let _ = self.mark_movement_synced_returning_prev(world, loc);
+    }
+
+    /// Updates the player's last-broadcast movement anchor and returns the previous synced
+    /// fixed-point `(fx, fy, fz)` if it belonged to the same `world`.
+    pub(crate) fn mark_movement_synced_returning_prev(
+        &self,
+        world: &str,
+        loc: Location,
+    ) -> Option<(i32, i32, i32)> {
         let (fx, fy, fz) = loc.fixed_point_xyz();
+        self.last_fx.store(fx, Ordering::Relaxed);
+        self.last_fy.store(fy, Ordering::Relaxed);
+        self.last_fz.store(fz, Ordering::Relaxed);
         let mut synced = self.last_synced_move.lock();
-        if synced.world != world {
+        let prev = if synced.world == world {
+            Some((synced.fx, synced.fy, synced.fz))
+        } else {
             synced.world.clear();
             synced.world.push_str(world);
-        }
+            None
+        };
         synced.fx = fx;
         synced.fy = fy;
         synced.fz = fz;
@@ -891,6 +1049,7 @@ impl ConnectedPlayer {
         synced.pitch_b = loc.pitch_byte();
         synced.force_teleport = false;
         self.movement_dirty.store(false, Ordering::Release);
+        prev
     }
 
     /// Forces the next coalesced movement flush for this player to emit an absolute `EntityTeleport`.
@@ -1051,25 +1210,62 @@ impl ConnectedPlayer {
         }
     }
 
+    /// Enqueues a drop-safe anticheat transaction boundary onto this player's outbound channel.
+    /// Never allocates a transaction ID if the queue is full or the player is disconnecting.
+    pub(crate) fn try_send_tx_boundary(&self, ev: TxEvent) {
+        let _ = self.try_send_tx_boundary_checked(ev);
+    }
+
+    /// Enqueues a drop-safe anticheat transaction boundary, returning `true` if accepted by the channel.
+    pub(crate) fn try_send_tx_boundary_checked(&self, ev: TxEvent) -> bool {
+        if self.disconnect_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        match self
+            .outbound_tx
+            .try_send(OutboundPacket::TxBoundary(Box::new(ev)))
+        {
+            Ok(()) => {
+                self.outbound_drop_streak.store(0, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Enqueues a pre-framed wire frame onto this player's outbound channel.
     pub fn send_preframed(&self, frame: Arc<Bytes>) {
-        if let Err(is_full) = self.try_send_preframed(frame) {
-            if is_full {
-                self.handle_outbound_full(false);
+        let _ = self.send_preframed_checked(frame);
+    }
+
+    /// Enqueues a pre-framed wire frame onto this player's outbound channel, returning `true` if queued.
+    pub(crate) fn send_preframed_checked(&self, frame: Arc<Bytes>) -> bool {
+        match self.try_send_preframed(frame) {
+            Ok(()) => true,
+            Err(is_full) => {
+                if is_full {
+                    self.handle_outbound_full(false);
+                }
+                tracing::debug!(
+                    player = %self.profile.name,
+                    queue_full = is_full,
+                    "dropping preframed outbound packet for slow/closed player channel"
+                );
+                false
             }
-            tracing::debug!(
-                player = %self.profile.name,
-                queue_full = is_full,
-                "dropping preframed outbound packet for slow/closed player channel"
-            );
         }
     }
 
     /// Enqueues a low-priority pre-framed wire frame (e.g. remote entity movement/look) eligible
     /// for short coalescing delay in the connection writer loop.
     pub fn send_preframed_low_priority(&self, frame: Arc<Bytes>) {
+        let _ = self.send_preframed_low_priority_checked(frame);
+    }
+
+    /// Enqueues a low-priority pre-framed wire frame, returning `true` if accepted by the channel.
+    pub(crate) fn send_preframed_low_priority_checked(&self, frame: Arc<Bytes>) -> bool {
         if self.disconnect_flag.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         match self
             .outbound_tx
@@ -1077,6 +1273,7 @@ impl ConnectedPlayer {
         {
             Ok(()) => {
                 self.outbound_drop_streak.store(0, Ordering::Relaxed);
+                true
             }
             Err(err) => {
                 let is_full = matches!(err, mpsc::error::TrySendError::Full(_));
@@ -1088,6 +1285,7 @@ impl ConnectedPlayer {
                     queue_full = is_full,
                     "dropping low-priority preframed packet for slow/closed player channel"
                 );
+                false
             }
         }
     }
@@ -1323,6 +1521,17 @@ impl ConnectedPlayer {
     }
 }
 
+/// Reusable scratch buffers for 20 Hz coalesced player movement flushes, eliminating per-tick
+/// `HashMap` / `Vec` reallocations across 200+ concurrent players.
+#[derive(Default)]
+pub(crate) struct MoveFlushScratch {
+    recipients: Vec<Arc<ConnectedPlayer>>,
+    encoded_buckets: Vec<(i32, i32, Option<Arc<Bytes>>)>,
+    frame_slab: BytesMut,
+    viewer_batches: HashMap<Uuid, (Arc<ConnectedPlayer>, Vec<EntityPosUpdate>)>,
+    viewer_destroys: HashMap<Uuid, (Arc<ConnectedPlayer>, Vec<i32>)>,
+}
+
 /// Shared runtime state of a a05777MC server instance.
 pub struct ServerInner {
     pub config: ServerConfig,
@@ -1339,6 +1548,11 @@ pub struct ServerInner {
     pub(crate) op_names: DashMap<Uuid, String>,
     pub(crate) ban_records: DashMap<String, PersistedBanEntry>,
     pub anticheat: Arc<AnticheatEngine>,
+    /// Lock-free mirror of `runtime_config.anticheat.enabled` (avoids global RwLock contention
+    /// across 4,000+ pkt/s hot paths; synced on startup and `/ac reload` / `/ac toggle`).
+    pub(crate) anticheat_enabled: AtomicBool,
+    /// Reusable per-tick scratch buffers for `flush_dirty_player_movements_with_snapshot`.
+    pub(crate) move_flush_scratch: Mutex<MoveFlushScratch>,
     pub alerts_muted: DashSet<Uuid>,
     pub manual_exempt: DashSet<Uuid>,
     pub hidden_players: DashSet<(Uuid, Uuid)>,
@@ -1429,6 +1643,12 @@ impl ServerInner {
     /// Returns the current server tick counter.
     pub fn current_tick(&self) -> u64 {
         self.tick_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether anticheat is enabled in the active runtime server configuration (lock-free).
+    #[inline]
+    pub(crate) fn is_anticheat_enabled(&self) -> bool {
+        self.anticheat_enabled.load(Ordering::Relaxed)
     }
 
     /// Allocates a strictly positive KeepAlive challenge ID shared between initial join and periodic polling.
@@ -1654,8 +1874,9 @@ impl ServerInner {
     /// Returns `true` if any other live non-spectator player, NPC, or mob in `world` is within
     /// `1.85` horizontal blocks and `1.95` vertical blocks of `pos` (for `1.9+` entity-push hints).
     ///
-    /// Strictly respects canonical lock order (`world_players` bucket is never held while reading
-    /// `other.state`) and avoids heap allocations for worlds with up to 17 players.
+    /// Lock-free and zero-allocation on the player scan: compares directly against each player's
+    /// atomic `last_fx`/`last_fy`/`last_fz`, `is_spectator`, and `is_dead` fields inside the
+    /// `world_players` read lock (zero `Arc::clone`, zero heap `Vec`, zero `other.state.read()`).
     pub(crate) fn has_nearby_push_entity(
         &self,
         world: &str,
@@ -1665,74 +1886,58 @@ impl ServerInner {
         const MAX_HORIZ_SQ: f64 = 1.85 * 1.85;
         const MAX_VERT: f64 = 1.95;
 
+        let has_hidden = !self.hidden_players.is_empty();
         if let Some(bucket_ref) = self.world_players.get(world) {
-            let bucket = Arc::clone(bucket_ref.value());
-            drop(bucket_ref);
-            let mut stack_buf: [Option<Arc<ConnectedPlayer>>; 16] = Default::default();
-            let mut stack_len = 0usize;
-            let mut overflow: Vec<Arc<ConnectedPlayer>> = Vec::new();
-            {
-                let guard = bucket.read();
-                if guard.len() > 1 {
-                    for other in guard.values() {
-                        if other.profile.uuid == self_uuid
-                            || other.is_dead.load(Ordering::Relaxed)
-                            || self.hidden_players.contains(&(self_uuid, other.profile.uuid))
-                        {
-                            continue;
-                        }
-                        if stack_len < stack_buf.len() {
-                            stack_buf[stack_len] = Some(Arc::clone(other));
-                            stack_len += 1;
-                        } else {
-                            overflow.push(Arc::clone(other));
-                        }
+            let guard = bucket_ref.value().read();
+            if guard.len() > 1 {
+                for other in guard.values() {
+                    if other.profile.uuid == self_uuid
+                        || other.is_dead.load(Ordering::Acquire)
+                        || other.is_spectator.load(Ordering::Relaxed)
+                        || (has_hidden
+                            && self.hidden_players.contains(&(self_uuid, other.profile.uuid)))
+                    {
+                        continue;
+                    }
+                    let ox = f64::from(other.last_fx.load(Ordering::Relaxed)) / 32.0;
+                    let oy = f64::from(other.last_fy.load(Ordering::Relaxed)) / 32.0;
+                    let oz = f64::from(other.last_fz.load(Ordering::Relaxed)) / 32.0;
+                    let dx = ox - pos.x;
+                    let dz = oz - pos.z;
+                    if dx * dx + dz * dz <= MAX_HORIZ_SQ && (oy - pos.y).abs() <= MAX_VERT {
+                        return true;
                     }
                 }
             }
-            for other in stack_buf[..stack_len]
-                .iter()
-                .flatten()
-                .chain(overflow.iter())
-            {
-                let (oloc, ogm) = {
-                    let st = other.state.read();
-                    (st.location, st.gamemode)
-                };
-                if ogm == GameMode::Spectator {
+        }
+
+        if !self.npcs.is_empty() {
+            for entry in self.npcs.iter() {
+                let npc = entry.value();
+                if npc.spec.world != world {
                     continue;
                 }
-                let dx = oloc.x - pos.x;
-                let dz = oloc.z - pos.z;
-                if dx * dx + dz * dz <= MAX_HORIZ_SQ && (oloc.y - pos.y).abs() <= MAX_VERT {
+                let nloc = npc.spec.location;
+                let dx = nloc.x - pos.x;
+                let dz = nloc.z - pos.z;
+                if dx * dx + dz * dz <= MAX_HORIZ_SQ && (nloc.y - pos.y).abs() <= MAX_VERT {
                     return true;
                 }
             }
         }
 
-        for entry in self.npcs.iter() {
-            let npc = entry.value();
-            if npc.spec.world != world {
-                continue;
-            }
-            let nloc = npc.spec.location;
-            let dx = nloc.x - pos.x;
-            let dz = nloc.z - pos.z;
-            if dx * dx + dz * dz <= MAX_HORIZ_SQ && (nloc.y - pos.y).abs() <= MAX_VERT {
-                return true;
-            }
-        }
-
-        for entry in self.mobs.iter() {
-            let mob = entry.value();
-            if mob.world != world {
-                continue;
-            }
-            let mloc = mob.location;
-            let dx = mloc.x - pos.x;
-            let dz = mloc.z - pos.z;
-            if dx * dx + dz * dz <= MAX_HORIZ_SQ && (mloc.y - pos.y).abs() <= MAX_VERT {
-                return true;
+        if !self.mobs.is_empty() {
+            for entry in self.mobs.iter() {
+                let mob = entry.value();
+                if mob.world != world {
+                    continue;
+                }
+                let mloc = mob.location;
+                let dx = mloc.x - pos.x;
+                let dz = mloc.z - pos.z;
+                if dx * dx + dz * dz <= MAX_HORIZ_SQ && (mloc.y - pos.y).abs() <= MAX_VERT {
+                    return true;
+                }
             }
         }
 
@@ -3005,6 +3210,53 @@ impl ServerInner {
             || self.arrows.contains_key(&entity_id)
     }
 
+    /// Delivers a player-targeted `packet` to `recipients`, partitioning cooperative teammates/self
+    /// vs enemies when `anticheat.hide_enemy_health_and_enchants()` is enabled and `packet` is
+    /// `EntityEquipment` so both groups preserve shared per-protocol pre-framing.
+    fn send_player_targeted_packet_to_viewers(
+        &self,
+        target_player: &ConnectedPlayer,
+        recipients: &[Arc<ConnectedPlayer>],
+        packet: PlayClientbound,
+        low_priority: bool,
+    ) {
+        if self.anticheat.hide_enemy_health_and_enchants() {
+            if let PlayClientbound::EntityEquipment {
+                entity_id,
+                slot,
+                ref item,
+            } = packet
+            {
+                let target_uuid = target_player.profile.uuid;
+                let target_name = &target_player.profile.name;
+                let mut friendly = Vec::new();
+                let mut enemies = Vec::new();
+                for viewer in recipients {
+                    if viewer.profile.uuid == target_uuid
+                        || viewer.is_cooperative_teammate(target_name)
+                    {
+                        friendly.push(Arc::clone(viewer));
+                    } else {
+                        enemies.push(Arc::clone(viewer));
+                    }
+                }
+                if !enemies.is_empty() {
+                    let spoofed_pkt = PlayClientbound::EntityEquipment {
+                        entity_id,
+                        slot,
+                        item: spoof_enemy_equipment_slot(item),
+                    };
+                    Self::send_packet_to_viewers(&enemies, spoofed_pkt, low_priority);
+                }
+                if !friendly.is_empty() {
+                    Self::send_packet_to_viewers(&friendly, packet, low_priority);
+                }
+                return;
+            }
+        }
+        Self::send_packet_to_viewers(recipients, packet, low_priority);
+    }
+
     /// Broadcasts a packet to every online player in `world`, respecting per-viewer entity
     /// tracking and `hidden_players` for entity-targeted packets.
     pub fn broadcast_world(&self, world: &str, packet: PlayClientbound) {
@@ -3032,9 +3284,14 @@ impl ServerInner {
                     list
                 };
                 if !target_player.disconnect_flag.load(Ordering::Acquire) {
-                    recipients.push(target_player);
+                    recipients.push(Arc::clone(&target_player));
                 }
-                Self::send_packet_to_viewers(&recipients, packet, false);
+                self.send_player_targeted_packet_to_viewers(
+                    &target_player,
+                    &recipients,
+                    packet,
+                    false,
+                );
                 return;
             }
             if self.is_registered_world_entity(eid) {
@@ -3099,9 +3356,14 @@ impl ServerInner {
                 if target_uuid != exclude_uuid
                     && !target_player.disconnect_flag.load(Ordering::Acquire)
                 {
-                    recipients.push(target_player);
+                    recipients.push(Arc::clone(&target_player));
                 }
-                Self::send_packet_to_viewers(&recipients, packet, low_priority);
+                self.send_player_targeted_packet_to_viewers(
+                    &target_player,
+                    &recipients,
+                    packet,
+                    low_priority,
+                );
                 return;
             }
             if !self.is_registered_world_entity(eid) {
@@ -3574,6 +3836,8 @@ impl ServerInner {
                     .map(|(u, eid)| (u, eid, self.player(u)))
                     .collect();
             let mut despawn_ids = Vec::with_capacity(stale_with_targets.len());
+            let mut nearby_ac_destroy_ids = Vec::new();
+            let ac_enabled = self.is_anticheat_enabled();
             {
                 let mut tracked = viewer.tracked_players.lock();
                 for (u, eid, target_opt) in stale_with_targets {
@@ -3581,6 +3845,19 @@ impl ServerInner {
                         despawn_ids.push(eid);
                         if let Some(target) = target_opt {
                             target.tracked_by.lock().remove(&viewer_uuid);
+                            if ac_enabled
+                                && is_within_fx_radius_sq(
+                                    viewer,
+                                    target.last_fx.load(Ordering::Relaxed),
+                                    target.last_fy.load(Ordering::Relaxed),
+                                    target.last_fz.load(Ordering::Relaxed),
+                                    COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                                )
+                            {
+                                nearby_ac_destroy_ids.push(eid.0);
+                            }
+                        } else if ac_enabled {
+                            nearby_ac_destroy_ids.push(eid.0);
                         }
                     }
                 }
@@ -3589,6 +3866,9 @@ impl ServerInner {
                 viewer.send(PlayClientbound::DestroyEntities {
                     entity_ids: despawn_ids,
                 });
+                if !nearby_ac_destroy_ids.is_empty() {
+                    viewer.try_send_tx_boundary(TxEvent::EntityDestroy(nearby_ac_destroy_ids));
+                }
             }
         }
 
@@ -3809,6 +4089,7 @@ impl ServerInner {
             .map(|(&u, &eid)| (u, eid))
             .collect();
         let mut remove_players: Vec<(Uuid, Option<Arc<ConnectedPlayer>>)> = Vec::new();
+        let mut despawned_player_eids: Vec<i32> = Vec::new();
         for (other_uuid, cached_eid) in tracked_players_snap {
             if let Some(other) = self.player(other_uuid) {
                 let other_world = other.world.read().clone();
@@ -3816,10 +4097,12 @@ impl ServerInner {
                 if other_world != world || unloading_chunks.contains(&other_chunk) {
                     remove_players.push((other_uuid, Some(other)));
                     despawn_ids.push(cached_eid);
+                    despawned_player_eids.push(cached_eid.0);
                 }
             } else {
                 remove_players.push((other_uuid, None));
                 despawn_ids.push(cached_eid);
+                despawned_player_eids.push(cached_eid.0);
             }
         }
         if !remove_players.is_empty() {
@@ -3888,6 +4171,9 @@ impl ServerInner {
             viewer.send(PlayClientbound::DestroyEntities {
                 entity_ids: despawn_ids,
             });
+            if self.is_anticheat_enabled() && !despawned_player_eids.is_empty() {
+                viewer.try_send_tx_boundary(TxEvent::EntityDestroy(despawned_player_eids));
+            }
         }
         if !removed_npc_uuids.is_empty() {
             self.cancel_legacy_npc_tab_removals(viewer, &removed_npc_uuids);
@@ -3947,6 +4233,9 @@ impl ServerInner {
                 entity_ids: despawn_ids,
             });
         }
+        if self.is_anticheat_enabled() {
+            viewer.try_send_tx_boundary(TxEvent::ClearTrackedEntities);
+        }
         if !removed_npc_uuids.is_empty() {
             self.cancel_legacy_npc_tab_removals(viewer, &removed_npc_uuids);
             viewer.send(PlayClientbound::PlayerListItem(
@@ -3962,25 +4251,38 @@ impl ServerInner {
     /// (spawning `target` to viewers whose `loaded_chunks` contain `target`, and despawning from
     /// viewers who no longer have `target`'s chunk loaded or hide `target`).
     pub(crate) fn sync_player_visibility_for_target(&self, target: &ConnectedPlayer) {
-        self.sync_player_visibility_for_target_inner(target, false);
+        self.sync_player_visibility_for_target_inner(target, false, &[]);
     }
 
     fn sync_player_visibility_for_target_inner(
         &self,
         target: &ConnectedPlayer,
         send_teleport_to_kept: bool,
+        prev_fx_positions: &[(i32, i32, i32)],
     ) {
         let target_uuid = target.profile.uuid;
         let target_eid = target.entity_id;
         let target_world = target.world.read().clone();
         let target_loc = target.state.read().location;
+        let (target_fx, target_fy, target_fz) = target_loc.fixed_point_xyz();
         let target_chunk = target_loc.chunk_pos();
+        let ac_enabled = self.is_anticheat_enabled();
+        let is_within_combat_event_radius = |viewer: &ConnectedPlayer| {
+            is_within_fx_radius_sq(
+                viewer,
+                target_fx,
+                target_fy,
+                target_fz,
+                COMBAT_TX_EVENT_RADIUS_FX_SQ,
+            ) || prev_fx_positions.iter().any(|&(ox, oy, oz)| {
+                is_within_fx_radius_sq(viewer, ox, oy, oz, COMBAT_TX_EVENT_RADIUS_FX_SQ)
+            })
+        };
         let teleport_coords = send_teleport_to_kept.then(|| {
-            let (fx, fy, fz) = target_loc.fixed_point_xyz();
             (
-                fx,
-                fy,
-                fz,
+                target_fx,
+                target_fy,
+                target_fz,
                 target_loc.yaw_byte(),
                 target_loc.pitch_byte(),
                 target_loc.on_ground,
@@ -4065,6 +4367,9 @@ impl ServerInner {
                     viewer.send(PlayClientbound::DestroyEntities {
                         entity_ids: vec![eid],
                     });
+                    if ac_enabled && is_within_combat_event_radius(&viewer) {
+                        viewer.try_send_tx_boundary(TxEvent::EntityDestroy(vec![eid.0]));
+                    }
                 }
                 VisAction::KeepTracked => {
                     if let Some((fx, fy, fz, yaw_b, pitch_b, on_ground)) = teleport_coords {
@@ -4081,9 +4386,59 @@ impl ServerInner {
                             entity_id: target_eid,
                             head_yaw: yaw_b,
                         });
+                        if ac_enabled && is_within_combat_event_radius(&viewer) {
+                            viewer.try_send_tx_boundary(TxEvent::EntityPosBatch(vec![
+                                EntityPosUpdate {
+                                    entity_id: target_eid.0,
+                                    fx,
+                                    fy,
+                                    fz,
+                                    is_teleport: true,
+                                },
+                            ]));
+                        }
                     }
                 }
                 VisAction::KeepUntracked => {}
+            }
+        }
+    }
+
+    /// Emits a combat-scoped `TxEvent::EntityPosBatch` boundary after a direct `EntityTeleport`
+    /// broadcast (e.g. anticheat setback) to all tracking viewers within `16` blocks.
+    pub(crate) fn emit_nearby_entity_teleport_tx(
+        &self,
+        target: &ConnectedPlayer,
+        fx: i32,
+        fy: i32,
+        fz: i32,
+    ) {
+        if !self.is_anticheat_enabled() {
+            return;
+        }
+        let target_uuid = target.profile.uuid;
+        let has_hidden = !self.hidden_players.is_empty();
+        let viewers: Vec<Arc<ConnectedPlayer>> = {
+            let trackers = target.tracked_by.lock();
+            trackers
+                .values()
+                .filter(|v| {
+                    !v.disconnect_flag.load(Ordering::Acquire)
+                        && (!has_hidden
+                            || !self.hidden_players.contains(&(v.profile.uuid, target_uuid)))
+                })
+                .cloned()
+                .collect()
+        };
+        for viewer in viewers {
+            if is_within_fx_radius_sq(&viewer, fx, fy, fz, COMBAT_TX_EVENT_RADIUS_FX_SQ) {
+                viewer.try_send_tx_boundary(TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                    entity_id: target.entity_id.0,
+                    fx,
+                    fy,
+                    fz,
+                    is_teleport: true,
+                }]));
             }
         }
     }
@@ -4094,19 +4449,37 @@ impl ServerInner {
     pub(crate) fn force_respawn_player_to_trackers(&self, target: &ConnectedPlayer) {
         let target_uuid = target.profile.uuid;
         let target_world = target.world.read().clone();
-        let target_chunk = target.state.read().location.chunk_pos();
+        let target_loc = target.state.read().location;
+        let (target_fx, target_fy, target_fz) = target_loc.fixed_point_xyz();
+        let target_chunk = target_loc.chunk_pos();
+        let ac_enabled = self.is_anticheat_enabled();
 
         for viewer in self.players_in_world(&target_world) {
             if viewer.profile.uuid == target_uuid {
                 continue;
             }
             let _track_guard = viewer.entity_track_lock.lock();
+            let mut destroyed_old_eid = None;
             if let Some(old_eid) = self.untrack_player_link(&viewer, target_uuid, Some(target)) {
                 viewer.send(PlayClientbound::DestroyEntities {
                     entity_ids: vec![old_eid],
                 });
+                destroyed_old_eid = Some(old_eid);
             }
             if *viewer.world.read() != target_world {
+                if let Some(old_eid) = destroyed_old_eid {
+                    if ac_enabled
+                        && is_within_fx_radius_sq(
+                            &viewer,
+                            target_fx,
+                            target_fy,
+                            target_fz,
+                            COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                        )
+                    {
+                        viewer.try_send_tx_boundary(TxEvent::EntityDestroy(vec![old_eid.0]));
+                    }
+                }
                 continue;
             }
             let chunk_loaded = viewer.state.read().loaded_chunks.contains(&target_chunk);
@@ -4117,6 +4490,18 @@ impl ServerInner {
             if should_track && Self::track_player_link(&viewer, target) {
                 self.send_player_spawn_and_equipment_locked(&viewer, target);
                 self.send_passenger_links_for_player(&viewer, target);
+            } else if let Some(old_eid) = destroyed_old_eid {
+                if ac_enabled
+                    && is_within_fx_radius_sq(
+                        &viewer,
+                        target_fx,
+                        target_fy,
+                        target_fz,
+                        COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                    )
+                {
+                    viewer.try_send_tx_boundary(TxEvent::EntityDestroy(vec![old_eid.0]));
+                }
             }
         }
     }
@@ -4129,7 +4514,20 @@ impl ServerInner {
         leaving: &ConnectedPlayer,
         remove_from_tab: bool,
     ) {
+        self.despawn_player_from_all_trackers_inner(leaving, remove_from_tab, None);
+    }
+
+    fn despawn_player_from_all_trackers_inner(
+        &self,
+        leaving: &ConnectedPlayer,
+        remove_from_tab: bool,
+        prev_fx_pos: Option<(i32, i32, i32)>,
+    ) {
         let leaving_uuid = leaving.profile.uuid;
+        let ac_enabled = self.is_anticheat_enabled();
+        let leaving_fx = leaving.last_fx.load(Ordering::Relaxed);
+        let leaving_fy = leaving.last_fy.load(Ordering::Relaxed);
+        let leaving_fz = leaving.last_fz.load(Ordering::Relaxed);
         for viewer in self.all_players() {
             if viewer.profile.uuid == leaving_uuid {
                 continue;
@@ -4139,6 +4537,19 @@ impl ServerInner {
                 viewer.send(PlayClientbound::DestroyEntities {
                     entity_ids: vec![eid],
                 });
+                if ac_enabled
+                    && (is_within_fx_radius_sq(
+                        &viewer,
+                        leaving_fx,
+                        leaving_fy,
+                        leaving_fz,
+                        COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                    ) || prev_fx_pos.is_some_and(|(ox, oy, oz)| {
+                        is_within_fx_radius_sq(&viewer, ox, oy, oz, COMBAT_TX_EVENT_RADIUS_FX_SQ)
+                    }))
+                {
+                    viewer.try_send_tx_boundary(TxEvent::EntityDestroy(vec![eid.0]));
+                }
             }
             if remove_from_tab && !self.players.contains_key(&leaving_uuid) {
                 viewer.sent_tab_players.lock().remove(&leaving_uuid);
@@ -4454,6 +4865,7 @@ impl ServerInner {
                         pst.location.pitch,
                         false,
                     );
+                    passenger.update_last_fixed_pos(pst.location);
                     (old_chunk, pst.location)
                 };
                 self.anticheat.sync_passenger_position(
@@ -5070,7 +5482,15 @@ impl ServerInner {
             ];
             (fx, fy, fz, yaw, pitch, held_slot, armor)
         };
-        let held_item_id = held_slot.as_ref().map_or(0, |s| s.item_id);
+        let spoof_equipment = self.anticheat.hide_enemy_health_and_enchants()
+            && viewer.profile.uuid != target.profile.uuid
+            && !viewer.is_cooperative_teammate(&target.profile.name);
+        let out_held = if spoof_equipment {
+            spoof_enemy_equipment_slot(&held_slot)
+        } else {
+            held_slot
+        };
+        let held_item_id = out_held.as_ref().map_or(0, |s| s.item_id);
         viewer.send(PlayClientbound::SpawnPlayer {
             entity_id: target.entity_id,
             player_uuid: target.profile.uuid,
@@ -5086,23 +5506,39 @@ impl ServerInner {
             entity_id: target.entity_id,
             head_yaw: yaw,
         });
-        if held_slot.is_some() {
+        if out_held.is_some() {
             viewer.send(PlayClientbound::EntityEquipment {
                 entity_id: target.entity_id,
                 slot: 0,
-                item: held_slot,
+                item: out_held,
             });
         }
         if !is_invisible {
             for (eq_slot, item) in armor {
                 if item.is_some() {
+                    let out_item = if spoof_equipment {
+                        spoof_enemy_equipment_slot(&item)
+                    } else {
+                        item
+                    };
                     viewer.send(PlayClientbound::EntityEquipment {
                         entity_id: target.entity_id,
                         slot: eq_slot,
-                        item,
+                        item: out_item,
                     });
                 }
             }
+        }
+        if self.is_anticheat_enabled()
+            && is_within_fx_radius_sq(viewer, fx, fy, fz, COMBAT_TX_EVENT_RADIUS_FX_SQ)
+        {
+            viewer.try_send_tx_boundary(TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: target.entity_id.0,
+                fx,
+                fy,
+                fz,
+                is_teleport: true,
+            }]));
         }
     }
 
@@ -5832,6 +6268,7 @@ impl ServerInner {
         struct WorldTransferSnapshot {
             old_world: String,
             old_chunks: Vec<ChunkPos>,
+            old_fx_pos: (i32, i32, i32),
             gamemode: GameMode,
             abilities: PlayerAbilities,
             health: f32,
@@ -5926,10 +6363,17 @@ impl ServerInner {
                         let prev_world =
                             std::mem::replace(&mut *world_guard, world_name.to_string());
                         let old: Vec<ChunkPos> = st.loaded_chunks.drain().collect();
+                        let old_fx_pos = (
+                            player.last_fx.load(Ordering::Relaxed),
+                            player.last_fy.load(Ordering::Relaxed),
+                            player.last_fz.load(Ordering::Relaxed),
+                        );
                         st.location = location;
+                        player.update_last_fixed_pos(location);
                         WorldTransferSnapshot {
                             old_world: prev_world,
                             old_chunks: old,
+                            old_fx_pos,
                             gamemode: st.gamemode,
                             abilities: st.abilities,
                             health: st.health,
@@ -5950,6 +6394,7 @@ impl ServerInner {
             let Some(WorldTransferSnapshot {
                 old_world: current_old_world,
                 old_chunks,
+                old_fx_pos,
                 gamemode: player_gamemode,
                 abilities,
                 health,
@@ -6022,7 +6467,7 @@ impl ServerInner {
             let unload_all_before_load = !client_clears_world && player.protocol_version < 477;
 
             // Despawn mover from all old-world viewers and clear mover's tracked old-world entities.
-            self.despawn_player_from_all_trackers(&player, false);
+            self.despawn_player_from_all_trackers_inner(&player, false, Some(old_fx_pos));
             self.clear_viewer_tracking(&player, &current_old_world, !client_clears_world);
 
             if will_respawn {
@@ -6300,6 +6745,16 @@ impl ServerInner {
                         metadata: target_meta.clone(),
                     });
                     self.send_passenger_links_for_player(&viewer, &player);
+                } else if self.is_anticheat_enabled()
+                    && is_within_fx_radius_sq(
+                        &viewer,
+                        player.last_fx.load(Ordering::Relaxed),
+                        player.last_fy.load(Ordering::Relaxed),
+                        player.last_fz.load(Ordering::Relaxed),
+                        COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                    )
+                {
+                    viewer.try_send_tx_boundary(TxEvent::EntityDestroy(vec![old_eid.0]));
                 }
             }
         }
@@ -6781,19 +7236,25 @@ impl ServerHandle for ServerInner {
         // `Player`/`PlayerLook` packets cannot feed `old_loc -> location` into `Fly`/`Speed`.
         self.anticheat
             .on_player_teleport(uuid, &world_name, location);
-        let (old_chunk, tp_seq) = {
+        let (old_chunk, old_fx_pos, tp_seq) = {
             let mut st = player.state.write();
             let old_chunk = st.location.chunk_pos();
+            let old_fx_pos = (
+                player.last_fx.load(Ordering::Relaxed),
+                player.last_fy.load(Ordering::Relaxed),
+                player.last_fz.load(Ordering::Relaxed),
+            );
             st.location = location;
+            player.update_last_fixed_pos(location);
             let tp_seq = player
                 .teleport_seq
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            (old_chunk, tp_seq)
+            (old_chunk, old_fx_pos, tp_seq)
         };
         // Immediately sync movement anchor before streaming chunks so a concurrent tick flush
         // cannot emit stale pre-teleport coordinates while chunks are loading.
-        player.mark_movement_synced(&world_name, location);
+        let old_synced_fx_pos = player.mark_movement_synced_returning_prev(&world_name, location);
         if old_chunk != location.chunk_pos() {
             crate::play::handler::sync_chunks_around_current_state_ext(self, &player, true, true);
         } else {
@@ -6809,9 +7270,14 @@ impl ServerHandle for ServerInner {
         if let Some(passenger_uuid) = self.get_passenger(uuid) {
             if let Some(passenger) = self.player(passenger_uuid) {
                 passenger.reset_fall();
-                let (old_p_chunk, synced) = {
+                let (old_p_chunk, old_p_fx_pos, synced) = {
                     let mut pst = passenger.state.write();
                     let old_chunk = pst.location.chunk_pos();
+                    let old_fx_pos = (
+                        passenger.last_fx.load(Ordering::Relaxed),
+                        passenger.last_fy.load(Ordering::Relaxed),
+                        passenger.last_fz.load(Ordering::Relaxed),
+                    );
                     pst.location = Location::new(
                         location.x,
                         location.y + 1.5,
@@ -6820,8 +7286,9 @@ impl ServerHandle for ServerInner {
                         pst.location.pitch,
                         false,
                     );
+                    passenger.update_last_fixed_pos(pst.location);
                     passenger.teleport_seq.fetch_add(1, Ordering::Release);
-                    (old_chunk, pst.location)
+                    (old_chunk, old_fx_pos, pst.location)
                 };
                 self.anticheat.sync_passenger_position(
                     passenger_uuid,
@@ -6831,7 +7298,11 @@ impl ServerHandle for ServerInner {
                 );
                 if old_p_chunk != synced.chunk_pos() {
                     crate::play::handler::sync_chunks_around_current_state(self, &passenger);
-                    self.sync_player_visibility_for_target(&passenger);
+                    self.sync_player_visibility_for_target_inner(
+                        &passenger,
+                        false,
+                        &[old_p_fx_pos],
+                    );
                 }
             }
         }
@@ -6855,7 +7326,21 @@ impl ServerHandle for ServerInner {
         // (`VisAction::KeepTracked`). Newly-tracking viewers receive `SpawnPlayer` +
         // `EntityHeadLook` at the destination directly without a duplicate `EntityTeleport`, and
         // out-of-range viewers receive `DestroyEntities` (or nothing).
-        self.sync_player_visibility_for_target_inner(&player, true);
+        // Pass both the pre-teleport `last_fx/fy/fz` and the pre-teleport synced anchor so any
+        // viewer who was within 16 blocks BEFORE the teleport (even if destination is > 16 blocks)
+        // still receives the combat-scoped `EntityPosBatch`/`EntityDestroy` transaction boundary.
+        let mut prev_fx_buf = [old_fx_pos, old_fx_pos];
+        let prev_fx_len = if let Some(synced_prev) = old_synced_fx_pos {
+            if synced_prev != old_fx_pos {
+                prev_fx_buf[1] = synced_prev;
+                2
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        self.sync_player_visibility_for_target_inner(&player, true, &prev_fx_buf[..prev_fx_len]);
         Ok(())
     }
 
@@ -6877,6 +7362,9 @@ impl ServerHandle for ServerInner {
             st.abilities = abilities;
             prev
         };
+        player
+            .is_spectator
+            .store(gamemode == GameMode::Spectator, Ordering::Release);
         if gamemode != GameMode::Survival {
             player.is_digging.store(false, Ordering::Relaxed);
         }
@@ -6908,6 +7396,43 @@ impl ServerHandle for ServerInner {
             value: gamemode.as_u8() as f32,
         });
         player.send(PlayClientbound::PlayerAbilities(abilities));
+        if prev_gamemode == GameMode::Spectator
+            && gamemode != GameMode::Spectator
+            && self.is_anticheat_enabled()
+        {
+            let tracked_uuids: Vec<(Uuid, EntityId)> = {
+                let tracked = player.tracked_players.lock();
+                tracked.iter().map(|(&u, &eid)| (u, eid)).collect()
+            };
+            if !tracked_uuids.is_empty() {
+                let mut updates =
+                    Vec::with_capacity(tracked_uuids.len().min(MAX_COMBAT_ENTITY_UPDATES_PER_TICK));
+                for (u, eid) in tracked_uuids {
+                    if updates.len() >= MAX_COMBAT_ENTITY_UPDATES_PER_TICK {
+                        break;
+                    }
+                    if let Some(other) = self.player(u) {
+                        let fx = other.last_fx.load(Ordering::Relaxed);
+                        let fy = other.last_fy.load(Ordering::Relaxed);
+                        let fz = other.last_fz.load(Ordering::Relaxed);
+                        if !is_within_fx_radius_sq(&player, fx, fy, fz, COMBAT_TX_EVENT_RADIUS_FX_SQ)
+                        {
+                            continue;
+                        }
+                        updates.push(EntityPosUpdate {
+                            entity_id: eid.0,
+                            fx,
+                            fy,
+                            fz,
+                            is_teleport: true,
+                        });
+                    }
+                }
+                if !updates.is_empty() {
+                    player.try_send_tx_boundary(TxEvent::EntityPosBatch(updates));
+                }
+            }
+        }
         self.broadcast_packet(PlayClientbound::PlayerListItem(
             PlayerListAction::UpdateGamemode(vec![(uuid, gamemode)]),
         ));
@@ -7926,11 +8451,29 @@ impl ServerHandle for ServerInner {
         if hidden {
             self.hidden_players.insert((viewer, target));
             if let Some(viewer_player) = self.player(viewer) {
+                let target_player = self.player(target);
                 let _track_guard = viewer_player.entity_track_lock.lock();
-                if let Some(eid) = self.untrack_player_link(&viewer_player, target, None) {
+                if let Some(eid) =
+                    self.untrack_player_link(&viewer_player, target, target_player.as_deref())
+                {
                     viewer_player.send(PlayClientbound::DestroyEntities {
                         entity_ids: vec![eid],
                     });
+                    if self.is_anticheat_enabled() {
+                        let nearby = target_player.as_ref().is_none_or(|tp| {
+                            is_within_fx_radius_sq(
+                                &viewer_player,
+                                tp.last_fx.load(Ordering::Relaxed),
+                                tp.last_fy.load(Ordering::Relaxed),
+                                tp.last_fz.load(Ordering::Relaxed),
+                                COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                            )
+                        });
+                        if nearby {
+                            viewer_player
+                                .try_send_tx_boundary(TxEvent::EntityDestroy(vec![eid.0]));
+                        }
+                    }
                 }
             }
         } else if self.hidden_players.remove(&(viewer, target)).is_some() {
@@ -7982,6 +8525,8 @@ impl ServerHandle for ServerInner {
                     .collect();
                 let _track_guard = viewer_player.entity_track_lock.lock();
                 let mut despawn_ids = Vec::new();
+                let mut nearby_ac_destroy_ids = Vec::new();
+                let ac_enabled = self.is_anticheat_enabled();
                 {
                     let mut tracked = viewer_player.tracked_players.lock();
                     for (target, target_opt) in target_handles {
@@ -7989,6 +8534,19 @@ impl ServerHandle for ServerInner {
                             despawn_ids.push(eid);
                             if let Some(target_player) = target_opt {
                                 target_player.tracked_by.lock().remove(&viewer);
+                                if ac_enabled
+                                    && is_within_fx_radius_sq(
+                                        &viewer_player,
+                                        target_player.last_fx.load(Ordering::Relaxed),
+                                        target_player.last_fy.load(Ordering::Relaxed),
+                                        target_player.last_fz.load(Ordering::Relaxed),
+                                        COMBAT_TX_EVENT_RADIUS_FX_SQ,
+                                    )
+                                {
+                                    nearby_ac_destroy_ids.push(eid.0);
+                                }
+                            } else if ac_enabled {
+                                nearby_ac_destroy_ids.push(eid.0);
                             }
                         }
                     }
@@ -7997,6 +8555,10 @@ impl ServerHandle for ServerInner {
                     viewer_player.send(PlayClientbound::DestroyEntities {
                         entity_ids: despawn_ids,
                     });
+                    if !nearby_ac_destroy_ids.is_empty() {
+                        viewer_player
+                            .try_send_tx_boundary(TxEvent::EntityDestroy(nearby_ac_destroy_ids));
+                    }
                 }
             }
         } else {
@@ -8732,6 +9294,7 @@ impl ServerHandle for ServerInner {
                 pst.location.pitch,
                 false,
             );
+            passenger.update_last_fixed_pos(pst.location);
             passenger.teleport_seq.fetch_add(1, Ordering::Release);
             (old_chunk, pst.location)
         };
@@ -9921,6 +10484,7 @@ impl ServerBuilder {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (stopped_tx, stopped_rx) = watch::channel(false);
 
+        let ac_enabled_initial = self.config.anticheat.enabled;
         let inner = Arc::new(ServerInner {
             runtime_config: RwLock::new(self.config.clone()),
             config: self.config,
@@ -9936,6 +10500,8 @@ impl ServerBuilder {
             op_names,
             ban_records,
             anticheat,
+            anticheat_enabled: AtomicBool::new(ac_enabled_initial),
+            move_flush_scratch: Mutex::new(MoveFlushScratch::default()),
             alerts_muted: DashSet::new(),
             manual_exempt: DashSet::new(),
             hidden_players: DashSet::new(),
@@ -10605,11 +11171,47 @@ fn flush_dirty_player_movements_with_snapshot(
         return;
     }
 
+    let ac_enabled = server.is_anticheat_enabled();
+    let (pvp_enabled, disabled_worlds): (bool, Vec<String>) = if ac_enabled {
+        let cfg = server.runtime_config.read();
+        if cfg.world.pvp {
+            let dw = if cfg.anticheat.disabled_worlds.is_empty() {
+                Vec::new()
+            } else {
+                cfg.anticheat.disabled_worlds.clone()
+            };
+            (true, dw)
+        } else {
+            (false, Vec::new())
+        }
+    } else {
+        (false, Vec::new())
+    };
+    let lobby_world = server.config.world.lobby_world.as_deref();
+    let cur_tick = server.current_tick();
     let has_hidden = !server.hidden_players.is_empty();
-    let mut recipients: Vec<Arc<ConnectedPlayer>> =
-        Vec::with_capacity(HIGH_DENSITY_MAX_TRACKED_PLAYERS);
-    let mut encoded_buckets: Vec<(i32, i32, Option<Arc<Bytes>>)> = Vec::with_capacity(4);
-    let mut frame_slab = BytesMut::with_capacity(4096);
+
+    let mut scratch = server.move_flush_scratch.lock();
+    let MoveFlushScratch {
+        recipients,
+        encoded_buckets,
+        frame_slab,
+        viewer_batches,
+        viewer_destroys,
+    } = &mut *scratch;
+    recipients.clear();
+    encoded_buckets.clear();
+    viewer_batches.clear();
+    viewer_destroys.clear();
+    if recipients.capacity() < HIGH_DENSITY_MAX_TRACKED_PLAYERS {
+        recipients.reserve(HIGH_DENSITY_MAX_TRACKED_PLAYERS - recipients.capacity());
+    }
+    if encoded_buckets.capacity() < 4 {
+        encoded_buckets.reserve(4 - encoded_buckets.capacity());
+    }
+    if frame_slab.capacity() < 4096 {
+        *frame_slab = BytesMut::with_capacity(4096);
+    }
 
     for player in players {
         if !player.movement_dirty.load(Ordering::Acquire) {
@@ -10627,6 +11229,9 @@ fn flush_dirty_player_movements_with_snapshot(
         // and `last_synced_move` before we write back a stale anchor or broadcast old coordinates.
         let (
             loc,
+            prev_fx,
+            prev_fy,
+            prev_fz,
             new_fx,
             new_fy,
             new_fz,
@@ -10639,6 +11244,7 @@ fn flush_dirty_player_movements_with_snapshot(
             rot_changed,
             force_tp,
             tp_seq_before,
+            combat_tx_world_allowed,
         ) = {
             let mut synced = player.last_synced_move.lock();
             if !player.movement_dirty.swap(false, Ordering::AcqRel) {
@@ -10648,10 +11254,17 @@ fn flush_dirty_player_movements_with_snapshot(
                 continue;
             }
             let tp_seq_before = player.teleport_seq.load(Ordering::Acquire);
-            let (world_matches, loc) = {
+            let (world_matches, loc, combat_tx_world_allowed) = {
                 let w = player.world.read();
                 let st = player.state.read();
-                (*w == synced.world, st.location)
+                let allowed = ac_enabled
+                    && pvp_enabled
+                    && lobby_world.is_none_or(|lw| lw != w.as_str())
+                    && (disabled_worlds.is_empty()
+                        || !disabled_worlds
+                            .iter()
+                            .any(|dw| dw.trim().eq_ignore_ascii_case(w.as_str())));
+                (*w == synced.world, st.location, allowed)
             };
             if player.teleport_seq.load(Ordering::Acquire) != tp_seq_before || !world_matches {
                 // Concurrent teleport/setback/world switch in flight: do NOT clobber `synced`
@@ -10662,9 +11275,12 @@ fn flush_dirty_player_movements_with_snapshot(
             let (new_fx, new_fy, new_fz) = loc.fixed_point_xyz();
             let yaw_b = loc.yaw_byte();
             let pitch_b = loc.pitch_byte();
-            let dx = i64::from(new_fx) - i64::from(synced.fx);
-            let dy = i64::from(new_fy) - i64::from(synced.fy);
-            let dz = i64::from(new_fz) - i64::from(synced.fz);
+            let prev_fx = synced.fx;
+            let prev_fy = synced.fy;
+            let prev_fz = synced.fz;
+            let dx = i64::from(new_fx) - i64::from(prev_fx);
+            let dy = i64::from(new_fy) - i64::from(prev_fy);
+            let dz = i64::from(new_fz) - i64::from(prev_fz);
             let yaw_changed = yaw_b != synced.yaw_b;
             let pitch_changed = pitch_b != synced.pitch_b;
             let force_tp = synced.force_teleport;
@@ -10678,6 +11294,9 @@ fn flush_dirty_player_movements_with_snapshot(
 
             (
                 loc,
+                prev_fx,
+                prev_fy,
+                prev_fz,
                 new_fx,
                 new_fy,
                 new_fz,
@@ -10690,13 +11309,19 @@ fn flush_dirty_player_movements_with_snapshot(
                 yaw_changed || pitch_changed,
                 force_tp,
                 tp_seq_before,
+                combat_tx_world_allowed,
             )
         };
+
+        player.last_fx.store(new_fx, Ordering::Relaxed);
+        player.last_fy.store(new_fy, Ordering::Relaxed);
+        player.last_fz.store(new_fz, Ordering::Relaxed);
 
         let fixed_moved = dx != 0 || dy != 0 || dz != 0;
         if !fixed_moved && !rot_changed && !force_tp {
             continue;
         }
+        let track_combat_tx = combat_tx_world_allowed && (fixed_moved || force_tp);
 
         // Build the 1 or 2 movement packets to combine into ONE pre-framed wire slice per protocol.
         let mut pkt_storage: [Option<PlayClientbound>; 2] = [None, None];
@@ -10819,7 +11444,7 @@ fn flush_dirty_player_movements_with_snapshot(
         let batch_slice = &pkt_refs[..pkt_count];
 
         encoded_buckets.clear();
-        for viewer in &recipients {
+        for viewer in recipients.iter() {
             let proto = viewer.protocol_version;
             let threshold = viewer.compression_threshold;
             let bucket_idx = if let Some(idx) = encoded_buckets
@@ -10829,31 +11454,116 @@ fn flush_dirty_player_movements_with_snapshot(
                 idx
             } else {
                 if frame_slab.capacity() < 128 {
-                    frame_slab = BytesMut::with_capacity(4096);
+                    *frame_slab = BytesMut::with_capacity(4096);
                 }
                 let encoded = preframe_stateless_packets_into(
                     ProtocolVersion { protocol: proto },
                     threshold,
                     batch_slice,
-                    &mut frame_slab,
+                    frame_slab,
                 )
                 .map(|()| Arc::new(frame_slab.split().freeze()));
                 encoded_buckets.push((proto, threshold, encoded));
                 encoded_buckets.len() - 1
             };
-            if let Some(ref frame) = encoded_buckets[bucket_idx].2 {
-                if !frame.is_empty() {
-                    if low_priority {
-                        viewer.send_preframed_low_priority(Arc::clone(frame));
-                    } else {
-                        viewer.send_preframed(Arc::clone(frame));
+            let mut swapped_prev_tick: Option<u64> = None;
+            let eligible_viewer = track_combat_tx
+                && !viewer.is_dead.load(Ordering::Acquire)
+                && !viewer.is_spectator.load(Ordering::Relaxed);
+            let new_within_12 = eligible_viewer
+                && is_within_fx_radius_sq(
+                    viewer,
+                    new_fx,
+                    new_fy,
+                    new_fz,
+                    COMBAT_TX_MOVE_RADIUS_FX_SQ,
+                );
+            let crossed_out_12 = eligible_viewer
+                && !new_within_12
+                && is_within_fx_radius_sq(
+                    viewer,
+                    prev_fx,
+                    prev_fy,
+                    prev_fz,
+                    COMBAT_TX_MOVE_RADIUS_FX_SQ,
+                );
+            let record_combat_update = new_within_12
+                && viewer_batches
+                    .get(&viewer.profile.uuid)
+                    .map_or(0, |(_, updates)| updates.len())
+                    < MAX_COMBAT_ENTITY_UPDATES_PER_TICK;
+            if record_combat_update {
+                let prev = viewer.last_entity_tx_tick.swap(cur_tick, Ordering::AcqRel);
+                if prev != cur_tick {
+                    swapped_prev_tick = Some(prev);
+                    if prev == u64::MAX || prev.saturating_add(1) != cur_tick {
+                        viewer.try_send_tx_boundary(TxEvent::PingMarker);
                     }
                 }
-            } else {
-                for pkt in batch_slice {
-                    viewer.send((*pkt).clone());
-                }
             }
+            let sent_ok = if let Some(ref frame) = encoded_buckets[bucket_idx].2 {
+                if !frame.is_empty() {
+                    if low_priority {
+                        viewer.send_preframed_low_priority_checked(Arc::clone(frame))
+                    } else {
+                        viewer.send_preframed_checked(Arc::clone(frame))
+                    }
+                } else {
+                    false
+                }
+            } else {
+                let mut all_ok = true;
+                for pkt in batch_slice {
+                    if let Err(is_full) = viewer.try_send((*pkt).clone()) {
+                        all_ok = false;
+                        if is_full {
+                            viewer.handle_outbound_full(false);
+                        }
+                    }
+                }
+                all_ok
+            };
+            if record_combat_update {
+                if sent_ok {
+                    let entry = viewer_batches
+                        .entry(viewer.profile.uuid)
+                        .or_insert_with(|| (Arc::clone(viewer), Vec::with_capacity(4)));
+                    entry.1.push(EntityPosUpdate {
+                        entity_id: player.entity_id.0,
+                        fx: new_fx,
+                        fy: new_fy,
+                        fz: new_fz,
+                        is_teleport: force_tp,
+                    });
+                } else if let Some(prev) = swapped_prev_tick {
+                    if !viewer_batches.contains_key(&viewer.profile.uuid) {
+                        viewer.last_entity_tx_tick.store(prev, Ordering::Release);
+                    }
+                }
+            } else if crossed_out_12 && sent_ok {
+                let entry = viewer_destroys
+                    .entry(viewer.profile.uuid)
+                    .or_insert_with(|| (Arc::clone(viewer), Vec::with_capacity(2)));
+                entry.1.push(player.entity_id.0);
+            }
+        }
+    }
+
+    // Drop transient `Arc<ConnectedPlayer>` / `Arc<Bytes>` handles while retaining scratch capacities.
+    recipients.clear();
+    encoded_buckets.clear();
+    for (_, (viewer, updates)) in viewer_batches.drain() {
+        if !updates.is_empty()
+            && !viewer.try_send_tx_boundary_checked(TxEvent::EntityPosBatch(updates))
+        {
+            viewer
+                .last_entity_tx_tick
+                .store(u64::MAX, Ordering::Release);
+        }
+    }
+    for (_, (viewer, eids)) in viewer_destroys.drain() {
+        if !eids.is_empty() {
+            viewer.try_send_tx_boundary(TxEvent::EntityDestroy(eids));
         }
     }
 }
@@ -13315,6 +14025,7 @@ mod tests {
                 }
                 match self.rx.try_recv()? {
                     OutboundPacket::Play(pkt) => return Ok(*pkt),
+                    OutboundPacket::TxBoundary(_) => {}
                     OutboundPacket::PreFramed(frame)
                     | OutboundPacket::PreFramedLowPriority(frame) => {
                         if self.protocol_version == 47 {
@@ -20941,17 +21652,25 @@ mod tests {
         );
         assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
         // Still detected at 1.65 horizontal blocks (<= 1.85 widened PvP/cramming radius)
-        p2.state.write().location = Location::new(12.15, 4.0, 10.5, 0.0, 0.0, true);
+        let loc_165 = Location::new(12.15, 4.0, 10.5, 0.0, 0.0, true);
+        p2.state.write().location = loc_165;
+        p2.update_last_fixed_pos(loc_165);
         assert!(inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
         // Beyond 1.85 horizontal blocks -> false
-        p2.state.write().location = Location::new(12.5, 4.0, 10.5, 0.0, 0.0, true);
+        let loc_far = Location::new(12.5, 4.0, 10.5, 0.0, 0.0, true);
+        p2.state.write().location = loc_far;
+        p2.update_last_fixed_pos(loc_far);
         assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
-        p2.state.write().location = Location::new(11.4, 5.5, 10.5, 0.0, 0.0, true);
+        let loc_near = Location::new(11.4, 5.5, 10.5, 0.0, 0.0, true);
+        p2.state.write().location = loc_near;
+        p2.update_last_fixed_pos(loc_near);
 
         // Spectator or hidden or dead -> false
         p2.state.write().gamemode = GameMode::Spectator;
+        p2.is_spectator.store(true, Ordering::Release);
         assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
         p2.state.write().gamemode = GameMode::Survival;
+        p2.is_spectator.store(false, Ordering::Release);
         inner.hidden_players.insert((p1.profile.uuid, p2.profile.uuid));
         assert!(!inner.has_nearby_push_entity(&world_name, p1.profile.uuid, p_loc));
         inner.hidden_players.remove(&(p1.profile.uuid, p2.profile.uuid));
@@ -21765,6 +22484,1037 @@ mod tests {
         assert!(
             mover.last_synced_move.lock().force_teleport,
             "spawn snapshot ahead of last_synced_move must arm force_teleport to prevent double relative-move delta"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave4_enemy_health_and_equipment_spoofing() {
+        use crate::network::connection::maybe_spoof_enemy_metadata_packet;
+        use a05777mc_nbt::{NbtCompound, NbtTag};
+        use a05777mc_protocol::MetadataValue;
+
+        // 1. Direct `spoof_enemy_equipment_slot` matrix checks.
+        assert_eq!(spoof_enemy_equipment_slot(&None), None);
+
+        let mut sword = ItemStack::new(276, 1, 42)
+            .with_display("§cGod Sword", ["§7Sharpness V", "§7Knockback II"])
+            .with_enchants(&[(16, 5), (19, 2)])
+            .with_unbreakable(true);
+        sword.edit_nbt(|root| {
+            root.insert("RepairCost", NbtTag::Int(7));
+            root.insert("StoredEnchantments", NbtTag::List(vec![]));
+            root.insert("AttributeModifiers", NbtTag::List(vec![]));
+        });
+        let spoofed_sword = spoof_enemy_equipment_slot(&Some(sword.clone()))
+            .expect("spoofed sword must remain Some");
+        assert_eq!(spoofed_sword.item_id, 276);
+        assert_eq!(spoofed_sword.count, 1);
+        assert_eq!(spoofed_sword.damage, 0, "damageable sword durability must zero");
+        assert_eq!(
+            spoofed_sword.enchants(),
+            vec![(34, 1)],
+            "enchanted enemy weapon must carry dummy Unbreaking I glint"
+        );
+        assert_eq!(spoofed_sword.display_name(), None);
+        assert!(spoofed_sword.lore().is_empty());
+        assert!(!spoofed_sword.is_unbreakable());
+        let sword_nbt = spoofed_sword.nbt_compound().expect("glint NBT");
+        assert!(!sword_nbt.contains_key("RepairCost"));
+        assert!(!sword_nbt.contains_key("StoredEnchantments"));
+        assert!(!sword_nbt.contains_key("AttributeModifiers"));
+        assert!(!sword_nbt.contains_key("display"));
+
+        // Dyed team leather helmet with enchant + display name -> preserve display.color + glint.
+        let leather_helm = ItemStack::new(298, 1, 15)
+            .with_display_name("§cRed Team Helmet")
+            .with_leather_color(0xE53935)
+            .with_enchants(&[(0, 4)]);
+        let spoofed_helm = spoof_enemy_equipment_slot(&Some(leather_helm.clone()))
+            .expect("spoofed leather helm");
+        assert_eq!(spoofed_helm.damage, 0);
+        assert_eq!(spoofed_helm.count, 1);
+        assert_eq!(
+            spoofed_helm.leather_color(),
+            Some(0xE53935),
+            "BedWars dyed leather display.color must be strictly preserved"
+        );
+        assert_eq!(spoofed_helm.display_name(), None);
+        assert_eq!(spoofed_helm.enchants(), vec![(34, 1)]);
+
+        // Unenchanted sword with ONLY display.Name + Unbreakable -> empty root collapses to None.
+        let plain_named_sword = ItemStack::new(267, 1, 10)
+            .with_display_name("§ePlain")
+            .with_unbreakable(true);
+        let spoofed_plain = spoof_enemy_equipment_slot(&Some(plain_named_sword)).unwrap();
+        assert_eq!(spoofed_plain.damage, 0);
+        assert_eq!(spoofed_plain.nbt_bytes, None);
+
+        // Non-damageable wool (35, damage=14 red), enchanted gapple (322, damage=1), and skull (397, damage=3).
+        let red_wool = ItemStack::new(35, 64, 14);
+        let spoofed_wool = spoof_enemy_equipment_slot(&Some(red_wool)).unwrap();
+        assert_eq!(spoofed_wool.damage, 14, "wool color damage 14 MUST be preserved");
+        assert_eq!(spoofed_wool.count, 1, "stack count must clamp to 1");
+        assert_eq!(spoofed_wool.nbt_bytes, None);
+
+        let gapple = ItemStack::new(322, 12, 1);
+        let spoofed_gapple = spoof_enemy_equipment_slot(&Some(gapple)).unwrap();
+        assert_eq!(spoofed_gapple.damage, 1, "gapple variant damage MUST be preserved");
+        assert_eq!(spoofed_gapple.count, 1);
+
+        let mut skull = ItemStack::new(397, 3, 3).with_display_name("§6Hero Head");
+        skull.edit_nbt(|root| {
+            let mut owner = NbtCompound::new();
+            owner.insert("Name", NbtTag::String("Notch".to_string()));
+            root.insert("SkullOwner", NbtTag::Compound(owner));
+        });
+        let spoofed_skull = spoof_enemy_equipment_slot(&Some(skull)).unwrap();
+        assert_eq!(spoofed_skull.damage, 3, "skull subtype damage MUST be preserved");
+        assert_eq!(spoofed_skull.count, 1);
+        assert_eq!(spoofed_skull.display_name(), None);
+        assert!(
+            spoofed_skull
+                .nbt_compound()
+                .and_then(|c| c.get_compound("SkullOwner").cloned())
+                .is_some(),
+            "SkullOwner must be preserved"
+        );
+
+        // Modern 1.13+ NBT keys (`Enchantments`, `Damage`, `HideFlags`) are stripped while
+        // non-empty `Enchantments` still yields dummy Unbreaking I glint and `display.color` stays.
+        let mut modern_helm = ItemStack::new(298, 1, 9)
+            .with_display_name("§bBlue Helm")
+            .with_leather_color(0x1E88E5);
+        modern_helm.edit_nbt(|root| {
+            let mut modern_ench = NbtCompound::new();
+            modern_ench.insert("id", NbtTag::String("minecraft:protection".to_string()));
+            modern_ench.insert("lvl", NbtTag::Short(4));
+            root.insert(
+                "Enchantments",
+                NbtTag::List(vec![NbtTag::Compound(modern_ench)]),
+            );
+            root.insert("Damage", NbtTag::Int(12));
+            root.insert("HideFlags", NbtTag::Int(127));
+        });
+        let spoofed_modern = spoof_enemy_equipment_slot(&Some(modern_helm))
+            .expect("spoofed modern helm must remain Some");
+        assert_eq!(spoofed_modern.damage, 0);
+        assert_eq!(spoofed_modern.count, 1);
+        assert_eq!(
+            spoofed_modern.enchants(),
+            vec![(34, 1)],
+            "modern Enchantments list must produce dummy Unbreaking I glint"
+        );
+        assert_eq!(
+            spoofed_modern.leather_color(),
+            Some(0x1E88E5),
+            "display.color must remain intact alongside modern NBT stripping"
+        );
+        let modern_nbt = spoofed_modern.nbt_compound().expect("modern glint+color NBT");
+        assert!(!modern_nbt.contains_key("Enchantments"));
+        assert!(!modern_nbt.contains_key("Damage"));
+        assert!(!modern_nbt.contains_key("HideFlags"));
+
+        // Carrot on a stick (398) is damageable and must zero durability.
+        let carrot_stick = ItemStack::new(398, 1, 17);
+        let spoofed_carrot = spoof_enemy_equipment_slot(&Some(carrot_stick)).unwrap();
+        assert_eq!(spoofed_carrot.damage, 0, "carrot on a stick durability must zero");
+
+        // 2. Server-level test: hide_enemy_health_and_enchants OFF (default) vs ON across
+        //    self, cooperative BedWars teammate (friendly_fire & 0x02 != 0), cosmetic rank-team
+        //    enemy (friendly_fire == 0), plain enemy, and non-player entity.
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        assert!(
+            !cfg.anticheat.hide_enemy_health_and_enchants,
+            "hide_enemy_health_and_enchants must default to false"
+        );
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let world_name = inner.default_world_name.clone();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+
+        let (target, _rx_target) = insert_test_player(&inner, "RedRunner", loc, GameMode::Survival);
+        let (teammate, mut rx_mate) = insert_test_player(&inner, "RedAlly", loc, GameMode::Survival);
+        let (enemy_rank, mut rx_rank) =
+            insert_test_player(&inner, "BlueVip", loc, GameMode::Survival);
+        let (enemy_plain, mut rx_enemy) =
+            insert_test_player(&inner, "BlueEnemy", loc, GameMode::Survival);
+
+        assert!(teammate.is_tracking_player(target.profile.uuid));
+        assert!(enemy_rank.is_tracking_player(target.profile.uuid));
+        assert!(enemy_plain.is_tracking_player(target.profile.uuid));
+
+        // Cooperative BedWars team (`friendly_fire = 0x02` = see_friendly_invisibles) on `teammate`.
+        teammate.created_teams.lock().insert(
+            "bw_red".to_string(),
+            TrackedTeamState {
+                meta: TrackedTeamMeta {
+                    display_name: "Red".to_string(),
+                    prefix: "§c".to_string(),
+                    suffix: String::new(),
+                    friendly_fire: 0x02,
+                    name_tag_visibility: "always".to_string(),
+                    color: 12,
+                },
+                members: HashSet::from([
+                    teammate.profile.name.clone(),
+                    target.profile.name.clone(),
+                ]),
+            },
+        );
+        // Cosmetic rank team (`friendly_fire = 0x00`) on `enemy_rank` -> NOT a cooperative teammate!
+        enemy_rank.created_teams.lock().insert(
+            "rank_vip".to_string(),
+            TrackedTeamState {
+                meta: TrackedTeamMeta {
+                    display_name: "VIP".to_string(),
+                    prefix: "§a[VIP] ".to_string(),
+                    suffix: String::new(),
+                    friendly_fire: 0x00,
+                    name_tag_visibility: "always".to_string(),
+                    color: 10,
+                },
+                members: HashSet::from([
+                    enemy_rank.profile.name.clone(),
+                    target.profile.name.clone(),
+                ]),
+            },
+        );
+        assert!(teammate.is_cooperative_teammate(&target.profile.name));
+        assert!(!enemy_rank.is_cooperative_teammate(&target.profile.name));
+        assert!(!enemy_plain.is_cooperative_teammate(&target.profile.name));
+
+        {
+            let mut st = target.state.write();
+            st.inventory.set_slot(HOTBAR_START, Some(sword.clone()));
+            st.inventory.set_slot(5, Some(leather_helm.clone()));
+        }
+
+        // 2a. Config OFF: enemies receive unspoofed equipment & metadata.
+        inner.broadcast_world_except(
+            &world_name,
+            target.profile.uuid,
+            PlayClientbound::EntityEquipment {
+                entity_id: target.entity_id,
+                slot: 0,
+                item: Some(sword.clone()),
+            },
+        );
+        let mut off_enemy_pkts = Vec::new();
+        while let Ok(p) = rx_enemy.try_recv() {
+            off_enemy_pkts.push(p);
+        }
+        while rx_mate.try_recv().is_ok() {}
+        while rx_rank.try_recv().is_ok() {}
+        assert!(off_enemy_pkts.iter().any(|p| matches!(
+            p,
+            PlayClientbound::EntityEquipment { slot: 0, item: Some(it), .. } if *it == sword
+        )));
+
+        let alive_meta = EntityMetadata::new()
+            .with_entity_flags(0x02)
+            .with_health(7.5)
+            .with(7, MetadataValue::Int(0x123456))
+            .with_skin_parts(0x7F)
+            .with(17, MetadataValue::Float(4.0));
+        let mut off_meta_pkt = PlayClientbound::EntityMetadata {
+            entity_id: target.entity_id,
+            metadata: alive_meta.clone(),
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &enemy_plain, &mut off_meta_pkt);
+        if let PlayClientbound::EntityMetadata { metadata, .. } = off_meta_pkt {
+            assert_eq!(metadata.get(6), Some(&MetadataValue::Float(7.5)));
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(4.0)));
+        }
+
+        // 2b. Flip `hide_enemy_health_and_enchants = true`!
+        let mut ac_cfg = inner.anticheat.config();
+        ac_cfg.hide_enemy_health_and_enchants = true;
+        inner.anticheat.update_config(ac_cfg);
+        assert!(inner.anticheat.hide_enemy_health_and_enchants());
+
+        // Broadcast equipment -> teammate gets exact original, BOTH enemies get spoofed!
+        inner.broadcast_world_except(
+            &world_name,
+            target.profile.uuid,
+            PlayClientbound::EntityEquipment {
+                entity_id: target.entity_id,
+                slot: 0,
+                item: Some(sword.clone()),
+            },
+        );
+        let mut mate_eq = Vec::new();
+        while let Ok(p) = rx_mate.try_recv() {
+            mate_eq.push(p);
+        }
+        let mut rank_eq = Vec::new();
+        while let Ok(p) = rx_rank.try_recv() {
+            rank_eq.push(p);
+        }
+        let mut enemy_eq = Vec::new();
+        while let Ok(p) = rx_enemy.try_recv() {
+            enemy_eq.push(p);
+        }
+        assert!(
+            mate_eq.iter().any(|p| matches!(
+                p,
+                PlayClientbound::EntityEquipment { slot: 0, item: Some(it), .. } if *it == sword
+            )),
+            "cooperative teammate must receive unspoofed equipment"
+        );
+        for (label, pkts) in [("rank_enemy", &rank_eq), ("plain_enemy", &enemy_eq)] {
+            assert!(
+                pkts.iter().any(|p| matches!(
+                    p,
+                    PlayClientbound::EntityEquipment { slot: 0, item: Some(it), .. }
+                        if *it == spoofed_sword
+                )),
+                "{label} must receive spoofed equipment, got {pkts:?}"
+            );
+        }
+
+        // Spawn equipment -> teammate gets original dyed helm + sword, enemy gets spoofed with display.color intact.
+        inner.send_player_spawn_and_equipment(&teammate, &target);
+        inner.send_player_spawn_and_equipment(&enemy_rank, &target);
+        let mut mate_spawn = Vec::new();
+        while let Ok(p) = rx_mate.try_recv() {
+            mate_spawn.push(p);
+        }
+        let mut enemy_spawn = Vec::new();
+        while let Ok(p) = rx_rank.try_recv() {
+            enemy_spawn.push(p);
+        }
+        assert!(mate_spawn.iter().any(|p| matches!(
+            p,
+            PlayClientbound::EntityEquipment { slot: 4, item: Some(it), .. } if *it == leather_helm
+        )));
+        assert!(enemy_spawn.iter().any(|p| matches!(
+            p,
+            PlayClientbound::EntityEquipment { slot: 4, item: Some(it), .. } if *it == spoofed_helm
+        )));
+
+        // Metadata spoofing checks: alive enemy, dead enemy, SpawnPlayer enemy, self, teammate, non-player.
+        let mut alive_enemy_pkt = PlayClientbound::EntityMetadata {
+            entity_id: target.entity_id,
+            metadata: alive_meta.clone(),
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &enemy_rank, &mut alive_enemy_pkt);
+        if let PlayClientbound::EntityMetadata { metadata, .. } = alive_enemy_pkt {
+            assert_eq!(metadata.get(6), Some(&MetadataValue::Float(20.0)));
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(0.0)));
+            assert_eq!(metadata.get(0), Some(&MetadataValue::Byte(0x02)));
+            assert_eq!(metadata.get(7), Some(&MetadataValue::Int(0x123456)));
+            assert_eq!(metadata.get(10), Some(&MetadataValue::Byte(0x7F)));
+        }
+
+        let dead_meta = EntityMetadata::new()
+            .with_health(0.0)
+            .with(17, MetadataValue::Float(4.0));
+        let mut dead_enemy_pkt = PlayClientbound::EntityMetadata {
+            entity_id: target.entity_id,
+            metadata: dead_meta,
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &enemy_plain, &mut dead_enemy_pkt);
+        if let PlayClientbound::EntityMetadata { metadata, .. } = dead_enemy_pkt {
+            assert_eq!(
+                metadata.get(6),
+                Some(&MetadataValue::Float(0.0)),
+                "death animation health <= 0.0 must be preserved"
+            );
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(0.0)));
+        }
+
+        let mut spawn_enemy_pkt = PlayClientbound::SpawnPlayer {
+            entity_id: target.entity_id,
+            player_uuid: target.profile.uuid,
+            x: 16,
+            y: 128,
+            z: 16,
+            yaw: 0,
+            pitch: 0,
+            current_item: 276,
+            metadata: alive_meta.clone(),
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &enemy_plain, &mut spawn_enemy_pkt);
+        if let PlayClientbound::SpawnPlayer { metadata, .. } = spawn_enemy_pkt {
+            assert_eq!(metadata.get(6), Some(&MetadataValue::Float(20.0)));
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(0.0)));
+        }
+
+        // Self, cooperative teammate, and non-player entity remain 100% unspoofed.
+        let mut self_pkt = PlayClientbound::EntityMetadata {
+            entity_id: target.entity_id,
+            metadata: alive_meta.clone(),
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &target, &mut self_pkt);
+        if let PlayClientbound::EntityMetadata { metadata, .. } = self_pkt {
+            assert_eq!(metadata.get(6), Some(&MetadataValue::Float(7.5)));
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(4.0)));
+        }
+
+        let mut mate_pkt = PlayClientbound::EntityMetadata {
+            entity_id: target.entity_id,
+            metadata: alive_meta.clone(),
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &teammate, &mut mate_pkt);
+        if let PlayClientbound::EntityMetadata { metadata, .. } = mate_pkt {
+            assert_eq!(metadata.get(6), Some(&MetadataValue::Float(7.5)));
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(4.0)));
+        }
+
+        let mob_eid = inner.entity_ids.allocate();
+        let mut mob_pkt = PlayClientbound::EntityMetadata {
+            entity_id: mob_eid,
+            metadata: alive_meta,
+        };
+        maybe_spoof_enemy_metadata_packet(&inner, &enemy_plain, &mut mob_pkt);
+        if let PlayClientbound::EntityMetadata { metadata, .. } = mob_pkt {
+            assert_eq!(metadata.get(6), Some(&MetadataValue::Float(7.5)));
+            assert_eq!(metadata.get(17), Some(&MetadataValue::Float(4.0)));
+        }
+    }
+
+    #[tokio::test]
+    async fn wave4_combat_scoped_tx_boundaries_20hz_and_events() {
+        fn insert_raw_test_player(
+            inner: &Arc<ServerInner>,
+            name: &str,
+            loc: Location,
+        ) -> (Arc<ConnectedPlayer>, mpsc::Receiver<OutboundPacket>) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.entity_ids.allocate();
+            let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut state = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+            for cpos in chunks_in_radius(loc.chunk_pos(), state.view_distance as i32) {
+                state.loaded_chunks.insert(cpos);
+            }
+            let (player, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                47,
+                "1.8.9".to_string(),
+                inner.default_world_name.clone(),
+                state,
+            );
+            let arc = Arc::new(player);
+            inner.register_online_player(Arc::clone(&arc), name.to_ascii_lowercase());
+            (arc, rx)
+        }
+
+        // 1. Anticheat ENABLED: solo = 0 tx; nearby pair = PingMarker + move + EntityPosBatch;
+        //    consecutive active tick reuses post-tx (no duplicate PingMarker); look-only & far = 0 tx.
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        let origin = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (mover, mut rx_mover) = insert_raw_test_player(&inner, "TxMover", origin);
+        while rx_mover.try_recv().is_ok() {}
+
+        // Solo player moves -> 0 TxBoundary emitted!
+        inner.tick_count.store(10, Ordering::Relaxed);
+        mover.state.write().location = Location::new(1.0, 4.0, 0.5, 0.0, 0.0, true);
+        mover.update_last_fixed_pos(Location::new(1.0, 4.0, 0.5, 0.0, 0.0, true));
+        mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+        assert!(
+            rx_mover.try_recv().is_err(),
+            "solo player must receive ZERO tick transactions"
+        );
+
+        // Add nearby viewer (3 blocks away) and far viewer (25 blocks away).
+        let (near_viewer, mut rx_near) = insert_raw_test_player(
+            &inner,
+            "NearViewer",
+            Location::new(3.5, 4.0, 0.5, 0.0, 0.0, true),
+        );
+        let (far_viewer, mut rx_far) = insert_raw_test_player(
+            &inner,
+            "FarViewer",
+            Location::new(25.5, 4.0, 0.5, 0.0, 0.0, true),
+        );
+        assert!(ServerInner::track_player_link(&near_viewer, &mover));
+        assert!(ServerInner::track_player_link(&far_viewer, &mover));
+        while rx_near.try_recv().is_ok() {}
+        while rx_far.try_recv().is_ok() {}
+
+        // Pure EntityLook (no position change) -> ZERO TxBoundary!
+        inner.tick_count.store(11, Ordering::Relaxed);
+        {
+            let mut st = mover.state.write();
+            st.location.yaw = 45.0;
+            st.location.pitch = 10.0;
+        }
+        mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+        let mut look_near = Vec::new();
+        while let Ok(p) = rx_near.try_recv() {
+            look_near.push(p);
+        }
+        assert!(
+            !look_near
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "pure EntityLook must NOT emit TxBoundary, got {look_near:?}"
+        );
+        while rx_far.try_recv().is_ok() {}
+
+        // Idle -> active tick 12: near viewer gets [TxBoundary(PingMarker), PreFramedLowPriority, TxBoundary(EntityPosBatch)];
+        // far viewer gets movement frame with ZERO TxBoundary!
+        inner.tick_count.store(12, Ordering::Relaxed);
+        let loc12 = Location::new(1.5, 4.0, 0.5, 45.0, 10.0, true);
+        mover.state.write().location = loc12;
+        mover.update_last_fixed_pos(loc12);
+        mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+
+        let mut near_t12 = Vec::new();
+        while let Ok(p) = rx_near.try_recv() {
+            near_t12.push(p);
+        }
+        assert_eq!(
+            near_t12.len(),
+            3,
+            "idle->active tick must emit [PingMarker, Move, EntityPosBatch], got {near_t12:?}"
+        );
+        assert!(matches!(
+            near_t12[0],
+            OutboundPacket::TxBoundary(ref ev) if matches!(**ev, TxEvent::PingMarker)
+        ));
+        assert!(matches!(near_t12[1], OutboundPacket::PreFramedLowPriority(_)));
+        assert!(matches!(
+            near_t12[2],
+            OutboundPacket::TxBoundary(ref ev)
+                if matches!(&**ev, TxEvent::EntityPosBatch(u) if u.len() == 1 && u[0].entity_id == mover.entity_id.0 && !u[0].is_teleport)
+        ));
+
+        let mut far_t12 = Vec::new();
+        while let Ok(p) = rx_far.try_recv() {
+            far_t12.push(p);
+        }
+        assert!(
+            !far_t12
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "viewer > 12 blocks away must receive ZERO movement TxBoundary"
+        );
+
+        // Consecutive active tick 13: reuses tick 12's trailing tx -> NO PingMarker, only [Move, EntityPosBatch]!
+        inner.tick_count.store(13, Ordering::Relaxed);
+        let loc13 = Location::new(2.0, 4.0, 0.5, 45.0, 10.0, true);
+        mover.state.write().location = loc13;
+        mover.update_last_fixed_pos(loc13);
+        mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+
+        let mut near_t13 = Vec::new();
+        while let Ok(p) = rx_near.try_recv() {
+            near_t13.push(p);
+        }
+        assert_eq!(
+            near_t13.len(),
+            2,
+            "consecutive active tick must emit ONLY [Move, EntityPosBatch] (<= 20 tx/s), got {near_t13:?}"
+        );
+        assert!(matches!(near_t13[0], OutboundPacket::PreFramedLowPriority(_)));
+        assert!(matches!(
+            near_t13[1],
+            OutboundPacket::TxBoundary(ref ev) if matches!(&**ev, TxEvent::EntityPosBatch(_))
+        ));
+
+        // SpawnPlayer + nearby despawn emit EntityPosBatch(is_teleport=true) and EntityDestroy!
+        inner.send_player_spawn_and_equipment(&near_viewer, &mover);
+        let mut spawn_pkts = Vec::new();
+        while let Ok(p) = rx_near.try_recv() {
+            spawn_pkts.push(p);
+        }
+        assert!(
+            spawn_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(&**ev, TxEvent::EntityPosBatch(u) if u.len() == 1 && u[0].entity_id == mover.entity_id.0 && u[0].is_teleport)
+            )),
+            "nearby SpawnPlayer must emit TxEvent::EntityPosBatch(is_teleport=true)"
+        );
+
+        inner.despawn_player_from_all_trackers(&mover, false);
+        let mut despawn_pkts = Vec::new();
+        while let Ok(p) = rx_near.try_recv() {
+            despawn_pkts.push(p);
+        }
+        assert!(
+            despawn_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(&**ev, TxEvent::EntityDestroy(ids) if ids == &vec![mover.entity_id.0])
+            )),
+            "nearby player despawn must emit TxEvent::EntityDestroy"
+        );
+
+        // 2. Anticheat DISABLED: nearby moving pair + spawn emit ZERO TxBoundary!
+        let mut cfg_off = ServerConfig::default();
+        cfg_off.network.bind_address = "127.0.0.1:0".to_string();
+        cfg_off.plugins.enabled = false;
+        cfg_off.anticheat.enabled = false;
+        let server_off = ServerBuilder::new(cfg_off)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner_off = Arc::clone(&server_off.inner);
+        let (m_off, _rx_m_off) = insert_raw_test_player(&inner_off, "OffMover", origin);
+        let (v_off, mut rx_v_off) = insert_raw_test_player(
+            &inner_off,
+            "OffViewer",
+            Location::new(2.5, 4.0, 0.5, 0.0, 0.0, true),
+        );
+        assert!(ServerInner::track_player_link(&v_off, &m_off));
+        while rx_v_off.try_recv().is_ok() {}
+
+        inner_off.tick_count.store(20, Ordering::Relaxed);
+        let loc20 = Location::new(1.5, 4.0, 0.5, 0.0, 0.0, true);
+        m_off.state.write().location = loc20;
+        m_off.update_last_fixed_pos(loc20);
+        m_off.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner_off);
+        inner_off.send_player_spawn_and_equipment(&v_off, &m_off);
+
+        let mut off_pkts = Vec::new();
+        while let Ok(p) = rx_v_off.try_recv() {
+            off_pkts.push(p);
+        }
+        assert!(
+            !off_pkts
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "anticheat disabled must emit ZERO TxBoundary packets, got {off_pkts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn combat_scoped_tx_boundary_emits_on_radius_exit_and_skips_dead_or_spectator_viewers() {
+        fn insert_raw_test_player_with_gamemode(
+            inner: &ServerInner,
+            name: &str,
+            loc: Location,
+            gamemode: GameMode,
+        ) -> (Arc<ConnectedPlayer>, mpsc::Receiver<OutboundPacket>) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.entity_ids.allocate();
+            let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut state = PlayerState::new(eid, profile.clone(), loc, gamemode, addr);
+            for cpos in chunks_in_radius(loc.chunk_pos(), state.view_distance as i32) {
+                state.loaded_chunks.insert(cpos);
+            }
+            let (player, rx) = ConnectedPlayer::new(
+                eid,
+                profile,
+                47,
+                "1.8.9".to_string(),
+                inner.default_world_name.clone(),
+                state,
+            );
+            let arc = Arc::new(player);
+            inner.register_online_player(Arc::clone(&arc), name.to_ascii_lowercase());
+            (arc, rx)
+        }
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.anticheat.enabled = true;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+
+        let origin = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let dest = Location::new(20.5, 4.0, 0.5, 0.0, 0.0, true);
+        let origin_chunk = origin.chunk_pos();
+        let dest_chunk = dest.chunk_pos();
+
+        // 1. Teleport OUT of 16-block radius: victim spawns at (0.5, 4.0, 0.5) next to kept_viewer,
+        //    then teleports to (20.5, 4.0, 0.5) (> 16 blocks away). kept_viewer MUST still receive
+        //    TxBoundary(EntityPosBatch([is_teleport: true, fx=656, fy=128, fz=16])) so Reach does
+        //    not keep a frozen ghost at (0.5, 4.0, 0.5)!
+        let (victim, _rx_victim) =
+            insert_raw_test_player_with_gamemode(&inner, "TpTxVictim", origin, GameMode::Survival);
+        let (kept_viewer, mut rx_kept) =
+            insert_raw_test_player_with_gamemode(&inner, "TpTxKept", origin, GameMode::Survival);
+        let (despawn_viewer, mut rx_despawn) =
+            insert_raw_test_player_with_gamemode(&inner, "TpTxLost", origin, GameMode::Survival);
+        let (far_viewer, mut rx_far) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "TpTxFar",
+            Location::new(40.5, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+
+        {
+            let mut st = kept_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(origin_chunk);
+            st.loaded_chunks.insert(dest_chunk);
+        }
+        {
+            let mut st = despawn_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(origin_chunk);
+        }
+        {
+            let mut st = far_viewer.state.write();
+            st.loaded_chunks.clear();
+            st.loaded_chunks.insert(origin_chunk);
+            st.loaded_chunks.insert(dest_chunk);
+        }
+
+        inner.sync_player_visibility_for_target(&victim);
+        assert!(kept_viewer.is_tracking_player(victim.profile.uuid));
+        assert!(despawn_viewer.is_tracking_player(victim.profile.uuid));
+        assert!(far_viewer.is_tracking_player(victim.profile.uuid));
+        while rx_kept.try_recv().is_ok() {}
+        while rx_despawn.try_recv().is_ok() {}
+        while rx_far.try_recv().is_ok() {}
+
+        inner.teleport_player(victim.profile.uuid, dest).unwrap();
+
+        let mut kept_pkts = Vec::new();
+        while let Ok(p) = rx_kept.try_recv() {
+            kept_pkts.push(p);
+        }
+        assert!(
+            kept_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(
+                        &**ev,
+                        TxEvent::EntityPosBatch(u)
+                            if u.len() == 1
+                                && u[0].entity_id == victim.entity_id.0
+                                && u[0].is_teleport
+                                && u[0].fx == 656
+                                && u[0].fy == 128
+                                && u[0].fz == 16
+                    )
+            )),
+            "teleporting out of 16-block radius must still emit TxBoundary(EntityPosBatch(is_teleport=true, fx=656)) to kept viewer, got {kept_pkts:?}"
+        );
+
+        let mut despawn_pkts = Vec::new();
+        while let Ok(p) = rx_despawn.try_recv() {
+            despawn_pkts.push(p);
+        }
+        assert!(
+            despawn_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(&**ev, TxEvent::EntityDestroy(ids) if ids == &vec![victim.entity_id.0])
+            )),
+            "teleporting out of chunk visibility from within 16 blocks must emit TxBoundary(EntityDestroy), got {despawn_pkts:?}"
+        );
+
+        let mut far_pkts = Vec::new();
+        while let Ok(p) = rx_far.try_recv() {
+            far_pkts.push(p);
+        }
+        assert!(
+            !far_pkts
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "viewer > 16 blocks from both old and new teleport positions must receive ZERO TxBoundary, got {far_pkts:?}"
+        );
+
+        // 2. Movement flush walking OUT of 12-block radius emits `TxEvent::EntityDestroy`
+        //    (preventing a frozen boundary ghost), while subsequent movement fully outside
+        //    12 blocks emits ZERO TxBoundary.
+        let (walker, _rx_walker) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "WalkTxMover",
+            Location::new(11.5, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        assert!(ServerInner::track_player_link(&kept_viewer, &walker));
+        while rx_kept.try_recv().is_ok() {}
+
+        inner.tick_count.store(30, Ordering::Relaxed);
+        let outside_12 = Location::new(13.0, 4.0, 0.5, 0.0, 0.0, true);
+        walker.state.write().location = outside_12;
+        walker.update_last_fixed_pos(outside_12);
+        walker.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+
+        let mut walk_cross_pkts = Vec::new();
+        while let Ok(p) = rx_kept.try_recv() {
+            walk_cross_pkts.push(p);
+        }
+        assert!(
+            walk_cross_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(&**ev, TxEvent::EntityDestroy(ids) if ids == &vec![walker.entity_id.0])
+            )),
+            "walking out of 12-block radius must emit TxBoundary(EntityDestroy) to avoid frozen ghost, got {walk_cross_pkts:?}"
+        );
+        assert!(
+            !walk_cross_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev) if matches!(&**ev, TxEvent::EntityPosBatch(_))
+            )),
+            "walking out of 12-block radius must NOT leave a frozen EntityPosBatch ghost, got {walk_cross_pkts:?}"
+        );
+
+        inner.tick_count.store(31, Ordering::Relaxed);
+        let further_out = Location::new(14.0, 4.0, 0.5, 0.0, 0.0, true);
+        walker.state.write().location = further_out;
+        walker.update_last_fixed_pos(further_out);
+        walker.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+
+        let mut walk_far_pkts = Vec::new();
+        while let Ok(p) = rx_kept.try_recv() {
+            walk_far_pkts.push(p);
+        }
+        assert!(
+            !walk_far_pkts
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "subsequent move with both prev and new > 12 blocks must emit ZERO TxBoundary, got {walk_far_pkts:?}"
+        );
+
+        // 3. Dead & Spectator viewers skip movement TxBoundary lock-free; leaving Spectator resyncs.
+        let (close_mover, _rx_close_mover) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "CloseTxMover",
+            Location::new(1.5, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        let (dead_viewer, mut rx_dead) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "DeadTxViewer",
+            origin,
+            GameMode::Survival,
+        );
+        dead_viewer.is_dead.store(true, Ordering::Release);
+        let (spec_viewer, mut rx_spec) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "SpecTxViewer",
+            origin,
+            GameMode::Spectator,
+        );
+        assert!(ServerInner::track_player_link(&dead_viewer, &close_mover));
+        assert!(ServerInner::track_player_link(&spec_viewer, &close_mover));
+        while rx_dead.try_recv().is_ok() {}
+        while rx_spec.try_recv().is_ok() {}
+
+        inner.tick_count.store(32, Ordering::Relaxed);
+        let close_next = Location::new(2.0, 4.0, 0.5, 0.0, 0.0, true);
+        close_mover.state.write().location = close_next;
+        close_mover.update_last_fixed_pos(close_next);
+        close_mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+
+        let mut dead_pkts = Vec::new();
+        while let Ok(p) = rx_dead.try_recv() {
+            dead_pkts.push(p);
+        }
+        let mut spec_pkts = Vec::new();
+        while let Ok(p) = rx_spec.try_recv() {
+            spec_pkts.push(p);
+        }
+        assert!(
+            !dead_pkts
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "dead viewer must receive ZERO movement TxBoundary, got {dead_pkts:?}"
+        );
+        assert!(
+            !spec_pkts
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "spectator viewer must receive ZERO movement TxBoundary, got {spec_pkts:?}"
+        );
+
+        // Switching Spectator -> Survival resyncs tracked entity positions immediately and resumes TxBoundary.
+        inner
+            .set_gamemode(spec_viewer.profile.uuid, GameMode::Survival)
+            .unwrap();
+        let mut resync_pkts = Vec::new();
+        while let Ok(p) = rx_spec.try_recv() {
+            resync_pkts.push(p);
+        }
+        assert!(
+            resync_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(
+                        &**ev,
+                        TxEvent::EntityPosBatch(u)
+                            if u.iter().any(|e| e.entity_id == close_mover.entity_id.0 && e.is_teleport && e.fx == 64)
+                    )
+            )),
+            "leaving Spectator must resync tracked entities via TxBoundary(EntityPosBatch), got {resync_pkts:?}"
+        );
+
+        inner.tick_count.store(33, Ordering::Relaxed);
+        let close_next2 = Location::new(2.5, 4.0, 0.5, 0.0, 0.0, true);
+        close_mover.state.write().location = close_next2;
+        close_mover.update_last_fixed_pos(close_next2);
+        close_mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+
+        let mut resumed_pkts = Vec::new();
+        while let Ok(p) = rx_spec.try_recv() {
+            resumed_pkts.push(p);
+        }
+        assert!(
+            resumed_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(&**ev, TxEvent::EntityPosBatch(u) if u.iter().any(|e| e.entity_id == close_mover.entity_id.0 && e.fx == 80))
+            )),
+            "viewer returning from Spectator to Survival must resume movement TxBoundary, got {resumed_pkts:?}"
+        );
+
+        // 4. `clear_viewer_tracking` emits FIFO `TxEvent::ClearTrackedEntities`, and
+        //    `despawn_entities_in_unloading_chunks` emits `TxEvent::EntityDestroy` for unloaded players.
+        let mut unload_set = HashSet::new();
+        unload_set.insert(close_next2.chunk_pos());
+        while rx_spec.try_recv().is_ok() {}
+        inner.despawn_entities_in_unloading_chunks(&spec_viewer, &inner.default_world_name, &unload_set);
+        let mut unload_pkts = Vec::new();
+        while let Ok(p) = rx_spec.try_recv() {
+            unload_pkts.push(p);
+        }
+        assert!(
+            unload_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev)
+                    if matches!(&**ev, TxEvent::EntityDestroy(ids) if ids.contains(&close_mover.entity_id.0))
+            )),
+            "unloading chunk containing tracked player must emit TxBoundary(EntityDestroy), got {unload_pkts:?}"
+        );
+
+        while rx_kept.try_recv().is_ok() {}
+        inner.clear_viewer_tracking(&kept_viewer, &inner.default_world_name, true);
+        let mut clear_pkts = Vec::new();
+        while let Ok(p) = rx_kept.try_recv() {
+            clear_pkts.push(p);
+        }
+        assert!(
+            clear_pkts.iter().any(|p| matches!(
+                p,
+                OutboundPacket::TxBoundary(ev) if matches!(**ev, TxEvent::ClearTrackedEntities)
+            )),
+            "clear_viewer_tracking must emit wire-ordered TxBoundary(ClearTrackedEntities), got {clear_pkts:?}"
+        );
+
+        // 5. `set_gamemode(Spectator -> Survival)` filters out >16-block tracked players and caps at 16 entries.
+        let (cap_spec, mut rx_cap) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "CapSpecViewer",
+            origin,
+            GameMode::Spectator,
+        );
+        let (far_tracked, _rx_far_tracked) = insert_raw_test_player_with_gamemode(
+            &inner,
+            "CapFarTarget",
+            Location::new(30.5, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        assert!(ServerInner::track_player_link(&cap_spec, &far_tracked));
+        let mut near_targets = Vec::new();
+        for i in 0..20 {
+            let (t, _rx_t) = insert_raw_test_player_with_gamemode(
+                &inner,
+                &format!("CapNear{i}"),
+                Location::new(2.5 + (i as f64) * 0.25, 4.0, 0.5, 0.0, 0.0, true),
+                GameMode::Survival,
+            );
+            assert!(ServerInner::track_player_link(&cap_spec, &t));
+            near_targets.push(t);
+        }
+        while rx_cap.try_recv().is_ok() {}
+        inner
+            .set_gamemode(cap_spec.profile.uuid, GameMode::Survival)
+            .unwrap();
+        let mut cap_pkts = Vec::new();
+        while let Ok(p) = rx_cap.try_recv() {
+            cap_pkts.push(p);
+        }
+        let batch_updates = cap_pkts
+            .iter()
+            .find_map(|p| match p {
+                OutboundPacket::TxBoundary(ev) => match &**ev {
+                    TxEvent::EntityPosBatch(u) => Some(u),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("Spectator -> Survival with nearby tracked players must emit EntityPosBatch");
+        assert_eq!(
+            batch_updates.len(),
+            MAX_COMBAT_ENTITY_UPDATES_PER_TICK,
+            "Spectator -> Survival resync must cap at MAX_COMBAT_ENTITY_UPDATES_PER_TICK (16)"
+        );
+        assert!(
+            batch_updates
+                .iter()
+                .all(|u| u.entity_id != far_tracked.entity_id.0),
+            "Spectator -> Survival resync must exclude >16-block tracked players"
+        );
+
+        // 6. Non-PvP / lobby_world / AC-disabled worlds skip 20 Hz combat movement TxBoundary.
+        let mut cfg_lobby = ServerConfig::default();
+        cfg_lobby.network.bind_address = "127.0.0.1:0".to_string();
+        cfg_lobby.plugins.enabled = false;
+        cfg_lobby.anticheat.enabled = true;
+        cfg_lobby.world.pvp = true;
+        cfg_lobby.world.lobby_world = Some("world".to_string());
+        let srv_lobby = ServerBuilder::new(cfg_lobby)
+            .without_disk_persistence()
+            .build()
+            .unwrap();
+        let inner_lobby = Arc::clone(&srv_lobby.inner);
+        let (lm, _rx_lm) = insert_raw_test_player_with_gamemode(
+            &inner_lobby,
+            "LobbyMover",
+            Location::new(1.0, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        let (lv, mut rx_lv) = insert_raw_test_player_with_gamemode(
+            &inner_lobby,
+            "LobbyViewer",
+            Location::new(2.5, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        assert!(ServerInner::track_player_link(&lv, &lm));
+        while rx_lv.try_recv().is_ok() {}
+        inner_lobby.tick_count.store(50, Ordering::Relaxed);
+        let lnext = Location::new(1.5, 4.0, 0.5, 0.0, 0.0, true);
+        lm.state.write().location = lnext;
+        lm.update_last_fixed_pos(lnext);
+        lm.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner_lobby);
+        let mut lobby_pkts = Vec::new();
+        while let Ok(p) = rx_lv.try_recv() {
+            lobby_pkts.push(p);
+        }
+        assert!(
+            !lobby_pkts
+                .iter()
+                .any(|p| matches!(p, OutboundPacket::TxBoundary(_))),
+            "lobby_world must emit ZERO 20 Hz combat movement TxBoundary, got {lobby_pkts:?}"
         );
     }
 }

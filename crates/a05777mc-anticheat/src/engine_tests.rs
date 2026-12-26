@@ -309,11 +309,11 @@ fn velocity_true_positive_and_legit_kb_taken() {
     let engine = AnticheatEngine::new(AnticheatConfig::default());
     let world = flat_ground();
 
-    // Legitimate player takes knockback
+    // Legitimate player takes knockback (full 0.40 horizontal + 0.36 vertical impulse on tick 1)
     let legit = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
     engine.register_knockback(legit, 0.4, 0.36, 0.0);
     for i in 1..=8u64 {
-        let x = 0.85;
+        let x = 0.90;
         let y = if i == 1 { 64.36 } else { 64.0 };
         let v = engine.check_movement(
             legit,
@@ -323,7 +323,10 @@ fn velocity_true_positive_and_legit_kb_taken() {
             i * 50,
             i,
         );
-        assert!(v.iter().all(|x| x.check != CheckType::Velocity));
+        assert!(
+            v.iter().all(|x| x.check != CheckType::Velocity),
+            "legit KB tick {i} flagged Velocity: {v:?}"
+        );
     }
 
     // AntiKB cheater takes 0 displacement after knockback
@@ -1012,6 +1015,7 @@ fn offhand_swap_and_potion_effect_lifecycle() {
     for tick in 10..=35 {
         engine.tick_decay(tick);
     }
+    engine.flush_player_decay(p);
     {
         let entry = engine.players.get(&p).unwrap();
         let d = entry.lock();
@@ -3395,17 +3399,17 @@ fn protocol_117_right_click_bridging_timer_and_rate_limit_zero_fp() {
     }
     let blink_bank = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
     assert!(engine.check_movement(blink_bank, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, 1000, 1).is_empty());
-    let mut bbt = 3400u64; // 2400ms idle banking attempt (48 queued ticks)
-    assert!(engine.check_movement(blink_bank, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, bbt, 50).is_empty());
+    let mut bbt = 4000u64; // 3000ms idle banking attempt (60 queued ticks exceeds 1900ms idle pause cap)
+    assert!(engine.check_movement(blink_bank, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, bbt, 61).is_empty());
     let mut banked_blink_flagged = false;
-    for i in 0..48u64 {
+    for i in 0..60u64 {
         bbt += 5;
-        let v = engine.check_movement(blink_bank, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, bbt, 50 + i / 5);
+        let v = engine.check_movement(blink_bank, "world", Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true), &world, bbt, 61 + i / 5);
         if v.iter().any(|x| x.check == CheckType::Timer) {
             banked_blink_flagged = true;
         }
     }
-    assert!(banked_blink_flagged, "2400ms balance-banking Blink burst must flag Timer");
+    assert!(banked_blink_flagged, "3000ms balance-banking Blink burst must flag Timer");
 
     // Timer violations rate-limited to at most 1 per server tick
     let burst = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
@@ -3654,9 +3658,18 @@ fn same_tick_ordering_pillar_peek_bedfucker_scaffold_telly_and_p1_safety() {
     let v_t1 = engine.check_block_place(telly, "world", BlockPos::new(20, 63, 1), Direction::South.to_u8(), &world, 95);
     assert!(v_t1.is_empty(), "Telly bridge 1st flick should buffer/confirm cleanly: {:?}", v_t1);
     // Move/Look arrives 10ms later facing the placed block (yaw=180, pitch=72) -> refunds buffer!
-    assert!(engine
-        .check_movement(telly, "world", Location::new(20.5, 64.0, 1.05, 180.0, 72.0, true), &world, 105, 2)
-        .is_empty());
+    let v_telly_move = engine.check_movement(
+        telly,
+        "world",
+        Location::new(20.5, 64.0, 1.05, 180.0, 72.0, true),
+        &world,
+        105,
+        2,
+    );
+    assert!(
+        v_telly_move.is_empty(),
+        "Telly post-look move flagged: {v_telly_move:?}"
+    );
     assert_eq!(engine.players.get(&telly).unwrap().lock().scaffold_angle_buffer, 0.0);
 
     // Repeated backward Scaffold WITHOUT post-look confirmation MUST still flag!
@@ -4679,7 +4692,15 @@ fn h10_m1_m3_m4_m5_movement_physics_hardening() {
 
     // 1. H10: 2-tick 1.0-block wall climb (+0.42 then +0.58 onto solid stone wall) MUST flag Fly!
     let climber = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
-    assert!(engine.check_movement(climber, "world", Location::new(0.5, 64.42, 0.75, 0.0, 0.0, false), &world, 50, 1).is_empty());
+    let v_climb1 = engine.check_movement(
+        climber,
+        "world",
+        Location::new(0.5, 64.42, 0.75, 0.0, 0.0, false),
+        &world,
+        50,
+        1,
+    );
+    assert!(v_climb1.is_empty(), "climber tick 1 flagged: {v_climb1:?}");
     let v_climb = engine.check_movement(climber, "world", Location::new(0.5, 65.0, 1.15, 0.0, 0.0, true), &world, 100, 2);
     assert!(
         v_climb.iter().any(|x| x.check == CheckType::Fly),
@@ -5414,6 +5435,7 @@ fn respawn_clears_pending_knockbacks_and_tick_decay_clears_slowness_and_prunes_m
     }
     engine.tick_decay(10);
     engine.tick_decay(11);
+    engine.flush_player_decay(p);
     {
         let entry = engine.players.get(&p).unwrap();
         let d = entry.lock();
@@ -6013,19 +6035,19 @@ fn fp_remediation_regressions() {
         let mut d = entry.lock();
         for (check, sb_vl, max_vl) in [(CheckType::NoFall, 5.0, 20.0), (CheckType::Timer, 6.0, 18.0)] {
             let v1 = engine
-                .record_violation(&cfg, &mut d, check, sb_vl, false, "t1".into())
+                .record_violation(&cfg, &mut d, check, sb_vl, false, false, "t1".into())
                 .unwrap();
             assert_eq!(v1.action, ViolationAction::Alert);
             assert!(!v1.cancelled);
             assert!(v1.setback_to.is_none());
             let v2 = engine
-                .record_violation(&cfg, &mut d, check, max_vl, false, "t2".into())
+                .record_violation(&cfg, &mut d, check, max_vl, false, false, "t2".into())
                 .unwrap();
             assert_eq!(v2.action, ViolationAction::Alert);
             assert!(!v2.cancelled);
             assert!(v2.setback_to.is_none());
             let v3 = engine
-                .record_violation(&cfg, &mut d, check, 1.0, true, "t3".into())
+                .record_violation(&cfg, &mut d, check, 1.0, true, false, "t3".into())
                 .unwrap();
             assert!(matches!(v3.action, ViolationAction::Setback(_)));
             assert!(v3.cancelled);
@@ -7374,11 +7396,14 @@ fn record_right_click_refund_respawn_slot_reset_and_engine_hooks() {
         "confirmed explosion Velocity tx must not push duplicate PendingVerticalKb"
     );
 
-    // 5. `check_attack` latches `pending_attack_slowdown` / `was_sprinting_on_attack` ONLY when
-    //    actually sprinting, increments `same_tick_attack_count`, and `note_entity_push_nearby` grants >= 3 ticks.
+    // 5. `check_attack` latches `pending_attack_slowdown` / `was_sprinting_on_attack` /
+    //    `must_attack_slow` ONLY on remote player targets (`victim_uuid.is_some()`) while sprinting
+    //    (NEVER on non-player mobs!), increments `same_tick_attack_count`, and
+    //    `note_entity_push_nearby` grants >= 3 ticks.
+    let target_player = Uuid::new_v4();
     let _ = engine.check_attack(
         p,
-        None,
+        Some(target_player),
         EntityId(42),
         Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true),
         &world,
@@ -7390,12 +7415,13 @@ fn record_right_click_refund_respawn_slot_reset_and_engine_hooks() {
         let d = entry.lock();
         assert!(!d.pending_attack_slowdown);
         assert!(!d.was_sprinting_on_attack);
+        assert!(!d.must_attack_slow);
         assert_eq!(d.same_tick_attack_count, 1);
     }
     engine.set_player_sprinting(p, true);
     let _ = engine.check_attack(
         p,
-        None,
+        Some(target_player),
         EntityId(42),
         Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true),
         &world,
@@ -7407,6 +7433,7 @@ fn record_right_click_refund_respawn_slot_reset_and_engine_hooks() {
         let d = entry.lock();
         assert!(d.pending_attack_slowdown);
         assert!(d.was_sprinting_on_attack);
+        assert!(d.must_attack_slow);
         assert_eq!(d.same_tick_attack_count, 2);
     }
     engine.set_player_sprinting(p, false);
@@ -7799,6 +7826,7 @@ fn wave3_engine_fp_wiring_and_new_public_apis() {
         d.noslow_proto_buffer = 1.0;
     }
     engine.tick_decay(200);
+    engine.flush_player_decay(ui_p);
     {
         let entry = engine.players.get(&ui_p).unwrap();
         let d = entry.lock();
@@ -8710,5 +8738,1262 @@ fn issue1_1214_stationary_client_tick_end_leaks_positive_timer_balance() {
     assert!(
         final_bal.abs() < 1e-9,
         "stationary 50ms ClientTickEnd ticks should leak positive timer_balance_ms to 0.0, got {final_bal}"
+    );
+}
+
+#[test]
+fn wave3c_tls_compiled_config_hot_reload_and_multi_engine_isolation() {
+    let mut cfg_a = AnticheatConfig {
+        hide_enemy_health_and_enchants: false,
+        lag_compensation_ms: 250,
+        ..Default::default()
+    };
+    let engine_a = AnticheatEngine::new(cfg_a.clone());
+
+    let cfg_b = AnticheatConfig {
+        hide_enemy_health_and_enchants: true,
+        lag_compensation_ms: 550,
+        ..Default::default()
+    };
+    let engine_b = AnticheatEngine::new(cfg_b);
+
+    // Distinct engine_ids ensure zero TLS cache cross-contamination on the same thread.
+    assert_ne!(engine_a.engine_id, engine_b.engine_id);
+    assert!(!engine_a.hide_enemy_health_and_enchants());
+    assert!(engine_b.hide_enemy_health_and_enchants());
+    assert_eq!(engine_a.compiled_config().lag_compensation_ms, 250);
+    assert_eq!(engine_b.compiled_config().lag_compensation_ms, 550);
+    assert_eq!(engine_a.compiled_config().lag_compensation_ms, 250);
+
+    // Instant hot-reload via `set_check_enabled` invalidates TLS cache via `config_gen`.
+    assert!(engine_a.compiled_config().check(CheckType::Fly).enabled);
+    engine_a.set_check_enabled(CheckType::Fly, false);
+    assert!(!engine_a.compiled_config().check(CheckType::Fly).enabled);
+    assert!(engine_b.compiled_config().check(CheckType::Fly).enabled);
+    engine_a.set_check_enabled(CheckType::Fly, true);
+    assert!(engine_a.compiled_config().check(CheckType::Fly).enabled);
+
+    // Instant hot-reload via `update_config` updates `hide_enemy_health_and_enchants` and TLS config.
+    cfg_a.hide_enemy_health_and_enchants = true;
+    cfg_a.lag_compensation_ms = 420;
+    engine_a.update_config(cfg_a.clone());
+    assert!(engine_a.hide_enemy_health_and_enchants());
+    assert_eq!(engine_a.compiled_config().lag_compensation_ms, 420);
+
+    cfg_a.hide_enemy_health_and_enchants = false;
+    cfg_a.enabled = false;
+    engine_a.update_config(cfg_a);
+    assert!(!engine_a.hide_enemy_health_and_enchants());
+    assert!(!engine_a.compiled_config().enabled);
+    assert!(engine_b.compiled_config().enabled);
+}
+
+#[test]
+fn wave3c_lazy_tick_decay_catchup_across_entrypoints_and_new_join() {
+    let cfg = AnticheatConfig {
+        vl_decay_interval_secs: 1, // 20 ticks
+        vl_decay_amount: 1.0,
+        ..Default::default()
+    };
+    let engine = AnticheatEngine::new(cfg);
+    let world = flat_ground();
+
+    // Advance engine to a high tick BEFORE joining a player: new player must NOT lose initial
+    // `exempt_ticks = 5` on their very next tick!
+    for t in 1..=500 {
+        engine.tick_decay(t);
+    }
+    let p_late = Uuid::new_v4();
+    engine.on_player_join(
+        p_late,
+        "LateJoin",
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        GameMode::Survival,
+    );
+    engine.tick_decay(501);
+    engine.flush_player_decay(p_late);
+    assert_eq!(
+        engine.players.get(&p_late).unwrap().lock().exempt_ticks,
+        4,
+        "newly joined player at high server_tick must only decay by 1 tick"
+    );
+
+    // Setup active player and seed deferred potion downgrade, Wave 3A/3B buffers, and VL.
+    let p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.apply_potion_effect(p, 1, 1, 20); // Speed II (20 + 6 tail = 26 ticks)
+    engine.apply_potion_effect(p, 1, 0, 12); // Deferred downgrade -> Speed I after RTT tail
+    {
+        let entry = engine.players.get(&p).unwrap();
+        let mut d = entry.lock();
+        d.vl_map[CheckType::Fly.index()] = 3.0;
+        d.backtrack_buffer = 1.0;
+        d.autoblock_same_tick_buf = 1.0;
+        d.autoblock_cadence_buf = 1.0;
+        d.aim_track_buffer = 1.0;
+        d.aim_reversal_buffer = 1.0;
+        d.scaffold_rot_gcd_buffer = 1.0;
+        d.scaffold_snapback_buffer = 1.0;
+        d.autoclicker_stat_buffer = 1.0;
+        d.autoclicker_dup_buffer = 1.0;
+        d.autoclicker_doubleclick_buffer = 1.0;
+        d.rmb_autoclicker_buffer = 1.0;
+        d.fastplace_buffer = 1.0;
+        d.tower_buffer = 1.0;
+        d.eagle_buffer = 1.0;
+        d.safewalk_buffer = 1.0;
+        d.noslow_cycle_buffer = 1.0;
+    }
+
+    // Advance 40 server ticks without touching `p` (O(1) zero player locks!).
+    for t in 510..550 {
+        engine.tick_decay(t);
+    }
+
+    // `get_violations` lazily catches up VL decay (40 ticks = 2 intervals -> 3.0 - 2.0 = 1.0).
+    let vls = engine.get_violations(p);
+    let fly_vl = *vls.get(&CheckType::Fly).unwrap_or(&0.0);
+    assert!(
+        (fly_vl - 1.0).abs() < 1e-6,
+        "lazy get_violations catch-up should decay Fly VL from 3.0 to 1.0, got {fly_vl}"
+    );
+    {
+        let entry = engine.players.get(&p).unwrap();
+        let d = entry.lock();
+        assert_eq!(d.speed_amplifier, 0, "deferred Speed downgrade must expire after 40 ticks");
+        for (name, val) in [
+            ("backtrack", d.backtrack_buffer),
+            ("autoblock_same_tick", d.autoblock_same_tick_buf),
+            ("autoblock_cadence", d.autoblock_cadence_buf),
+            ("aim_track", d.aim_track_buffer),
+            ("aim_reversal", d.aim_reversal_buffer),
+            ("scaffold_rot_gcd", d.scaffold_rot_gcd_buffer),
+            ("scaffold_snapback", d.scaffold_snapback_buffer),
+            ("autoclicker_stat", d.autoclicker_stat_buffer),
+            ("autoclicker_dup", d.autoclicker_dup_buffer),
+            ("autoclicker_doubleclick", d.autoclicker_doubleclick_buffer),
+            ("rmb_autoclicker", d.rmb_autoclicker_buffer),
+            ("fastplace", d.fastplace_buffer),
+            ("tower", d.tower_buffer),
+            ("eagle", d.eagle_buffer),
+            ("safewalk", d.safewalk_buffer),
+            ("noslow_cycle", d.noslow_cycle_buffer),
+        ] {
+            assert!(val < 0.85, "Wave 3 buffer {name} did not lazily decay: {val}");
+        }
+    }
+
+    // Advance 25 more ticks and verify `check_movement` catches up remaining 1.0 VL -> 0.0.
+    for t in 550..575 {
+        engine.tick_decay(t);
+    }
+    let _ = engine.check_movement(
+        p,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &world,
+        5_000,
+        575,
+    );
+    assert!(
+        !engine.get_violations(p).contains_key(&CheckType::Fly),
+        "remaining Fly VL must lazily decay to 0 on movement"
+    );
+}
+
+#[test]
+fn wave3c_tx_entity_pos_batch_3tick_lerp_fair_reach_and_unaccepted_pong() {
+    use crate::transaction::EntityPosUpdate;
+
+    let engine = AnticheatEngine::with_language(AnticheatConfig::default(), ServerLanguage::En);
+    let world = flat_ground();
+
+    let attacker = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let victim = setup_player(&engine, Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true));
+    let vid = EntityId(42);
+
+    // Warm up movement clock to 1000ms.
+    assert!(engine
+        .check_movement(
+            attacker,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            1_000,
+            1,
+        )
+        .is_empty());
+
+    // 1. Send initial EntityPosBatch at (0.5, 64.0, 2.5) and confirm via `on_transaction_response_checked`.
+    let tx1 = engine
+        .allocate_and_record_outbound_tx(
+            attacker,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: vid.0,
+                fx: 16,
+                fy: 64 * 32,
+                fz: 80, // 2.5
+                is_teleport: false,
+            }]),
+        )
+        .expect("tx1 allocated");
+    assert!(engine
+        .on_transaction_response_checked(attacker, tx1, true, 1_040)
+        .is_empty());
+
+    // 2. Unaccepted ConfirmTransaction (`accepted: false`) MUST emit BadPackets without corrupting queue.
+    let tx2 = engine
+        .allocate_and_record_outbound_tx(
+            attacker,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: vid.0,
+                fx: 16,
+                fy: 64 * 32,
+                fz: 96, // 3.0
+                is_teleport: false,
+            }]),
+        )
+        .expect("tx2 allocated");
+    let v_unacc = engine.on_transaction_response_checked(attacker, tx2, false, 1_080);
+    assert!(
+        v_unacc
+            .iter()
+            .any(|v| v.check == CheckType::BadPackets && v.detail.contains("accepted=false")),
+        "accepted=false must flag UnacceptedTransaction BadPackets: {v_unacc:?}"
+    );
+    assert_eq!(
+        engine.players.get(&attacker).unwrap().lock().tx_tracker.pending_len(),
+        1,
+        "accepted=false must NOT pop pending tx"
+    );
+
+    // 3. Confirm `tx2` with `accepted=true` -> sets `has_confirmed = true`, `lerp_steps = 3`,
+    //    and 1-step arrival-order envelope `[2.5, 2.5 + 0.5/3.0]` (NOT jumping straight to `3.0`!),
+    //    then 3 movement ticks converge `interp_min/max` strictly to (0.5, 64.0, 3.0).
+    assert!(engine
+        .on_transaction_response_checked(attacker, tx2, true, 1_100)
+        .is_empty());
+    {
+        let entry = engine.players.get(&attacker).unwrap();
+        let d = entry.lock();
+        let ent = d.tracked_entities.iter().find(|e| e.entity_id == vid.0).unwrap();
+        assert!(ent.has_confirmed);
+        assert_eq!(ent.lerp_steps, 3);
+        assert!((ent.interp_min.2 - 2.5).abs() < 1e-6);
+        assert!(
+            (ent.interp_max.2 - (2.5 + 0.5 / 3.0)).abs() < 1e-6,
+            "1-step arrival-order envelope must expand to 2.5 + 0.5/3.0, got {}",
+            ent.interp_max.2
+        );
+    }
+    for step in 1..=3_u64 {
+        let _ = engine.check_movement(
+            attacker,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            1_100 + step * 50,
+            1 + step,
+        );
+        let entry = engine.players.get(&attacker).unwrap();
+        let d = entry.lock();
+        let ent = d.tracked_entities.iter().find(|e| e.entity_id == vid.0).unwrap();
+        assert_eq!(ent.lerp_steps, (3 - step) as u8);
+    }
+    {
+        let entry = engine.players.get(&attacker).unwrap();
+        let d = entry.lock();
+        let ent = d.tracked_entities.iter().find(|e| e.entity_id == vid.0).unwrap();
+        assert!((ent.interp_min.2 - 3.0).abs() < 1e-6);
+        assert!((ent.interp_max.2 - 3.0).abs() < 1e-6);
+    }
+
+    // 4. FairReach Backtrack catch: victim runs away to z = 6.5 while attacker stalls tx pongs
+    //    for 1,600ms (with >= 10 movement ticks) and tries to hit the stale z = 3.0 ghost!
+    let mut now_ms = 1_300_u64;
+    for step in 0..12_u64 {
+        let vz = 3.25 + (step as f64) * 0.30;
+        let _ = engine.check_movement(
+            attacker,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            now_ms,
+            10 + step,
+        );
+        let _ = engine.allocate_and_record_outbound_tx(
+            attacker,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: vid.0,
+                fx: 16,
+                fy: 64 * 32,
+                fz: (vz * 32.0).round() as i32,
+                is_teleport: false,
+            }]),
+        );
+        now_ms += 150;
+    }
+    let live_victim_loc = Location::new(0.5, 64.0, 6.55, 0.0, 0.0, true);
+    let v_bt = engine.check_attack(
+        attacker,
+        Some(victim),
+        vid,
+        live_victim_loc,
+        &world,
+        now_ms,
+        40,
+    );
+    assert!(
+        v_bt.iter()
+            .any(|v| v.check == CheckType::Reach && v.cancelled && v.detail.contains("FairReach")),
+        "stalled Backtrack attack on z=3.0 ghost while victim is at z=6.55 must trip FairReach: {v_bt:?}"
+    );
+
+    // 5. BlockChangeBatch clears `recent_cancelled_place` & EntityDestroy removes tracked entity.
+    let ghost_pos = BlockPos::new(2, 64, 2);
+    engine.on_cancelled_block_place(attacker, ghost_pos, now_ms);
+    let tx_cleanup = engine
+        .allocate_and_record_outbound_tx(attacker, TxEvent::BlockChangeBatch(vec![ghost_pos]))
+        .unwrap();
+    let tx_destroy = engine
+        .allocate_and_record_outbound_tx(attacker, TxEvent::EntityDestroy(vec![vid.0]))
+        .unwrap();
+    let _ = engine.on_transaction_response_checked(attacker, tx_cleanup, true, now_ms + 40);
+    assert!(engine
+        .players
+        .get(&attacker)
+        .unwrap()
+        .lock()
+        .recent_cancelled_place
+        .is_empty());
+    let _ = engine.on_transaction_response_checked(attacker, tx_destroy, true, now_ms + 80);
+    assert!(engine
+        .players
+        .get(&attacker)
+        .unwrap()
+        .lock()
+        .tracked_entities
+        .is_empty());
+}
+
+#[test]
+fn wave3c_4_tier_transaction_freeze_soft_and_hard_tiers() {
+    let mut cfg = AnticheatConfig::default();
+    cfg.checks.insert(
+        "badpackets".to_string(),
+        a05777mc_types::AnticheatCheckConfig::new(true, 20.0, 10.0, "kick"),
+    );
+    let engine = AnticheatEngine::with_language(cfg, ServerLanguage::En);
+    let world = flat_ground();
+
+    let p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let mut now_ms = 1_000_u64;
+    let mut tick = 1_u64;
+
+    // Warm up > 40 movement ticks AND establish active transaction sync (`is_active() == true`).
+    for _ in 0..45 {
+        now_ms += 50;
+        tick += 1;
+        assert!(engine
+            .check_movement(
+                p,
+                "world",
+                Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+                &world,
+                now_ms,
+                tick,
+            )
+            .is_empty());
+    }
+    let tx_init = engine
+        .allocate_and_record_outbound_tx(p, TxEvent::PingMarker)
+        .unwrap();
+    assert!(engine
+        .on_transaction_response_checked(p, tx_init, true, now_ms + 30)
+        .is_empty());
+    assert!(engine.has_active_transactions(p));
+
+    // Send a transaction that the cheater withholds while continuing to move.
+    now_ms += 50;
+    tick += 1;
+    let _ = engine.check_movement(
+        p,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &world,
+        now_ms,
+        tick,
+    );
+    let tx_stalled = engine
+        .allocate_and_record_outbound_tx(p, TxEvent::PingMarker)
+        .unwrap();
+    let stall_start_ms = now_ms;
+
+    let mut saw_soft = false;
+    let mut saw_hard_before_8s = false;
+    let mut saw_hard = false;
+    let mut tier1_had_bp = false;
+    // Part A: Downstream TCP RTO (NO live KeepAlive during freeze):
+    // - Tier 1 (< 3.0s): NO BadPackets yet
+    // - Tier 2 (~3.0s..7.9s, active_ticks >= 25): TransactionFreeze-Soft (vl=1.0, shared 3s cooldown)
+    // - Tier 3 (>= 8.0s, active_ticks >= 80 without live KeepAlive): TransactionFreeze (vl=2.0)
+    for _ in 0..190 {
+        now_ms += 50;
+        tick += 1;
+        let age = now_ms - stall_start_ms;
+        let vs = engine.check_movement(
+            p,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            now_ms,
+            tick,
+        );
+        for v in vs {
+            if v.check == CheckType::BadPackets {
+                if age < 3_000 {
+                    tier1_had_bp = true;
+                } else if v.detail.contains("TransactionFreeze-Soft") {
+                    assert!((v.added_vl - 1.0).abs() < 1e-9);
+                    saw_soft = true;
+                } else if v.detail.contains("TransactionFreeze") {
+                    if age < 8_000 {
+                        saw_hard_before_8s = true;
+                    }
+                    assert!((v.added_vl - 2.0).abs() < 1e-9);
+                    saw_hard = true;
+                }
+            }
+        }
+    }
+    assert!(!tier1_had_bp, "Tier 1 (< 3s) must not emit BadPackets");
+    assert!(saw_soft, "Tier 2 (>= 3s & >= 25 active ticks) must emit TransactionFreeze-Soft");
+    assert!(
+        !saw_hard_before_8s,
+        "Without live KeepAlive (downstream RTO), Tier 3 must NOT fire before 8s"
+    );
+    assert!(saw_hard, "Tier 3 (>= 8s & >= 80 active ticks) must emit TransactionFreeze hard");
+
+    // Responding clears queue and resets `tx_freeze_move_ticks`.
+    assert!(engine
+        .on_transaction_response_checked(p, tx_stalled, true, now_ms + 20)
+        .is_empty());
+    assert_eq!(
+        engine.players.get(&p).unwrap().lock().tx_freeze_move_ticks,
+        0
+    );
+
+    // Part B: Selective TransactionFreeze WITH live KeepAlive during freeze -> Tier 3 fires fast
+    // once `age >= 5s && active_ticks >= 45` (respecting shared 3s cooldown after Tier 2 at 3s).
+    let p_sel = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let mut t2 = 1_000_u64;
+    let mut k2 = 1_u64;
+    for _ in 0..45 {
+        t2 += 50;
+        k2 += 1;
+        assert!(engine
+            .check_movement(
+                p_sel,
+                "world",
+                Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+                &world,
+                t2,
+                k2,
+            )
+            .is_empty());
+    }
+    let tx_sel_init = engine
+        .allocate_and_record_outbound_tx(p_sel, TxEvent::PingMarker)
+        .unwrap();
+    assert!(engine
+        .on_transaction_response_checked(p_sel, tx_sel_init, true, t2 + 30)
+        .is_empty());
+    t2 += 50;
+    k2 += 1;
+    let _ = engine.check_movement(
+        p_sel,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &world,
+        t2,
+        k2,
+    );
+    let _ = engine
+        .allocate_and_record_outbound_tx(p_sel, TxEvent::PingMarker)
+        .unwrap();
+    let sel_start = t2;
+    let mut sel_soft_ms: Option<u64> = None;
+    let mut sel_hard_ms: Option<u64> = None;
+    for step in 1..=130_u64 {
+        t2 += 50;
+        k2 += 1;
+        // Client keeps answering KeepAlive every 1s while selectively dropping transactions!
+        if step % 20 == 0 {
+            engine.on_player_ping(p_sel, 40);
+        }
+        let vs = engine.check_movement(
+            p_sel,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &world,
+            t2,
+            k2,
+        );
+        for v in vs {
+            if v.check == CheckType::BadPackets {
+                if v.detail.contains("TransactionFreeze-Soft") {
+                    sel_soft_ms.get_or_insert(t2 - sel_start);
+                } else if v.detail.contains("TransactionFreeze") {
+                    assert!((v.added_vl - 2.0).abs() < 1e-9);
+                    sel_hard_ms.get_or_insert(t2 - sel_start);
+                }
+            }
+        }
+    }
+    let soft_age = sel_soft_ms.expect("selective freeze must emit Tier 2 Soft at >= 3s");
+    let hard_age = sel_hard_ms.expect("selective freeze with live KeepAlive must emit Tier 3 Hard by 6.5s");
+    assert!(
+        hard_age >= soft_age + 3_000,
+        "Tier 2 & Tier 3 must share 3000ms cooldown (soft={soft_age}ms, hard={hard_age}ms)"
+    );
+    assert!(
+        hard_age < 7_000,
+        "selective freeze with live KeepAlive must flag hard before 7s (got {hard_age}ms)"
+    );
+}
+
+#[test]
+fn wave3c_autoblock_noslow_cycle_entity_action_interact_and_bed_defense_occlusion() {
+    let engine = AnticheatEngine::with_language(AnticheatConfig::default(), ServerLanguage::En);
+    let flat = flat_ground();
+
+    // 1. 1.8.9 `set_using_item_ext(SwordBlock)` -> 20 robotic 1-tick RELEASE->Attack->SwordBlock
+    //    cycles (two 10-cycle cadence windows) trigger `KillAura (AutoBlock-Cadence)`.
+    let ab = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let dummy_loc = Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true);
+    let mut t = 1_000_u64;
+    let mut tick = 1_u64;
+    let _ = engine.check_movement(
+        ab,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &flat,
+        t,
+        tick,
+    );
+    let _ = engine.set_using_item_ext(ab, true, ItemUseKind::SwordBlock, t + 5);
+    let mut saw_ab_cadence = false;
+    for _ in 0..22 {
+        t += 50;
+        tick += 1;
+        let _ = engine.check_movement(
+            ab,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            t,
+            tick,
+        );
+        // Release sword block via explicit `PlayerDigging(RELEASE_USE_ITEM)`, swing+attack, and re-block on the exact same tick!
+        let _ = engine.on_release_use_item(ab, t + 1);
+        let _ = engine.on_arm_swing(ab, t + 2);
+        let _ = engine.check_attack(ab, None, EntityId(77), dummy_loc, &flat, t + 3, tick);
+        let v_reblock = engine.set_using_item_ext(ab, true, ItemUseKind::SwordBlock, t + 4);
+        if v_reblock
+            .iter()
+            .any(|v| v.check == CheckType::KillAura && v.detail.contains("AutoBlock-Cadence"))
+        {
+            saw_ab_cadence = true;
+            break;
+        }
+    }
+    assert!(
+        saw_ab_cadence,
+        "20 robotic 1-tick 1.8.9 SwordBlock reblock cycles must flag KillAura (AutoBlock-Cadence)"
+    );
+
+    // 2. `set_using_item_ext` short-window `NoSlow-PacketCycle` (4 sprint pulses of 100ms).
+    let ns = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_sprinting(ns, true);
+    let mut z = 0.5_f64;
+    let mut nt = 10_000_u64;
+    let mut ntick = 1_u64;
+    let mut saw_cycle = false;
+    for _ in 0..5 {
+        let _ = engine.set_using_item_ext(ns, true, ItemUseKind::Consumable, nt);
+        for _ in 0..2 {
+            nt += 50;
+            ntick += 1;
+            z += 0.25;
+            let _ = engine.check_movement(
+                ns,
+                "world",
+                Location::new(0.5, 64.0, z, 0.0, 0.0, true),
+                &flat,
+                nt,
+                ntick,
+            );
+        }
+        let v_rel = engine.set_using_item_ext(ns, false, ItemUseKind::None, nt + 5);
+        if v_rel
+            .iter()
+            .any(|v| v.check == CheckType::Speed && v.detail.contains("NoSlow-PacketCycle"))
+        {
+            saw_cycle = true;
+            break;
+        }
+        nt += 50;
+    }
+    assert!(
+        saw_cycle,
+        "rapid sprint item-use pulses must trigger Speed (NoSlow-PacketCycle)"
+    );
+
+    // 3. `on_entity_action_post`: `NoSlow-SprintStart` + `EntityAction` PostPacket on 1.8.9.
+    let ea = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let _ = engine.set_using_item_ext(ea, true, ItemUseKind::Consumable, 20_000);
+    let _ = engine.on_entity_action_post_at(ea, true, 20_100);
+    let v_sprint_start = engine.on_entity_action_post_at(ea, true, 20_160);
+    assert!(
+        v_sprint_start
+            .iter()
+            .any(|v| v.check == CheckType::Speed && v.detail.contains("NoSlow-SprintStart")),
+        "StartSprinting while using item must trigger Speed (NoSlow-SprintStart): {v_sprint_start:?}"
+    );
+    let _ = engine.set_using_item(ea, false, 20_200);
+
+    let mut saw_ea_post = false;
+    for i in 0..7_u64 {
+        let mt = 21_000 + i * 50;
+        let vm = engine.check_movement(
+            ea,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            mt,
+            10 + i,
+        );
+        if vm
+            .iter()
+            .any(|v| v.check == CheckType::BadPackets && v.detail.contains("PostPacket"))
+        {
+            saw_ea_post = true;
+            break;
+        }
+        let _ = engine.on_entity_action_post_at(ea, false, mt + 2);
+    }
+    assert!(
+        saw_ea_post,
+        "repeated post-move EntityAction on 1.8.9 must trigger PostPacket"
+    );
+
+    // 4. `on_entity_interact`: flags PostPacket on 1.8.9, 0 FP on 1.17+.
+    let ei_18 = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let ei_117 = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(ei_117, 756);
+    let mut saw_ei_18_post = false;
+    let mut saw_ei_117_post = false;
+    for i in 0..7_u64 {
+        let mt = 25_000 + i * 50;
+        let v18 = engine.check_movement(
+            ei_18,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            mt,
+            20 + i,
+        );
+        if v18
+            .iter()
+            .any(|v| v.check == CheckType::BadPackets && v.detail.contains("PostPacket"))
+        {
+            saw_ei_18_post = true;
+        }
+        let _ = engine.on_entity_interact_at(ei_18, mt + 2);
+
+        let v117 = engine.check_movement(
+            ei_117,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            mt,
+            20 + i,
+        );
+        if v117
+            .iter()
+            .any(|v| v.check == CheckType::BadPackets && v.detail.contains("PostPacket"))
+        {
+            saw_ei_117_post = true;
+        }
+        let _ = engine.on_entity_interact_at(ei_117, mt + 2);
+    }
+    assert!(
+        saw_ei_18_post,
+        "repeated post-move UseEntityInteract on 1.8.9 must trigger PostPacket"
+    );
+    assert!(
+        !saw_ei_117_post,
+        "1.17+ UseEntityInteract must stay 0 FP for legacy PostPacket"
+    );
+
+    // 5. BedWars 1–2 block defense-shell occlusion + self-break exemption!
+    let mut def_blocks = StdMap::new();
+    let bed_pos = BlockPos::new(10, 64, 10);
+    let inner_endstone = BlockPos::new(10, 64, 9);
+    let outer_front_wool = BlockPos::new(10, 64, 8);
+    def_blocks.insert(bed_pos, BlockState::new(block::BED, 0));
+    def_blocks.insert(inner_endstone, BlockState::new(block::END_STONE, 0));
+    // Completely seal inner_endstone on all exposed faces (front, left, right, top, plus front-above).
+    def_blocks.insert(outer_front_wool, BlockState::new(block::WOOL, 0));
+    def_blocks.insert(BlockPos::new(9, 64, 9), BlockState::new(block::WOOL, 0));
+    def_blocks.insert(BlockPos::new(11, 64, 9), BlockState::new(block::WOOL, 0));
+    def_blocks.insert(BlockPos::new(10, 65, 9), BlockState::new(block::WOOL, 0));
+    def_blocks.insert(BlockPos::new(10, 65, 8), BlockState::new(block::WOOL, 0));
+    def_blocks.insert(BlockPos::new(9, 64, 8), BlockState::new(block::WOOL, 0));
+    def_blocks.insert(BlockPos::new(11, 64, 8), BlockState::new(block::WOOL, 0));
+    let def_world = map_world(def_blocks);
+
+    let miner = setup_player(&engine, Location::new(10.5, 64.0, 6.8, 0.0, 20.0, true));
+    let v_sealed = engine.check_dig(
+        miner,
+        "world",
+        inner_endstone,
+        dig_status::START,
+        2,
+        &def_world,
+        30_000,
+        100,
+    );
+    assert!(
+        v_sealed
+            .iter()
+            .any(|v| v.check == CheckType::BedFucker && v.cancelled && v.detail.contains("DefenseOccluded")),
+        "digging sealed inner BedWars endstone defense through wool must flag BedFucker (DefenseOccluded): {v_sealed:?}"
+    );
+
+    // Self-break of the outer wool layer MUST NOT be filtered out, so immediately mining the
+    // exposed inner endstone on the next tick stays 0 FP!
+    engine.record_recent_block_breaks_at_by(
+        "world",
+        &[(outer_front_wool, BlockState::new(block::WOOL, 0))],
+        30_050,
+        Some(miner),
+    );
+    let v_after_self_break = engine.check_dig(
+        miner,
+        "world",
+        inner_endstone,
+        dig_status::START,
+        2,
+        &def_world,
+        30_100,
+        102,
+    );
+    assert!(
+        v_after_self_break
+            .iter()
+            .all(|v| v.check != CheckType::BedFucker),
+        "mining inner endstone right after self-breaking outer wool must stay 0 FP: {v_after_self_break:?}"
+    );
+}
+
+#[test]
+fn harden_c1_release_use_item_vs_set_using_item_false_and_noslow_noop() {
+    let engine = AnticheatEngine::with_language(AnticheatConfig::default(), ServerLanguage::En);
+    let flat = flat_ground();
+    let victim_loc = Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true);
+
+    // 1. 1.8.9 `HeldItemChange` / `Drop` / `OpenWindow` calling `set_using_item_ext(false)`
+    //    followed by a same-tick Attack MUST NOT stamp `last_use_release_*` or trigger
+    //    `AutoBlock-SameTick`.
+    let swap_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let mut t = 1_000_u64;
+    let mut tick = 1_u64;
+    let _ = engine.check_movement(
+        swap_p,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &flat,
+        t,
+        tick,
+    );
+    for _ in 0..8 {
+        let _ = engine.set_using_item_ext(swap_p, true, ItemUseKind::SwordBlock, t + 5);
+        t += 50;
+        tick += 1;
+        let _ = engine.check_movement(
+            swap_p,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            t,
+            tick,
+        );
+        // Simulate HeldItemChange clearing item use via `set_using_item_ext(false)`.
+        let _ = engine.set_using_item_ext(swap_p, false, ItemUseKind::None, t + 1);
+        let _ = engine.on_arm_swing(swap_p, t + 2);
+        let v_atk = engine.check_attack(swap_p, None, EntityId(88), victim_loc, &flat, t + 3, tick);
+        assert!(
+            v_atk
+                .iter()
+                .all(|v| !v.detail.contains("AutoBlock-SameTick") && !v.detail.contains("AutoBlock")),
+            "HeldItemChange set_using_item_ext(false) must never trigger AutoBlock: {v_atk:?}"
+        );
+    }
+    {
+        let entry = engine.players.get(&swap_p).unwrap();
+        let d = entry.lock();
+        assert_eq!(d.last_use_release_tick, 0);
+        assert_eq!(d.last_use_release_ms, 0);
+        assert_eq!(d.autoblock_same_tick_buf, 0.0);
+    }
+
+    // 2. Explicit `PlayerDigging(RELEASE_USE_ITEM, status == 5)` via `on_release_use_item`
+    //    followed by same-tick Attack MUST stamp release tick and trigger `AutoBlock-SameTick`!
+    let cheat_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let mut ct = 5_000_u64;
+    let mut ctick = 1_u64;
+    let _ = engine.check_movement(
+        cheat_p,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &flat,
+        ct,
+        ctick,
+    );
+    let mut saw_same_tick = false;
+    for _ in 0..6 {
+        let _ = engine.set_using_item_ext(cheat_p, true, ItemUseKind::SwordBlock, ct + 5);
+        ct += 50;
+        ctick += 1;
+        let _ = engine.check_movement(
+            cheat_p,
+            "world",
+            Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+            &flat,
+            ct,
+            ctick,
+        );
+        let _ = engine.on_release_use_item(cheat_p, ct + 1);
+        let _ = engine.on_arm_swing(cheat_p, ct + 2);
+        let v_atk = engine.check_attack(cheat_p, None, EntityId(89), victim_loc, &flat, ct + 3, ctick);
+        if v_atk
+            .iter()
+            .any(|v| v.check == CheckType::KillAura && v.detail.contains("AutoBlock-SameTick"))
+        {
+            saw_same_tick = true;
+            break;
+        }
+    }
+    assert!(
+        saw_same_tick,
+        "explicit on_release_use_item + same-tick Attack must flag KillAura (AutoBlock-SameTick)"
+    );
+
+    // 3. Redundant `set_using_item(false)` when `!using_item` is a strict no-op (no double-decay
+    //    of `noslow_buffer` / `noslow_proto_buffer`).
+    let ns_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let _ = engine.set_using_item(ns_p, true, 10_000);
+    {
+        let entry = engine.players.get(&ns_p).unwrap();
+        let mut d = entry.lock();
+        d.noslow_buffer = 2.0;
+        d.noslow_proto_buffer = 2.0;
+    }
+    // First clear transitions `using_item: true -> false` -> decays each by 0.5 once.
+    assert!(engine.set_using_item(ns_p, false, 10_010).is_empty());
+    // Subsequent redundant clears while `!using_item` MUST NOT decay again!
+    assert!(engine.set_using_item(ns_p, false, 10_020).is_empty());
+    assert!(engine.set_using_item_ext(ns_p, false, ItemUseKind::None, 10_030).is_empty());
+    assert!(engine.on_release_use_item(ns_p, 10_040).is_empty());
+    {
+        let entry = engine.players.get(&ns_p).unwrap();
+        let d = entry.lock();
+        assert!((d.noslow_buffer - 1.5).abs() < 1e-9, "got {}", d.noslow_buffer);
+        assert!(
+            (d.noslow_proto_buffer - 1.5).abs() < 1e-9,
+            "got {}",
+            d.noslow_proto_buffer
+        );
+    }
+}
+
+#[test]
+fn harden_c1_keepsprint_mob_hit_and_wtap_grace_and_target_clear() {
+    let engine = AnticheatEngine::with_language(AnticheatConfig::default(), ServerLanguage::En);
+    let flat = flat_ground();
+
+    // 1. Sprinting player hitting a BedWars mob (`victim_uuid = None`) at full sprint speed
+    //    MUST NOT latch `must_attack_slow`, `was_sprinting_on_attack`, or `pending_attack_slowdown`,
+    //    MUST clear stale `last_attack_target`, and MUST stay 0 FP for `KeepSprint`.
+    let mob_fighter = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let prev_victim = Uuid::new_v4();
+    let _ = engine.check_attack(
+        mob_fighter,
+        Some(prev_victim),
+        EntityId(10),
+        Location::new(0.5, 64.0, 2.5, 0.0, 0.0, true),
+        &flat,
+        1_000,
+        1,
+    );
+    assert!(engine.last_attack_target.contains_key(&mob_fighter));
+
+    engine.set_player_sprinting(mob_fighter, true);
+    let mut z = 0.5_f64;
+    let mut vz = 0.0_f64;
+    let mut now_ms = 1_050_u64;
+    for tick in 2..=18_u64 {
+        // Exact vanilla ground sprint step (`vz = vz * 0.546 + 0.13`) without any 0.6x attack slow.
+        let accel = 0.13 * (0.6_f64 / 0.6_f64).powi(3);
+        vz = vz * 0.546 + accel;
+        z += vz;
+        let loc = Location::new(0.5, 64.0, z, 0.0, 0.0, true);
+        if tick >= 6 {
+            let mob_loc = Location::new(0.5, 64.0, z + 2.0, 0.0, 0.0, true);
+            let _ = engine.on_arm_swing(mob_fighter, now_ms - 5);
+            let _ = engine.check_attack(
+                mob_fighter,
+                None,
+                EntityId(500),
+                mob_loc,
+                &flat,
+                now_ms - 2,
+                tick,
+            );
+            assert!(
+                !engine.last_attack_target.contains_key(&mob_fighter),
+                "mob hit must clear last_attack_target so tracked_victim never stays pinned to prior player"
+            );
+            let entry = engine.players.get(&mob_fighter).unwrap();
+            let d = entry.lock();
+            assert!(!d.must_attack_slow, "mob hit must never set must_attack_slow");
+            assert!(!d.was_sprinting_on_attack, "mob hit must never set was_sprinting_on_attack");
+            assert!(!d.pending_attack_slowdown, "mob hit must never set pending_attack_slowdown");
+        }
+        let vm = engine.check_movement(mob_fighter, "world", loc, &flat, now_ms, tick);
+        assert!(
+            vm.iter().all(|v| !v.detail.contains("KeepSprint")),
+            "mob hits while sprinting must stay 0 FP for KeepSprint at tick {tick}: {vm:?}"
+        );
+        now_ms += 50;
+    }
+
+    // 2. W-tap grace: player stops sprinting on tick T-1 (`last_sprinted_tick = T-1`), then
+    //    attacks a remote player (`Some(victim)`) on tick T with `sprinting == false` ->
+    //    sets permissive `pending_attack_slowdown = true`, but `must_attack_slow == false`!
+    let wtap = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let _ = engine.check_movement(
+        wtap,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &flat,
+        2_000,
+        1,
+    );
+    engine.set_player_sprinting(wtap, true);
+    engine.set_player_sprinting(wtap, false); // StopSprinting right before attack (W-tap)
+    let _ = engine.check_movement(
+        wtap,
+        "world",
+        Location::new(0.5, 64.0, 0.7, 0.0, 0.0, true),
+        &flat,
+        2_050,
+        2,
+    );
+    let _ = engine.on_arm_swing(wtap, 2_055);
+    let _ = engine.check_attack(
+        wtap,
+        Some(prev_victim),
+        EntityId(10),
+        Location::new(0.5, 64.0, 2.7, 0.0, 0.0, true),
+        &flat,
+        2_060,
+        2,
+    );
+    {
+        let entry = engine.players.get(&wtap).unwrap();
+        let d = entry.lock();
+        assert!(d.pending_attack_slowdown, "W-tap 1-tick grace must keep pending_attack_slowdown");
+        assert!(!d.must_attack_slow, "W-tap with sprinting==false must NOT set must_attack_slow");
+        assert!(!d.was_sprinting_on_attack, "W-tap with sprinting==false must NOT set was_sprinting_on_attack");
+    }
+
+    // 3. Attacking a remote player with `attack_kb_enchant_level > 0` sets `must_attack_slow = true`
+    //    even without sprinting.
+    engine.set_attack_kb_enchant(wtap, 1);
+    let _ = engine.check_attack(
+        wtap,
+        Some(prev_victim),
+        EntityId(10),
+        Location::new(0.5, 64.0, 2.7, 0.0, 0.0, true),
+        &flat,
+        2_070,
+        2,
+    );
+    assert!(
+        engine.players.get(&wtap).unwrap().lock().must_attack_slow,
+        "KB-enchanted attack on remote player must set must_attack_slow"
+    );
+}
+
+#[test]
+fn harden_c1_clear_tracked_entities_fifo_barrier_and_fairreach_zero_vl_no_kick() {
+    use crate::transaction::EntityPosUpdate;
+
+    let mut cfg = AnticheatConfig {
+        auto_kick_enabled: true,
+        ..Default::default()
+    };
+    cfg.checks.insert(
+        "reach".to_string(),
+        a05777mc_types::AnticheatCheckConfig::new(true, 4.0, 2.0, "kick"),
+    );
+    let engine = AnticheatEngine::with_language(cfg, ServerLanguage::En);
+    let world = flat_ground();
+
+    let p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let _ = engine.check_movement(
+        p,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+        &world,
+        1_000,
+        1,
+    );
+
+    // 1. Outbound `EntityPosBatch` (tx_old) -> outbound `ClearTrackedEntities` (tx_clear) ->
+    //    outbound new-world `EntityPosBatch` (tx_new).
+    let tx_old = engine
+        .allocate_and_record_outbound_tx(
+            p,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: 101,
+                fx: 16,
+                fy: 64 * 32,
+                fz: 80,
+                is_teleport: false,
+            }]),
+        )
+        .unwrap();
+    assert_eq!(engine.players.get(&p).unwrap().lock().tracked_entities.len(), 1);
+
+    let tx_clear = engine
+        .allocate_and_record_outbound_tx(p, TxEvent::ClearTrackedEntities)
+        .unwrap();
+    // `record_outbound_tx_locked` clears immediately on send.
+    assert!(
+        engine.players.get(&p).unwrap().lock().tracked_entities.is_empty(),
+        "outbound ClearTrackedEntities must clear tracked_entities immediately"
+    );
+
+    let tx_new = engine
+        .allocate_and_record_outbound_tx(
+            p,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: 202,
+                fx: 32,
+                fy: 64 * 32,
+                fz: 96,
+                is_teleport: false,
+            }]),
+        )
+        .unwrap();
+
+    // Confirming stale `tx_old` first temporarily re-inserts entity 101...
+    assert!(engine
+        .on_transaction_response_checked(p, tx_old, true, 1_040)
+        .is_empty());
+    assert!(engine
+        .players
+        .get(&p)
+        .unwrap()
+        .lock()
+        .tracked_entities
+        .iter()
+        .any(|e| e.entity_id == 101 && e.has_confirmed));
+
+    // ...then confirming FIFO barrier `tx_clear` wipes stale old-world entity 101 completely!
+    assert!(engine
+        .on_transaction_response_checked(p, tx_clear, true, 1_060)
+        .is_empty());
+    assert!(
+        engine.players.get(&p).unwrap().lock().tracked_entities.is_empty(),
+        "confirming TxEvent::ClearTrackedEntities must clear stale tracked_entities in FIFO order"
+    );
+
+    // Confirming `tx_new` afterwards creates a fresh `has_confirmed == true` entry for entity 202.
+    assert!(engine
+        .on_transaction_response_checked(p, tx_new, true, 1_080)
+        .is_empty());
+    {
+        let entry = engine.players.get(&p).unwrap();
+        let d = entry.lock();
+        assert_eq!(d.tracked_entities.len(), 1);
+        assert_eq!(d.tracked_entities[0].entity_id, 202);
+        assert!(d.tracked_entities[0].has_confirmed);
+    }
+
+    // 2. `record_violation` with `added_vl == 0.0 && force_cancel == true` MUST NOT escalate
+    //    to Kick/Ban even when prior VL is already `>= max_vl`!
+    let compiled = engine.compiled_config();
+    {
+        let entry = engine.players.get(&p).unwrap();
+        let mut d = entry.lock();
+        d.vl_map[CheckType::Reach.index()] = 10.0; // already > max_vl (4.0)
+        let v = engine
+            .record_violation(
+                &compiled,
+                &mut d,
+                CheckType::Reach,
+                0.0,
+                false,
+                true,
+                "FairReach silent cancel #1".into(),
+            )
+            .expect("violation returned");
+        assert_eq!(
+            v.action,
+            ViolationAction::Cancel,
+            "added_vl == 0.0 && force_cancel must stay Cancel (never escalate to Kick/Ban)"
+        );
+        assert!(v.cancelled);
+        assert!((v.added_vl - 0.0).abs() < 1e-9);
+        assert!((v.vl - 10.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn harden_c1_last_stall_packed_eye_in_water_shallow_flowing_and_pose_1ulp() {
+    let engine = AnticheatEngine::with_language(AnticheatConfig::default(), ServerLanguage::En);
+
+    // 1. `last_stall_packed`: a smaller subsequent stutter MUST preserve the remaining grace of
+    //    a larger prior GC stall instead of overwriting it.
+    let p_stall = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    let cur_seq = engine.decay_seq.load(Ordering::Acquire);
+    // Simulate a big 20-tick GC stall at `cur_seq`, then advance 2 ticks and trigger a small 200ms stutter.
+    engine
+        .last_stall_packed
+        .store((cur_seq << 16) | 20, Ordering::Release);
+    engine.decay_seq.store(cur_seq + 1, Ordering::Release);
+    let now_elapsed = engine.elapsed_ms().max(250);
+    engine
+        .last_tick_decay_at_ms
+        .store(now_elapsed.saturating_sub(200), Ordering::Relaxed);
+    // Wait only if elapsed_ms() < 200? Instead directly test with `last_tick_decay_at_ms` relative to real elapsed:
+    // Make sure `engine.elapsed_ms() - prev_decay_ms >= 120`: on a brand new engine `elapsed_ms()` may be < 120,
+    // so run the exact merge test if elapsed >= 120, OR test by advancing `started_at` via a 150ms stall check.
+    let prev_packed = (10_u64 << 16) | 20;
+    engine.decay_seq.store(11, Ordering::Release);
+    engine.last_stall_packed.store(prev_packed, Ordering::Release);
+    // Ensure `prev_decay_ms > 0` and `gap >= 120` by sleeping 130ms once (tiny single sleep for exact `tick_decay` test).
+    std::thread::sleep(std::time::Duration::from_millis(130));
+    engine.last_tick_decay_at_ms.store(1, Ordering::Relaxed);
+    engine.tick_decay(12);
+    let merged = engine.last_stall_packed.load(Ordering::Acquire);
+    let merged_seq = merged >> 16;
+    let merged_ticks = (merged & 0xFFFF) as u32;
+    assert_eq!(merged_seq, 12);
+    assert!(
+        merged_ticks >= 18,
+        "small follow-up stutter must preserve remaining 18 ticks of prior 20-tick GC stall, got {merged_ticks}"
+    );
+    // Player catching up from seq 0 to seq 12 receives `timer_stall_grace_ticks >= 18`.
+    engine.flush_player_decay(p_stall);
+    assert!(
+        engine.players.get(&p_stall).unwrap().lock().timer_stall_grace_ticks >= 18,
+        "catching-up player must inherit preserved large GC stall grace"
+    );
+
+    // 2. Exact `eye_in_water` surface height in `check_movement`: shallow flowing water
+    //    (`FLOWING_WATER`, meta=6 -> surface_y = 65.0 + 1.0 - 7/9 = 65.222 < eye_y = 65.62)
+    //    at eye voxel MUST NOT mark `dig_saw_water` (0 FastBreak FP!), while full source water
+    //    (`WATER`, meta=0 -> surface_y = 65.889 > eye_y = 65.62) MUST mark `dig_saw_water = true`!
+    let mut shallow_blocks = StdMap::new();
+    shallow_blocks.insert(BlockPos::new(0, 65, 0), BlockState::new(block::FLOWING_WATER, 6));
+    shallow_blocks.insert(BlockPos::new(0, 64, 2), BlockState::new(block::STONE, 0));
+    let shallow_world = map_world(shallow_blocks);
+
+    let p_shallow = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 10.0, true));
+    let _ = engine.check_dig(
+        p_shallow,
+        "world",
+        BlockPos::new(0, 64, 2),
+        dig_status::START,
+        2,
+        &shallow_world,
+        5_000,
+        10,
+    );
+    let _ = engine.check_movement(
+        p_shallow,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 10.0, true),
+        &shallow_world,
+        5_050,
+        11,
+    );
+    {
+        let entry = engine.players.get(&p_shallow).unwrap();
+        let d = entry.lock();
+        assert!(
+            !d.dig_saw_water,
+            "shallow flowing water (surface_y=65.222 < eye_y=65.62) must NOT mark dig_saw_water"
+        );
+        assert!(
+            (d.dig_accum_progress - 1.0).abs() < 1e-6,
+            "dig above shallow water surface must earn full 1.0 progress, got {}",
+            d.dig_accum_progress
+        );
+    }
+
+    let mut deep_blocks = StdMap::new();
+    deep_blocks.insert(BlockPos::new(0, 65, 0), BlockState::new(block::WATER, 0));
+    deep_blocks.insert(BlockPos::new(0, 64, 2), BlockState::new(block::STONE, 0));
+    let deep_world = map_world(deep_blocks);
+
+    let p_deep = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 10.0, true));
+    let _ = engine.check_dig(
+        p_deep,
+        "world",
+        BlockPos::new(0, 64, 2),
+        dig_status::START,
+        2,
+        &deep_world,
+        5_000,
+        10,
+    );
+    let _ = engine.check_movement(
+        p_deep,
+        "world",
+        Location::new(0.5, 64.0, 0.5, 0.0, 10.0, true),
+        &deep_world,
+        5_050,
+        11,
+    );
+    assert!(
+        engine.players.get(&p_deep).unwrap().lock().dig_saw_water,
+        "deep source water (surface_y=65.889 > eye_y=65.62) must mark dig_saw_water"
+    );
+
+    // 3. `effective_pose_height_in_cache`: 1.14+ player flush against a solid wall at `x = 1`
+    //    (`loc.x = 0.70`, within 1 ULP of `x = 1.0`) MUST stay standing (`1.8`), never crawl (`0.6`).
+    let mut wall_blocks = StdMap::new();
+    wall_blocks.insert(BlockPos::new(1, 64, 0), BlockState::new(block::STONE, 0));
+    wall_blocks.insert(BlockPos::new(1, 65, 0), BlockState::new(block::STONE, 0));
+    let wall_world = map_world(wall_blocks);
+    let p_wall = setup_player(&engine, Location::new(0.70, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(p_wall, 767);
+    let loc_wall = Location::new(0.70, 64.0, 0.5, 0.0, 0.0, true);
+    let wall_cache =
+        LocalWorldCache::sample(&wall_world, "world", Aabb::from_player_location(&loc_wall));
+    let pose = {
+        let entry = engine.players.get(&p_wall).unwrap();
+        let d = entry.lock();
+        effective_pose_height_in_cache(&d, &loc_wall, &wall_cache)
+    };
+    assert!(
+        (pose - PLAYER_HEIGHT).abs() < 1e-9,
+        "1.14+ player flush against wall at 1 ULP must keep standing pose 1.8, got {pose}"
     );
 }

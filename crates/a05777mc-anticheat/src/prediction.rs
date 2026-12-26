@@ -30,6 +30,7 @@ use crate::collision::{
     block_slipperiness, collect_collision_boxes, is_soul_sand, ladder_raycast_box,
     push_block_collision_boxes, BoxList, LocalWorldCache,
 };
+use crate::math_lut::TrigMode;
 use crate::player::{PendingKnockback, PlayerCheckData};
 use a05777mc_types::{BlockPos, BlockState, Location};
 use a05777mc_world::block;
@@ -111,14 +112,16 @@ const PROTOCOL_26_2: i32 = 776;
 /// World border coordinate guard against `NaN`/`Inf`/overflow.
 const MAX_WORLD_COORD: f64 = 30_000_000.0;
 
-/// Base 3D prediction residual tolerance on normal ticks (absorbs FastMath sin-table error ~0.001).
-const BASE_RESIDUAL_TOL: f64 = 0.015;
-/// Residual buffer threshold before emitting subtle Speed/Fly violations (e.g. `+12%` Speed).
+/// Base 3D prediction residual tolerance on normal ticks (strict dual-LUT Vanilla / OptiFine FastMath precision).
+pub const BASE_RESIDUAL_TOL: f64 = 0.003;
+/// Residual buffer threshold before emitting subtle Speed/Fly violations (e.g. `+4%` micro-Speed
+/// accumulates `> 0.008/tick` above `BASE_RESIDUAL_TOL` and triggers cleanly in `<= 8` ticks,
+/// while single-tick water/bed/transition spikes `< 0.06` stay zero-FP).
 const PRED_OFFSET_TRIGGER: f64 = 0.06;
 /// Single-tick blatant residual threshold that emits immediately without waiting for buffer build-up.
 const BLATANT_RESIDUAL_TRIGGER: f64 = 0.12;
 /// Strict prediction residual tolerance on knockback verification ticks.
-const KB_RESIDUAL_TOL: f64 = 0.015;
+const KB_RESIDUAL_TOL: f64 = 0.005;
 /// Maximum number of base velocity candidates evaluated per tick (fixed stack array).
 const MAX_BASE_CANDIDATES: usize = 20;
 
@@ -427,6 +430,7 @@ struct SimStep {
     next_vy: f64,
     next_vz: f64,
     pre_col_vy: f64,
+    sneak_clamped: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -455,15 +459,17 @@ struct SurfaceProps {
 // Core vanilla math helpers
 // ---------------------------------------------------------------------------
 
-/// Exact vanilla `Entity::moveFlying(strafe, forward, friction)` acceleration step.
+/// Exact vanilla `Entity::moveFlying(strafe, forward, friction)` acceleration step using the
+/// specified client trigonometric lookup table (`Vanilla` 65,536-bin or `OptiFineFastMath` 4,096-bin).
 #[inline]
-pub fn move_flying(
+pub fn move_flying_with_trig(
     vx: f64,
     vz: f64,
     mut strafe: f64,
     mut forward: f64,
     friction: f64,
     yaw_deg: f32,
+    trig_mode: TrigMode,
 ) -> (f64, f64) {
     let dist_sq = strafe * strafe + forward * forward;
     if dist_sq >= 1.0e-4 {
@@ -474,9 +480,7 @@ pub fn move_flying(
         let scale = friction / dist;
         strafe *= scale;
         forward *= scale;
-        let yaw_rad = f64::from(yaw_deg).to_radians();
-        let sin = yaw_rad.sin();
-        let cos = yaw_rad.cos();
+        let (sin, cos) = trig_mode.sin_cos_deg(yaw_deg);
         (
             vx + strafe * cos - forward * sin,
             vz + forward * cos + strafe * sin,
@@ -484,6 +488,19 @@ pub fn move_flying(
     } else {
         (vx, vz)
     }
+}
+
+/// Exact vanilla `Entity::moveFlying(strafe, forward, friction)` acceleration step (`TrigMode::Vanilla`).
+#[inline]
+pub fn move_flying(
+    vx: f64,
+    vz: f64,
+    strafe: f64,
+    forward: f64,
+    friction: f64,
+    yaw_deg: f32,
+) -> (f64, f64) {
+    move_flying_with_trig(vx, vz, strafe, forward, friction, yaw_deg, TrigMode::Vanilla)
 }
 
 /// Returns `true` if `loc` has finite coordinates within the Minecraft world border.
@@ -939,30 +956,82 @@ fn scan_aabb_blocks(
     }
 }
 
-/// Appends vanilla ladder thin collision boxes (`0.125` on 1.8.9, `0.1875` on 1.9+) within `query`
-/// that do not already strictly overlap `start_aabb`, matching vanilla `BlockLadder` physics.
-fn append_ladder_collision_boxes(
+/// Collects 3D collision boxes for movement simulation inside `query`, reconciling unified
+/// `block::LADDER` boxes already emitted by [`collect_collision_boxes`] without double-adding:
+/// - Exempts any ladder box that already strictly intersects `start_aabb` (player already inside
+///   the ladder voxel climbing vertically).
+/// - Exempts any stacked ladder directly above (`stacked_ceiling`) or below (`stacked_floor`)
+///   inside a continuous ladder column so climbing never snags on interior ladder faces.
+/// - Filters out sealed interior sub-boxes of partial multi-box blocks (e.g., an upside-down
+///   stair's lower half `[0..0.5]` capped by its intersecting top slab `[0.5..1.0]`).
+fn collect_movement_boxes(
     cache: &LocalWorldCache,
     query: Aabb,
     start_aabb: Aabb,
     protocol: i32,
     out: &mut BoxList,
 ) {
-    scan_aabb_blocks(cache, query, |pos, state| {
-        if state.block_id() == block::LADDER {
-            let b = ladder_raycast_box(pos, state, protocol);
-            // A stacked ladder directly above the player's head inside a continuous ladder column
-            // never acts as a solid ceiling blocking vertical climbing.
-            let stacked_ceiling = b.min_y >= start_aabb.max_y - 1e-4
-                && cache
-                    .get_or_air(BlockPos::new(pos.x, pos.y - 1, pos.z))
-                    .block_id()
-                    == block::LADDER;
-            if !stacked_ceiling && query.intersects(&b) && !start_aabb.intersects(&b) {
-                out.push(b);
+    let mut raw_boxes = BoxList::new();
+    collect_collision_boxes(cache, query, protocol, &mut raw_boxes);
+    let raw_slice = raw_boxes.as_slice();
+    for (i, &b) in raw_slice.iter().enumerate() {
+        let pos = BlockPos::new(
+            b.min_x.floor() as i32,
+            b.min_y.floor() as i32,
+            b.min_z.floor() as i32,
+        );
+        let state = cache.get_or_air(pos);
+        if state.block_id() == block::LADDER && b == ladder_raycast_box(pos, state, protocol) {
+            let in_col_xz = start_aabb.max_x > pos.x as f64
+                && start_aabb.min_x < (pos.x + 1) as f64
+                && start_aabb.max_z > pos.z as f64
+                && start_aabb.min_z < (pos.z + 1) as f64;
+            let overlaps_ladder_xz = start_aabb.max_x > b.min_x + 1e-4
+                && start_aabb.min_x < b.max_x - 1e-4
+                && start_aabb.max_z > b.min_z + 1e-4
+                && start_aabb.min_z < b.max_z - 1e-4;
+            let center_x = 0.5 * (start_aabb.min_x + start_aabb.max_x);
+            let center_z = 0.5 * (start_aabb.min_z + start_aabb.max_z);
+            let feet_state = cache.get_or_air(BlockPos::new(
+                center_x.floor() as i32,
+                start_aabb.min_y.floor() as i32,
+                center_z.floor() as i32,
+            ));
+            let climbing_same_shaft = center_x.floor() as i32 == pos.x
+                && center_z.floor() as i32 == pos.z
+                && feet_state.block_id() == block::LADDER
+                && (feet_state.metadata() & 0x07) == (state.metadata() & 0x07);
+            let below = cache.get_or_air(BlockPos::new(pos.x, pos.y - 1, pos.z));
+            let stacked_ceiling = in_col_xz
+                && (!overlaps_ladder_xz || climbing_same_shaft)
+                && b.min_y >= start_aabb.max_y - 1e-4
+                && below.block_id() == block::LADDER
+                && (below.metadata() & 0x07) == (state.metadata() & 0x07);
+            let above = cache.get_or_air(BlockPos::new(pos.x, pos.y + 1, pos.z));
+            let stacked_floor = in_col_xz
+                && b.max_y <= start_aabb.min_y + 1e-4
+                && above.block_id() == block::LADDER
+                && (above.metadata() & 0x07) == (state.metadata() & 0x07);
+            if stacked_ceiling || stacked_floor || start_aabb.intersects(&b) {
+                continue;
             }
         }
-    });
+        let low_is_subbox = (b.max_y - b.min_y) < 0.99;
+        let sealed_under_intersecting_cap = low_is_subbox
+            && raw_slice.iter().enumerate().any(|(j, b_up)| {
+                i != j
+                    && (b_up.max_y - b_up.min_y) < 0.99
+                    && (b_up.min_y - b.max_y).abs() < 1e-7
+                    && b_up.min_x <= b.min_x + 1e-7
+                    && b_up.max_x >= b.max_x - 1e-7
+                    && b_up.min_z <= b.min_z + 1e-7
+                    && b_up.max_z >= b.max_z - 1e-7
+                    && start_aabb.intersects(b_up)
+            });
+        if !sealed_under_intersecting_cap {
+            out.push(b);
+        }
+    }
 }
 
 /// Returns `true` if `aabb` strictly intersects any box in `boxes`.
@@ -1065,6 +1134,8 @@ struct SimContext<'a> {
     pitch: f32,
     step_height: f64,
     protocol: i32,
+    x_first_collision: bool,
+    pub trig_mode: TrigMode,
     require_sprinting_for_sprint_jump: bool,
     allow_analog_fallback: bool,
     boxes: &'a [Aabb],
@@ -1152,6 +1223,11 @@ fn simulate_candidate(
     let mut vx = base_vx;
     let mut vy = base_vy;
     let mut vz = base_vz;
+    let col_protocol = if ctx.x_first_collision {
+        PROTOCOL_1_13
+    } else {
+        ctx.protocol
+    };
 
     for _ in 0..attack_slow_hits {
         vx *= 0.6;
@@ -1181,9 +1257,9 @@ fn simulate_candidate(
             {
                 vy = MC_JUMP_VY + 0.1 * f64::from(ctx.jump_amp);
                 if sprint {
-                    let yaw_rad = f64::from(ctx.yaw).to_radians();
-                    vx -= yaw_rad.sin() * MC_SPRINT_JUMP_BOOST;
-                    vz += yaw_rad.cos() * MC_SPRINT_JUMP_BOOST;
+                    let (sin, cos) = ctx.trig_mode.sin_cos_deg(ctx.yaw);
+                    vx -= sin * MC_SPRINT_JUMP_BOOST;
+                    vz += cos * MC_SPRINT_JUMP_BOOST;
                 }
             } else {
                 vy += MC_LIQUID_SWIM_UP;
@@ -1193,9 +1269,9 @@ fn simulate_candidate(
         } else if ctx.was_on_ground {
             vy = MC_JUMP_VY + 0.1 * f64::from(ctx.jump_amp);
             if sprint {
-                let yaw_rad = f64::from(ctx.yaw).to_radians();
-                vx -= yaw_rad.sin() * MC_SPRINT_JUMP_BOOST;
-                vz += yaw_rad.cos() * MC_SPRINT_JUMP_BOOST;
+                let (sin, cos) = ctx.trig_mode.sin_cos_deg(ctx.yaw);
+                vx -= sin * MC_SPRINT_JUMP_BOOST;
+                vz += cos * MC_SPRINT_JUMP_BOOST;
             }
         }
     }
@@ -1205,20 +1281,20 @@ fn simulate_candidate(
         // Exact vanilla `1.13–26.4.1` sprint-swimming look-pitch vertical thrust (`LivingEntity::travel`).
         if ctx.protocol >= PROTOCOL_1_13 && sprint {
             if swim_pitch_boost == 1 {
-                let look_y = -f64::from(ctx.pitch).to_radians().sin();
+                let look_y = -ctx.trig_mode.sin_deg(ctx.pitch);
                 let factor = if look_y < -0.2 { 0.085 } else { 0.06 };
                 if look_y <= 0.0 || jump || ctx.medium.head_in_water {
                     vy += (look_y - vy) * factor;
                 }
             } else if swim_pitch_boost == 2 {
-                let look_y = -f64::from(ctx.pitch).to_radians().sin();
+                let look_y = -ctx.trig_mode.sin_deg(ctx.pitch);
                 if look_y > 0.2 {
                     let target_vy = look_y * 0.22;
                     vy += (target_vy - vy) * 0.6;
                 }
             }
         }
-        (vx, vz) = move_flying(vx, vz, strafe, forward, 0.02, ctx.yaw);
+        (vx, vz) = move_flying_with_trig(vx, vz, strafe, forward, 0.02, ctx.yaw, ctx.trig_mode);
 
         let (move_x, move_y, move_z) = if use_web {
             (
@@ -1238,7 +1314,7 @@ fn simulate_candidate(
             ctx.step_height,
             ctx.was_on_ground,
             ctx.boxes,
-            ctx.protocol,
+            col_protocol,
         );
 
         if use_web {
@@ -1306,12 +1382,13 @@ fn simulate_candidate(
             next_vy,
             next_vz,
             pre_col_vy: move_y,
+            sneak_clamped: false,
         };
     }
 
     // Branch 2: Lava
     if ctx.medium.in_lava {
-        (vx, vz) = move_flying(vx, vz, strafe, forward, 0.02, ctx.yaw);
+        (vx, vz) = move_flying_with_trig(vx, vz, strafe, forward, 0.02, ctx.yaw, ctx.trig_mode);
         let (move_x, move_y, move_z) = if use_web {
             (
                 vx * MC_WEB_HORIZ_MULT,
@@ -1329,7 +1406,7 @@ fn simulate_candidate(
             ctx.step_height,
             ctx.was_on_ground,
             ctx.boxes,
-            ctx.protocol,
+            col_protocol,
         );
         if use_web {
             vx = 0.0;
@@ -1365,6 +1442,7 @@ fn simulate_candidate(
             next_vy,
             next_vz,
             pre_col_vy: move_y,
+            sneak_clamped: false,
         };
     }
 
@@ -1390,7 +1468,7 @@ fn simulate_candidate(
         MC_AIR_FRICTION
     };
 
-    (vx, vz) = move_flying(vx, vz, strafe, forward, friction, ctx.yaw);
+    (vx, vz) = move_flying_with_trig(vx, vz, strafe, forward, friction, ctx.yaw, ctx.trig_mode);
 
     // Ladder / Vine clamps before `moveEntity`:
     // Do NOT overwrite a legitimate ground jump (`vy = 0.42`) to `0.2` before `moveEntity`;
@@ -1418,8 +1496,9 @@ fn simulate_candidate(
     };
 
     // Sneak edge-clamp on ground.
+    let mut sneak_clamped = false;
     if ctx.was_on_ground && ctx.sneaking && !use_web && move_y <= 0.0 {
-        (move_x, move_z) = apply_sneak_edge_clamp(
+        let (clamped_x, clamped_z) = apply_sneak_edge_clamp(
             ctx.start_aabb,
             move_x,
             move_z,
@@ -1427,6 +1506,11 @@ fn simulate_candidate(
             ctx.protocol,
             ctx.boxes,
         );
+        if (clamped_x - move_x).abs() > 1e-9 || (clamped_z - move_z).abs() > 1e-9 {
+            sneak_clamped = true;
+        }
+        move_x = clamped_x;
+        move_z = clamped_z;
     }
 
     let pre_col_vy = vy;
@@ -1438,7 +1522,7 @@ fn simulate_candidate(
         ctx.step_height,
         ctx.was_on_ground,
         ctx.boxes,
-        ctx.protocol,
+        col_protocol,
     );
 
     let post_surface = probe_surface(ctx.cache, col.final_aabb, col.collided_ground, ctx.protocol);
@@ -1530,6 +1614,7 @@ fn simulate_candidate(
         next_vy,
         next_vz,
         pre_col_vy: if use_web { move_y } else { pre_col_vy },
+        sneak_clamped,
     }
 }
 
@@ -1770,9 +1855,7 @@ fn search_inputs_for_base(
             .as_ref()
             .is_none_or(|b| b.horiz_residual > BASE_RESIDUAL_TOL)
     {
-        let yaw_rad = f64::from(ctx.yaw).to_radians();
-        let sin_y = yaw_rad.sin();
-        let cos_y = yaw_rad.cos();
+        let (sin_y, cos_y) = ctx.trig_mode.sin_cos_deg(ctx.yaw);
         let input_scale = MC_INPUT_SCALE
             * if ctx.sneaking { MC_SNEAK_SCALE } else { 1.0 }
             * if ctx.using_item_active {
@@ -2050,14 +2133,13 @@ fn is_recent_placed(
 /// Collects all non-exempt 3D block collision boxes intersecting `query` into stack [`BoxList`]
 /// (`0` heap allocations).
 fn collect_phase_boxes(
-    cache: &LocalWorldCache,
+    input: &PredictionInput<'_>,
     query: Aabb,
-    protocol: i32,
-    recent_world_places: Option<&HashMap<BlockPos, u64>>,
-    now_ms: u64,
-    recent_grace_ms: u64,
+    start_aabb: Aabb,
+    to_aabb: Aabb,
     out: &mut BoxList,
 ) {
+    let cache = input.cache;
     if cache.is_empty() {
         return;
     }
@@ -2087,7 +2169,12 @@ fn collect_phase_boxes(
             for bx in scan_min_x..=scan_max_x {
                 let pos = BlockPos::new(bx, by, bz);
                 if !cache.is_pos_loaded(pos)
-                    || is_recent_placed(recent_world_places, pos, now_ms, recent_grace_ms)
+                    || is_recent_placed(
+                        input.recent_world_places,
+                        pos,
+                        input.now_ms,
+                        input.recent_place_grace_ms,
+                    )
                 {
                     continue;
                 }
@@ -2095,8 +2182,52 @@ fn collect_phase_boxes(
                 if state.is_air() {
                     continue;
                 }
+                if state.block_id() == block::LADDER {
+                    let ladder_box = ladder_raycast_box(pos, state, input.protocol);
+                    let in_ladder_slab = start_aabb.intersects(&ladder_box);
+                    let in_col_xz = start_aabb.max_x > bx as f64
+                        && start_aabb.min_x < (bx + 1) as f64
+                        && start_aabb.max_z > bz as f64
+                        && start_aabb.min_z < (bz + 1) as f64;
+                    let to_overlaps_ladder_xz = to_aabb.max_x > ladder_box.min_x + 1e-4
+                        && to_aabb.min_x < ladder_box.max_x - 1e-4
+                        && to_aabb.max_z > ladder_box.min_z + 1e-4
+                        && to_aabb.min_z < ladder_box.max_z - 1e-4;
+                    let swept_min_x = start_aabb.min_x.min(to_aabb.min_x);
+                    let swept_max_x = start_aabb.max_x.max(to_aabb.max_x);
+                    let swept_min_z = start_aabb.min_z.min(to_aabb.min_z);
+                    let swept_max_z = start_aabb.max_z.max(to_aabb.max_z);
+                    let swept_overlaps_ladder_xz = swept_max_x > ladder_box.min_x + 1e-4
+                        && swept_min_x < ladder_box.max_x - 1e-4
+                        && swept_max_z > ladder_box.min_z + 1e-4
+                        && swept_min_z < ladder_box.max_z - 1e-4;
+                    let facing = state.metadata() & 0x07;
+                    let below = cache.get_or_air(BlockPos::new(bx, by - 1, bz));
+                    let above = cache.get_or_air(BlockPos::new(bx, by + 1, bz));
+                    let same_below =
+                        below.block_id() == block::LADDER && (below.metadata() & 0x07) == facing;
+                    let same_above =
+                        above.block_id() == block::LADDER && (above.metadata() & 0x07) == facing;
+                    let in_y_window = start_aabb.max_y >= (by - 1) as f64
+                        && input.prev_loc.y <= (by + 1) as f64 + 1e-4;
+                    let traversing_stacked_shaft = in_col_xz
+                        && !to_overlaps_ladder_xz
+                        && !swept_overlaps_ladder_xz
+                        && in_y_window
+                        && ((same_below && input.to_loc.y >= input.prev_loc.y - 1e-4)
+                            || (same_above && input.to_loc.y <= input.prev_loc.y + 1e-4));
+                    if in_ladder_slab || traversing_stacked_shaft {
+                        continue;
+                    }
+                }
                 scratch.clear();
-                push_block_collision_boxes(pos, state, protocol, get_neighbor, &mut scratch);
+                push_block_collision_boxes(
+                    pos,
+                    state,
+                    input.protocol,
+                    get_neighbor,
+                    &mut scratch,
+                );
                 for &b in scratch.as_slice() {
                     if query.intersects(&b) {
                         out.push(b);
@@ -2145,15 +2276,7 @@ pub fn check_phase_3d_detailed(
     let swept = prev_aabb.expand_coord(dx, dy, dz).expanded(0.05, 0.05, 0.05);
 
     let mut boxes = BoxList::new();
-    collect_phase_boxes(
-        input.cache,
-        swept,
-        input.protocol,
-        input.recent_world_places,
-        input.now_ms,
-        input.recent_place_grace_ms,
-        &mut boxes,
-    );
+    collect_phase_boxes(input, swept, prev_aabb, to_aabb, &mut boxes);
 
     let mut to_has_hits = false;
     let mut any_new_hit = false;
@@ -2583,6 +2706,7 @@ fn evaluate_kb_best(
     kb: &PendingKnockback,
     carried_v: (f64, f64, f64),
     is_explosion: bool,
+    kb_vert_tol: f64,
     actual_dx: f64,
     actual_dy: f64,
     actual_dz: f64,
@@ -2702,7 +2826,7 @@ fn evaluate_kb_best(
     let max_jump_dy = MC_JUMP_VY + 0.1 * f64::from(kb_ctx.jump_amp) + 0.03;
     let ceiling_jump_reset = best.as_ref().is_some_and(|b| {
         b.step.col.collided_ceiling
-            && b.vert_residual <= BASE_RESIDUAL_TOL
+            && b.vert_residual <= kb_vert_tol
             && actual_dy >= -1e-4
             && actual_dy <= max_jump_dy
     }) || (kb_ctx.prev_ceiling
@@ -2849,14 +2973,234 @@ fn record_recently_consumed_kb(
         .push_back((vx, vy, vz, now_ms));
 }
 
+/// Optional state-transition fallback hints evaluated lazily during knockback verification
+/// strictly when the primary pass yields `residual > entry_tol`.
+#[derive(Copy, Clone, Debug, Default)]
+struct KbFallbackOpts {
+    item_use_startup_window: bool,
+    recent_sneak_transition: bool,
+    alt_slip: Option<f64>,
+    in_shallow_or_surface_water: bool,
+}
+
+/// Evaluates `evaluate_kb_best` with `ctx` (`TrigMode::Vanilla`) and lazily falls back to
+/// `TrigMode::OptiFineFastMath` ONLY when `residual > entry_tol`, adopting it strictly if lower.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_kb_best_single_ctx(
+    ctx: &SimContext<'_>,
+    kb: &PendingKnockback,
+    carried_v: (f64, f64, f64),
+    alt_carried_v: Option<(f64, f64, f64)>,
+    is_explosion: bool,
+    kb_vert_tol: f64,
+    entry_tol: f64,
+    actual_dx: f64,
+    actual_dy: f64,
+    actual_dz: f64,
+    attacked_this_tick: bool,
+    allow_web_exit: bool,
+    kind: BaseCandidateKind,
+) -> Option<BestEval> {
+    let mut best = evaluate_kb_best(
+        ctx,
+        kb,
+        carried_v,
+        is_explosion,
+        kb_vert_tol,
+        actual_dx,
+        actual_dy,
+        actual_dz,
+        attacked_this_tick,
+        allow_web_exit,
+        kind,
+    );
+    if let Some(alt_v) = alt_carried_v {
+        if let Some(alt) = evaluate_kb_best(
+            ctx,
+            kb,
+            alt_v,
+            is_explosion,
+            kb_vert_tol,
+            actual_dx,
+            actual_dy,
+            actual_dz,
+            attacked_this_tick,
+            allow_web_exit,
+            kind,
+        ) {
+            if best.as_ref().is_none_or(|cur| alt.residual < cur.residual) {
+                best = Some(alt);
+            }
+        }
+    }
+    if ctx.trig_mode == TrigMode::Vanilla
+        && best.as_ref().is_none_or(|cur| cur.residual > entry_tol)
+    {
+        let fast_ctx = SimContext {
+            trig_mode: TrigMode::OptiFineFastMath,
+            ..*ctx
+        };
+        if let Some(fb) = evaluate_kb_best(
+            &fast_ctx,
+            kb,
+            carried_v,
+            is_explosion,
+            kb_vert_tol,
+            actual_dx,
+            actual_dy,
+            actual_dz,
+            attacked_this_tick,
+            allow_web_exit,
+            kind,
+        ) {
+            if best.as_ref().is_none_or(|cur| fb.residual < cur.residual) {
+                best = Some(fb);
+            }
+        }
+        if let Some(alt_v) = alt_carried_v {
+            if let Some(fb) = evaluate_kb_best(
+                &fast_ctx,
+                kb,
+                alt_v,
+                is_explosion,
+                kb_vert_tol,
+                actual_dx,
+                actual_dy,
+                actual_dz,
+                attacked_this_tick,
+                allow_web_exit,
+                kind,
+            ) {
+                if best.as_ref().is_none_or(|cur| fb.residual < cur.residual) {
+                    best = Some(fb);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Evaluates `evaluate_kb_best` with `ctx` (`TrigMode::Vanilla`) and lazily falls back to
+/// `TrigMode::OptiFineFastMath` plus state-transition fallback contexts (`using_item_active`,
+/// `sneaking` toggle, `alt_slip`, shallow/surface `in_water`, and `1.14+` `X->Z` collision order)
+/// ONLY when `residual > entry_tol`, adopting a retry strictly if its residual is lower.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_kb_best_dual_trig(
+    ctx: &SimContext<'_>,
+    kb: &PendingKnockback,
+    carried_v: (f64, f64, f64),
+    alt_carried_v: Option<(f64, f64, f64)>,
+    is_explosion: bool,
+    kb_vert_tol: f64,
+    entry_tol: f64,
+    fallbacks: KbFallbackOpts,
+    actual_dx: f64,
+    actual_dy: f64,
+    actual_dz: f64,
+    attacked_this_tick: bool,
+    allow_web_exit: bool,
+    kind: BaseCandidateKind,
+) -> Option<BestEval> {
+    let mut best = evaluate_kb_best_single_ctx(
+        ctx,
+        kb,
+        carried_v,
+        alt_carried_v,
+        is_explosion,
+        kb_vert_tol,
+        entry_tol,
+        actual_dx,
+        actual_dy,
+        actual_dz,
+        attacked_this_tick,
+        allow_web_exit,
+        kind,
+    );
+
+    if best.as_ref().is_none_or(|cur| cur.residual > entry_tol) {
+        let mut try_fallback = |fb_ctx: &SimContext<'_>| {
+            if best.as_ref().is_some_and(|cur| cur.residual <= entry_tol) {
+                return;
+            }
+            if let Some(fb) = evaluate_kb_best_single_ctx(
+                fb_ctx,
+                kb,
+                carried_v,
+                alt_carried_v,
+                is_explosion,
+                kb_vert_tol,
+                entry_tol,
+                actual_dx,
+                actual_dy,
+                actual_dz,
+                attacked_this_tick,
+                allow_web_exit,
+                kind,
+            ) {
+                if best.as_ref().is_none_or(|cur| fb.residual < cur.residual) {
+                    best = Some(fb);
+                }
+            }
+        };
+
+        // 1. 1.8.9 block-hit / item-use startup window (`0.2x` input scaling).
+        if fallbacks.item_use_startup_window && !ctx.using_item_active {
+            let use_ctx = SimContext {
+                using_item_active: true,
+                ..*ctx
+            };
+            try_fallback(&use_ctx);
+        }
+        // 2. Recent sneak-toggle transition (`0.3x` / `1.0x` 1-tick packet-order flip).
+        if fallbacks.recent_sneak_transition {
+            let sneak_ctx = SimContext {
+                sneaking: !ctx.sneaking,
+                ..*ctx
+            };
+            try_fallback(&sneak_ctx);
+        }
+        // 3. Alternate edge-block slipperiness (`< 1.20` corner vs center slip).
+        if let Some(alt_slip) = fallbacks.alt_slip {
+            if (alt_slip - ctx.pre_slip).abs() > 1e-4 {
+                let slip_ctx = SimContext {
+                    pre_slip: alt_slip,
+                    ..*ctx
+                };
+                try_fallback(&slip_ctx);
+            }
+        }
+        // 4. Shallow / surface water transition (`in_water = true`).
+        if fallbacks.in_shallow_or_surface_water && !ctx.medium.in_water {
+            let mut water_med = ctx.medium;
+            water_med.in_water = true;
+            let water_ctx = SimContext {
+                medium: water_med,
+                ..*ctx
+            };
+            try_fallback(&water_ctx);
+        }
+        // 5. MC 1.14+ corner axis-order fallback (`X -> Z` instead of `Z -> X`).
+        if ctx.protocol >= PROTOCOL_1_14 && !ctx.x_first_collision {
+            let xz_ctx = SimContext {
+                x_first_collision: true,
+                ..*ctx
+            };
+            try_fallback(&xz_ctx);
+        }
+    }
+
+    best
+}
+
 /// Evaluates due knockbacks (`confirmed_kbs` first, then `pending_knockbacks`) against actual
-/// 3D collision-resolved motion. Returns `(matched_kb_idx, best_kb_eval, velocity_finding)`.
+/// 3D collision-resolved motion. Returns `(matched_kb_idx, best_kb_eval, velocity_finding, micro_kb_consumed)`.
 #[allow(clippy::too_many_arguments)]
 fn verify_knockbacks(
     player: &mut PlayerCheckData,
     ctx: &SimContext<'_>,
     carried_v: (f64, f64, f64),
     has_explosion: bool,
+    fallbacks: KbFallbackOpts,
     actual_dx: f64,
     actual_dy: f64,
     actual_dz: f64,
@@ -2865,7 +3209,7 @@ fn verify_knockbacks(
     had_003_uncertainty: bool,
     entity_push_active: bool,
     now_ms: u64,
-) -> (Option<usize>, Option<BestEval>, Option<MovementViolationKind>) {
+) -> (Option<usize>, Option<BestEval>, Option<MovementViolationKind>, bool) {
     let kb_vert_tol = KB_RESIDUAL_TOL
         + if had_003_uncertainty {
             MC_UNCERTAINTY_003
@@ -2918,11 +3262,15 @@ fn verify_knockbacks(
                     is_explosion: true,
                     ..player.confirmed_kbs[expl_indices[0]].clone()
                 };
-                let mut comb_eval = evaluate_kb_best(
+                let comb_eval = evaluate_kb_best_dual_trig(
                     ctx,
                     &combined_kb,
                     carried_v,
+                    Some(player.velocity),
                     true,
+                    kb_vert_tol,
+                    match_tol,
+                    fallbacks,
                     actual_dx,
                     actual_dy,
                     actual_dz,
@@ -2930,25 +3278,6 @@ fn verify_knockbacks(
                     allow_web_exit,
                     BaseCandidateKind::ConfirmedKb(0),
                 );
-                if let Some(alt) = evaluate_kb_best(
-                    ctx,
-                    &combined_kb,
-                    player.velocity,
-                    true,
-                    actual_dx,
-                    actual_dy,
-                    actual_dz,
-                    attacked_this_tick,
-                    allow_web_exit,
-                    BaseCandidateKind::ConfirmedKb(0),
-                ) {
-                    if comb_eval
-                        .as_ref()
-                        .is_none_or(|cur| alt.residual < cur.residual)
-                    {
-                        comb_eval = Some(alt);
-                    }
-                }
                 if let Some(eval) = comb_eval {
                     let wall_blocked_ok = eval.step.col.collided_horizontally
                         && eval.horiz_residual <= 0.06
@@ -2966,25 +3295,36 @@ fn verify_knockbacks(
                 for &rm_idx in expl_indices[..=best_k].iter().rev() {
                     player.confirmed_kbs.remove(rm_idx);
                 }
-                player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.5).max(0.0);
-                return (Some(0), Some(eval), None);
+                if eval.residual <= match_tol {
+                    player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
+                }
+                return (Some(0), Some(eval), None, false);
             }
         }
 
         // 1b. Per-entry evaluation with deferred removal and superseded older KB cleanup.
         let mut remove_indices = [false; 8];
-        let mut matched: Option<(usize, BestEval, bool)> = None;
+        let mut matched: Option<(usize, BestEval, bool, bool)> = None;
+        let mut micro_matched: Option<(usize, BestEval, bool, Option<MovementViolationKind>)> = None;
         let mut expired_violation: Option<MovementViolationKind> = None;
 
         for (idx, remove_slot) in remove_indices.iter_mut().enumerate().take(check_len) {
             let kb = player.confirmed_kbs[idx].clone();
             let entry_is_expl = kb.is_explosion || has_explosion;
             let entry_tol = if entry_is_expl { match_tol } else { kb_tol };
-            let mut eval_opt = evaluate_kb_best(
+            let eval_opt = evaluate_kb_best_dual_trig(
                 ctx,
                 &kb,
                 carried_v,
+                if entry_is_expl {
+                    Some(player.velocity)
+                } else {
+                    None
+                },
                 entry_is_expl,
+                kb_vert_tol,
+                entry_tol,
+                fallbacks,
                 actual_dx,
                 actual_dy,
                 actual_dz,
@@ -2992,27 +3332,6 @@ fn verify_knockbacks(
                 allow_web_exit,
                 BaseCandidateKind::ConfirmedKb(idx),
             );
-            if entry_is_expl {
-                if let Some(alt) = evaluate_kb_best(
-                    ctx,
-                    &kb,
-                    player.velocity,
-                    true,
-                    actual_dx,
-                    actual_dy,
-                    actual_dz,
-                    attacked_this_tick,
-                    allow_web_exit,
-                    BaseCandidateKind::ConfirmedKb(idx),
-                ) {
-                    if eval_opt
-                        .as_ref()
-                        .is_none_or(|cur| alt.residual < cur.residual)
-                    {
-                        eval_opt = Some(alt);
-                    }
-                }
-            }
             let Some(eval) = eval_opt else {
                 continue;
             };
@@ -3029,24 +3348,67 @@ fn verify_knockbacks(
                 && eval.vert_residual <= entry_tol;
             let full_kb_taken = kb.expected_horiz > 0.15
                 && (!is_normal_ground_jump || entry_is_expl)
-                && horiz_proj >= kb.expected_horiz * 0.95
-                && (entry_is_expl || horiz_proj <= kb.expected_horiz * 1.20)
+                && horiz_proj >= kb.expected_horiz * 0.99
+                && (entry_is_expl
+                    || horiz_proj <= kb.expected_horiz * 1.20
+                    || eval.horiz_residual <= 0.02)
                 && eval.vert_residual <= entry_tol;
 
             if eval.residual <= entry_tol || wall_blocked_ok || full_kb_taken {
                 *remove_slot = true;
-                matched = Some((idx, eval, entry_is_expl));
+                matched = Some((idx, eval, entry_is_expl, eval.residual <= entry_tol));
                 break;
             }
 
             // Check if vertical KB clearly arrived (`dy` matches KB and is not a normal 0.42 ground jump)
-            // while horizontal KB was tampered with (e.g. 20% horizontal AntiKB).
+            // while horizontal KB was tampered with (blatant horizontal AntiKB OR 88%–98% Micro-AntiKB).
             let vert_confirmed_horiz_tamper = !entry_is_expl
+                && !ctx.medium.in_web
                 && kb.vy > 0.15
                 && kb.expected_horiz > 0.15
                 && !is_normal_ground_jump
                 && eval.vert_residual <= kb_vert_tol
-                && eval.horiz_residual > kb_tol;
+                && eval.horiz_residual > kb_tol
+                && horiz_proj < kb.expected_horiz * 0.99;
+            let horiz_ratio = horiz_proj / kb.expected_horiz.max(1e-6);
+            let is_blatant_horiz_tamper = vert_confirmed_horiz_tamper
+                && (horiz_proj < kb.expected_horiz * 0.88 || eval.horiz_residual >= 0.04);
+            let is_micro_antikb = vert_confirmed_horiz_tamper
+                && !is_blatant_horiz_tamper
+                && (0.88..0.99).contains(&horiz_ratio);
+
+            if is_micro_antikb {
+                *remove_slot = true;
+                let exp_h = (eval.step.col.dx * eval.step.col.dx
+                    + eval.step.col.dz * eval.step.col.dz)
+                    .sqrt();
+                let exp_y = eval.step.col.dy.abs();
+                let mut micro_violation = None;
+                if exp_h > 0.08 || exp_y > 0.08 {
+                    let ratio = horiz_ratio.clamp(0.0, 1.0);
+                    player.velocity_pred_buffer += ((1.0 - ratio).max(0.02) * 15.0).clamp(0.6, 1.5);
+                    if player.velocity_pred_buffer >= 2.5 {
+                        let buf_now = player.velocity_pred_buffer;
+                        player.velocity_pred_buffer = (player.velocity_pred_buffer - 1.5).max(0.0);
+                        micro_violation = Some(MovementViolationKind::Velocity {
+                            subcheck: "MicroAntiKB",
+                            detail_en: format!(
+                                "Velocity (MicroAntiKB ratio={:.1}%, h_res={:.3}, buf={buf_now:.2})",
+                                ratio * 100.0,
+                                eval.horiz_residual
+                            ),
+                            detail_zh: format!(
+                                "微量抗击退 MicroAntiKB (比例={:.1}%, 水平={:.3}, 缓冲={buf_now:.2})",
+                                ratio * 100.0,
+                                eval.horiz_residual
+                            ),
+                            vl_weight: 1.5,
+                        });
+                    }
+                }
+                micro_matched = Some((idx, eval, entry_is_expl, micro_violation));
+                break;
+            }
 
             let due_ticks = kb.max_wait_ticks.clamp(2, 4);
             let elapsed = kb.ticks_elapsed.saturating_add(1);
@@ -3085,7 +3447,7 @@ fn verify_knockbacks(
             }
         }
 
-        if let Some((m_idx, eval, matched_is_expl)) = matched {
+        if let Some((m_idx, eval, matched_is_expl, exact_match)) = matched {
             // Vanilla `EntityVelocity` overwrites `motionX/Y/Z`: clear superseded older
             // non-explosion entries `0..m_idx` when a newer non-explosion KB matches.
             if !matched_is_expl {
@@ -3100,8 +3462,26 @@ fn verify_knockbacks(
                     player.confirmed_kbs.remove(idx);
                 }
             }
-            player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.5).max(0.0);
-            return (Some(m_idx), Some(eval), None);
+            if exact_match {
+                player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
+            }
+            return (Some(m_idx), Some(eval), None, false);
+        }
+
+        if let Some((m_idx, eval, matched_is_expl, micro_violation)) = micro_matched {
+            if !matched_is_expl {
+                for (prev_idx, rm_slot) in remove_indices.iter_mut().enumerate().take(m_idx) {
+                    if !player.confirmed_kbs[prev_idx].is_explosion {
+                        *rm_slot = true;
+                    }
+                }
+            }
+            for idx in (0..check_len).rev() {
+                if remove_indices[idx] {
+                    player.confirmed_kbs.remove(idx);
+                }
+            }
+            return (Some(m_idx), Some(eval), micro_violation, true);
         }
 
         for idx in (0..check_len).rev() {
@@ -3112,12 +3492,12 @@ fn verify_knockbacks(
         if expired_violation.is_some() {
             player.velocity_pred_buffer += 1.0;
         }
-        return (None, None, expired_violation);
+        return (None, None, expired_violation, false);
     }
 
     // 2. Non-transaction fallback (`pending_knockbacks` arrival window).
     if player.pending_knockbacks.is_empty() {
-        return (None, None, None);
+        return (None, None, None, false);
     }
 
     let any_pending_expl =
@@ -3127,7 +3507,8 @@ fn verify_knockbacks(
     } else {
         kb_tol
     };
-    let mut matched: Option<(usize, BestEval)> = None;
+    let mut matched: Option<(usize, BestEval, bool)> = None;
+    let mut micro_matched: Option<(usize, BestEval, Option<MovementViolationKind>)> = None;
     let mut expired_violation: Option<MovementViolationKind> = None;
     let mut remove_indices = [false; 8];
     let check_len = player.pending_knockbacks.len().min(8);
@@ -3150,11 +3531,15 @@ fn verify_knockbacks(
             is_explosion: true,
             ..player.pending_knockbacks[0].clone()
         };
-        let mut comb_eval = evaluate_kb_best(
+        let comb_eval = evaluate_kb_best_dual_trig(
             ctx,
             &combined_kb,
             carried_v,
+            Some(player.velocity),
             true,
+            kb_vert_tol,
+            match_tol,
+            fallbacks,
             actual_dx,
             actual_dy,
             actual_dz,
@@ -3162,22 +3547,6 @@ fn verify_knockbacks(
             allow_web_exit,
             BaseCandidateKind::PendingKb(0),
         );
-        if let Some(alt) = evaluate_kb_best(
-            ctx,
-            &combined_kb,
-            player.velocity,
-            true,
-            actual_dx,
-            actual_dy,
-            actual_dz,
-            attacked_this_tick,
-            allow_web_exit,
-            BaseCandidateKind::PendingKb(0),
-        ) {
-            if comb_eval.as_ref().is_none_or(|cur| alt.residual < cur.residual) {
-                comb_eval = Some(alt);
-            }
-        }
         if let Some(eval) = comb_eval {
             if eval.residual <= match_tol {
                 let mut consumed = [(0.0_f64, 0.0_f64, 0.0_f64); 8];
@@ -3191,8 +3560,8 @@ fn verify_knockbacks(
                 for &(vx, vy, vz) in &consumed[..consumed_len] {
                     record_recently_consumed_kb(player, vx, vy, vz, now_ms);
                 }
-                player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.5).max(0.0);
-                return (Some(0), Some(eval), None);
+                player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
+                return (Some(0), Some(eval), None, false);
             }
         }
     }
@@ -3201,11 +3570,22 @@ fn verify_knockbacks(
         let kb = player.pending_knockbacks[idx].clone();
         let entry_is_expl = kb.is_explosion || has_explosion;
         let entry_tol = if entry_is_expl { match_tol } else { kb_tol };
-        let mut eval_opt = evaluate_kb_best(
+        // For additive explosions, ALWAYS also evaluate against raw previous-tick `player.velocity`
+        // and prefer the tighter residual (absorbs 1-tick gravity arrival ambiguity when falling into
+        // a fireball/TNT without poisoning next tick's `next_vy`).
+        let eval_opt = evaluate_kb_best_dual_trig(
             ctx,
             &kb,
             carried_v,
+            if entry_is_expl {
+                Some(player.velocity)
+            } else {
+                None
+            },
             entry_is_expl,
+            kb_vert_tol,
+            entry_tol,
+            fallbacks,
             actual_dx,
             actual_dy,
             actual_dz,
@@ -3213,30 +3593,6 @@ fn verify_knockbacks(
             allow_web_exit,
             BaseCandidateKind::PendingKb(idx),
         );
-        // For additive explosions, ALWAYS also evaluate against raw previous-tick `player.velocity`
-        // and prefer the tighter residual (absorbs 1-tick gravity arrival ambiguity when falling into
-        // a fireball/TNT without poisoning next tick's `next_vy`).
-        if entry_is_expl {
-            if let Some(alt) = evaluate_kb_best(
-                ctx,
-                &kb,
-                player.velocity,
-                true,
-                actual_dx,
-                actual_dy,
-                actual_dz,
-                attacked_this_tick,
-                allow_web_exit,
-                BaseCandidateKind::PendingKb(idx),
-            ) {
-                if eval_opt
-                    .as_ref()
-                    .is_none_or(|cur| alt.residual < cur.residual)
-                {
-                    eval_opt = Some(alt);
-                }
-            }
-        }
         let Some(eval) = eval_opt else {
             continue;
         };
@@ -3250,15 +3606,16 @@ fn verify_knockbacks(
             && is_normal_ground_jump
             && (actual_dy - kb.vy).abs() > 0.005
             && {
+                let normal_cand = BaseVelCandidate {
+                    vx: carried_v.0,
+                    vy: carried_v.1,
+                    vz: carried_v.2,
+                    kind: BaseCandidateKind::Normal,
+                };
                 let mut normal_best: Option<BestEval> = None;
                 search_inputs_for_base(
                     ctx,
-                    BaseVelCandidate {
-                        vx: carried_v.0,
-                        vy: carried_v.1,
-                        vz: carried_v.2,
-                        kind: BaseCandidateKind::Normal,
-                    },
+                    normal_cand,
                     actual_dx,
                     actual_dy,
                     actual_dz,
@@ -3267,10 +3624,31 @@ fn verify_knockbacks(
                     allow_web_exit,
                     &mut normal_best,
                 );
+                if ctx.trig_mode == TrigMode::Vanilla
+                    && normal_best
+                        .as_ref()
+                        .is_none_or(|nb| nb.residual > BASE_RESIDUAL_TOL)
+                {
+                    let fast_ctx = SimContext {
+                        trig_mode: TrigMode::OptiFineFastMath,
+                        ..*ctx
+                    };
+                    search_inputs_for_base(
+                        &fast_ctx,
+                        normal_cand,
+                        actual_dx,
+                        actual_dy,
+                        actual_dz,
+                        attacked_this_tick,
+                        false,
+                        allow_web_exit,
+                        &mut normal_best,
+                    );
+                }
                 normal_best.is_some_and(|nb| nb.residual <= BASE_RESIDUAL_TOL)
             };
 
-        // Horizontal projection along expected KB vector: taking >= 95% of expected KB is NEVER AntiKB,
+        // Horizontal projection along expected KB vector: taking >= 99% of expected KB is NEVER AntiKB,
         // EXCEPT never pop an undelivered pending KB during a normal pre-KB ground sprint-jump.
         let horiz_proj = if kb.expected_horiz > 1e-6 {
             (actual_dx * kb.vx + actual_dz * kb.vz) / kb.expected_horiz
@@ -3284,13 +3662,15 @@ fn verify_knockbacks(
             && !is_normal_ground_jump
             && !player.tx_tracker.is_active()
             && kb.expected_horiz >= 0.35
-            && horiz_proj >= kb.expected_horiz * 0.85
-            && eval.horiz_residual <= 0.055
+            && horiz_proj >= kb.expected_horiz * 0.94
+            && eval.horiz_residual <= 0.025
             && eval.vert_residual <= entry_tol;
         let full_kb_taken = kb.expected_horiz > 0.15
             && (!is_normal_ground_jump || entry_is_expl)
-            && horiz_proj >= kb.expected_horiz * 0.95
-            && (entry_is_expl || horiz_proj <= kb.expected_horiz * 1.20)
+            && horiz_proj >= kb.expected_horiz * 0.99
+            && (entry_is_expl
+                || horiz_proj <= kb.expected_horiz * 1.20
+                || eval.horiz_residual <= 0.02)
             && eval.vert_residual <= entry_tol;
 
         if !pre_kb_normal_jump
@@ -3300,21 +3680,61 @@ fn verify_knockbacks(
                 || full_kb_taken)
         {
             *remove_slot = true;
-            matched = Some((idx, eval));
+            matched = Some((idx, eval, eval.residual <= entry_tol));
             // Consume at most ONE pending KB per tick so consecutive identical explosions
             // (e.g. double TNT on tick T and tick T+1) are not both erased on tick T.
             break;
         }
 
-        // Immediate detection if vertical KB arrived on this tick (not a 0.42 ground jump)
-        // while horizontal velocity was reduced by >= ~15–20%.
+        // Immediate detection / Micro-AntiKB buffering if vertical KB arrived on this tick
+        // (not a 0.42 ground jump) while horizontal velocity was reduced below 95%.
         let vert_confirmed_horiz_tamper = !entry_is_expl
+            && !ctx.medium.in_web
             && kb.vy > 0.15
             && kb.expected_horiz > 0.15
             && !is_normal_ground_jump
             && eval.vert_residual <= kb_vert_tol
             && eval.horiz_residual > kb_tol
-            && horiz_proj < kb.expected_horiz * 0.90;
+            && horiz_proj < kb.expected_horiz * 0.95;
+        let horiz_ratio = horiz_proj / kb.expected_horiz.max(1e-6);
+        let is_blatant_horiz_tamper = vert_confirmed_horiz_tamper
+            && (horiz_proj < kb.expected_horiz * 0.88 || eval.horiz_residual >= 0.04);
+        let is_micro_antikb = vert_confirmed_horiz_tamper
+            && !is_blatant_horiz_tamper
+            && (0.88..0.99).contains(&horiz_ratio);
+
+        if is_micro_antikb {
+            *remove_slot = true;
+            let exp_h = (eval.step.col.dx * eval.step.col.dx
+                + eval.step.col.dz * eval.step.col.dz)
+                .sqrt();
+            let exp_y = eval.step.col.dy.abs();
+            let mut micro_violation = None;
+            if exp_h > 0.08 || exp_y > 0.08 {
+                let ratio = horiz_ratio.clamp(0.0, 1.0);
+                player.velocity_pred_buffer += ((1.0 - ratio).max(0.02) * 15.0).clamp(0.6, 1.5);
+                if player.velocity_pred_buffer >= 2.5 {
+                    let buf_now = player.velocity_pred_buffer;
+                    player.velocity_pred_buffer = (player.velocity_pred_buffer - 1.5).max(0.0);
+                    micro_violation = Some(MovementViolationKind::Velocity {
+                        subcheck: "MicroAntiKB",
+                        detail_en: format!(
+                            "Velocity (MicroAntiKB ratio={:.1}%, h_res={:.3}, buf={buf_now:.2})",
+                            ratio * 100.0,
+                            eval.horiz_residual
+                        ),
+                        detail_zh: format!(
+                            "微量抗击退 MicroAntiKB (比例={:.1}%, 水平={:.3}, 缓冲={buf_now:.2})",
+                            ratio * 100.0,
+                            eval.horiz_residual
+                        ),
+                        vl_weight: 1.5,
+                    });
+                }
+            }
+            micro_matched = Some((idx, eval, micro_violation));
+            break;
+        }
 
         let elapsed = kb.ticks_elapsed.saturating_add(1);
         if vert_confirmed_horiz_tamper || elapsed >= kb.max_wait_ticks.max(1) {
@@ -3368,15 +3788,21 @@ fn verify_knockbacks(
         }
     }
 
-    if let Some((idx, eval)) = matched {
-        player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.5).max(0.0);
-        return (Some(idx), Some(eval), None);
+    if let Some((idx, eval, exact_match)) = matched {
+        if exact_match {
+            player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
+        }
+        return (Some(idx), Some(eval), None, false);
+    }
+
+    if let Some((idx, eval, micro_violation)) = micro_matched {
+        return (Some(idx), Some(eval), micro_violation, true);
     }
 
     if expired_violation.is_some() {
         player.velocity_pred_buffer += 1.0;
     }
-    (None, None, expired_violation)
+    (None, None, expired_violation, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -3395,7 +3821,10 @@ pub fn predict_movement_tick(
     if !location_is_valid(&input.prev_loc) || !location_is_valid(&input.to_loc) {
         player.pending_attack_slowdown = false;
         player.was_sprinting_on_attack = false;
+        player.must_attack_slow = false;
         player.same_tick_attack_count = 0;
+        player.attack_kb_enchant_level = 0;
+        player.pred_sneak_clamped = false;
         return MovementPredictionOutput {
             best_residual: 0.0,
             best_horiz_residual: 0.0,
@@ -3471,7 +3900,10 @@ pub fn predict_movement_tick(
         player.last_pre_col_vy = 0.0;
         player.pending_attack_slowdown = false;
         player.was_sprinting_on_attack = false;
+        player.must_attack_slow = false;
         player.same_tick_attack_count = 0;
+        player.attack_kb_enchant_level = 0;
+        player.pred_sneak_clamped = false;
         player.pred_prev_sprinting = player.sprinting;
         if player.sprinting {
             player.last_sprinted_tick = cur_tick.max(1);
@@ -3563,38 +3995,14 @@ pub fn predict_movement_tick(
         input.protocol
     };
 
-    let mut raw_boxes = BoxList::new();
-    collect_collision_boxes(input.cache, query_aabb, box_protocol, &mut raw_boxes);
-    append_ladder_collision_boxes(
+    let mut boxes = BoxList::new();
+    collect_movement_boxes(
         input.cache,
         query_aabb,
         start_aabb,
-        input.protocol,
-        &mut raw_boxes,
+        box_protocol,
+        &mut boxes,
     );
-    // Filter out sealed interior sub-boxes of partial multi-box blocks (e.g., an upside-down
-    // stair's lower half `[0..0.5]` completely capped by its intersecting top slab `[0.5..1.0]`)
-    // so hovering inside the top slab NEVER gains phantom ground support at `y = +0.5`, while
-    // never removing real full-cube floor blocks beneath a newly placed block.
-    let mut boxes = BoxList::new();
-    let raw_slice = raw_boxes.as_slice();
-    for (i, &b_low) in raw_slice.iter().enumerate() {
-        let low_is_subbox = (b_low.max_y - b_low.min_y) < 0.99;
-        let sealed_under_intersecting_cap = low_is_subbox
-            && raw_slice.iter().enumerate().any(|(j, b_up)| {
-                i != j
-                    && (b_up.max_y - b_up.min_y) < 0.99
-                    && (b_up.min_y - b_low.max_y).abs() < 1e-7
-                    && b_up.min_x <= b_low.min_x + 1e-7
-                    && b_up.max_x >= b_low.max_x - 1e-7
-                    && b_up.min_z <= b_low.min_z + 1e-7
-                    && b_up.max_z >= b_low.max_z - 1e-7
-                    && start_aabb.intersects(b_up)
-            });
-        if !sealed_under_intersecting_cap {
-            boxes.push(b_low);
-        }
-    }
 
     let had_packet_003 =
         player.pred_uncertainty_003 || !input.has_position || player.prev_packet_had_no_position;
@@ -3620,12 +4028,16 @@ pub fn predict_movement_tick(
     } else {
         0
     };
-    let sprint_attack_pending = player.pending_attack_slowdown;
-    let attacked_this_tick = sprint_attack_pending
-        || (input.current_tick > 0 && player.last_attack_client_tick == input.current_tick);
-    let attacked_recently_for_kb = attacked_this_tick
-        || (input.current_tick > 0
-            && player.last_attack_client_tick.abs_diff(input.current_tick) <= 1);
+    // Strict vanilla 1.8.9 `0.6x` slowdown rule: applies ONLY when sprinting on attack OR holding
+    // Knockback-enchanted item (`attack_kb_enchant_level > 0`), never on bare non-sprinting clicks.
+    let can_attack_slow = player.pending_attack_slowdown
+        || player.was_sprinting_on_attack
+        || player.attack_kb_enchant_level > 0
+        || player.must_attack_slow;
+    let can_attack_slow_for_kb = can_attack_slow
+        || (input.current_tick > 1
+            && player.last_attack_client_tick + 1 == input.current_tick
+            && player.pred_prev_sprinting);
     let allow_web_exit = !medium.in_web && player.pred_was_in_web;
     let has_explosion = input.pending_explosion_kb.is_some()
         || player.pending_vertical_kbs.iter().any(|v| v.is_additive);
@@ -3684,7 +4096,10 @@ pub fn predict_movement_tick(
             player.last_pre_col_vy = if vy0 < -0.01 { vy0 } else { 0.0 };
             player.pending_attack_slowdown = false;
             player.was_sprinting_on_attack = false;
+            player.must_attack_slow = false;
             player.same_tick_attack_count = 0;
+            player.attack_kb_enchant_level = 0;
+            player.pred_sneak_clamped = false;
             player.pred_prev_sprinting = player.sprinting;
             if player.sprinting {
                 player.last_sprinted_tick = cur_tick.max(1);
@@ -3757,7 +4172,10 @@ pub fn predict_movement_tick(
             player.last_pre_col_vy = 0.0;
             player.pending_attack_slowdown = false;
             player.was_sprinting_on_attack = false;
+            player.must_attack_slow = false;
             player.same_tick_attack_count = 0;
+            player.attack_kb_enchant_level = 0;
+            player.pred_sneak_clamped = false;
             player.pred_prev_sprinting = player.sprinting;
             if player.sprinting {
                 player.last_sprinted_tick = cur_tick.max(1);
@@ -3802,13 +4220,16 @@ pub fn predict_movement_tick(
 
     let in_combat = player.last_attack_ms > 0
         && input.now_ms.saturating_sub(player.last_attack_ms) <= 2_500;
+    let recent_bridging = player.last_bridge_place_ms > 0
+        && input.now_ms.saturating_sub(player.last_bridge_place_ms) <= 2_000;
     let recent_sprint_for_jump = player.sprinting
         || player.was_sprinting_on_attack
         || (player.last_sprinted_tick > 0
             && cur_tick.saturating_sub(player.last_sprinted_tick) <= 2);
-    let allow_double_attack_slow =
-        player.same_tick_attack_count >= 2 && input.protocol < PROTOCOL_1_9;
-    let sim_ctx = SimContext {
+    let allow_double_attack_slow = player.attack_kb_enchant_level > 0
+        && player.same_tick_attack_count >= 2
+        && input.protocol < PROTOCOL_1_9;
+    let mut sim_ctx = SimContext {
         start_aabb,
         medium,
         was_on_ground,
@@ -3829,10 +4250,24 @@ pub fn predict_movement_tick(
         pitch: input.to_loc.pitch,
         step_height: input.step_height,
         protocol: input.protocol,
+        x_first_collision: false,
+        trig_mode: TrigMode::Vanilla,
         require_sprinting_for_sprint_jump: false,
-        allow_analog_fallback: !in_combat,
+        allow_analog_fallback: !in_combat && !recent_bridging,
         boxes: boxes.as_slice(),
         cache: input.cache,
+    };
+
+    let item_use_startup_window = player.using_item
+        || (player.using_item_since_ms > 0
+            && input.now_ms.saturating_sub(player.using_item_since_ms) <= 150);
+    let recent_sneak_transition = player.prev_sneaking_changed_ms > 0
+        && input.now_ms.saturating_sub(player.prev_sneaking_changed_ms) <= 150;
+    let kb_fallbacks = KbFallbackOpts {
+        item_use_startup_window,
+        recent_sneak_transition,
+        alt_slip: pre_surface.alt_slip,
+        in_shallow_or_surface_water: medium.in_shallow_or_surface_water,
     };
 
     let mut findings: Vec<MovementViolationKind> = Vec::new();
@@ -3874,15 +4309,16 @@ pub fn predict_movement_tick(
     }
 
     // 2. Strict Prediction-Based AntiKB / Velocity verification.
-    let (matched_kb_idx, matched_kb_eval, vel_finding) = verify_knockbacks(
+    let (matched_kb_idx, matched_kb_eval, vel_finding, micro_kb_consumed) = verify_knockbacks(
         player,
         &sim_ctx,
         (vx0, vy0, vz0),
         has_explosion,
+        kb_fallbacks,
         actual_dx,
         actual_dy,
         actual_dz,
-        attacked_recently_for_kb,
+        can_attack_slow_for_kb,
         allow_web_exit,
         had_packet_003,
         entity_push_active,
@@ -3901,6 +4337,18 @@ pub fn predict_movement_tick(
         vz: vz0,
         kind: BaseCandidateKind::Normal,
     });
+
+    // If the previous tick was clamped by `apply_sneak_edge_clamp`, also allow zeroed
+    // horizontal base velocity `(0, vy0, 0)` so stepping off a sneak-clamped bridge edge onto a
+    // newly placed block never triggers `Speed (Prediction)`.
+    if player.pred_sneak_clamped && (vx0 != 0.0 || vz0 != 0.0) {
+        base_list.push(BaseVelCandidate {
+            vx: 0.0,
+            vy: vy0,
+            vz: 0.0,
+            kind: BaseCandidateKind::Normal,
+        });
+    }
 
     if !player.pred_initialized {
         if vx0 != 0.0 || vz0 != 0.0 {
@@ -4190,10 +4638,22 @@ pub fn predict_movement_tick(
         }
     }
 
-    // Water / Lava shoreline jump candidate after horizontal collision OR adjacent shoreline wall.
+    // Water / Lava shoreline jump candidate after horizontal collision OR adjacent shoreline wall
+    // (also checking `0.35` below feet on the single liquid-to-air exit tick when ascending out of
+    // a pool over a shoreline ledge whose top is just below `start_aabb.min_y`).
+    let exited_liquid_over_ledge = !medium.in_water
+        && !medium.in_lava
+        && (player.pred_was_in_water || player.pred_was_in_lava)
+        && player.velocity.1 > 0.05
+        && has_adjacent_solid_wall(
+            input.cache,
+            start_aabb.offset(0.0, -0.35, 0.0),
+            input.protocol,
+        );
     if (medium.in_water || medium.in_lava || player.pred_was_in_water || player.pred_was_in_lava)
         && (player.pred_collided_horizontally
-            || has_adjacent_solid_wall(input.cache, start_aabb, input.protocol))
+            || has_adjacent_solid_wall(input.cache, start_aabb, input.protocol)
+            || exited_liquid_over_ledge)
     {
         base_list.push(BaseVelCandidate {
             vx: vx0,
@@ -4378,7 +4838,7 @@ pub fn predict_movement_tick(
         });
     }
 
-    // 4. Run brute-force legal input-space search across all base candidates.
+    // 4. Run brute-force legal input-space search across all base candidates (`TrigMode::Vanilla`).
     let mut best: Option<BestEval> = matched_kb_eval;
     for &base in base_list.as_slice() {
         search_inputs_for_base(
@@ -4387,11 +4847,42 @@ pub fn predict_movement_tick(
             actual_dx,
             actual_dy,
             actual_dz,
-            attacked_this_tick,
+            can_attack_slow,
             false,
             allow_web_exit,
             &mut best,
         );
+    }
+
+    // 4-fastmath. Lazy second pass for OptiFine 1.8.9 HD U 4,096-entry FastMath LUT:
+    // zero overhead on standard Vanilla clients (only runs when Vanilla residual > BASE_RESIDUAL_TOL)
+    // and adopted strictly if FastMath yields a lower residual.
+    if best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL) {
+        let fast_ctx = SimContext {
+            trig_mode: TrigMode::OptiFineFastMath,
+            ..sim_ctx
+        };
+        let prev_res = best.as_ref().map_or(f64::INFINITY, |b| b.residual);
+        let mut fast_best: Option<BestEval> = None;
+        for &base in base_list.as_slice() {
+            search_inputs_for_base(
+                &fast_ctx,
+                base,
+                actual_dx,
+                actual_dy,
+                actual_dz,
+                can_attack_slow,
+                false,
+                allow_web_exit,
+                &mut fast_best,
+            );
+        }
+        if let Some(fb) = fast_best {
+            if fb.residual + 1e-9 < prev_res {
+                best = Some(fb);
+                sim_ctx.trig_mode = TrigMode::OptiFineFastMath;
+            }
+        }
     }
 
     // 4-water-surface. When `deflate(0.001)` touches water whose surface lies below
@@ -4422,7 +4913,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut water_best,
@@ -4440,7 +4931,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut water_best,
@@ -4465,7 +4956,7 @@ pub fn predict_movement_tick(
                     actual_dx,
                     actual_dy,
                     actual_dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     false,
                     allow_web_exit,
                     &mut water_best,
@@ -4502,7 +4993,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut best,
@@ -4527,7 +5018,7 @@ pub fn predict_movement_tick(
                     actual_dx,
                     actual_dy,
                     actual_dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     false,
                     allow_web_exit,
                     &mut best,
@@ -4539,9 +5030,6 @@ pub fn predict_movement_tick(
     // 4-item-start. Discrete `0.2x` item-use startup / transition candidate (within 150ms of
     // `using_item_since_ms` or while `player.using_item` is exempted during consumable finish /
     // 1.13+ underwater), ensuring active combat (`!allow_analog_fallback`) matches 0.2x cleanly.
-    let item_use_startup_window = player.using_item
-        || (player.using_item_since_ms > 0
-            && input.now_ms.saturating_sub(player.using_item_since_ms) <= 150);
     if item_use_startup_window
         && !sim_ctx.using_item_active
         && best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL)
@@ -4557,7 +5045,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut best,
@@ -4567,8 +5055,6 @@ pub fn predict_movement_tick(
 
     // 4-sneak-trans. Discrete `0.3x` / `1.0x` 1-tick sneak transition candidate (within 150ms of
     // `prev_sneaking_changed_ms`) for packet-order immunity during active combat.
-    let recent_sneak_transition = player.prev_sneaking_changed_ms > 0
-        && input.now_ms.saturating_sub(player.prev_sneaking_changed_ms) <= 150;
     if recent_sneak_transition && best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL) {
         let sneak_flip_ctx = SimContext {
             sneaking: !sim_ctx.sneaking,
@@ -4581,7 +5067,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut best,
@@ -4608,7 +5094,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut best,
@@ -4650,7 +5136,7 @@ pub fn predict_movement_tick(
                     actual_dx,
                     actual_dy - lift,
                     actual_dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     false,
                     allow_web_exit,
                     &mut sj_best,
@@ -4690,7 +5176,7 @@ pub fn predict_movement_tick(
             actual_dx,
             actual_dy - prior_skipped_apex_dy,
             actual_dz,
-            attacked_this_tick,
+            can_attack_slow,
             false,
             allow_web_exit,
             &mut apex_best,
@@ -4744,7 +5230,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy + floor_gap,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut landed_best,
@@ -4774,7 +5260,7 @@ pub fn predict_movement_tick(
                     actual_dx,
                     actual_dy + floor_gap,
                     actual_dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     false,
                     allow_web_exit,
                     &mut landed_best,
@@ -4913,7 +5399,7 @@ pub fn predict_movement_tick(
                     actual_dx - s1_col.dx,
                     actual_dy - s1_col.dy,
                     actual_dz - s1_col.dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     allow_web_exit,
                     &mut apex_best,
                 );
@@ -5093,7 +5579,7 @@ pub fn predict_movement_tick(
                     actual_dx,
                     actual_dy,
                     actual_dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     false,
                     allow_web_exit,
                     &mut best,
@@ -5111,7 +5597,7 @@ pub fn predict_movement_tick(
             .is_none_or(|b| b.residual > BASE_RESIDUAL_TOL)
     {
         let xz_ctx = SimContext {
-            protocol: PROTOCOL_1_13,
+            x_first_collision: true,
             ..sim_ctx
         };
         for &base in base_list.as_slice() {
@@ -5121,7 +5607,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut best,
@@ -5161,7 +5647,7 @@ pub fn predict_movement_tick(
                 actual_dx - cx,
                 actual_dy,
                 actual_dz - cz,
-                attacked_this_tick,
+                can_attack_slow,
                 false,
                 allow_web_exit,
                 &mut crept_best,
@@ -5300,7 +5786,7 @@ pub fn predict_movement_tick(
                         actual_dx - ox,
                         actual_dy,
                         actual_dz - oz,
-                        attacked_this_tick,
+                        can_attack_slow,
                         false,
                         allow_web_exit,
                         &mut crept_best,
@@ -5334,7 +5820,7 @@ pub fn predict_movement_tick(
         });
         if has_farmland {
             let mut farm_boxes = BoxList::new();
-            collect_collision_boxes(input.cache, query_aabb, 110, &mut farm_boxes);
+            collect_movement_boxes(input.cache, query_aabb, start_aabb, 110, &mut farm_boxes);
             let farm_ctx = SimContext {
                 was_on_ground: was_on_ground
                     || has_3d_box_support(start_aabb, farm_boxes.as_slice(), 1e-3),
@@ -5349,7 +5835,7 @@ pub fn predict_movement_tick(
                     actual_dx,
                     actual_dy,
                     actual_dz,
-                    attacked_this_tick,
+                    can_attack_slow,
                     false,
                     allow_web_exit,
                     &mut best,
@@ -5425,7 +5911,7 @@ pub fn predict_movement_tick(
     {
         // Re-check discrete WASD with 1-tick hit-slowdown tolerance first (0 FP on 0.6x timing jitter).
         let mut jitter_discrete_ok = false;
-        if attacked_recently_for_kb && !attacked_this_tick {
+        if can_attack_slow_for_kb && !can_attack_slow {
             let mut jit_best: Option<BestEval> = None;
             search_inputs_for_base(
                 &sim_ctx,
@@ -5452,7 +5938,7 @@ pub fn predict_movement_tick(
                 actual_dx,
                 actual_dy,
                 actual_dz,
-                attacked_recently_for_kb,
+                can_attack_slow_for_kb,
             ) {
                 if cam_eval.horiz_residual <= 0.018
                     && cam_eval.vert_residual <= BASE_RESIDUAL_TOL
@@ -5499,24 +5985,29 @@ pub fn predict_movement_tick(
         player.silent_strafe_buffer = (player.silent_strafe_buffer - 0.35).max(0.0);
     }
 
-    // 5. KeepSprint detection when player was sprinting on melee attack (`was_sprinting_on_attack`):
-    //    `slow_best` allows `sprint = true && attack_slow = true` so Ctrl/ToggleSprint hits match
-    //    cleanly, while real KeepSprint (missing 0.6x) accumulates `keepsprint_buffer >= 3.0`.
+    // 5. KeepSprint detection strictly gated on `player.must_attack_slow` (set by `engine.rs`
+    //    ONLY when attacking a player target while `sprinting == true` or with a Knockback
+    //    enchant — never on BedWars mobs or post-StopSprinting W-tappers).
+    //    Catches BOTH full `1.0x` KeepSprint AND partial `0.80x–0.985x` KeepSprint without
+    //    requiring `best.horiz_residual < BASE_RESIDUAL_TOL`.
     let actual_horiz = (actual_dx * actual_dx + actual_dz * actual_dz).sqrt();
-    let keep_sprint_eligible = (attacked_this_tick && actual_horiz > 0.20)
-        || (sprint_attack_pending && actual_horiz > 0.23);
-    if keep_sprint_eligible
-        && player.was_sprinting_on_attack
-        && player.kb_grace_ticks == 0
+    if player.must_attack_slow
+        && actual_horiz > 0.20
         && !medium.on_ice
         && !player.pred_was_on_ice
-        && player.speed_amplifier == 0
         && !silent_strafe_handled
         && !effective_in_water
         && !medium.in_lava
         && !medium.in_web
         && !medium.in_ladder
         && matched_kb_idx.is_none()
+        && player.confirmed_kbs.is_empty()
+        && player.pred_initialized
+        && !from_unloaded_chunk
+        && !item_use_startup_window
+        && !recent_sneak_transition
+        && player.pending_knockbacks.is_empty()
+        && input.pending_explosion_kb.is_none()
     {
         let mut slow_best: Option<BestEval> = None;
         search_inputs_for_base(
@@ -5536,14 +6027,16 @@ pub fn predict_movement_tick(
             &mut slow_best,
         );
         if let Some(sb) = slow_best {
-            if sb.horiz_residual > 0.045 && best.horiz_residual < BASE_RESIDUAL_TOL {
+            let sb_horiz = sb.step.col.dx.hypot(sb.step.col.dz);
+            if sb.horiz_residual > 0.045 && actual_horiz > sb_horiz + 0.035 {
                 player.keepsprint_buffer += 1.0;
                 if player.keepsprint_buffer >= 3.0 {
+                    player.keepsprint_buffer = (player.keepsprint_buffer - 1.5).max(0.0);
                     findings.push(MovementViolationKind::Speed {
                         subcheck: "KeepSprint",
                         detail_en: format!(
-                            "missing 0.6x attack slowdown (slow_res={:.3}, kept_res={:.3})",
-                            sb.horiz_residual, best.horiz_residual
+                            "missing 0.6x attack slowdown (slow_res={:.3}, actual_h={actual_horiz:.3}, slow_h={sb_horiz:.3})",
+                            sb.horiz_residual
                         ),
                         detail_zh: format!(
                             "攻击未触发 0.6x 疾跑减速 KeepSprint (slow_res={:.3})",
@@ -5591,8 +6084,8 @@ pub fn predict_movement_tick(
             0.0
         };
 
-    let yaw_rad = f64::from(input.to_loc.yaw).to_radians();
-    let forward_dot = actual_dx * (-yaw_rad.sin()) + actual_dz * yaw_rad.cos();
+    let (yaw_sin, yaw_cos) = sim_ctx.trig_mode.sin_cos_deg(input.to_loc.yaw);
+    let forward_dot = actual_dx * (-yaw_sin) + actual_dz * yaw_cos;
     let prev_horiz = (vx0 * vx0 + vz0 * vz0).sqrt();
     let horiz_dir_dot = if prev_horiz > 1e-6 && actual_horiz > 1e-6 {
         (vx0 * actual_dx + vz0 * actual_dz) / (prev_horiz * actual_horiz)
@@ -5670,7 +6163,7 @@ pub fn predict_movement_tick(
             player.step_up_accum = 0.0;
             player.step_up_ticks = 0;
         }
-    } else if !had_velocity_finding {
+    } else if !had_velocity_finding && !micro_kb_consumed {
         let base_excess = if entity_push_active {
             (best.vert_residual - tol)
                 .max(best.horiz_residual - horiz_tol)
@@ -6048,7 +6541,10 @@ pub fn predict_movement_tick(
     }
     player.pending_attack_slowdown = false;
     player.was_sprinting_on_attack = false;
+    player.must_attack_slow = false;
     player.same_tick_attack_count = 0;
+    player.attack_kb_enchant_level = 0;
+    player.pred_sneak_clamped = best.step.sneak_clamped;
     player.pred_prev_sprinting = player.sprinting;
     if player.sprinting {
         player.last_sprinted_tick = cur_tick.max(1);
@@ -6163,6 +6659,8 @@ mod tests {
         sneaking: bool,
         using_item: bool,
         in_web_flag: bool,
+        speed_amp: u8,
+        trig_mode: TrigMode,
     }
 
     impl VanillaClient {
@@ -6181,6 +6679,8 @@ mod tests {
                 sneaking: false,
                 using_item: false,
                 in_web_flag: false,
+                speed_amp: 0,
+                trig_mode: TrigMode::Vanilla,
             }
         }
 
@@ -6213,8 +6713,7 @@ mod tests {
 
             let mut boxes = BoxList::new();
             let q = start_aabb.expanded(2.0, 2.0, 2.0);
-            collect_collision_boxes(&cache, q, self.protocol, &mut boxes);
-            append_ladder_collision_boxes(&cache, q, start_aabb, self.protocol, &mut boxes);
+            collect_movement_boxes(&cache, q, start_aabb, self.protocol, &mut boxes);
 
             let ctx = SimContext {
                 start_aabb,
@@ -6228,7 +6727,7 @@ mod tests {
                 allow_double_attack_slow: false,
                 prev_ceiling: false,
                 using_item_active: self.using_item,
-                speed_amp: 0,
+                speed_amp: self.speed_amp,
                 slow_amp: 0,
                 jump_amp: 0,
                 lev_amp: 0,
@@ -6237,6 +6736,8 @@ mod tests {
                 pitch: 0.0,
                 step_height: 0.6,
                 protocol: self.protocol,
+                x_first_collision: false,
+                trig_mode: self.trig_mode,
                 require_sprinting_for_sprint_jump: false,
                 allow_analog_fallback: true,
                 boxes: boxes.as_slice(),
@@ -7210,6 +7711,7 @@ mod tests {
             // Simulate player attacking every tick while keeping 1.0x sprint velocity (KeepSprint!)
             kplayer.last_attack_client_tick = t;
             kplayer.was_sprinting_on_attack = true;
+            kplayer.must_attack_slow = true;
             kplayer.sprinting = true;
             let (p, nxt) = kclient.step_tick(&world, 1.0, 0.0, true, false, 0.0);
             let out = run_tick(&mut kplayer, &world, p, nxt, true, t);
@@ -7590,6 +8092,8 @@ mod tests {
         hc.vx *= 0.6;
         hc.vz *= 0.6;
         hp.last_attack_client_tick = 6;
+        hp.pending_attack_slowdown = true;
+        hp.was_sprinting_on_attack = true;
         hp.sprinting = true;
         let (p6, to6) = hc.step_tick(&world, 1.0, 0.0, false, false, 0.0);
         let out6 = run_tick(&mut hp, &world, p6, to6, true, 6);
@@ -7744,6 +8248,7 @@ mod tests {
         }
         p_legit.last_attack_client_tick = 6; // off-by-one relative to tick 7 (pre-movement attack!)
         p_legit.pending_attack_slowdown = true;
+        p_legit.must_attack_slow = true;
         p_legit.sprinting = true;
         c_legit.vx *= 0.6;
         c_legit.vz *= 0.6;
@@ -7755,6 +8260,7 @@ mod tests {
             out7.findings
         );
         assert!(!p_legit.pending_attack_slowdown, "flag must be consumed after 1 movement tick");
+        assert!(!p_legit.must_attack_slow, "must_attack_slow must be cleared after 1 movement tick");
 
         // 2. Live KeepSprint with pre-move `pending_attack_slowdown = true` (off-by-one tick) MUST flag!
         let mut c_ks = VanillaClient::new(start, 47);
@@ -7769,10 +8275,12 @@ mod tests {
             p_ks.last_attack_client_tick = t - 1; // pre-movement attack tick off-by-one
             p_ks.pending_attack_slowdown = true;
             p_ks.was_sprinting_on_attack = true;
+            p_ks.must_attack_slow = true;
             p_ks.sprinting = true;
             let (p, to) = c_ks.step_tick(&world, 1.0, 0.0, true, false, 0.0);
             let out = run_tick(&mut p_ks, &world, p, to, true, t);
             assert!(!p_ks.pending_attack_slowdown);
+            assert!(!p_ks.must_attack_slow);
             if out.findings.iter().any(|f| {
                 matches!(
                     f,
@@ -8357,7 +8865,7 @@ mod tests {
         );
         assert!(out9.best_residual < 1e-6, "residual={}", out9.best_residual);
 
-        // 2. Same-tick double-attack (`0.36x` = `0.6 * 0.6`) on `protocol 47` with Ctrl sprint.
+        // 2. Same-tick double-attack (`0.36x` = `0.6 * 0.6`) on `protocol 47` with Knockback I enchant.
         let mut c2 = VanillaClient::new(start, 47);
         let mut p2 = make_player(start, 47);
         for t in 1..=5u64 {
@@ -8372,15 +8880,20 @@ mod tests {
         p2.pending_attack_slowdown = true;
         p2.was_sprinting_on_attack = true;
         p2.same_tick_attack_count = 2;
+        p2.attack_kb_enchant_level = 1;
         p2.sprinting = true;
         let (p2_6, to2_6) = c2.step_tick(&world, 1.0, 0.0, true, false, 0.0);
         let out2_6 = run_tick(&mut p2, &world, p2_6, to2_6, true, 6);
         assert!(
             out2_6.findings.is_empty(),
-            "same-tick 0.36x double-hit false-flagged: {:?}",
+            "same-tick 0.36x Knockback-I double-hit false-flagged: {:?}",
             out2_6.findings
         );
         assert!(out2_6.best_residual < 1e-6);
+        assert_eq!(
+            p2.attack_kb_enchant_level, 0,
+            "attack_kb_enchant_level must clear at end of prediction tick"
+        );
 
         // 3. Protocol `770` (`1.21.5`) normalized diagonal sneak (`0.98 * 0.3 / SQRT_2`) in combat.
         let mut p770 = make_player(start, 770);
@@ -8810,6 +9323,7 @@ mod tests {
         for t in 7..=10u64 {
             kp.last_attack_client_tick = t;
             kp.was_sprinting_on_attack = true;
+            kp.must_attack_slow = true;
             kp.sprinting = true;
             let (p, to) = kclient.step_tick(&world, 1.0, 0.0, true, false, 0.0);
             let out = run_tick(&mut kp, &world, p, to, true, t);
@@ -8931,5 +9445,895 @@ mod tests {
             }
             assert!(saw_jesus, "1.20.4 Jesus at y={start_y} must flag Fly");
         }
+    }
+
+    #[test]
+    fn optifine_fastmath_zero_fp_and_4_percent_micro_speed_detected() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 40, BlockState::new(block::STONE, 0));
+
+        // 1. OptiFine FastMath 4096-entry LUT client: both normal off-cardinal yaw (37.123°)
+        //    and large accumulated yaw (3_600_037.123°, where FastMath diverges significantly
+        //    from Vanilla's 65536-bin LUT) achieve residual <= BASE_RESIDUAL_TOL (0.003) with 0 FP.
+        let start = Location::new(0.5, 64.0, 0.5, 37.123, 0.0, true);
+        let mut fm_client = VanillaClient::new(start, 47);
+        fm_client.trig_mode = TrigMode::OptiFineFastMath;
+        let mut fm_player = make_player(start, 47);
+        for t in 1..=18u64 {
+            let yaw = if t <= 10 { 37.123_f32 } else { 3_600_037.123_f32 };
+            let jump = fm_client.loc.on_ground && (t == 3 || t == 12);
+            let (prev, to) = fm_client.step_tick(&world, 1.0, 0.0, true, jump, yaw);
+            fm_player.sprinting = true;
+            let out = run_tick(&mut fm_player, &world, prev, to, true, t);
+            assert!(
+                out.findings.is_empty(),
+                "OptiFine FastMath tick {t} (yaw={yaw}) false-flagged: {:?}",
+                out.findings
+            );
+            assert!(
+                out.best_residual <= BASE_RESIDUAL_TOL,
+                "OptiFine FastMath tick {t} (yaw={yaw}) residual={} > BASE_RESIDUAL_TOL",
+                out.best_residual
+            );
+        }
+
+        // 1b. OptiFine FastMath Velocity jump-reset at large yaw also matches with 0 FP.
+        let kb_start = Location::new(0.5, 64.0, 0.5, 3_600_090.0, 0.0, true);
+        let mut kb_client = VanillaClient::new(kb_start, 47);
+        kb_client.trig_mode = TrigMode::OptiFineFastMath;
+        kb_client.vx = 0.40;
+        kb_client.vy = 0.40;
+        kb_client.vz = 0.0;
+        let mut kb_player = make_player(kb_start, 47);
+        kb_player.sprinting = true;
+        kb_player.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let (kp, kto) = kb_client.step_tick(&world, 1.0, 0.0, true, true, 3_600_090.0);
+        let kb_out = run_tick(&mut kb_player, &world, kp, kto, true, 1);
+        assert!(
+            kb_out.findings.is_empty(),
+            "OptiFine FastMath KB jump-reset false-flagged Velocity: {:?}",
+            kb_out.findings
+        );
+        assert_eq!(kb_out.matched_kb_idx, Some(0));
+
+        // 2. +4% micro-Speed on flat ground sprint (~0.29184 b/t vs vanilla ~0.28062 b/t) MUST flag!
+        let sp_start = Location::new(0.5, 64.0, -25.0, 0.0, 0.0, true);
+        let mut sp_client = VanillaClient::new(sp_start, 47);
+        let mut sp_player = make_player(sp_start, 47);
+        for t in 1..=10u64 {
+            let (p, to) = sp_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            sp_player.sprinting = true;
+            let out = run_tick(&mut sp_player, &world, p, to, true, t);
+            assert!(out.findings.is_empty(), "vanilla warmup tick {t} flagged: {:?}", out.findings);
+        }
+        assert_eq!(sp_player.pred_offset_buffer, 0.0);
+        let mut cur = sp_client.loc;
+        let mut saw_micro_speed = false;
+        for t in 11..=18u64 {
+            // +4% faster than vanilla steady flat sprint (~0.280616 * 1.04 = 0.29184 b/t)
+            let next = Location::new(cur.x, cur.y, cur.z + 0.29184, 0.0, 0.0, true);
+            let out = run_tick(&mut sp_player, &world, cur, next, true, t);
+            if out
+                .findings
+                .iter()
+                .any(|f| matches!(f, MovementViolationKind::Speed { .. }))
+            {
+                saw_micro_speed = true;
+                break;
+            }
+            cur = next;
+        }
+        assert!(saw_micro_speed, "expected +4% micro-Speed (0.29184 b/t) to flag Speed");
+    }
+
+    #[test]
+    fn micro_antikb_92_and_95_percent_buffer_and_100_percent_zero_fp() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 16, BlockState::new(block::STONE, 0));
+        let start = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+
+        // 1. 100% legit KB: 0 FP and exact match decays velocity_pred_buffer by -0.25.
+        let mut legit = make_player(start, 47);
+        legit.velocity_pred_buffer = 1.0;
+        for hit in 1..=4u64 {
+            legit.pred_initialized = true;
+            legit.pred_was_on_ground = true;
+            legit.pred_vx = 0.0;
+            legit.pred_vy = MC_GROUND_CARRIED_VY;
+            legit.pred_vz = 0.0;
+            legit.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+            let to = Location::new(start.x + 0.40, start.y + 0.40, start.z, 0.0, 0.0, false);
+            let out = run_tick(&mut legit, &world, start, to, true, hit);
+            assert!(
+                out.findings.is_empty(),
+                "100% legit KB hit {hit} false-flagged: {:?}",
+                out.findings
+            );
+            assert_eq!(out.matched_kb_idx, Some(0));
+            assert!(legit.confirmed_kbs.is_empty());
+        }
+        assert_eq!(legit.velocity_pred_buffer, 0.0);
+
+        // 2. 92% Micro-AntiKB: accumulates ~1.20/hit -> consumes cleanly on hits 1-2, flags on hit 3!
+        let mut p92 = make_player(start, 47);
+        let mut flag_hit_92 = None;
+        for hit in 1..=4u64 {
+            p92.pred_initialized = true;
+            p92.pred_was_on_ground = true;
+            p92.pred_vx = 0.0;
+            p92.pred_vy = MC_GROUND_CARRIED_VY;
+            p92.pred_vz = 0.0;
+            p92.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+            let to = Location::new(start.x + 0.40 * 0.92, start.y + 0.40, start.z, 0.0, 0.0, false);
+            let out = run_tick(&mut p92, &world, start, to, true, hit);
+            assert!(p92.confirmed_kbs.is_empty(), "micro-AntiKB hit {hit} must consume KB cleanly");
+            let is_micro = out.findings.iter().any(|f| {
+                matches!(
+                    f,
+                    MovementViolationKind::Velocity {
+                        subcheck: "MicroAntiKB",
+                        detail_en,
+                        ..
+                    } if detail_en.contains("MicroAntiKB")
+                )
+            });
+            if is_micro {
+                flag_hit_92 = Some(hit);
+                break;
+            }
+            assert!(
+                out.findings.is_empty(),
+                "unexpected non-MicroAntiKB finding before threshold on hit {hit}: {:?}",
+                out.findings
+            );
+        }
+        assert_eq!(
+            flag_hit_92,
+            Some(3),
+            "expected 92% Micro-AntiKB to flag MicroAntiKB on hit 3"
+        );
+
+        // 3. 95% Micro-AntiKB: accumulates ~0.75/hit -> consumes cleanly on hits 1-3, flags on hit 4!
+        let mut p95 = make_player(start, 47);
+        let mut flag_hit_95 = None;
+        for hit in 1..=5u64 {
+            p95.pred_initialized = true;
+            p95.pred_was_on_ground = true;
+            p95.pred_vx = 0.0;
+            p95.pred_vy = MC_GROUND_CARRIED_VY;
+            p95.pred_vz = 0.0;
+            p95.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+            let to = Location::new(start.x + 0.40 * 0.95, start.y + 0.40, start.z, 0.0, 0.0, false);
+            let out = run_tick(&mut p95, &world, start, to, true, hit);
+            assert!(p95.confirmed_kbs.is_empty(), "micro-AntiKB hit {hit} must consume KB cleanly");
+            let is_micro = out.findings.iter().any(|f| {
+                matches!(
+                    f,
+                    MovementViolationKind::Velocity {
+                        subcheck: "MicroAntiKB",
+                        ..
+                    }
+                )
+            });
+            if is_micro {
+                flag_hit_95 = Some(hit);
+                break;
+            }
+            assert!(
+                out.findings.is_empty(),
+                "unexpected finding before threshold on 95% hit {hit}: {:?}",
+                out.findings
+            );
+        }
+        assert_eq!(
+            flag_hit_95,
+            Some(4),
+            "expected 95% Micro-AntiKB to flag MicroAntiKB on hit 4"
+        );
+    }
+
+    #[test]
+    fn double_attack_036x_requires_kb_enchant_and_no_free_06x_without_sprint() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 24, BlockState::new(block::STONE, 0));
+        let air_start = Location::new(0.5, 66.0, 0.5, 0.0, 0.0, false);
+
+        // 1. 0.36x double-attack WITHOUT Knockback enchant (`attack_kb_enchant_level == 0`) on KB
+        //    MUST flag Velocity (no free 64% horizontal KB reduction!).
+        let mut p_no_kb_ench = make_player(air_start, 47);
+        p_no_kb_ench.pred_initialized = true;
+        p_no_kb_ench.pred_was_on_ground = false;
+        p_no_kb_ench.last_attack_client_tick = 1;
+        p_no_kb_ench.last_attack_ms = 50;
+        p_no_kb_ench.pending_attack_slowdown = true;
+        p_no_kb_ench.was_sprinting_on_attack = true;
+        p_no_kb_ench.same_tick_attack_count = 2;
+        p_no_kb_ench.attack_kb_enchant_level = 0;
+        p_no_kb_ench.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let to_036 = Location::new(air_start.x + 0.40 * 0.36, air_start.y + 0.40, air_start.z, 0.0, 0.0, false);
+        let out_no_ench = run_tick(&mut p_no_kb_ench, &world, air_start, to_036, true, 1);
+        assert!(
+            out_no_ench
+                .findings
+                .iter()
+                .any(|f| matches!(f, MovementViolationKind::Velocity { .. })),
+            "0.36x double-attack without KB enchant must flag Velocity, got {:?}",
+            out_no_ench.findings
+        );
+
+        // 2. Identical 0.36x double-attack WITH Knockback I enchant (`attack_kb_enchant_level == 1`)
+        //    passes cleanly with 0 FP and clears `attack_kb_enchant_level` after the tick.
+        let mut p_kb_ench = make_player(air_start, 47);
+        p_kb_ench.pred_initialized = true;
+        p_kb_ench.pred_was_on_ground = false;
+        p_kb_ench.last_attack_client_tick = 1;
+        p_kb_ench.last_attack_ms = 50;
+        p_kb_ench.pending_attack_slowdown = true;
+        p_kb_ench.was_sprinting_on_attack = true;
+        p_kb_ench.same_tick_attack_count = 2;
+        p_kb_ench.attack_kb_enchant_level = 1;
+        p_kb_ench.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let out_ench = run_tick(&mut p_kb_ench, &world, air_start, to_036, true, 1);
+        assert!(
+            out_ench.findings.is_empty(),
+            "0.36x double-attack with KB-I enchant false-flagged: {:?}",
+            out_ench.findings
+        );
+        assert_eq!(out_ench.matched_kb_idx, Some(0));
+        assert_eq!(p_kb_ench.attack_kb_enchant_level, 0);
+
+        // 3. Non-sprinting unenchanted click (`last_attack_client_tick == current_tick` ONLY,
+        //    no sprint and no KB enchant) gets ZERO free 0.6x KB reduction -> flags Velocity!
+        let mut p_nosprint = make_player(air_start, 47);
+        p_nosprint.pred_initialized = true;
+        p_nosprint.pred_was_on_ground = false;
+        p_nosprint.sprinting = false;
+        p_nosprint.pred_prev_sprinting = false;
+        p_nosprint.last_attack_client_tick = 1;
+        p_nosprint.last_attack_ms = 50;
+        p_nosprint.pending_attack_slowdown = false;
+        p_nosprint.was_sprinting_on_attack = false;
+        p_nosprint.attack_kb_enchant_level = 0;
+        p_nosprint.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let to_06 = Location::new(air_start.x + 0.40 * 0.6, air_start.y + 0.40, air_start.z, 0.0, 0.0, false);
+        let out_nosprint = run_tick(&mut p_nosprint, &world, air_start, to_06, true, 1);
+        assert!(
+            out_nosprint
+                .findings
+                .iter()
+                .any(|f| matches!(f, MovementViolationKind::Velocity { .. })),
+            "non-sprinting unenchanted click must NOT get free 0.6x KB reduce, got {:?}",
+            out_nosprint.findings
+        );
+    }
+
+    #[test]
+    fn keepsprint_flags_with_speed_ii_and_during_kb_grace_ticks() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 30, BlockState::new(block::STONE, 0));
+        let start = Location::new(0.5, 64.0, -20.0, 0.0, 0.0, true);
+
+        // 1. KeepSprint under Speed II potion (`speed_amplifier == 2`) MUST flag!
+        let mut sp2_client = VanillaClient::new(start, 47);
+        sp2_client.speed_amp = 2;
+        let mut sp2_player = make_player(start, 47);
+        sp2_player.speed_amplifier = 2;
+        for t in 1..=6u64 {
+            let (p, to) = sp2_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            sp2_player.sprinting = true;
+            assert!(
+                run_tick(&mut sp2_player, &world, p, to, true, t)
+                    .findings
+                    .is_empty()
+            );
+        }
+        let mut saw_ks_speed2 = false;
+        for t in 7..=10u64 {
+            sp2_player.last_attack_client_tick = t;
+            sp2_player.pending_attack_slowdown = true;
+            sp2_player.was_sprinting_on_attack = true;
+            sp2_player.must_attack_slow = true;
+            sp2_player.sprinting = true;
+            let (p, to) = sp2_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            let out = run_tick(&mut sp2_player, &world, p, to, true, t);
+            if out.findings.iter().any(|f| {
+                matches!(
+                    f,
+                    MovementViolationKind::Speed {
+                        subcheck: "KeepSprint",
+                        ..
+                    }
+                )
+            }) {
+                saw_ks_speed2 = true;
+                break;
+            }
+        }
+        assert!(saw_ks_speed2, "KeepSprint must flag during Speed II potion");
+
+        // 1b. Legit 0.6x attack slowdown under Speed II produces 0 FP.
+        let mut legit2_client = VanillaClient::new(start, 47);
+        legit2_client.speed_amp = 2;
+        let mut legit2_player = make_player(start, 47);
+        legit2_player.speed_amplifier = 2;
+        for t in 1..=6u64 {
+            let (p, to) = legit2_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            legit2_player.sprinting = true;
+            assert!(
+                run_tick(&mut legit2_player, &world, p, to, true, t)
+                    .findings
+                    .is_empty()
+            );
+        }
+        legit2_client.vx *= 0.6;
+        legit2_client.vz *= 0.6;
+        legit2_player.last_attack_client_tick = 7;
+        legit2_player.pending_attack_slowdown = true;
+        legit2_player.was_sprinting_on_attack = true;
+        legit2_player.must_attack_slow = true;
+        legit2_player.sprinting = true;
+        let (p7, to7) = legit2_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+        let out7 = run_tick(&mut legit2_player, &world, p7, to7, true, 7);
+        assert!(
+            out7.findings.is_empty(),
+            "legit Speed II 0.6x attack slowdown false-flagged: {:?}",
+            out7.findings
+        );
+
+        // 2. KeepSprint during `kb_grace_ticks > 0` (post-KB combat window, `confirmed_kbs` empty)
+        //    MUST flag!
+        let mut kbg_client = VanillaClient::new(start, 47);
+        let mut kbg_player = make_player(start, 47);
+        for t in 1..=6u64 {
+            let (p, to) = kbg_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            kbg_player.sprinting = true;
+            assert!(
+                run_tick(&mut kbg_player, &world, p, to, true, t)
+                    .findings
+                    .is_empty()
+            );
+        }
+        kbg_player.kb_grace_ticks = 15;
+        let mut saw_ks_kb_grace = false;
+        for t in 7..=10u64 {
+            kbg_player.last_attack_client_tick = t;
+            kbg_player.pending_attack_slowdown = true;
+            kbg_player.was_sprinting_on_attack = true;
+            kbg_player.must_attack_slow = true;
+            kbg_player.sprinting = true;
+            let (p, to) = kbg_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            let out = run_tick(&mut kbg_player, &world, p, to, true, t);
+            if out.findings.iter().any(|f| {
+                matches!(
+                    f,
+                    MovementViolationKind::Speed {
+                        subcheck: "KeepSprint",
+                        ..
+                    }
+                )
+            }) {
+                saw_ks_kb_grace = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ks_kb_grace,
+            "KeepSprint must flag during kb_grace_ticks > 0 when confirmed_kbs is empty"
+        );
+
+        // 3. KeepSprint also fires when triggered via `attack_kb_enchant_level > 0` + `must_attack_slow`
+        //    without `was_sprinting_on_attack` / `pending_attack_slowdown`.
+        let mut kbe_client = VanillaClient::new(start, 47);
+        let mut kbe_player = make_player(start, 47);
+        for t in 1..=6u64 {
+            let (p, to) = kbe_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            kbe_player.sprinting = true;
+            assert!(
+                run_tick(&mut kbe_player, &world, p, to, true, t)
+                    .findings
+                    .is_empty()
+            );
+        }
+        let mut saw_ks_kb_enchant = false;
+        for t in 7..=10u64 {
+            kbe_player.attack_kb_enchant_level = 1;
+            kbe_player.must_attack_slow = true;
+            kbe_player.sprinting = true;
+            let (p, to) = kbe_client.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            let out = run_tick(&mut kbe_player, &world, p, to, true, t);
+            if out.findings.iter().any(|f| {
+                matches!(
+                    f,
+                    MovementViolationKind::Speed {
+                        subcheck: "KeepSprint",
+                        ..
+                    }
+                )
+            }) {
+                saw_ks_kb_enchant = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ks_kb_enchant,
+            "KeepSprint must flag when attack_kb_enchant_level > 0 misses 0.6x slowdown"
+        );
+    }
+
+    #[test]
+    fn out_of_combat_bridging_disables_analog_fallback() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 24, BlockState::new(block::STONE, 0));
+        let start = Location::new(0.5, 64.0, -10.0, 0.0, 0.0, true);
+
+        // Warm up two identical out-of-combat (`last_attack_ms == 0`) walking players along +Z.
+        let mut c_free = VanillaClient::new(start, 47);
+        let mut p_free = make_player(start, 47);
+        let mut c_bridge = VanillaClient::new(start, 47);
+        let mut p_bridge = make_player(start, 47);
+        for t in 1..=6u64 {
+            let (p1, to1) = c_free.step_tick(&world, 1.0, 0.0, false, false, 0.0);
+            assert!(run_tick(&mut p_free, &world, p1, to1, true, t).findings.is_empty());
+            let (p2, to2) = c_bridge.step_tick(&world, 1.0, 0.0, false, false, 0.0);
+            assert!(run_tick(&mut p_bridge, &world, p2, to2, true, t).findings.is_empty());
+        }
+
+        // Now move straight along +Z while reporting off-WASD `yaw = 22.5°` (Silent-Scaffold
+        // without MoveFix). Both players are OUT OF COMBAT (`last_attack_ms == 0`).
+        let mut saw_bridge_speed = false;
+        for t in 7..=12u64 {
+            // Player A: not bridging (`last_bridge_place_ms == 0`) -> analog fallback active -> 0 FP.
+            let (pf, mut tof) = c_free.step_tick(&world, 1.0, 0.0, false, false, 0.0);
+            tof.yaw = 22.5;
+            let out_free = run_tick(&mut p_free, &world, pf, tof, true, t);
+            assert!(
+                out_free.findings.is_empty(),
+                "non-bridging out-of-combat analog tick {t} false-flagged: {:?}",
+                out_free.findings
+            );
+            assert!(
+                out_free.best_residual <= BASE_RESIDUAL_TOL,
+                "expected analog fallback match when not bridging, res={}",
+                out_free.best_residual
+            );
+
+            // Player B: placed a bridge block 200ms ago -> `allow_analog_fallback == false` ->
+            // discrete 9-way WASD cannot explain 22.5° off-WASD motion -> flags Speed!
+            p_bridge.last_bridge_place_ms = (t * 50).saturating_sub(200);
+            let (pb, mut tob) = c_bridge.step_tick(&world, 1.0, 0.0, false, false, 0.0);
+            tob.yaw = 22.5;
+            let out_bridge = run_tick(&mut p_bridge, &world, pb, tob, true, t);
+            assert!(
+                out_bridge.best_horiz_residual > BASE_RESIDUAL_TOL,
+                "bridging tick {t} must disable analog fallback (horiz_res={})",
+                out_bridge.best_horiz_residual
+            );
+            if out_bridge
+                .findings
+                .iter()
+                .any(|f| matches!(f, MovementViolationKind::Speed { .. }))
+            {
+                saw_bridge_speed = true;
+            }
+        }
+        assert!(
+            saw_bridge_speed,
+            "out-of-combat Silent-Scaffold while bridging (last_bridge_place_ms <= 2000ms) must disable analog fallback and flag Speed"
+        );
+    }
+
+    #[test]
+    fn partial_keepsprint_caught_buffer_decrements_and_legit_wtap_zero_fp() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 40, BlockState::new(block::STONE, 0));
+        let start = Location::new(0.5, 64.0, -30.0, 0.0, 0.0, true);
+
+        // 1. Partial `0.85x` KeepSprint during sprint-jump PvP:
+        //    `best.horiz_residual >= BASE_RESIDUAL_TOL` (old check bypassed!), yet MUST flag
+        //    `KeepSprint` on hit 3 AND decrement `keepsprint_buffer` on emit (`3.0 -> 1.5`).
+        let mut pc = VanillaClient::new(start, 47);
+        let mut pp = make_player(start, 47);
+        let mut tick = 0u64;
+        let mut saw_partial_ks = false;
+        let mut saw_residual_above_tol = false;
+        for cycle in 0..3u64 {
+            // Warm up on ground & launch a sprint-jump so airborne carried speed is ~0.262 b/t.
+            for _ in 0..4 {
+                tick += 1;
+                let (p, to) = pc.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+                pp.sprinting = true;
+                let _ = run_tick(&mut pp, &world, p, to, true, tick);
+            }
+            tick += 1;
+            let (p_jmp, to_jmp) = pc.step_tick(&world, 1.0, 0.0, true, true, 0.0);
+            pp.sprinting = true;
+            let _ = run_tick(&mut pp, &world, p_jmp, to_jmp, true, tick);
+
+            // Airborne attack tick with illegal `0.85x` partial slowdown (instead of vanilla `0.60x`).
+            tick += 1;
+            pc.vx *= 0.85;
+            pc.vz *= 0.85;
+            pp.last_attack_client_tick = tick;
+            pp.last_attack_ms = tick * 50;
+            pp.pending_attack_slowdown = true;
+            pp.was_sprinting_on_attack = true;
+            pp.must_attack_slow = true;
+            pp.sprinting = true;
+            let (p_atk, to_atk) = pc.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            let out_atk = run_tick(&mut pp, &world, p_atk, to_atk, true, tick);
+            assert!(!pp.must_attack_slow, "must_attack_slow must clear after tick");
+            if out_atk.best_horiz_residual >= BASE_RESIDUAL_TOL {
+                saw_residual_above_tol = true;
+            }
+            if out_atk.findings.iter().any(|f| {
+                matches!(
+                    f,
+                    MovementViolationKind::Speed {
+                        subcheck: "KeepSprint",
+                        ..
+                    }
+                )
+            }) {
+                saw_partial_ks = true;
+                assert!(
+                    pp.keepsprint_buffer < 2.0,
+                    "keepsprint_buffer must decrement by 1.5 on emit, got {}",
+                    pp.keepsprint_buffer
+                );
+                break;
+            }
+            // Land back on ground before next cycle.
+            while !pc.loc.on_ground && cycle < 2 {
+                tick += 1;
+                let (p, to) = pc.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+                pp.sprinting = true;
+                let _ = run_tick(&mut pp, &world, p, to, true, tick);
+            }
+        }
+        assert!(
+            saw_residual_above_tol,
+            "test setup must exercise best.horiz_residual >= BASE_RESIDUAL_TOL"
+        );
+        assert!(
+            saw_partial_ks,
+            "partial 0.85x KeepSprint must be caught without requiring best.horiz_residual < BASE_RESIDUAL_TOL"
+        );
+
+        // 2. Legit W-tap (`was_sprinting_on_attack = false, must_attack_slow = false`) AND
+        //    non-player / 1-tick grace hits (`was_sprinting_on_attack = true, must_attack_slow = false`)
+        //    -> ZERO KeepSprint FP!
+        let mut wc = VanillaClient::new(start, 47);
+        let mut wp = make_player(start, 47);
+        for t in 1..=6u64 {
+            let (p, to) = wc.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            wp.sprinting = true;
+            assert!(run_tick(&mut wp, &world, p, to, true, t).findings.is_empty());
+        }
+        for t in 7..=12u64 {
+            wp.last_attack_client_tick = t;
+            wp.was_sprinting_on_attack = t >= 10; // ticks 7..9 W-tap, ticks 10..12 grace/mob hit
+            wp.pending_attack_slowdown = t >= 10;
+            wp.must_attack_slow = false;
+            wp.sprinting = true;
+            let (p, to) = wc.step_tick(&world, 1.0, 0.0, true, false, 0.0);
+            let out = run_tick(&mut wp, &world, p, to, true, t);
+            assert!(
+                out.findings.is_empty(),
+                "legit W-tap / non-enforced hit tick {t} false-flagged: {:?}",
+                out.findings
+            );
+        }
+        assert_eq!(wp.keepsprint_buffer, 0.0);
+    }
+
+    #[test]
+    fn velocity_blockhit_sneak_toggle_cobweb_and_same_dir_sprint_kb_zero_fp() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 20, BlockState::new(block::STONE, 0));
+        let start = Location::new(0.5, 64.0, 0.5, 90.0, 0.0, true);
+
+        // 1. 1.8.9 BedWars block-hitting (`item_use_startup_window` active while `using_item_active == false`):
+        //    player opposes +X KB while blocking sword (`0.2x` input scaling) -> ZERO MicroAntiKB FP!
+        let mut bh_client = VanillaClient::new(start, 47);
+        bh_client.using_item = true;
+        bh_client.vx = 0.40;
+        bh_client.vy = 0.40;
+        bh_client.vz = 0.0;
+        let (bh_prev, bh_to) = bh_client.step_tick(&world, 1.0, 0.0, false, false, 90.0);
+        let mut bh_player = make_player(start, 47);
+        bh_player.pred_initialized = true;
+        bh_player.pred_was_on_ground = true;
+        bh_player.using_item = true;
+        bh_player.using_item_since_ms = 50; // tick 2 now_ms=100 -> delta=50ms (<100ms startup!)
+        bh_player.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let bh_out = run_tick(&mut bh_player, &world, bh_prev, bh_to, true, 2);
+        assert!(
+            bh_out.findings.is_empty(),
+            "1.8.9 block-hit KB false-flagged Velocity: {:?}",
+            bh_out.findings
+        );
+        assert_eq!(bh_out.matched_kb_idx, Some(0));
+        assert_eq!(bh_player.velocity_pred_buffer, 0.0);
+
+        // 2. Sneak-Toggle + Speed II (`recent_sneak_transition` within 150ms):
+        //    client was sneaking (`0.3x` input) while server already saw `sneaking = false` -> ZERO HorizontalAntiKB FP!
+        let mut sn_client = VanillaClient::new(start, 47);
+        sn_client.speed_amp = 2;
+        sn_client.sneaking = true;
+        sn_client.vx = 0.40;
+        sn_client.vy = 0.40;
+        sn_client.vz = 0.0;
+        let (sn_prev, sn_to) = sn_client.step_tick(&world, 1.0, 0.0, false, false, 90.0);
+        let mut sn_player = make_player(start, 47);
+        sn_player.pred_initialized = true;
+        sn_player.pred_was_on_ground = true;
+        sn_player.speed_amplifier = 2;
+        sn_player.sneaking = false;
+        sn_player.prev_sneaking_changed_ms = 50; // tick 2 now_ms=100 -> delta=50ms <= 150ms
+        sn_player.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let sn_out = run_tick(&mut sn_player, &world, sn_prev, sn_to, true, 2);
+        assert!(
+            sn_out.findings.is_empty(),
+            "sneak-toggle + Speed II KB false-flagged Velocity: {:?}",
+            sn_out.findings
+        );
+        assert_eq!(sn_out.matched_kb_idx, Some(0));
+
+        // 3. Cobweb `0.25x` KB: tick-1 normal web jump (`dy = 0.021` matching `0.40 * 0.05`) must NOT
+        //    false-flag `HorizontalAntiKB`, and tick-2 actual cobweb KB arrival matches cleanly!
+        let mut web_world = TestWorld::new();
+        web_world.flat_floor(63, 6, BlockState::new(block::STONE, 0));
+        web_world.set(0, 64, 0, BlockState::new(block::WEB, 0));
+        let wstart = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+        let mut wc = VanillaClient::new(wstart, 47);
+        let mut wp = make_player(wstart, 47);
+        wp.pred_initialized = true;
+        wp.pred_was_on_ground = true;
+        wp.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 3));
+        // Tick 1: pre-arrival jump in cobweb (`dy = 0.42 * 0.05 = 0.021`, `dx = 0.0245`).
+        let (w_p1, w_t1) = wc.step_tick(&web_world, 0.0, 1.0, false, true, 0.0);
+        let w_out1 = run_tick(&mut wp, &web_world, w_p1, w_t1, true, 1);
+        assert!(
+            w_out1
+                .findings
+                .iter()
+                .all(|f| !matches!(f, MovementViolationKind::Velocity { .. })),
+            "cobweb tick-1 pre-arrival jump false-flagged Velocity: {:?}",
+            w_out1.findings
+        );
+        assert_eq!(wp.confirmed_kbs.len(), 1);
+        // Tick 2: actual cobweb KB (`0.40 * 0.25 = 0.10`, `0.40 * 0.05 = 0.02`).
+        wc.vx = 0.40;
+        wc.vy = 0.40;
+        wc.vz = 0.0;
+        let (w_p2, w_t2) = wc.step_tick(&web_world, 0.0, 0.0, false, false, 0.0);
+        let w_out2 = run_tick(&mut wp, &web_world, w_p2, w_t2, true, 2);
+        assert!(
+            w_out2.findings.is_empty(),
+            "cobweb KB arrival false-flagged: {:?}",
+            w_out2.findings
+        );
+        assert_eq!(w_out2.matched_kb_idx, Some(0));
+
+        // 4. Same-direction sprint WITH KB (`> 120%` of KB) with `0.006` residual mismatch -> ZERO FP!
+        let sd_start = Location::new(0.5, 64.0, 0.5, -90.0, 0.0, true);
+        let mut sd_client = VanillaClient::new(sd_start, 47);
+        sd_client.vx = 0.40;
+        sd_client.vy = 0.40;
+        sd_client.vz = 0.0;
+        let (sd_prev, mut sd_to) = sd_client.step_tick(&world, 1.0, 0.0, true, false, -90.0);
+        assert!(
+            sd_to.x - sd_prev.x > 0.40 * 1.20,
+            "expected >120% KB displacement, got {}",
+            sd_to.x - sd_prev.x
+        );
+        sd_to.x += 0.006; // slight > kb_tol (0.005) residual mismatch
+        let mut sd_player = make_player(sd_start, 47);
+        sd_player.pred_initialized = true;
+        sd_player.pred_was_on_ground = true;
+        sd_player.sprinting = true;
+        sd_player.confirmed_kbs.push_back(make_kb(0.40, 0.40, 0.0, false, 2));
+        let sd_out = run_tick(&mut sd_player, &world, sd_prev, sd_to, true, 1);
+        assert!(
+            sd_out.findings.is_empty(),
+            "same-direction >120% sprint-KB with 0.006 residual false-flagged: {:?}",
+            sd_out.findings
+        );
+        assert!(sd_player.confirmed_kbs.is_empty());
+    }
+
+    #[test]
+    fn ladder_underside_bonk_zero_fly_fp_and_ladder_phase_caught() {
+        // 1. Jumping diagonally from outside into `(0, 66, 0)` ladder underside -> 0 `Fly` FP!
+        let mut lworld = TestWorld::new();
+        lworld.flat_floor(63, 6, BlockState::new(block::STONE, 0));
+        // Stacked ladders at (0, 65, 0) and (0, 66, 0), facing North (meta 2 -> z in [0.8125, 1.0] on 1.9+).
+        lworld.set(0, 65, 0, BlockState::new(block::LADDER, 2));
+        lworld.set(0, 66, 0, BlockState::new(block::LADDER, 2));
+        // Player starts outside/overlapping ladder slab XZ at (-0.20, 64.0, 0.92), max_x=0.10, max_y=65.8.
+        // Jumping +0.42 bonks `(0, 66, 0)` underside at `dy = 0.20` in vanilla!
+        for proto in [47, 765] {
+            let start = Location::new(-0.20, 64.0, 0.92, -90.0, 0.0, true);
+            let mut p = make_player(start, proto);
+            p.pred_initialized = true;
+            p.pred_was_on_ground = true;
+            let start_aabb = Aabb::from_player_location(&start);
+            let cache = LocalWorldCache::sample(&lworld, "world", start_aabb.expanded(2.0, 3.0, 2.0));
+            let mut raw_boxes = BoxList::new();
+            collect_collision_boxes(&cache, start_aabb.expanded(2.0, 3.0, 2.0), proto, &mut raw_boxes);
+            let ground_accel = MC_INPUT_SCALE * MC_BASE_MOVE_SPEED
+                * (MC_GROUND_FRICTION_NUMERATOR / ((0.6 * MC_AIR_SLIP) * (0.6 * MC_AIR_SLIP) * (0.6 * MC_AIR_SLIP)));
+            let col = resolve_entity_collision_versioned(
+                start_aabb,
+                ground_accel,
+                MC_JUMP_VY,
+                0.0,
+                0.6,
+                true,
+                raw_boxes.as_slice(),
+                proto,
+            );
+            assert!(
+                (col.dy - 0.20).abs() < 1e-6 && col.collided_ceiling,
+                "proto {proto}: expected underside ladder bonk dy=0.20, got dy={} ceil={}",
+                col.dy,
+                col.collided_ceiling
+            );
+            let to = Location::new(start.x + col.dx, start.y + col.dy, start.z + col.dz, -90.0, 0.0, false);
+            let out = run_tick(&mut p, &lworld, start, to, true, 1);
+            assert!(
+                out.findings.is_empty(),
+                "proto {proto}: ladder underside bonk false-flagged: {:?}",
+                out.findings
+            );
+            assert!(out.collided_ceiling);
+        }
+
+        // 2. Horizontal Phase into AND tunneling through a freestanding ladder -> CAUGHT (`DeepPhase`)!
+        let mut fworld = TestWorld::new();
+        fworld.flat_floor(63, 6, BlockState::new(block::STONE, 0));
+        fworld.set(0, 64, 0, BlockState::new(block::LADDER, 2)); // freestanding single ladder at z=[0.8125, 1.0]
+        let fstart = Location::new(0.5, 64.0, 0.45, 0.0, 0.0, true);
+        let fp = make_player(fstart, 765);
+        let fcache = LocalWorldCache::sample(
+            &fworld,
+            "world",
+            Aabb::from_player_location(&fstart).expanded(3.0, 3.0, 3.0),
+        );
+        // 2a. Phase horizontally into thin ladder slab.
+        let f_into = Location::new(0.5, 64.0, 0.72, 0.0, 0.0, true);
+        let inp_into = PredictionInput::new(fstart, f_into, true, 765, 1, 100, &fcache);
+        assert_eq!(
+            check_phase_3d_detailed(&fp, &inp_into).0,
+            Phase3dOutcome::DeepPhase,
+            "horizontal Phase into freestanding ladder must flag DeepPhase"
+        );
+        // 2b. Single-tick tunnel straight through freestanding ladder.
+        let f_thru = Location::new(0.5, 64.0, 1.45, 0.0, 0.0, true);
+        let inp_thru = PredictionInput::new(fstart, f_thru, true, 765, 2, 150, &fcache);
+        assert_eq!(
+            check_phase_3d_detailed(&fp, &inp_thru).0,
+            Phase3dOutcome::DeepPhase,
+            "horizontal tunnel through freestanding ladder must flag DeepPhase"
+        );
+
+        // 3. Top-of-column vertical Phase down through topmost ladder -> CAUGHT (`DeepPhase`)!
+        let mut tworld = TestWorld::new();
+        tworld.flat_floor(63, 6, BlockState::new(block::STONE, 0));
+        tworld.set(0, 64, 0, BlockState::new(block::LADDER, 2));
+        tworld.set(0, 65, 0, BlockState::new(block::LADDER, 2));
+        let top_start = Location::new(0.5, 66.0, 0.92, 0.0, 0.0, true);
+        let top_to = Location::new(0.5, 65.40, 0.92, 0.0, 0.0, false);
+        let tp = make_player(top_start, 765);
+        let tcache = LocalWorldCache::sample(
+            &tworld,
+            "world",
+            Aabb::from_player_location(&top_start).expanded(3.0, 3.0, 3.0),
+        );
+        let tinp = PredictionInput::new(top_start, top_to, true, 765, 1, 100, &tcache);
+        assert_eq!(
+            check_phase_3d_detailed(&tp, &tinp).0,
+            Phase3dOutcome::DeepPhase,
+            "top-of-column vertical Phase down through ladder must flag DeepPhase"
+        );
+    }
+
+    #[test]
+    fn sneak_edge_clamp_bridging_pause_and_step_off_zero_fp() {
+        let mut world = TestWorld::new();
+        world.set(0, 63, 0, BlockState::new(block::STONE, 0));
+
+        // Walk backwards (`forward = -1.0`, `yaw = 0.0` -> `-Z`) while sneaking until clamped at `-Z` edge.
+        let start = Location::new(0.5, 64.0, 0.2, 0.0, 0.0, true);
+        let mut client = VanillaClient::new(start, 47);
+        client.sneaking = true;
+        let mut player = make_player(start, 47);
+        player.sneaking = true;
+        let mut tick = 0u64;
+        let mut saw_clamped = false;
+
+        for _ in 0..20 {
+            tick += 1;
+            let (p, to) = client.step_tick(&world, -1.0, 0.0, false, false, 0.0);
+            let out = run_tick(&mut player, &world, p, to, true, tick);
+            assert!(
+                out.findings.is_empty(),
+                "sneak approach tick {tick} false-flagged: {:?}",
+                out.findings
+            );
+            if player.pred_sneak_clamped {
+                saw_clamped = true;
+                break;
+            }
+        }
+        assert!(saw_clamped, "expected sneak edge-clamp flag to trigger at bridge edge");
+
+        // Pause at the `-Z` bridge edge (`forward = 0.0`) for 4 ticks while bridging (`allow_analog_fallback == false`).
+        // Ties MUST pick `(0.0, 0.0)` instead of poisoning `pred_vz` with `(-1.0, 0.0)`.
+        client.vx = 0.0;
+        client.vz = 0.0;
+        for _ in 0..4 {
+            tick += 1;
+            player.last_bridge_place_ms = tick * 50;
+            let (p, to) = client.step_tick(&world, 0.0, 0.0, false, false, 0.0);
+            let out = run_tick(&mut player, &world, p, to, true, tick);
+            assert!(
+                out.findings.is_empty(),
+                "sneak edge pause tick {tick} false-flagged: {:?}",
+                out.findings
+            );
+        }
+        assert!(
+            player.pred_vz.abs() < 1e-6,
+            "pause at -Z sneak edge must not poison pred_vz, got {}",
+            player.pred_vz
+        );
+
+        // Place a new bridge block at `(0, 63, -1)` and step backward onto it from zeroed velocity
+        // (and also test stepping immediately off a freshly clamped tick with non-zero carried velocity).
+        world.set(0, 63, -1, BlockState::new(block::STONE, 0));
+        for _ in 0..6 {
+            tick += 1;
+            player.last_bridge_place_ms = tick * 50;
+            let (p, to) = client.step_tick(&world, -1.0, 0.0, false, false, 0.0);
+            let out = run_tick(&mut player, &world, p, to, true, tick);
+            assert!(
+                out.findings.is_empty(),
+                "bridge step-off tick {tick} false-flagged: {:?}",
+                out.findings
+            );
+        }
+
+        // Also test immediate 1-tick step-off right after a sneak-clamped tick (`pred_sneak_clamped == true`)
+        // when client starts from zero horizontal velocity onto a newly placed block `(0, 63, -2)`.
+        for _ in 0..25 {
+            tick += 1;
+            player.last_bridge_place_ms = tick * 50;
+            let (p, to) = client.step_tick(&world, -1.0, 0.0, false, false, 0.0);
+            let out = run_tick(&mut player, &world, p, to, true, tick);
+            assert!(out.findings.is_empty(), "second edge approach tick {tick} FP: {:?}", out.findings);
+            if player.pred_sneak_clamped {
+                break;
+            }
+        }
+        assert!(player.pred_sneak_clamped, "expected pred_sneak_clamped at second edge");
+        world.set(0, 63, -2, BlockState::new(block::STONE, 0));
+        client.vx = 0.0;
+        client.vz = 0.0;
+        tick += 1;
+        player.last_bridge_place_ms = tick * 50;
+        let (p_step, to_step) = client.step_tick(&world, -1.0, 0.0, false, false, 0.0);
+        let out_step = run_tick(&mut player, &world, p_step, to_step, true, tick);
+        assert!(
+            out_step.findings.is_empty(),
+            "immediate step-off from sneak-clamped edge false-flagged Speed: {:?}",
+            out_step.findings
+        );
+        assert!(
+            out_step.best_residual < 1e-6,
+            "expected exact 0 residual on step-off, got {}",
+            out_step.best_residual
+        );
+        assert!(!player.pred_sneak_clamped, "pred_sneak_clamped must clear after leaving edge");
     }
 }

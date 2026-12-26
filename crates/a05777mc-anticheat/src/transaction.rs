@@ -52,10 +52,21 @@ const RAW_PING_SPOOF_DECAY: f64 = 0.75;
 /// same KeepAlive probe as an inbound raw KeepAlive RTT sample.
 const PAIRED_TX_MAX_AGE_MS: u64 = 4_000;
 
+/// Compact fixed-point (1/32) wire entity position update (exact wire target across 1.8.9–26.4.1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EntityPosUpdate {
+    pub entity_id: i32,
+    pub fx: i32,
+    pub fy: i32,
+    pub fz: i32,
+    pub is_teleport: bool,
+}
+
 /// Server-side state event anchored to a transaction packet on the player's TCP timeline.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TxEvent {
-    /// Lightweight periodic ping marker used for RTT measurement and freeze detection.
+    /// Lightweight periodic ping / pre-tick boundary marker (used for RTT measurement, freeze
+    /// detection, and idle -> active combat transitions).
     PingMarker,
     /// Server-sent velocity or explosion impulse awaiting client receipt confirmation.
     Velocity {
@@ -94,6 +105,161 @@ pub enum TxEvent {
     /// Server-sent hotbar slot change (`HeldItemChange` or `Respawn` slot reset) anchored on
     /// the player's TCP timeline so duplicate-slot checks know when the client acknowledged it.
     HeldSlot(i16),
+    /// Coalesced per-tick batch of compact fixed-point (`1/32`) tracked entity position updates.
+    EntityPosBatch(Vec<EntityPosUpdate>),
+    /// Coalesced per-tick batch of destroyed/despawned entity IDs sent to the client.
+    EntityDestroy(Vec<i32>),
+    /// Coalesced per-tick batch of block change coordinates sent to the client.
+    BlockChangeBatch(Vec<BlockPos>),
+    /// Wire-ordered FIFO barrier clearing per-viewer tracked combat entities on
+    /// `clear_viewer_tracking` / `Respawn` so stale outbound entity updates cannot re-populate
+    /// old-world or pre-respawn entries.
+    ClearTrackedEntities,
+}
+
+/// Compact stack-optimized container for transaction events confirmed by a single pong.
+///
+/// Avoids per-pong `Vec` heap allocation on the 99.9% FIFO fast path (`idx == 0`) where
+/// exactly one transaction is confirmed, falling back to `Many(Vec<TxEvent>)` only on
+/// out-of-order multi-event confirmations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ConfirmedTxEvents {
+    #[default]
+    Empty,
+    One(TxEvent),
+    Many(Vec<TxEvent>),
+}
+
+impl ConfirmedTxEvents {
+    /// Returns `true` if no transaction events were confirmed.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(_) => false,
+            Self::Many(v) => v.is_empty(),
+        }
+    }
+
+    /// Returns the number of confirmed transaction events.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    /// Views the confirmed events as a contiguous slice without allocating.
+    #[inline]
+    pub fn as_slice(&self) -> &[TxEvent] {
+        match self {
+            Self::Empty => &[],
+            Self::One(ev) => std::slice::from_ref(ev),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    /// Returns a reference to the first confirmed event, if any.
+    #[inline]
+    pub fn first(&self) -> Option<&TxEvent> {
+        self.as_slice().first()
+    }
+
+    /// Returns a borrowing iterator over the confirmed events in FIFO order.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, TxEvent> {
+        self.as_slice().iter()
+    }
+
+    /// Appends a confirmed event, staying heap-free for up to one event.
+    #[inline]
+    pub fn push(&mut self, ev: TxEvent) {
+        match self {
+            Self::Empty => *self = Self::One(ev),
+            Self::Many(v) => v.push(ev),
+            Self::One(_) => {
+                if let Self::One(first) = std::mem::replace(self, Self::Empty) {
+                    let v = vec![first, ev];
+                    *self = Self::Many(v);
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ConfirmedTxEvents {
+    type Output = TxEvent;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.as_slice()[index]
+    }
+}
+
+/// Owning iterator over [`ConfirmedTxEvents`] with zero heap allocation for 0 or 1 events.
+#[derive(Debug)]
+pub enum ConfirmedTxEventsIntoIter {
+    Empty,
+    One(Option<TxEvent>),
+    Many(std::vec::IntoIter<TxEvent>),
+}
+
+impl Iterator for ConfirmedTxEventsIntoIter {
+    type Item = TxEvent;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(ev) => ev.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for ConfirmedTxEventsIntoIter {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(ev) => usize::from(ev.is_some()),
+            Self::Many(iter) => iter.len(),
+        }
+    }
+}
+
+impl std::iter::FusedIterator for ConfirmedTxEventsIntoIter {}
+
+impl IntoIterator for ConfirmedTxEvents {
+    type Item = TxEvent;
+    type IntoIter = ConfirmedTxEventsIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => ConfirmedTxEventsIntoIter::Empty,
+            Self::One(ev) => ConfirmedTxEventsIntoIter::One(Some(ev)),
+            Self::Many(v) => ConfirmedTxEventsIntoIter::Many(v.into_iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a ConfirmedTxEvents {
+    type Item = &'a TxEvent;
+    type IntoIter = std::slice::Iter<'a, TxEvent>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 /// Unconfirmed outbound transaction entry awaiting the client's matching pong.
@@ -116,13 +282,15 @@ pub enum TxPongAnomaly {
     OutOfOrder { expected_min: i32, got: i32 },
     /// Reported KeepAlive ping significantly exceeds real transaction RTT across consecutive pongs.
     PingSpoof { keepalive_ms: u32, tx_rtt_ms: u32 },
+    /// Client replied to a `1.8.9–1.16.5` `ConfirmTransaction` packet with `accepted == false`.
+    UnacceptedTransaction(i32),
 }
 
 /// Outcome returned by [`TransactionTracker::on_pong`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TxPongResult {
-    /// Events confirmed by this pong in strict FIFO send order.
-    pub confirmed_events: Vec<TxEvent>,
+    /// Events confirmed by this pong in strict FIFO send order (stack-allocated for 0 or 1 events).
+    pub confirmed_events: ConfirmedTxEvents,
     /// Measured RTT (ms) for the acknowledged transaction, if matched.
     pub rtt_ms: Option<u32>,
     /// Detected transaction protocol or latency anomaly, if any.
@@ -333,6 +501,30 @@ impl TransactionTracker {
         self.on_pong_checked(id, now_ms, keepalive_ping_ms, true)
     }
 
+    /// Processes a `1.8.9–1.16.5` `ConfirmTransaction` reply that carries an explicit `accepted`
+    /// flag.
+    ///
+    /// Unmodified vanilla clients always reply with `accepted == true` when acknowledging a
+    /// server-sent transaction ping. When `accepted == false`, returns
+    /// [`TxPongAnomaly::UnacceptedTransaction`] without confirming pending events or polluting RTT.
+    pub fn on_pong_with_accepted(
+        &mut self,
+        id: i32,
+        accepted: bool,
+        now_ms: u64,
+        keepalive_ping_ms: u32,
+        evaluate_ping_spoof: bool,
+    ) -> TxPongResult {
+        if !accepted {
+            return TxPongResult {
+                confirmed_events: ConfirmedTxEvents::Empty,
+                rtt_ms: None,
+                anomaly: TxPongAnomaly::UnacceptedTransaction(id),
+            };
+        }
+        self.on_pong_checked(id, now_ms, keepalive_ping_ms, evaluate_ping_spoof)
+    }
+
     /// Processes an inbound client pong (`ConfirmTransaction` / `Pong`) for `id`, optionally
     /// gating legacy `PingSpoof` accumulation to fresh KeepAlive samples so a single transient
     /// KeepAlive lag spike cannot trigger repeated `PingSpoof` flags across back-to-back
@@ -348,13 +540,13 @@ impl TransactionTracker {
             if let Some(evicted_pos) = self.evicted_ids.iter().position(|&eid| eid == id) {
                 self.evicted_ids.remove(evicted_pos);
                 return TxPongResult {
-                    confirmed_events: Vec::new(),
+                    confirmed_events: ConfirmedTxEvents::Empty,
                     rtt_ms: None,
                     anomaly: TxPongAnomaly::None,
                 };
             }
             return TxPongResult {
-                confirmed_events: Vec::new(),
+                confirmed_events: ConfirmedTxEvents::Empty,
                 rtt_ms: None,
                 anomaly: TxPongAnomaly::UnknownOrDuplicateId(id),
             };
@@ -367,21 +559,35 @@ impl TransactionTracker {
             None
         };
 
-        let mut confirmed_events = Vec::with_capacity(idx + 1);
         let mut matched_sent_ms = 0u64;
         let mut matched_paired_sent_ms: Option<u64> = None;
-        for step in 0..=idx {
+        let confirmed_events = if idx == 0 {
             if let Some(tx) = self.pending.pop_front() {
-                if step == idx {
-                    matched_sent_ms = tx.sent_ms;
-                }
+                matched_sent_ms = tx.sent_ms;
                 if self.paired_ka_tx_id == Some(tx.id) {
                     matched_paired_sent_ms = Some(tx.sent_ms);
                     self.paired_ka_tx_id = None;
                 }
-                confirmed_events.push(tx.event);
+                ConfirmedTxEvents::One(tx.event)
+            } else {
+                ConfirmedTxEvents::Empty
             }
-        }
+        } else {
+            let mut events = Vec::with_capacity(idx + 1);
+            for step in 0..=idx {
+                if let Some(tx) = self.pending.pop_front() {
+                    if step == idx {
+                        matched_sent_ms = tx.sent_ms;
+                    }
+                    if self.paired_ka_tx_id == Some(tx.id) {
+                        matched_paired_sent_ms = Some(tx.sent_ms);
+                        self.paired_ka_tx_id = None;
+                    }
+                    events.push(tx.event);
+                }
+            }
+            ConfirmedTxEvents::Many(events)
+        };
 
         let rtt_ms = now_ms
             .saturating_sub(matched_sent_ms)
@@ -484,13 +690,14 @@ impl TransactionTracker {
 
     /// Sanitizes pending transactions across a world change or respawn.
     ///
-    /// Preserves `has_received_any_pong` and `smoothed_tx_rtt_ms`, while stripping stale
-    /// non-marker payloads (downgrading them to [`TxEvent::PingMarker`]) so old-world
+    /// Preserves `has_received_any_pong`, `smoothed_tx_rtt_ms`, [`TxEvent::PingMarker`], and
+    /// wire-ordered [`TxEvent::ClearTrackedEntities`] barriers, while stripping stale
+    /// old-world payloads (downgrading them to [`TxEvent::PingMarker`]) so old-world
     /// velocity/teleport/block/entity events cannot leak into the new world while
     /// already-transmitted TCP transaction IDs remain valid when the client replies.
     pub fn clear_on_world_or_respawn(&mut self) {
         for tx in &mut self.pending {
-            if !matches!(tx.event, TxEvent::PingMarker) {
+            if !matches!(tx.event, TxEvent::PingMarker | TxEvent::ClearTrackedEntities) {
                 tx.event = TxEvent::PingMarker;
             }
         }
@@ -650,7 +857,10 @@ mod tests {
         // id2 still confirms cleanly afterwards.
         let ok2 = tracker.on_pong(id2, 1080, 30);
         assert_eq!(ok2.anomaly, TxPongAnomaly::None);
-        assert_eq!(ok2.confirmed_events, vec![TxEvent::Gamemode(GameMode::Survival)]);
+        assert_eq!(
+            ok2.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::Gamemode(GameMode::Survival))
+        );
     }
 
     #[test]
@@ -680,14 +890,14 @@ mod tests {
         assert!(tracker.is_empty());
         assert_eq!(
             res.confirmed_events,
-            vec![
+            ConfirmedTxEvents::Many(vec![
                 TxEvent::PingMarker,
                 TxEvent::Abilities {
                     allow_flying: true,
                     is_flying: false,
                 },
                 TxEvent::Gamemode(GameMode::Creative),
-            ]
+            ])
         );
 
         // Late reply for skipped id2 is now unknown/duplicate.
@@ -790,7 +1000,7 @@ mod tests {
         assert_eq!(
             evicted_ok,
             TxPongResult {
-                confirmed_events: Vec::new(),
+                confirmed_events: ConfirmedTxEvents::Empty,
                 rtt_ms: None,
                 anomaly: TxPongAnomaly::None,
             }
@@ -816,7 +1026,10 @@ mod tests {
         // First surviving pending ID (-201) confirms cleanly in-order.
         let first_pending = tracker.on_pong(-201, 20_040, 50);
         assert_eq!(first_pending.anomaly, TxPongAnomaly::None);
-        assert_eq!(first_pending.confirmed_events, vec![TxEvent::PingMarker]);
+        assert_eq!(
+            first_pending.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::PingMarker)
+        );
         assert!(first_pending.rtt_ms.is_some());
 
         // Evicted-ID memory stays strictly bounded at MAX_EVICTED_TX_IDS (512).
@@ -1008,7 +1221,10 @@ mod tests {
         {
             let res = tracker.on_pong(id, 1200 + (idx as u64) * 10, 60);
             assert_eq!(res.anomaly, TxPongAnomaly::None);
-            assert_eq!(res.confirmed_events, vec![TxEvent::PingMarker]);
+            assert_eq!(
+                res.confirmed_events,
+                ConfirmedTxEvents::One(TxEvent::PingMarker)
+            );
         }
         assert!(tracker.is_empty());
     }
@@ -1020,6 +1236,234 @@ mod tests {
         let res = tracker.on_pong(id, 1025, 25);
         assert_eq!(res.anomaly, TxPongAnomaly::None);
         assert_eq!(res.rtt_ms, Some(25));
-        assert_eq!(res.confirmed_events, vec![TxEvent::HeldSlot(3)]);
+        assert_eq!(
+            res.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::HeldSlot(3))
+        );
+    }
+
+    #[test]
+    fn entity_pos_batch_destroy_block_batch_and_ping_marker_lifecycle() {
+        let mut tracker = TransactionTracker::new();
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.oldest_unconfirmed_age_ms(1000), None);
+        assert_eq!(tracker.effective_rtt_ms(90), 90);
+
+        // Pre-tick idle -> active combat boundary marker
+        let id_marker = tracker.send_and_record(1000, TxEvent::PingMarker);
+        let batch = vec![
+            EntityPosUpdate {
+                entity_id: 7,
+                fx: 320,
+                fy: 2048,
+                fz: -160,
+                is_teleport: false,
+            },
+            EntityPosUpdate {
+                entity_id: 9,
+                fx: -640,
+                fy: 2080,
+                fz: 96,
+                is_teleport: true,
+            },
+        ];
+        let id_batch = tracker.send_and_record(1050, TxEvent::EntityPosBatch(batch.clone()));
+        let id_destroy = tracker.send_and_record(1100, TxEvent::EntityDestroy(vec![7, 11]));
+        let block_batch = vec![BlockPos::new(1, 64, 2), BlockPos::new(2, 64, 2)];
+        let id_blocks =
+            tracker.send_and_record(1150, TxEvent::BlockChangeBatch(block_batch.clone()));
+
+        assert_eq!(tracker.pending_len(), 4);
+        assert_eq!(tracker.oldest_unconfirmed_age_ms(1120), Some(120));
+
+        let r0 = tracker.on_pong(id_marker, 1040, 40);
+        assert_eq!(r0.anomaly, TxPongAnomaly::None);
+        assert_eq!(r0.rtt_ms, Some(40));
+        assert_eq!(
+            r0.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::PingMarker)
+        );
+        assert!(tracker.is_active());
+        assert_eq!(tracker.effective_rtt_ms(200), 40);
+        assert_eq!(tracker.oldest_unconfirmed_age_ms(1120), Some(70));
+
+        let r1 = tracker.on_pong(id_batch, 1090, 40);
+        assert_eq!(r1.anomaly, TxPongAnomaly::None);
+        assert_eq!(r1.rtt_ms, Some(40));
+        assert_eq!(
+            r1.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::EntityPosBatch(batch))
+        );
+
+        let r2 = tracker.on_pong(id_destroy, 1140, 40);
+        assert_eq!(r2.anomaly, TxPongAnomaly::None);
+        assert_eq!(
+            r2.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::EntityDestroy(vec![7, 11]))
+        );
+
+        let r3 = tracker.on_pong(id_blocks, 1190, 40);
+        assert_eq!(r3.anomaly, TxPongAnomaly::None);
+        assert_eq!(
+            r3.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::BlockChangeBatch(block_batch))
+        );
+        assert!(tracker.is_empty());
+
+        // World change / respawn strips pending EntityPosBatch / EntityDestroy / BlockChangeBatch
+        // down to PingMarker while preserving IDs and RTT.
+        let id_stale_pos = tracker.send_and_record(
+            2000,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: 99,
+                fx: 32,
+                fy: 64,
+                fz: 32,
+                is_teleport: false,
+            }]),
+        );
+        let id_stale_des = tracker.send_and_record(2010, TxEvent::EntityDestroy(vec![99]));
+        let id_stale_blk =
+            tracker.send_and_record(2020, TxEvent::BlockChangeBatch(vec![BlockPos::new(0, 64, 0)]));
+        tracker.clear_on_world_or_respawn();
+        for (i, id) in [id_stale_pos, id_stale_des, id_stale_blk]
+            .into_iter()
+            .enumerate()
+        {
+            let res = tracker.on_pong(id, 2060 + (i as u64) * 10, 40);
+            assert_eq!(res.anomaly, TxPongAnomaly::None);
+            assert_eq!(
+                res.confirmed_events,
+                ConfirmedTxEvents::One(TxEvent::PingMarker)
+            );
+        }
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn unaccepted_transaction_flags_anomaly_without_mutating_pending_or_rtt() {
+        let mut tracker = TransactionTracker::new();
+        let id1 = tracker.send_and_record(1000, TxEvent::PingMarker);
+
+        // Malicious 1.8.9–1.16.5 ConfirmTransaction with accepted == false
+        let bad = tracker.on_pong_with_accepted(id1, false, 1020, 20, true);
+        assert_eq!(
+            bad,
+            TxPongResult {
+                confirmed_events: ConfirmedTxEvents::Empty,
+                rtt_ms: None,
+                anomaly: TxPongAnomaly::UnacceptedTransaction(id1),
+            }
+        );
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.pending_len(), 1);
+        assert_eq!(tracker.smoothed_tx_rtt_ms, 0);
+        assert_eq!(tracker.oldest_unconfirmed_age_ms(1030), Some(30));
+
+        // Subsequent valid accepted == true reply confirms cleanly
+        let ok = tracker.on_pong_with_accepted(id1, true, 1035, 35, true);
+        assert_eq!(ok.anomaly, TxPongAnomaly::None);
+        assert_eq!(ok.rtt_ms, Some(35));
+        assert_eq!(
+            ok.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::PingMarker)
+        );
+        assert!(tracker.is_active());
+        assert_eq!(tracker.effective_rtt_ms(100), 35);
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn confirmed_tx_events_fifo_uses_zero_alloc_one_variant_and_preserves_clear_tracked_entities() {
+        // 1. Verify ConfirmedTxEvents stack transitions and iterators (Empty -> One -> Many).
+        let mut evs = ConfirmedTxEvents::default();
+        assert!(evs.is_empty());
+        assert_eq!(evs.len(), 0);
+        assert_eq!(evs.first(), None);
+        assert!(evs.as_slice().is_empty());
+        assert_eq!(evs.iter().count(), 0);
+
+        evs.push(TxEvent::PingMarker);
+        assert!(matches!(evs, ConfirmedTxEvents::One(TxEvent::PingMarker)));
+        assert!(!evs.is_empty());
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs.first(), Some(&TxEvent::PingMarker));
+        assert_eq!(evs[0], TxEvent::PingMarker);
+        assert_eq!(evs.as_slice(), &[TxEvent::PingMarker]);
+        let borrowed: Vec<&TxEvent> = (&evs).into_iter().collect();
+        assert_eq!(borrowed, vec![&TxEvent::PingMarker]);
+
+        let owned_one: Vec<TxEvent> = evs.clone().into_iter().collect();
+        assert_eq!(owned_one, vec![TxEvent::PingMarker]);
+        let mut iter_one = evs.clone().into_iter();
+        assert_eq!(iter_one.len(), 1);
+        assert_eq!(iter_one.next(), Some(TxEvent::PingMarker));
+        assert_eq!(iter_one.len(), 0);
+        assert_eq!(iter_one.next(), None);
+
+        evs.push(TxEvent::ClearTrackedEntities);
+        assert!(matches!(evs, ConfirmedTxEvents::Many(ref v) if v.len() == 2));
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1], TxEvent::ClearTrackedEntities);
+        let owned_many: Vec<TxEvent> = evs.into_iter().collect();
+        assert_eq!(
+            owned_many,
+            vec![TxEvent::PingMarker, TxEvent::ClearTrackedEntities]
+        );
+
+        // 2. Verify FIFO pong (`idx == 0`) yields `ConfirmedTxEvents::One` (zero heap Vec alloc)
+        //    and `TxEvent::ClearTrackedEntities` survives `clear_on_world_or_respawn`.
+        let mut tracker = TransactionTracker::new();
+        let id_old_ent = tracker.send_and_record(
+            1_000,
+            TxEvent::EntityPosBatch(vec![EntityPosUpdate {
+                entity_id: 7,
+                fx: 32,
+                fy: 2048,
+                fz: 32,
+                is_teleport: false,
+            }]),
+        );
+        let id_clear = tracker.send_and_record(1_010, TxEvent::ClearTrackedEntities);
+        let id_old_vel = tracker.send_and_record(
+            1_020,
+            TxEvent::Velocity {
+                vx: 0.4,
+                vy: 0.4,
+                vz: 0.0,
+                is_explosion: false,
+                grace_ticks: 10,
+            },
+        );
+
+        // World/respawn sanitizes stale payloads to PingMarker but preserves ClearTrackedEntities!
+        tracker.clear_on_world_or_respawn();
+
+        let r_old = tracker.on_pong(id_old_ent, 1_040, 40);
+        assert_eq!(r_old.anomaly, TxPongAnomaly::None);
+        assert!(matches!(
+            r_old.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::PingMarker)
+        ));
+
+        let r_clear = tracker.on_pong(id_clear, 1_050, 40);
+        assert_eq!(r_clear.anomaly, TxPongAnomaly::None);
+        assert!(matches!(
+            r_clear.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::ClearTrackedEntities)
+        ));
+        assert_eq!(r_clear.confirmed_events.len(), 1);
+        assert_eq!(
+            r_clear.confirmed_events.first(),
+            Some(&TxEvent::ClearTrackedEntities)
+        );
+
+        let r_vel = tracker.on_pong(id_old_vel, 1_060, 40);
+        assert_eq!(r_vel.anomaly, TxPongAnomaly::None);
+        assert!(matches!(
+            r_vel.confirmed_events,
+            ConfirmedTxEvents::One(TxEvent::PingMarker)
+        ));
+        assert!(tracker.is_empty());
     }
 }

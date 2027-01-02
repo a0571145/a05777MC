@@ -10132,8 +10132,33 @@ fn wave2a_engine_kb_queue_server_hooks_tp_timeout_and_117_deferred_hover() {
         );
     }
 
-    //    (c) `clear_must_attack_slow` clears pending KeepSprint slowdown on cancelled/i-frame attack
+    //    (c) `clear_must_attack_slow` disables strict KeepSprint enforcement while preserving
+    //        permissive 0.6x attack slowdown so vanilla clients that still slowed locally on
+    //        cancelled / zero-damage / 1.9+ charged hits stay 0-FP in Speed prediction (and
+    //        non-slowed clients stay 0-FP in KeepSprint).
     let atk_p = setup_player(&engine, Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true));
+    engine.set_player_protocol(atk_p, 765);
+    engine.set_player_sprinting(atk_p, true);
+    let mut z_atk = 0.5_f64;
+    let mut vz_atk = 0.0_f64;
+    let mut t_atk = 6_000_u64;
+    let mut tick_atk = 1_u64;
+    for _ in 0..3 {
+        vz_atk += 0.13 * 0.98;
+        z_atk += vz_atk;
+        vz_atk *= 0.546;
+        let vs = engine.check_movement(
+            atk_p,
+            "world",
+            Location::new(0.5, 64.0, z_atk, 0.0, 0.0, true),
+            &flat,
+            t_atk,
+            tick_atk,
+        );
+        assert!(vs.is_empty(), "sprint warmup must be clean: {vs:?}");
+        t_atk += 50;
+        tick_atk += 1;
+    }
     {
         let entry = engine.players.get(&atk_p).unwrap();
         let mut d = entry.lock();
@@ -10145,7 +10170,36 @@ fn wave2a_engine_kb_queue_server_hooks_tp_timeout_and_117_deferred_hover() {
     {
         let entry = engine.players.get(&atk_p).unwrap();
         let d = entry.lock();
-        assert!(!d.must_attack_slow && !d.pending_attack_slowdown && !d.was_sprinting_on_attack);
+        assert!(
+            !d.must_attack_slow && d.pending_attack_slowdown && d.was_sprinting_on_attack,
+            "clear_must_attack_slow must clear strict must_attack_slow while preserving permissive slowdown"
+        );
+    }
+    // Vanilla client still applies 0.6x W-tap slowdown + StopSprinting on 1.20.4 charged / 0-damage hit:
+    // prediction MUST accept with 0 residual and 0 Speed VL!
+    engine.set_player_sprinting(atk_p, false);
+    vz_atk *= 0.6;
+    z_atk += vz_atk;
+    let vs_slow = engine.check_movement(
+        atk_p,
+        "world",
+        Location::new(0.5, 64.0, z_atk, 0.0, 0.0, true),
+        &flat,
+        t_atk,
+        tick_atk,
+    );
+    assert!(
+        vs_slow.is_empty(),
+        "0.6x W-tap slowdown after clear_must_attack_slow must stay 0 Speed FP: {vs_slow:?}"
+    );
+    {
+        let entry = engine.players.get(&atk_p).unwrap();
+        let d = entry.lock();
+        assert!(
+            d.pred_horiz_offset_buffer == 0.0,
+            "0.6x W-tap hit must match with zero residual buffer drift, got {}",
+            d.pred_horiz_offset_buffer
+        );
     }
 
     // 3. Server teleport timeout (`on_player_teleport`) with stale distant position NEVER falls
@@ -10286,5 +10340,103 @@ fn wave2a_engine_kb_queue_server_hooks_tp_timeout_and_117_deferred_hover() {
     assert!(
         v_flush.iter().any(|v| v.check == CheckType::Fly),
         "uncancelled mid-air hover without UseItem must flush Fly on next packet: {v_flush:?}"
+    );
+}
+
+#[test]
+fn engine_record_recent_liquid_places_1rtt_zero_fp_and_prunes_after_ttl() {
+    let cfg = AnticheatConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let engine = AnticheatEngine::new(cfg);
+
+    let start = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+    let uuid = setup_player(&engine, start);
+    engine.set_player_protocol(uuid, 47);
+    engine.set_player_sprinting(uuid, true);
+
+    let dry_world = flat_ground();
+
+    // Advance 3 clean dry sprint ticks on stone (`yaw = 0` -> +Z)
+    let mut x = 0.5_f64;
+    let mut y = 64.0_f64;
+    let mut z = 0.5_f64;
+    let mut vx = 0.0_f64;
+    let mut vz = 0.0_f64;
+    let mut t_ms = 5_000_u64;
+    let mut tick = 1_u64;
+    let ground_sprint_accel = 0.1 * 1.3 * (0.16277136 / (0.546_f64.powi(3))) * 0.98;
+    for _ in 0..3 {
+        vz += ground_sprint_accel;
+        z += vz;
+        let v = engine.check_movement(
+            uuid,
+            "world",
+            Location::new(x, y, z, 0.0, 0.0, true),
+            &dry_world,
+            t_ms,
+            tick,
+        );
+        assert!(v.is_empty(), "warmup tick {tick} unexpected violations: {v:?}");
+        vx *= 0.546;
+        vz *= 0.546;
+        t_ms += 50;
+        tick += 1;
+    }
+
+    // Server places BuildUHC water bucket at player's feet + path ahead and calls public hook
+    // `AnticheatEngine::record_recent_liquid_places`.
+    let mut wet_blocks = StdMap::new();
+    let mut liquid_positions = Vec::new();
+    for bz in 0..=5 {
+        for by in 64..=65 {
+            let pos = BlockPos::new(0, by, bz);
+            wet_blocks.insert(pos, BlockState::new(block::FLOWING_WATER, 0));
+            liquid_positions.push(pos);
+        }
+    }
+    let wet_world = map_world(wet_blocks);
+    engine.record_recent_liquid_places("world", &liquid_positions);
+
+    // Client hasn't received the liquid BlockChange yet -> performs dry-air sprint-jump (+0.42)
+    // and 2 dry-air airborne ticks!
+    let mut vy = 0.42_f64;
+    vz += ground_sprint_accel + 0.2;
+    for i in 0..3 {
+        if i > 0 {
+            vz += 0.026 * 0.98;
+        }
+        x += vx;
+        y += vy;
+        z += vz;
+        let v = engine.check_movement(
+            uuid,
+            "world",
+            Location::new(x, y, z, 0.0, 0.0, false),
+            &wet_world,
+            t_ms,
+            tick,
+        );
+        assert!(
+            v.is_empty(),
+            "1-RTT BuildUHC liquid placement tick {i} false-flagged: {v:?}"
+        );
+        let slip = if i == 0 { 0.546 } else { 0.91 };
+        vx *= slip;
+        vz *= slip;
+        vy = (vy - 0.08) * 0.9800000190734863;
+        t_ms += 50;
+        tick += 1;
+    }
+
+    // Pruning after > 1500ms empties `recent_world_liquid_places`.
+    engine
+        .last_seen_now_ms
+        .store(t_ms + 2_000, Ordering::Relaxed);
+    engine.tick_decay(tick + 40);
+    assert!(
+        engine.recent_world_liquid_places.is_empty_fast(),
+        "recent_world_liquid_places must prune expired entries after 1500ms TTL"
     );
 }

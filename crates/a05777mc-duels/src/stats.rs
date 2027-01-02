@@ -1,4 +1,4 @@
-//! ELO rating calculation and atomic JSON statistics persistence for `a05777mc-duels`.
+//! Internal rating calculation and atomic JSON statistics persistence for `a05777mc-duels`.
 
 use crate::kit::DuelMode;
 use parking_lot::{Mutex, RwLock};
@@ -8,14 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
-/// Per-mode rating and win/loss/streak counters.
+const fn default_initial_rating() -> i32 {
+    1000
+}
+
+/// Per-mode hidden internal rating and win/loss/streak counters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeStats {
+    #[serde(default = "default_initial_rating")]
     pub elo: i32,
+    #[serde(default)]
     pub wins: u32,
+    #[serde(default)]
     pub losses: u32,
+    #[serde(default)]
     pub streak: u32,
+    #[serde(default)]
     pub best_streak: u32,
+}
+
+impl Default for ModeStats {
+    fn default() -> Self {
+        Self::new(default_initial_rating())
+    }
 }
 
 impl ModeStats {
@@ -38,13 +53,25 @@ impl ModeStats {
     }
 }
 
-/// Full player duels record covering Classic and NoDebuff separately.
+/// Full player duels record covering all 7 modes separately (`#[serde(default)]` backwards-compatible).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerDuelStats {
     pub uuid: Uuid,
     pub username: String,
+    #[serde(default)]
     pub classic: ModeStats,
+    #[serde(default)]
     pub nodebuff: ModeStats,
+    #[serde(default)]
+    pub builduhc: ModeStats,
+    #[serde(default)]
+    pub boxing: ModeStats,
+    #[serde(default)]
+    pub bow: ModeStats,
+    #[serde(default)]
+    pub op: ModeStats,
+    #[serde(default)]
+    pub combo: ModeStats,
 }
 
 impl PlayerDuelStats {
@@ -54,6 +81,11 @@ impl PlayerDuelStats {
             username: username.into(),
             classic: ModeStats::new(initial_elo),
             nodebuff: ModeStats::new(initial_elo),
+            builduhc: ModeStats::new(initial_elo),
+            boxing: ModeStats::new(initial_elo),
+            bow: ModeStats::new(initial_elo),
+            op: ModeStats::new(initial_elo),
+            combo: ModeStats::new(initial_elo),
         }
     }
 
@@ -61,6 +93,11 @@ impl PlayerDuelStats {
         match mode {
             DuelMode::Classic => &self.classic,
             DuelMode::NoDebuff => &self.nodebuff,
+            DuelMode::BuildUHC => &self.builduhc,
+            DuelMode::Boxing => &self.boxing,
+            DuelMode::Bow => &self.bow,
+            DuelMode::Op => &self.op,
+            DuelMode::Combo => &self.combo,
         }
     }
 
@@ -68,11 +105,41 @@ impl PlayerDuelStats {
         match mode {
             DuelMode::Classic => &mut self.classic,
             DuelMode::NoDebuff => &mut self.nodebuff,
+            DuelMode::BuildUHC => &mut self.builduhc,
+            DuelMode::Boxing => &mut self.boxing,
+            DuelMode::Bow => &mut self.bow,
+            DuelMode::Op => &mut self.op,
+            DuelMode::Combo => &mut self.combo,
         }
+    }
+
+    /// Total wins summed across all 7 Duels modes.
+    pub fn total_wins(&self) -> u32 {
+        DuelMode::ALL
+            .iter()
+            .map(|&m| self.for_mode(m).wins)
+            .fold(0u32, u32::saturating_add)
+    }
+
+    /// Total losses summed across all 7 Duels modes.
+    pub fn total_losses(&self) -> u32 {
+        DuelMode::ALL
+            .iter()
+            .map(|&m| self.for_mode(m).losses)
+            .fold(0u32, u32::saturating_add)
+    }
+
+    /// Highest active win streak across all 7 Duels modes.
+    pub fn max_current_streak(&self) -> u32 {
+        DuelMode::ALL
+            .iter()
+            .map(|&m| self.for_mode(m).streak)
+            .max()
+            .unwrap_or(0)
     }
 }
 
-/// Computed ELO change for a single participant after a duel concludes.
+/// Computed internal rating delta for a single participant after a duel concludes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EloDelta {
     pub uuid: Uuid,
@@ -83,7 +150,7 @@ pub struct EloDelta {
     pub won: bool,
 }
 
-/// Ranked leaderboard entry for `/duel top`.
+/// Leaderboard entry for `/duel top` (sorted strictly by wins/streaks, never hidden rating).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaderboardRow {
     pub rank: usize,
@@ -115,7 +182,7 @@ pub fn compute_elo_delta(winner_avg_elo: f64, loser_avg_elo: f64, k_factor: f64)
     raw.max(1.0) as i32
 }
 
-/// Thread-safe persistent storage for Duels ratings and match statistics.
+/// Thread-safe persistent storage for Duels match statistics.
 pub struct DuelsStorage {
     path: RwLock<PathBuf>,
     data: RwLock<DuelsStatsFile>,
@@ -184,6 +251,15 @@ impl DuelsStorage {
         }
     }
 
+    /// Returns `(total_wins, max_current_streak)` across all modes for `uuid`.
+    pub fn wins_and_streak(&self, uuid: Uuid) -> (u32, u32) {
+        self.data
+            .read()
+            .players
+            .get(&uuid)
+            .map_or((0, 0), |p| (p.total_wins(), p.max_current_streak()))
+    }
+
     /// Looks up a player record by username (case-insensitive).
     pub fn find_by_username(&self, name: &str) -> Option<PlayerDuelStats> {
         let guard = self.data.read();
@@ -194,7 +270,7 @@ impl DuelsStorage {
             .cloned()
     }
 
-    /// Returns the player's current ELO for `mode`.
+    /// Returns the player's hidden internal rating for `mode`.
     pub fn elo_for(&self, uuid: Uuid, mode: DuelMode, initial_elo: i32) -> i32 {
         self.data
             .read()
@@ -203,8 +279,8 @@ impl DuelsStorage {
             .map_or(initial_elo, |p| p.for_mode(mode).elo)
     }
 
-    /// Records a completed non-draw match, updates ELO/wins/losses/streaks using team average
-    /// ratings (identical to individual ratings in 1v1), persists atomically, and returns per-player deltas.
+    /// Records a completed non-draw match, updates wins/losses/streaks & hidden internal rating,
+    /// persists atomically, and returns per-player deltas.
     pub fn record_match(
         &self,
         mode: DuelMode,
@@ -331,7 +407,11 @@ impl DuelsStorage {
     }
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T, seq: u64) -> anyhow::Result<()> {
+pub(crate) fn atomic_write_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+    seq: u64,
+) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;

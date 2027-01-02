@@ -94,7 +94,7 @@ impl Harness {
         cfg.network.bind_address = "127.0.0.1:0".to_string();
         cfg.network.online_mode = false;
         cfg.world.level_type = "flat".to_string();
-        cfg.world.view_distance = 6;
+        cfg.world.view_distance = 4;
         cfg.world.pvp = true;
         cfg.plugins.enabled = false;
 
@@ -184,29 +184,34 @@ impl Harness {
         }
         let eid = eid.expect("online player");
 
-        for _ in 0..80 {
-            if self.server.anticheat().has_active_transactions(uuid) {
+        // Drain initial chunk stream & answer initial KeepAlive/TransactionPing cleanly.
+        for _ in 0..120 {
+            let pkts = client.collect_for(Duration::from_millis(25), true).await?;
+            if self.server.anticheat().has_active_transactions(uuid) && pkts.is_empty() {
                 break;
             }
-            let _ = client.collect_for(Duration::from_millis(10), true).await?;
         }
         self.handle.teleport_player(uuid, loc)?;
         let _ = client
-            .recv_until(Duration::from_secs(2), true, |pkt| {
-                matches!(pkt, PlayClientbound::PlayerPositionAndLook { .. }).then_some(())
+            .recv_until(Duration::from_secs(3), true, |pkt| {
+                matches!(
+                    pkt,
+                    PlayClientbound::PlayerPositionAndLook { x, z, .. }
+                        if (*x - loc.x).abs() < 0.25 && (*z - loc.z).abs() < 0.25
+                )
+                .then_some(())
             })
             .await?;
         client
             .send_position_and_look(loc.x, loc.y, loc.z, loc.yaw, loc.pitch, loc.on_ground)
             .await?;
-        tokio::time::sleep(Duration::from_millis(55)).await;
-        // Let join exempt_ticks (5 ticks = 250ms) expire completely while staying grounded.
+        let _ = client.collect_for(Duration::from_millis(55), true).await?;
+        // Let join exempt_ticks (5 ticks = 250ms) expire completely while staying grounded & draining pings.
         for _ in 0..8 {
-            let _ = client.collect_for(Duration::from_millis(10), true).await?;
             client
                 .send_position_and_look(loc.x, loc.y, loc.z, loc.yaw, loc.pitch, loc.on_ground)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = client.collect_for(Duration::from_millis(52), true).await?;
         }
         self.server.anticheat().reset_violations(uuid);
         self.v_log.lock().unwrap().retain(|r| r.uuid != uuid);
@@ -944,8 +949,10 @@ async fn switch_aura_autoblock_and_legit_pvp_zero_fp_e2e() -> anyhow::Result<()>
             legit
                 .send_position_and_look(x, 4.0, z, yaw, pitch, true)
                 .await?;
-            let _ = legit.collect_for(Duration::from_millis(5), true).await;
-            tokio::time::sleep(Duration::from_millis(48)).await;
+            let _ = tokio::try_join!(
+                legit.collect_for(Duration::from_millis(52), true),
+                vic.collect_for(Duration::from_millis(52), true),
+            )?;
         }
 
         // 9c. Legit single BedWars bridge 180° turn-around (3-tick turn to hit behind, 3-tick turn back
@@ -959,21 +966,21 @@ async fn switch_aura_autoblock_and_legit_pvp_zero_fp_e2e() -> anyhow::Result<()>
             legit
                 .send_position_and_look(x, 4.0, z, yaw, pitch, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = legit.collect_for(Duration::from_millis(52), true).await?;
             let _ = step;
         }
         legit.send_animation().await?;
         legit
             .send_position_and_look(x, 4.0, z, yaw, pitch, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = legit.collect_for(Duration::from_millis(52), true).await?;
         for _ in 1..=3 {
             yaw = wrap_deg(f64::from(yaw - 60.0)) as f32;
             pitch = (pitch - 2.25).clamp(-45.0, 45.0);
             legit
                 .send_position_and_look(x, 4.0, z, yaw, pitch, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = legit.collect_for(Duration::from_millis(52), true).await?;
         }
         // Drain any trailing packets cleanly
         let pkts = legit.collect_for(Duration::from_millis(80), true).await?;
@@ -1146,13 +1153,32 @@ fn target_torso_pitch(ax: f64, ay: f64, az: f64, vx: f64, vy: f64, vz: f64) -> f
     (-dy.atan2(hdist).to_degrees()) as f32
 }
 
-/// Sleeps for the remainder of a tick period so packets never accelerate faster than vanilla 20 TPS.
-async fn sleep_tick_remainder(tick_start: Instant, target_ms: u64) {
+/// Drains inbound server packets (echoing `KeepAlive` / `TransactionPing` in FIFO order)
+/// for the remainder of a tick period so clients never accelerate past 20 TPS or starve pings.
+async fn drain_tick_remainder(
+    client: &mut MockMcClient,
+    tick_start: Instant,
+    target_ms: u64,
+) -> anyhow::Result<()> {
     let target = Duration::from_millis(target_ms);
-    let spent = tick_start.elapsed();
-    if spent < target {
-        tokio::time::sleep(target - spent).await;
-    }
+    let remaining = target.saturating_sub(tick_start.elapsed());
+    let wait = remaining.max(Duration::from_millis(2));
+    let _ = client.collect_for(wait, true).await?;
+    Ok(())
+}
+
+/// Parallel version of [`drain_tick_remainder`] keeping two live TCP clients draining simultaneously.
+async fn drain_pair_tick_remainder(
+    a: &mut MockMcClient,
+    b: &mut MockMcClient,
+    tick_start: Instant,
+    target_ms: u64,
+) -> anyhow::Result<()> {
+    let target = Duration::from_millis(target_ms);
+    let remaining = target.saturating_sub(tick_start.elapsed());
+    let wait = remaining.max(Duration::from_millis(2));
+    let _ = tokio::try_join!(a.collect_for(wait, true), b.collect_for(wait, true))?;
+    Ok(())
 }
 
 /// Drains trailing packets and asserts the player is still connected with strictly 0.0 VL across ALL checks.
@@ -1209,13 +1235,16 @@ async fn real_client_high_fps_pvp_50pct_sens_exact_user_trace_zero_fp() -> anyho
     let vic_x = 0.5 - rad.sin() * 2.3;
     let vic_z = 0.5 + rad.cos() * 2.3;
 
-    let (mut vic, _u_vic, e_vic) = h
+    let (mut vic, u_vic, e_vic) = h
         .login(
             ProtocolVersion::V1_20_4,
             "HighFpsVic",
             Location::new(vic_x, 4.0, vic_z, 35.0, 0.0, true),
         )
         .await?;
+    // Exempt the stationary punching-bag victim from Anticheat so it is not kicked for ignoring KB
+    // while echoing TransactionPings across 400 ticks; attacker `pvp` remains strictly non-OP!
+    h.server.server_handle().anticheat_exempt_ticks(u_vic, 1000);
     let (mut pvp, u_pvp, e_pvp) = h
         .login(
             ProtocolVersion::V1_20_4,
@@ -1409,15 +1438,12 @@ async fn real_client_high_fps_pvp_50pct_sens_exact_user_trace_zero_fp() -> anyho
         pvp.send_position_and_look(nx, ny, nz, yaw, pitch, on_ground)
             .await?;
 
-        // Keep victim ticking & echo KeepAlive / TransactionPing on both clients across 20s.
+        // Keep victim alive & ticking, and echo KeepAlive / TransactionPing on both clients every tick across 20s.
         if tick.is_multiple_of(4) {
+            h.server.server_handle().set_health(u_vic, 20.0, 20);
             vic.send_player_on_ground(true).await?;
         }
-        if tick.is_multiple_of(5) {
-            let _ = pvp.collect_for(Duration::from_millis(2), true).await?;
-            let _ = vic.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 51).await;
+        drain_pair_tick_remainder(&mut pvp, &mut vic, tick_start, 51).await?;
     }
 
     assert!(
@@ -1509,11 +1535,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
         atk.send_position_and_look(ax, ay, az, yaw, pitch, a_gnd)
             .await?;
 
-        if tick.is_multiple_of(5) {
-            let _ = atk.collect_for(Duration::from_millis(2), true).await?;
-            let _ = vic.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_pair_tick_remainder(&mut atk, &mut vic, tick_start, 52).await?;
     }
     assert_eq!(b1_hits, 4, "Phase B1 must land 4 Ctrl/ToggleSprint W+D hits");
 
@@ -1560,11 +1582,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
         atk.send_position_and_look(ax, ay, az, yaw, pitch, a_gnd)
             .await?;
 
-        if t.is_multiple_of(5) {
-            let _ = atk.collect_for(Duration::from_millis(2), true).await?;
-            let _ = vic.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_pair_tick_remainder(&mut atk, &mut vic, tick_start, 52).await?;
 
         if b2_jump_hits >= 3 && m_atk.on_ground && air_ticks_since_jump >= 8 {
             break;
@@ -1588,7 +1606,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
         let (vx, vy, vz, v_gnd) = m_vic.step_tick(0.0, 0.0, false, false, chase_yaw);
         vic.send_position_and_look(vx, vy, vz, chase_yaw, 0.0, v_gnd)
             .await?;
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_pair_tick_remainder(&mut atk, &mut vic, tick_start, 52).await?;
     }
 
     // Ensure victim is ~2.1 blocks away for clean melee flick-hits & butterfly double-clicks.
@@ -1601,7 +1619,10 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
         .await?;
     vic.send_position_and_look(v_loc.x, v_loc.y, v_loc.z, v_loc.yaw, v_loc.pitch, true)
         .await?;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = tokio::try_join!(
+        atk.collect_for(Duration::from_millis(60), true),
+        vic.collect_for(Duration::from_millis(60), true),
+    )?;
 
     let base_target_yaw = nearest_target_yaw(m_atk.x, m_atk.z, v_loc.x, v_loc.z, 0.0);
     let on_target_yaw = quantize_gcd(base_target_yaw, VANILLA_GCD_50);
@@ -1618,13 +1639,13 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
             let y_step = on_target_yaw + (step as f32) * 15.0;
             atk.send_position_and_look(m_atk.x, 4.0, m_atk.z, y_step, 0.0, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         }
         // Hold off-target heading for 2 ticks so pre-attack look is strictly 45° off victim.
         for _ in 0..2 {
             atk.send_position_and_look(m_atk.x, 4.0, m_atk.z, off_yaw, 0.0, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         }
         // 1.8.9 pre-move flick-hit: `Animation` + `UseEntity(Attack)` BEFORE `PosLook`!
         atk.send_animation().await?;
@@ -1640,7 +1661,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
             true,
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         for hold in 0..5usize {
             let dy = if hold.is_multiple_of(2) {
                 0.30_f32
@@ -1661,8 +1682,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
                 true,
             )
             .await?;
-            let _ = atk.collect_for(Duration::from_millis(2), true).await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         }
     }
 
@@ -1673,13 +1693,13 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
             let y_step = on_target_yaw + (step as f32) * 21.0;
             atk.send_position_and_look(m_atk.x, 4.0, m_atk.z, y_step, 0.0, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         }
         let off_yaw = on_target_yaw + 105.0;
         for _ in 0..3 {
             atk.send_position_and_look(m_atk.x, 4.0, m_atk.z, off_yaw, 0.0, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         }
         // Butterfly double-click on the SAME tick before `PosLook`:
         atk.send_animation().await?;
@@ -1698,7 +1718,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
             true,
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         // Stay on target with natural micro-aim for 6 ticks (plus space between butterfly bursts).
         for hold in 0..(6 + bf) {
             let dy = if hold.is_multiple_of(2) {
@@ -1720,8 +1740,7 @@ async fn real_client_ctrl_togglesprint_pvp_and_butterfly_doubleclick_zero_fp() -
                 true,
             )
             .await?;
-            let _ = atk.collect_for(Duration::from_millis(2), true).await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = atk.collect_for(Duration::from_millis(52), true).await?;
         }
     }
 
@@ -1780,19 +1799,19 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
     let _ = bridge.collect_for(Duration::from_millis(50), true).await?;
 
     // Phase C1: BedWars bridge whip-hits (`70.05°` flick -> hit -> return to `56.10°` [within 15°] 4 ticks later).
-    for round in 0..4usize {
+    for _round in 0..4usize {
         // Hold bridge heading `(70.05°, 0.0°)` for 4 ticks.
         for _ in 0..4 {
             bridge
                 .send_position_and_look(10.5, 4.0, 10.5, 70.05, 0.0, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
         }
         // Whip `70.05°` onto victim behind/beside bridge.
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 0.0, 4.95, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
 
         // Attack victim on the tick facing them.
         bridge.send_animation().await?;
@@ -1802,7 +1821,7 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 0.30, 5.10, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
 
         // 3 combat/recovery ticks with natural `0.15°`-quantized micro-drift before turning back on tick +4.
         for step in 1..=3usize {
@@ -1811,14 +1830,14 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
             bridge
                 .send_position_and_look(10.5, 4.0, 10.5, y_m, p_m, true)
                 .await?;
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
         }
 
         // Tick +4 after hit: whip back to `56.10°` (`13.95° <= 15°` from original `70.05°` bridge heading!).
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 56.10, 1.95, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
 
         // Settle smoothly back toward `70.05°` over 4 ticks before next round.
         for step in 1..=4usize {
@@ -1827,10 +1846,7 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
             bridge
                 .send_position_and_look(10.5, 4.0, 10.5, y_s, p_s, true)
                 .await?;
-            if step == 4 && round.is_multiple_of(2) {
-                let _ = bridge.collect_for(Duration::from_millis(2), true).await?;
-            }
-            tokio::time::sleep(Duration::from_millis(52)).await;
+            let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
         }
     }
 
@@ -1839,11 +1855,11 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 0.0, 89.0, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 0.0, 18.0, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
         bridge.send_animation().await?;
         bridge
             .send_use_entity(e_vic, UseEntityAction::Attack)
@@ -1851,11 +1867,11 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 0.0, 18.0, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(52)).await;
+        let _ = bridge.collect_for(Duration::from_millis(52), true).await?;
         bridge
             .send_position_and_look(10.5, 4.0, 10.5, 0.0, 89.0, true)
             .await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = bridge.collect_for(Duration::from_millis(120), true).await?;
     }
 
     // Phase C2: Holding LMB on a protected / spawn-protected block:
@@ -1863,18 +1879,15 @@ async fn real_client_bedwars_bridge_whiphit_and_protected_block_lmb_hold_zero_fp
     bridge
         .send_position_and_look(10.5, 4.0, 10.5, -90.0, 15.0, true)
         .await?;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = bridge.collect_for(Duration::from_millis(60), true).await?;
 
     bridge.send_digging(DIG_START, protected_pos, 4).await?;
-    for tick in 0..60usize {
+    for _tick in 0..60usize {
         let tick_start = Instant::now();
         // Exact vanilla 1.8.9 LMB-hold stream: 1 `Animation` swing every 50ms tick while mining!
         bridge.send_animation().await?;
         bridge.send_player_on_ground(true).await?;
-        if tick.is_multiple_of(10) {
-            let _ = bridge.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 50).await;
+        drain_tick_remainder(&mut bridge, tick_start, 50).await?;
     }
     bridge.send_digging(DIG_ABORT, protected_pos, 4).await?;
 
@@ -1940,7 +1953,7 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
     let mut mover = VanillaFlatMover::new(0.5, 4.0, 0.5, ProtocolVersion::V1_20_4.protocol);
 
     // Phase D1: `1.17–1.20.6` (`protocol 765`) `+50ms` `PosRot(same_xyz)` + `UseItem` + `<1ms` real `Move` bridging.
-    for tick in 0..20usize {
+    for _tick in 0..20usize {
         let tick_start = Instant::now();
         // Start of tick T+1 (`+50ms` after previous Move): `startUseItem()` sends stationary PosRot + UseItem.
         client
@@ -1952,10 +1965,7 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
         client
             .send_position_and_look(nx, ny, nz, 0.0, 75.0, on_ground)
             .await?;
-        if tick.is_multiple_of(5) {
-            let _ = client.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_tick_remainder(&mut client, tick_start, 52).await?;
     }
 
     // Coast to a clean standstill before inventory clicks.
@@ -1965,7 +1975,7 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
         client
             .send_position_and_look(nx, ny, nz, 0.0, 0.0, on_ground)
             .await?;
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_tick_remainder(&mut client, tick_start, 52).await?;
     }
 
     // Phase D2: `1.13+` (`protocol 765`) LWJGL3 render-frame `ClickWindow` immediately (2ms) after `Move`.
@@ -1978,10 +1988,7 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
         client
             .send_click_window(0, 36 + (i % 9), 0, i + 1, 0, None)
             .await?;
-        if i % 5 == 0 {
-            let _ = client.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_tick_remainder(&mut client, tick_start, 52).await?;
     }
 
     // Phase D3: Single `850ms` WiFi TCP RTO stall followed by a 16-packet catch-up burst (`1ms` apart).
@@ -1992,7 +1999,7 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
         client
             .send_position_and_look(nx, ny, nz, 0.0, 0.0, on_ground)
             .await?;
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_tick_remainder(&mut client, tick_start, 52).await?;
     }
     // 850ms WiFi stall (no packets delivered across the link).
     tokio::time::sleep(Duration::from_millis(850)).await;
@@ -2005,16 +2012,13 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     // Resume 15 normal steady ticks and echo KeepAlive / TransactionPing.
-    for tick in 0..15usize {
+    for _tick in 0..15usize {
         let tick_start = Instant::now();
         let (nx, ny, nz, on_ground) = mover.step_tick(1.0, 0.0, false, false, 0.0);
         client
             .send_position_and_look(nx, ny, nz, 0.0, 0.0, on_ground)
             .await?;
-        if tick.is_multiple_of(5) {
-            let _ = client.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_tick_remainder(&mut client, tick_start, 52).await?;
     }
 
     // Phase D4: `1.13+` non-sprinting water sinking (`-0.005` gravity -> `-0.025` terminal velocity).
@@ -2028,11 +2032,11 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
     client
         .send_position_and_look(20.5, 11.0, 20.5, 0.0, 0.0, false)
         .await?;
-    tokio::time::sleep(Duration::from_millis(52)).await;
+    let _ = client.collect_for(Duration::from_millis(52), true).await?;
 
     let mut wy = 11.0_f64;
     let mut wvy = 0.0_f64;
-    for tick in 0..28usize {
+    for _tick in 0..28usize {
         let tick_start = Instant::now();
         if wvy.abs() < 0.003 {
             wvy = 0.0;
@@ -2040,10 +2044,7 @@ async fn real_client_1_17_dup_posrot_wifi_stall_lwjgl3_inv_and_water_zero_fp() -
         wy += wvy;
         client.send_position(20.5, wy, 20.5, false).await?;
         wvy = wvy * 0.8 - 0.005;
-        if tick.is_multiple_of(7) {
-            let _ = client.collect_for(Duration::from_millis(2), true).await?;
-        }
-        sleep_tick_remainder(tick_start, 52).await;
+        drain_tick_remainder(&mut client, tick_start, 52).await?;
     }
     assert!(
         (wvy - (-0.025)).abs() < 1e-4,

@@ -122,6 +122,10 @@ const PRED_OFFSET_TRIGGER: f64 = 0.06;
 const BLATANT_RESIDUAL_TRIGGER: f64 = 0.12;
 /// Strict prediction residual tolerance on knockback verification ticks.
 const KB_RESIDUAL_TOL: f64 = 0.010;
+/// Exact vanilla `EntityPlayerSP::pushOutOfBlocks` cardinal push-out velocity (`(double) 0.1F`).
+const MC_PUSH_OUT_VEL: f64 = 0.10000000149011612;
+/// Upper bound on bounded `pushOutOfBlocks` horizontal push-out velocity (`±0.11`).
+const MC_PUSH_OUT_MAX_VEL: f64 = 0.11;
 /// Maximum number of base velocity candidates evaluated per tick (fixed stack array).
 const MAX_BASE_CANDIDATES: usize = 20;
 
@@ -143,7 +147,10 @@ pub struct PredictionInput<'a> {
     pub step_height: f64,
     /// Optional recently server-placed blocks (`pos -> timestamp_ms`) for phase & ground-spoof RTT grace.
     pub recent_world_places: Option<&'a HashMap<BlockPos, u64>>,
-    /// Grace window (ms) for `recent_world_places` (typically `effective_rtt_ms + 300`).
+    /// Optional recently server-placed water/lava blocks (`pos -> timestamp_ms`) for 1-RTT
+    /// dry-air movement prediction fallback before the client receives the liquid `BlockChange`.
+    pub recent_world_liquid_places: Option<&'a HashMap<BlockPos, u64>>,
+    /// Grace window (ms) for `recent_world_places` and `recent_world_liquid_places` (typically `effective_rtt_ms + 300`).
     pub recent_place_grace_ms: u64,
     /// Grace window (ms) for `player.recent_cancelled_breaks` in 3D Phase (typically `eff_ping_ms + 250`).
     pub recent_cancelled_breaks_grace_ms: u64,
@@ -181,6 +188,7 @@ impl<'a> PredictionInput<'a> {
             pose_height: PLAYER_HEIGHT,
             step_height: 0.6,
             recent_world_places: None,
+            recent_world_liquid_places: None,
             recent_place_grace_ms: 400,
             recent_cancelled_breaks_grace_ms: 350,
             recent_toggled_blocks_grace_ms: 300,
@@ -380,6 +388,7 @@ enum BaseCandidateKind {
     ExplosionAdditive,
     Bounce,
     Shoreline,
+    LiquidFlow,
     LadderClimb,
     PostTpZero,
 }
@@ -2192,6 +2201,99 @@ fn is_recent_placed(
         .is_some_and(|&ts| now_ms.saturating_sub(ts) <= grace_ms)
 }
 
+/// Returns `true` if `start_aabb` (with vanilla `0.001` liquid-probe inset) overlaps any liquid
+/// block recorded in `recent_world_liquid_places` within `grace_ms`.
+fn aabb_overlaps_recent_liquid(
+    cache: &LocalWorldCache,
+    start_aabb: Aabb,
+    recent_world_liquid_places: Option<&HashMap<BlockPos, u64>>,
+    now_ms: u64,
+    grace_ms: u64,
+) -> bool {
+    let Some(map) = recent_world_liquid_places else {
+        return false;
+    };
+    if map.is_empty() {
+        return false;
+    }
+    let min_y = start_aabb.min_y + 0.001;
+    let max_y = (start_aabb.max_y - 0.001).max(min_y + 1e-4);
+    let probe = Aabb::new(
+        start_aabb.min_x + 0.001,
+        min_y,
+        start_aabb.min_z + 0.001,
+        start_aabb.max_x - 0.001,
+        max_y,
+        start_aabb.max_z - 0.001,
+    );
+    let mut found = false;
+    scan_aabb_blocks(cache, probe, |pos, state| {
+        if !found && is_liquid(state) && is_recent_placed(Some(map), pos, now_ms, grace_ms) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Returns cardinal push-out availability `[neg_x, pos_x, neg_z, pos_z]` when `start_aabb`
+/// strictly intersects a solid collision box in `boxes` (with `1e-3` inset so flush wall/floor
+/// contact never activates push-out), modeling vanilla `EntityPlayerSP::pushOutOfBlocks` /
+/// `LocalPlayer::moveTowardsClosestSpace` toward free cardinal faces.
+fn detect_push_out_faces(
+    cache: &LocalWorldCache,
+    start_aabb: Aabb,
+    boxes: &[Aabb],
+    protocol: i32,
+) -> [bool; 4] {
+    let min_x = start_aabb.min_x + 1e-3;
+    let max_x = start_aabb.max_x - 1e-3;
+    let min_y = start_aabb.min_y + 1e-3;
+    let max_y = start_aabb.max_y - 1e-3;
+    let min_z = start_aabb.min_z + 1e-3;
+    let max_z = start_aabb.max_z - 1e-3;
+    if min_x >= max_x || min_y >= max_y || min_z >= max_z {
+        return [false; 4];
+    }
+    let inset_start = Aabb::new(min_x, min_y, min_z, max_x, max_y, max_z);
+
+    let is_full_solid_block = |pos: BlockPos| -> bool {
+        let st = cache.get_or_air(pos);
+        if st.is_air() || is_liquid(st) {
+            return false;
+        }
+        let mut scratch = BoxList::new();
+        push_block_collision_boxes(pos, st, protocol, |p| cache.get_or_air(p), &mut scratch);
+        scratch.as_slice().iter().any(|cb| {
+            (cb.max_x - cb.min_x) >= 0.99
+                && (cb.max_y - cb.min_y) >= 0.99
+                && (cb.max_z - cb.min_z) >= 0.99
+        })
+    };
+
+    let mut faces = [false; 4];
+    for b in boxes {
+        if !inset_start.intersects(b) || (b.max_y - b.min_y) < 0.5 {
+            continue;
+        }
+        let bx = ((b.min_x + b.max_x) * 0.5).floor() as i32;
+        let by = ((b.min_y + b.max_y) * 0.5).floor() as i32;
+        let bz = ((b.min_z + b.max_z) * 0.5).floor() as i32;
+        if !is_full_solid_block(BlockPos::new(bx - 1, by, bz)) {
+            faces[0] = true;
+        }
+        if !is_full_solid_block(BlockPos::new(bx + 1, by, bz)) {
+            faces[1] = true;
+        }
+        if !is_full_solid_block(BlockPos::new(bx, by, bz - 1)) {
+            faces[2] = true;
+        }
+        if !is_full_solid_block(BlockPos::new(bx, by, bz + 1)) {
+            faces[3] = true;
+        }
+    }
+    faces
+}
+
 /// Returns `true` if `pos` had a cancelled block break within `grace_ms` (client ghost-air
 /// prediction before server block-restore reaches the client).
 #[inline]
@@ -3117,6 +3219,7 @@ struct KbFallbackOpts {
     recent_sneak_transition: bool,
     alt_slip: Option<f64>,
     in_shallow_or_surface_water: bool,
+    recent_liquid_dry_air: bool,
 }
 
 /// Evaluates `evaluate_kb_best` with `ctx` (`TrigMode::Vanilla`) and lazily falls back to
@@ -3315,6 +3418,22 @@ fn evaluate_kb_best_dual_trig(
             };
             try_fallback(&water_ctx);
         }
+        // 4b. 1-RTT recently placed water/lava bucket dry-air fallback (`in_water = false, in_lava = false`).
+        if fallbacks.recent_liquid_dry_air && (ctx.medium.in_water || ctx.medium.in_lava) {
+            let mut dry_med = ctx.medium;
+            dry_med.in_water = false;
+            dry_med.in_shallow_or_surface_water = false;
+            dry_med.water_height = 0.0;
+            dry_med.in_lava = false;
+            dry_med.head_in_water = false;
+            dry_med.has_flowing_water = false;
+            dry_med.feet_over_liquid = false;
+            let dry_ctx = SimContext {
+                medium: dry_med,
+                ..*ctx
+            };
+            try_fallback(&dry_ctx);
+        }
         // 5. MC 1.14+ corner axis-order fallback (`X -> Z` instead of `Z -> X`).
         if ctx.protocol >= PROTOCOL_1_14 && !ctx.x_first_collision {
             let xz_ctx = SimContext {
@@ -3349,6 +3468,48 @@ fn decay_prior_expired_kbs(player: &mut PlayerCheckData, prior_count: usize) {
         if *ttl == 0 {
             player.recently_expired_kbs.remove(idx);
         }
+    }
+}
+
+/// Tentative `MicroAntiKB` candidate deferred until all entries in BOTH `confirmed_kbs` and
+/// `pending_knockbacks` have been checked for a clean/exact match.
+struct DeferredMicroKb {
+    idx: usize,
+    eval: BestEval,
+    is_explosion: bool,
+    should_charge: bool,
+    horiz_ratio: f64,
+}
+
+/// Applies the `MicroAntiKB` buffer increment and emits `Velocity (MicroAntiKB)` when `>= 2.5`.
+fn commit_micro_antikb_buffer(
+    player: &mut PlayerCheckData,
+    micro: &DeferredMicroKb,
+) -> Option<MovementViolationKind> {
+    if !micro.should_charge {
+        return None;
+    }
+    let ratio = micro.horiz_ratio.clamp(0.0, 1.0);
+    player.velocity_pred_buffer += ((1.0 - ratio).max(0.02) * 15.0).clamp(0.6, 1.5);
+    if player.velocity_pred_buffer >= 2.5 {
+        let buf_now = player.velocity_pred_buffer;
+        player.velocity_pred_buffer = (player.velocity_pred_buffer - 1.5).max(0.0);
+        Some(MovementViolationKind::Velocity {
+            subcheck: "MicroAntiKB",
+            detail_en: format!(
+                "Velocity (MicroAntiKB ratio={:.1}%, h_res={:.3}, buf={buf_now:.2})",
+                ratio * 100.0,
+                micro.eval.horiz_residual
+            ),
+            detail_zh: format!(
+                "微量抗击退 MicroAntiKB (比例={:.1}%, 水平={:.3}, 缓冲={buf_now:.2})",
+                ratio * 100.0,
+                micro.eval.horiz_residual
+            ),
+            vl_weight: 1.5,
+        })
+    } else {
+        None
     }
 }
 
@@ -3390,6 +3551,17 @@ fn verify_knockbacks(
     let mut any_kb_matches_vert = false;
     let mut confirmed_expired_violation: Option<MovementViolationKind> = None;
 
+    // Deferred state for `confirmed_kbs`: never commit tentative `MicroAntiKB`,
+    // `confirmed_expired_violation`, or `velocity_pred_buffer` charges from an older non-explosion
+    // `confirmed_kbs` entry until AFTER scanning `pending_knockbacks` for a clean newer match.
+    let mut confirmed_check_len = 0usize;
+    let mut confirmed_remove = [false; 8];
+    let mut confirmed_expired_flags = [false; 8];
+    let mut confirmed_elapsed_inc = [false; 8];
+    let mut confirmed_micro: Option<DeferredMicroKb> = None;
+    let mut confirmed_expired_viol: Option<MovementViolationKind> = None;
+    let mut confirmed_expired_from_expl = false;
+
     // 1. Transaction-confirmed knockbacks (5–6 tick arrival window after pong).
     if !player.confirmed_kbs.is_empty() {
         let any_confirmed_expl =
@@ -3400,6 +3572,7 @@ fn verify_knockbacks(
             kb_tol
         };
         let check_len = player.confirmed_kbs.len().min(8);
+        confirmed_check_len = check_len;
 
         // 1a. Same-tick stacked additive explosions: test prefix sums `0..=k` (`k >= 1`,
         //     including the full sum) against BOTH `carried_v` and `player.velocity`.
@@ -3476,12 +3649,9 @@ fn verify_knockbacks(
             }
         }
 
-        // 1b. Per-entry evaluation with deferred removal and superseded older KB cleanup.
-        let mut remove_indices = [false; 8];
-        let mut expired_indices = [false; 8];
+        // 1b. Per-entry evaluation with deferred micro-antiKB, deferred expiration commit,
+        //     and superseded older KB cleanup.
         let mut matched: Option<(usize, BestEval, bool, bool)> = None;
-        let mut micro_matched: Option<(usize, BestEval, bool, Option<MovementViolationKind>)> = None;
-        let mut expired_violation: Option<MovementViolationKind> = None;
 
         for idx in 0..check_len {
             let kb = player.confirmed_kbs[idx].clone();
@@ -3536,7 +3706,8 @@ fn verify_knockbacks(
                 && eval.vert_residual <= entry_tol;
 
             if eval.residual <= entry_tol || wall_blocked_ok || full_kb_taken {
-                remove_indices[idx] = true;
+                confirmed_remove[idx] = true;
+                confirmed_expired_flags[idx] = false;
                 matched = Some((idx, eval, entry_is_expl, eval.residual <= entry_tol));
                 break;
             }
@@ -3559,51 +3730,42 @@ fn verify_knockbacks(
                 && (0.88..0.98).contains(&horiz_ratio);
 
             if is_micro_antikb {
-                remove_indices[idx] = true;
+                // Do NOT early-`break;` or mutate `velocity_pred_buffer` here: a newer entry in
+                // `confirmed_kbs` or `pending_knockbacks` (e.g. rapid Combo Duels hits) may match
+                // cleanly and supersede this older KB.
                 let exp_h = (eval.step.col.dx * eval.step.col.dx
                     + eval.step.col.dz * eval.step.col.dz)
                     .sqrt();
                 let exp_y = eval.step.col.dy.abs();
-                let mut micro_violation = None;
-                if exp_h > 0.08 || exp_y > 0.08 {
-                    let ratio = horiz_ratio.clamp(0.0, 1.0);
-                    player.velocity_pred_buffer += ((1.0 - ratio).max(0.02) * 15.0).clamp(0.6, 1.5);
-                    if player.velocity_pred_buffer >= 2.5 {
-                        let buf_now = player.velocity_pred_buffer;
-                        player.velocity_pred_buffer = (player.velocity_pred_buffer - 1.5).max(0.0);
-                        micro_violation = Some(MovementViolationKind::Velocity {
-                            subcheck: "MicroAntiKB",
-                            detail_en: format!(
-                                "Velocity (MicroAntiKB ratio={:.1}%, h_res={:.3}, buf={buf_now:.2})",
-                                ratio * 100.0,
-                                eval.horiz_residual
-                            ),
-                            detail_zh: format!(
-                                "微量抗击退 MicroAntiKB (比例={:.1}%, 水平={:.3}, 缓冲={buf_now:.2})",
-                                ratio * 100.0,
-                                eval.horiz_residual
-                            ),
-                            vl_weight: 1.5,
-                        });
-                    }
+                let cand = DeferredMicroKb {
+                    idx,
+                    eval,
+                    is_explosion: entry_is_expl,
+                    should_charge: exp_h > 0.08 || exp_y > 0.08,
+                    horiz_ratio: horiz_ratio.clamp(0.0, 1.0),
+                };
+                if confirmed_micro
+                    .as_ref()
+                    .is_none_or(|cur| cand.eval.residual < cur.eval.residual)
+                {
+                    confirmed_micro = Some(cand);
                 }
-                micro_matched = Some((idx, eval, entry_is_expl, micro_violation));
-                break;
+                continue;
             }
 
             let due_ticks = kb.max_wait_ticks.clamp(2, 6);
             let elapsed = kb.ticks_elapsed.saturating_add(1);
             if vert_confirmed_horiz_tamper || elapsed >= due_ticks {
-                remove_indices[idx] = true;
+                confirmed_remove[idx] = true;
                 if !vert_confirmed_horiz_tamper {
-                    expired_indices[idx] = true;
+                    confirmed_expired_flags[idx] = true;
                 }
                 // Ensure the KB wasn't completely annihilated by both wall and ceiling collision.
                 let exp_h = (eval.step.col.dx * eval.step.col.dx
                     + eval.step.col.dz * eval.step.col.dz)
                     .sqrt();
                 let exp_y = eval.step.col.dy.abs();
-                if expired_violation.is_none() && (exp_h > 0.08 || exp_y > 0.08) {
+                if confirmed_expired_viol.is_none() && (exp_h > 0.08 || exp_y > 0.08) {
                     let subcheck = if vert_confirmed_horiz_tamper {
                         "HorizontalAntiKB"
                     } else if eval.horiz_residual > entry_tol && eval.vert_residual > entry_tol {
@@ -3613,7 +3775,7 @@ fn verify_knockbacks(
                     } else {
                         "Prediction"
                     };
-                    expired_violation = Some(MovementViolationKind::Velocity {
+                    confirmed_expired_viol = Some(MovementViolationKind::Velocity {
                         subcheck,
                         detail_en: format!(
                             "tx-confirmed KB mismatch (res={:.3}, h_res={:.3}, v_res={:.3})",
@@ -3625,9 +3787,10 @@ fn verify_knockbacks(
                         ),
                         vl_weight: 2.0,
                     });
+                    confirmed_expired_from_expl = entry_is_expl;
                 }
-            } else if let Some(entry) = player.confirmed_kbs.get_mut(idx) {
-                entry.ticks_elapsed = elapsed;
+            } else {
+                confirmed_elapsed_inc[idx] = true;
             }
         }
 
@@ -3635,14 +3798,22 @@ fn verify_knockbacks(
             // Vanilla `EntityVelocity` overwrites `motionX/Y/Z`: clear superseded older
             // non-explosion entries `0..m_idx` when a newer non-explosion KB matches.
             if !matched_is_expl {
-                for (prev_idx, rm_slot) in remove_indices.iter_mut().enumerate().take(m_idx) {
+                for prev_idx in 0..m_idx {
                     if !player.confirmed_kbs[prev_idx].is_explosion {
-                        *rm_slot = true;
+                        confirmed_remove[prev_idx] = true;
+                        confirmed_expired_flags[prev_idx] = false;
                     }
                 }
             }
-            for idx in (0..check_len).rev() {
-                if remove_indices[idx] {
+            for idx in 0..m_idx {
+                if !confirmed_remove[idx] && confirmed_elapsed_inc[idx] {
+                    if let Some(entry) = player.confirmed_kbs.get_mut(idx) {
+                        entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                    }
+                }
+            }
+            for idx in (0..=m_idx).rev() {
+                if confirmed_remove[idx] {
                     player.confirmed_kbs.remove(idx);
                 }
             }
@@ -3652,43 +3823,91 @@ fn verify_knockbacks(
             decay_prior_expired_kbs(player, prior_expired_len);
             return (Some(m_idx), Some(eval), None, false, true);
         }
-
-        if let Some((m_idx, eval, matched_is_expl, micro_violation)) = micro_matched {
-            if !matched_is_expl {
-                for (prev_idx, rm_slot) in remove_indices.iter_mut().enumerate().take(m_idx) {
-                    if !player.confirmed_kbs[prev_idx].is_explosion {
-                        *rm_slot = true;
-                    }
-                }
-            }
-            for idx in (0..check_len).rev() {
-                if remove_indices[idx] {
-                    player.confirmed_kbs.remove(idx);
-                }
-            }
-            decay_prior_expired_kbs(player, prior_expired_len);
-            return (Some(m_idx), Some(eval), micro_violation, true, true);
-        }
-
-        for idx in (0..check_len).rev() {
-            if remove_indices[idx] {
-                if let Some(removed_kb) = player.confirmed_kbs.remove(idx) {
-                    if expired_indices[idx] {
-                        record_recently_expired_kb(player, removed_kb);
-                    }
-                }
-            }
-        }
-        if expired_violation.is_some() {
-            player.velocity_pred_buffer += 1.0;
-            confirmed_expired_violation = expired_violation;
-        }
-        // Do NOT early-return here: also check `pending_knockbacks` and `recently_expired_kbs`
-        // so a newly arrived unconfirmed KB or late KB is never dropped into Fly + Speed!
+        // Do NOT commit `confirmed_micro`, `confirmed_expired_viol`, `confirmed_remove`, or
+        // `velocity_pred_buffer` increments yet: scan `pending_knockbacks` first so a newer
+        // clean non-explosion match supersedes older non-explosion `confirmed_kbs` cleanly!
     }
 
+    // Helper: finalize deferred `confirmed_kbs` removals, elapsed ticks, and optional buffer charge
+    // when NOT superseded by a newer non-explosion KB match.
+    let finalize_confirmed_kbs =
+        |player: &mut PlayerCheckData,
+         confirmed_check_len: usize,
+         confirmed_remove: &[bool; 8],
+         confirmed_expired_flags: &[bool; 8],
+         confirmed_elapsed_inc: &[bool; 8],
+         confirmed_expired_viol: Option<MovementViolationKind>|
+         -> Option<MovementViolationKind> {
+            for idx in 0..confirmed_check_len {
+                if !confirmed_remove[idx] && confirmed_elapsed_inc[idx] {
+                    if let Some(entry) = player.confirmed_kbs.get_mut(idx) {
+                        entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                    }
+                }
+            }
+            for idx in (0..confirmed_check_len).rev() {
+                if confirmed_remove[idx] {
+                    if let Some(removed_kb) = player.confirmed_kbs.remove(idx) {
+                        if confirmed_expired_flags[idx] {
+                            record_recently_expired_kb(player, removed_kb);
+                        }
+                    }
+                }
+            }
+            if confirmed_expired_viol.is_some() {
+                player.velocity_pred_buffer += 1.0;
+            }
+            confirmed_expired_viol
+        };
+
+    // Helper: supersede all older non-explosion `confirmed_kbs` entries when a newer non-explosion
+    // KB in `pending_knockbacks` matches, discarding tentative non-explosion violation & buffer
+    // increments while preserving any unrelated explosion entries/expirations.
+    let supersede_non_expl_confirmed_kbs =
+        |player: &mut PlayerCheckData,
+         confirmed_check_len: usize,
+         confirmed_remove: &mut [bool; 8],
+         confirmed_expired_flags: &mut [bool; 8],
+         confirmed_elapsed_inc: &[bool; 8],
+         confirmed_expired_viol: Option<MovementViolationKind>,
+         confirmed_expired_from_expl: bool|
+         -> Option<MovementViolationKind> {
+            for idx in 0..confirmed_check_len {
+                if !player.confirmed_kbs[idx].is_explosion {
+                    confirmed_remove[idx] = true;
+                    confirmed_expired_flags[idx] = false;
+                } else if !confirmed_remove[idx] && confirmed_elapsed_inc[idx] {
+                    if let Some(entry) = player.confirmed_kbs.get_mut(idx) {
+                        entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                    }
+                }
+            }
+            for idx in (0..confirmed_check_len).rev() {
+                if confirmed_remove[idx] {
+                    if let Some(removed_kb) = player.confirmed_kbs.remove(idx) {
+                        if confirmed_expired_flags[idx] {
+                            record_recently_expired_kb(player, removed_kb);
+                        }
+                    }
+                }
+            }
+            if confirmed_expired_from_expl && confirmed_expired_viol.is_some() {
+                player.velocity_pred_buffer += 1.0;
+                confirmed_expired_viol
+            } else {
+                None
+            }
+        };
+
     // 2. Non-transaction fallback (`pending_knockbacks` arrival window).
+    let mut pending_check_len = 0usize;
+    let mut pending_remove = [false; 8];
+    let mut pending_expired_flags = [false; 8];
+    let mut pending_elapsed_inc = [false; 8];
+    let mut pending_matched: Option<(usize, BestEval, bool, bool)> = None;
+    let mut pending_micro: Option<DeferredMicroKb> = None;
     let mut pending_expired_violation: Option<MovementViolationKind> = None;
+
     if !player.pending_knockbacks.is_empty() {
         let any_pending_expl =
             has_explosion || player.pending_knockbacks.iter().any(|k| k.is_explosion);
@@ -3697,11 +3916,8 @@ fn verify_knockbacks(
         } else {
             kb_tol
         };
-        let mut matched: Option<(usize, BestEval, bool, bool)> = None;
-        let mut micro_matched: Option<(usize, BestEval, bool, Option<MovementViolationKind>)> = None;
-        let mut remove_indices = [false; 8];
-        let mut expired_indices = [false; 8];
         let check_len = player.pending_knockbacks.len().min(8);
+        pending_check_len = check_len;
 
         // 2a. Same-tick double-TNT / stacked additive explosions: test combined sum when >= 2 explosion KBs pending.
         if any_pending_expl && check_len >= 2 {
@@ -3742,6 +3958,14 @@ fn verify_knockbacks(
                     any_kb_matches_vert = true;
                 }
                 if eval.residual <= match_tol {
+                    let committed_confirmed_viol = finalize_confirmed_kbs(
+                        player,
+                        confirmed_check_len,
+                        &confirmed_remove,
+                        &confirmed_expired_flags,
+                        &confirmed_elapsed_inc,
+                        confirmed_expired_viol,
+                    );
                     let mut consumed = [(0.0_f64, 0.0_f64, 0.0_f64); 8];
                     let mut consumed_len = 0usize;
                     for kb in player.pending_knockbacks.drain(..) {
@@ -3755,7 +3979,7 @@ fn verify_knockbacks(
                     }
                     player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
                     decay_prior_expired_kbs(player, prior_expired_len);
-                    return (Some(0), Some(eval), confirmed_expired_violation, false, true);
+                    return (Some(0), Some(eval), committed_confirmed_viol, false, true);
                 }
             }
         }
@@ -3879,8 +4103,9 @@ fn verify_knockbacks(
                     || ground_friction_convex_ok
                     || full_kb_taken)
             {
-                remove_indices[idx] = true;
-                matched = Some((idx, eval, entry_is_expl, eval.residual <= entry_tol));
+                pending_remove[idx] = true;
+                pending_expired_flags[idx] = false;
+                pending_matched = Some((idx, eval, entry_is_expl, eval.residual <= entry_tol));
                 // Consume at most ONE pending KB per tick (superseding older non-explosion entries).
                 break;
             }
@@ -3904,43 +4129,33 @@ fn verify_knockbacks(
                 && (0.88..0.98).contains(&horiz_ratio);
 
             if is_micro_antikb {
-                remove_indices[idx] = true;
+                // Do NOT early-`break;` or mutate `velocity_pred_buffer` here: check all remaining
+                // `pending_knockbacks` for a clean newer match first!
                 let exp_h = (eval.step.col.dx * eval.step.col.dx
                     + eval.step.col.dz * eval.step.col.dz)
                     .sqrt();
                 let exp_y = eval.step.col.dy.abs();
-                let mut micro_violation = None;
-                if exp_h > 0.08 || exp_y > 0.08 {
-                    let ratio = horiz_ratio.clamp(0.0, 1.0);
-                    player.velocity_pred_buffer += ((1.0 - ratio).max(0.02) * 15.0).clamp(0.6, 1.5);
-                    if player.velocity_pred_buffer >= 2.5 {
-                        let buf_now = player.velocity_pred_buffer;
-                        player.velocity_pred_buffer = (player.velocity_pred_buffer - 1.5).max(0.0);
-                        micro_violation = Some(MovementViolationKind::Velocity {
-                            subcheck: "MicroAntiKB",
-                            detail_en: format!(
-                                "Velocity (MicroAntiKB ratio={:.1}%, h_res={:.3}, buf={buf_now:.2})",
-                                ratio * 100.0,
-                                eval.horiz_residual
-                            ),
-                            detail_zh: format!(
-                                "微量抗击退 MicroAntiKB (比例={:.1}%, 水平={:.3}, 缓冲={buf_now:.2})",
-                                ratio * 100.0,
-                                eval.horiz_residual
-                            ),
-                            vl_weight: 1.5,
-                        });
-                    }
+                let cand = DeferredMicroKb {
+                    idx,
+                    eval,
+                    is_explosion: entry_is_expl,
+                    should_charge: exp_h > 0.08 || exp_y > 0.08,
+                    horiz_ratio: horiz_ratio.clamp(0.0, 1.0),
+                };
+                if pending_micro
+                    .as_ref()
+                    .is_none_or(|cur| cand.eval.residual < cur.eval.residual)
+                {
+                    pending_micro = Some(cand);
                 }
-                micro_matched = Some((idx, eval, entry_is_expl, micro_violation));
-                break;
+                continue;
             }
 
             let elapsed = kb.ticks_elapsed.saturating_add(1);
             if vert_confirmed_horiz_tamper || elapsed >= kb.max_wait_ticks.max(1) {
-                remove_indices[idx] = true;
+                pending_remove[idx] = true;
                 if !vert_confirmed_horiz_tamper {
-                    expired_indices[idx] = true;
+                    pending_expired_flags[idx] = true;
                 }
                 let exp_h = (eval.step.col.dx * eval.step.col.dx
                     + eval.step.col.dz * eval.step.col.dz)
@@ -3969,35 +4184,52 @@ fn verify_knockbacks(
                         vl_weight: 2.0,
                     });
                 }
-            } else if let Some(entry) = player.pending_knockbacks.get_mut(idx) {
-                entry.ticks_elapsed = elapsed;
+            } else {
+                pending_elapsed_inc[idx] = true;
             }
         }
+    }
 
-        // Supersede older non-explosion pending KBs `0..m_idx` when a newer non-explosion KB matched
-        // (e.g. rapid rod + sword combo within the same RTT window).
-        if let Some((m_idx, _, matched_is_expl, _)) = matched.as_ref() {
-            if !*matched_is_expl {
-                for (prev_idx, rm_slot) in remove_indices.iter_mut().enumerate().take(*m_idx) {
-                    if !player.pending_knockbacks[prev_idx].is_explosion {
-                        *rm_slot = true;
-                        expired_indices[prev_idx] = false;
-                    }
-                }
-            }
-        } else if let Some((m_idx, _, matched_is_expl, _)) = micro_matched.as_ref() {
-            if !*matched_is_expl {
-                for (prev_idx, rm_slot) in remove_indices.iter_mut().enumerate().take(*m_idx) {
-                    if !player.pending_knockbacks[prev_idx].is_explosion {
-                        *rm_slot = true;
-                        expired_indices[prev_idx] = false;
-                    }
+    // 2b. Unified cross-queue resolution across `confirmed_kbs` and `pending_knockbacks`.
+    if let Some((p_idx, eval, matched_is_expl, exact_match)) = pending_matched {
+        confirmed_expired_violation = if !matched_is_expl {
+            supersede_non_expl_confirmed_kbs(
+                player,
+                confirmed_check_len,
+                &mut confirmed_remove,
+                &mut confirmed_expired_flags,
+                &confirmed_elapsed_inc,
+                confirmed_expired_viol,
+                confirmed_expired_from_expl,
+            )
+        } else {
+            finalize_confirmed_kbs(
+                player,
+                confirmed_check_len,
+                &confirmed_remove,
+                &confirmed_expired_flags,
+                &confirmed_elapsed_inc,
+                confirmed_expired_viol,
+            )
+        };
+
+        if !matched_is_expl {
+            for prev_idx in 0..p_idx {
+                if !player.pending_knockbacks[prev_idx].is_explosion {
+                    pending_remove[prev_idx] = true;
+                    pending_expired_flags[prev_idx] = false;
                 }
             }
         }
-
-        for idx in (0..check_len).rev() {
-            if remove_indices[idx] {
+        for idx in 0..p_idx {
+            if !pending_remove[idx] && pending_elapsed_inc[idx] {
+                if let Some(entry) = player.pending_knockbacks.get_mut(idx) {
+                    entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                }
+            }
+        }
+        for idx in (0..=p_idx).rev() {
+            if pending_remove[idx] {
                 if let Some(removed_kb) = player.pending_knockbacks.remove(idx) {
                     // Record EVERY removed pending KB (both matched AND expired!) so a late
                     // `TransactionPong` arriving after jitter can never double-queue or double-flag
@@ -4009,32 +4241,154 @@ fn verify_knockbacks(
                         removed_kb.vz,
                         now_ms,
                     );
-                    if expired_indices[idx] {
+                    if pending_expired_flags[idx] {
                         record_recently_expired_kb(player, removed_kb);
                     }
                 }
             }
         }
-
-        if let Some((idx, eval, _, exact_match)) = matched {
-            if exact_match {
-                player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
-            }
-            decay_prior_expired_kbs(player, prior_expired_len);
-            return (Some(idx), Some(eval), confirmed_expired_violation, false, true);
+        if exact_match {
+            player.velocity_pred_buffer = (player.velocity_pred_buffer - 0.25).max(0.0);
         }
+        decay_prior_expired_kbs(player, prior_expired_len);
+        return (Some(p_idx), Some(eval), confirmed_expired_violation, false, true);
+    }
 
-        if let Some((idx, eval, _, micro_violation)) = micro_matched {
+    if confirmed_micro.is_some() || pending_micro.is_some() {
+        let use_pending_micro = match (&confirmed_micro, &pending_micro) {
+            (Some(cm), Some(pm)) => pm.eval.residual + 1e-9 < cm.eval.residual,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if use_pending_micro {
+            let pm = pending_micro.expect("pending_micro verified Some");
+            confirmed_expired_violation = if !pm.is_explosion {
+                supersede_non_expl_confirmed_kbs(
+                    player,
+                    confirmed_check_len,
+                    &mut confirmed_remove,
+                    &mut confirmed_expired_flags,
+                    &confirmed_elapsed_inc,
+                    confirmed_expired_viol,
+                    confirmed_expired_from_expl,
+                )
+            } else {
+                finalize_confirmed_kbs(
+                    player,
+                    confirmed_check_len,
+                    &confirmed_remove,
+                    &confirmed_expired_flags,
+                    &confirmed_elapsed_inc,
+                    confirmed_expired_viol,
+                )
+            };
+            pending_remove[pm.idx] = true;
+            pending_expired_flags[pm.idx] = false;
+            if !pm.is_explosion {
+                for prev_idx in 0..pm.idx {
+                    if !player.pending_knockbacks[prev_idx].is_explosion {
+                        pending_remove[prev_idx] = true;
+                        pending_expired_flags[prev_idx] = false;
+                    }
+                }
+            }
+            for idx in 0..pm.idx {
+                if !pending_remove[idx] && pending_elapsed_inc[idx] {
+                    if let Some(entry) = player.pending_knockbacks.get_mut(idx) {
+                        entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                    }
+                }
+            }
+            for idx in (0..=pm.idx).rev() {
+                if pending_remove[idx] {
+                    if let Some(removed_kb) = player.pending_knockbacks.remove(idx) {
+                        record_recently_consumed_kb(
+                            player,
+                            removed_kb.vx,
+                            removed_kb.vy,
+                            removed_kb.vz,
+                            now_ms,
+                        );
+                        if pending_expired_flags[idx] {
+                            record_recently_expired_kb(player, removed_kb);
+                        }
+                    }
+                }
+            }
+            let micro_violation = commit_micro_antikb_buffer(player, &pm);
             decay_prior_expired_kbs(player, prior_expired_len);
             return (
-                Some(idx),
-                Some(eval),
+                Some(pm.idx),
+                Some(pm.eval),
                 micro_violation.or(confirmed_expired_violation),
                 true,
                 true,
             );
         }
 
+        let cm = confirmed_micro.expect("confirmed_micro verified Some");
+        confirmed_remove[cm.idx] = true;
+        confirmed_expired_flags[cm.idx] = false;
+        if !cm.is_explosion {
+            for prev_idx in 0..cm.idx {
+                if !player.confirmed_kbs[prev_idx].is_explosion {
+                    confirmed_remove[prev_idx] = true;
+                    confirmed_expired_flags[prev_idx] = false;
+                }
+            }
+        }
+        for idx in 0..cm.idx {
+            if !confirmed_remove[idx] && confirmed_elapsed_inc[idx] {
+                if let Some(entry) = player.confirmed_kbs.get_mut(idx) {
+                    entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                }
+            }
+        }
+        for idx in (0..=cm.idx).rev() {
+            if confirmed_remove[idx] {
+                player.confirmed_kbs.remove(idx);
+            }
+        }
+        let micro_violation = commit_micro_antikb_buffer(player, &cm);
+        decay_prior_expired_kbs(player, prior_expired_len);
+        return (Some(cm.idx), Some(cm.eval), micro_violation, true, true);
+    }
+
+    // No clean match and no micro-antiKB match in either queue: commit expirations & buffer charges.
+    if confirmed_check_len > 0 {
+        confirmed_expired_violation = finalize_confirmed_kbs(
+            player,
+            confirmed_check_len,
+            &confirmed_remove,
+            &confirmed_expired_flags,
+            &confirmed_elapsed_inc,
+            confirmed_expired_viol,
+        );
+    }
+    if pending_check_len > 0 {
+        for idx in 0..pending_check_len {
+            if !pending_remove[idx] && pending_elapsed_inc[idx] {
+                if let Some(entry) = player.pending_knockbacks.get_mut(idx) {
+                    entry.ticks_elapsed = entry.ticks_elapsed.saturating_add(1);
+                }
+            }
+        }
+        for idx in (0..pending_check_len).rev() {
+            if pending_remove[idx] {
+                if let Some(removed_kb) = player.pending_knockbacks.remove(idx) {
+                    record_recently_consumed_kb(
+                        player,
+                        removed_kb.vx,
+                        removed_kb.vy,
+                        removed_kb.vz,
+                        now_ms,
+                    );
+                    if pending_expired_flags[idx] {
+                        record_recently_expired_kb(player, removed_kb);
+                    }
+                }
+            }
+        }
         if pending_expired_violation.is_some() {
             player.velocity_pred_buffer += 1.0;
         }
@@ -4608,11 +4962,20 @@ pub fn predict_movement_tick(
             && input.now_ms.saturating_sub(player.using_item_since_ms) <= 150);
     let recent_sneak_transition = player.prev_sneaking_changed_ms > 0
         && input.now_ms.saturating_sub(player.prev_sneaking_changed_ms) <= 150;
+    let recent_liquid_overlap = (medium.in_water || medium.in_lava)
+        && aabb_overlaps_recent_liquid(
+            input.cache,
+            start_aabb,
+            input.recent_world_liquid_places,
+            input.now_ms,
+            input.recent_place_grace_ms,
+        );
     let kb_fallbacks = KbFallbackOpts {
         item_use_startup_window,
         recent_sneak_transition,
         alt_slip: pre_surface.alt_slip,
         in_shallow_or_surface_water: medium.in_shallow_or_surface_water,
+        recent_liquid_dry_air: recent_liquid_overlap,
     };
 
     let mut findings: Vec<MovementViolationKind> = Vec::new();
@@ -5131,7 +5494,7 @@ pub fn predict_movement_tick(
                 vx: actual_dx,
                 vy: vy0,
                 vz: actual_dz,
-                kind: BaseCandidateKind::Normal,
+                kind: BaseCandidateKind::LiquidFlow,
             });
         }
     }
@@ -5402,7 +5765,113 @@ pub fn predict_movement_tick(
             }
         }
     }
-    let effective_in_water = medium.in_water || used_shallow_water;
+
+    // 4-recent-liquid-dry. 1-RTT BuildUHC water/lava bucket placement dry-air fallback:
+    // when `medium.in_water || medium.in_lava` is true and `start_aabb` overlaps a liquid block
+    // recorded in `recent_world_liquid_places` within `recent_place_grace_ms` (`eff_ping_ms + 300`),
+    // lazily run a dry-air (`in_water = false, in_lava = false`) fallback search if liquid physics
+    // yields `residual > BASE_RESIDUAL_TOL` (or only matched via synthetic `LiquidFlow`) and adopt
+    // the strictly tighter dry-air path so 1-RTT pre-`BlockChange` motion never triggers false
+    // `WaterFly`/`WaterSpeed`/`Fly (Prediction)`/`Speed (Prediction)` while leaving non-recent
+    // `WaterFly`/`Jesus`/`WaterSpeed` detection 100% untouched.
+    let mut used_dry_air_fallback = false;
+    let prefer_dry_over_liquid_flow = best
+        .as_ref()
+        .is_some_and(|b| matches!(b.base_kind, BaseCandidateKind::LiquidFlow));
+    if recent_liquid_overlap
+        && (prefer_dry_over_liquid_flow
+            || best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL))
+    {
+        let prev_best_res = best.as_ref().map_or(f64::INFINITY, |b| b.residual);
+        let mut dry_med = medium;
+        dry_med.in_water = false;
+        dry_med.in_shallow_or_surface_water = false;
+        dry_med.water_height = 0.0;
+        dry_med.in_lava = false;
+        dry_med.head_in_water = false;
+        dry_med.has_flowing_water = false;
+        dry_med.feet_over_liquid = false;
+        let dry_ctx = SimContext {
+            medium: dry_med,
+            ..sim_ctx
+        };
+        let mut dry_best: Option<BestEval> = None;
+        for &base in base_list.as_slice() {
+            if matches!(
+                base.kind,
+                BaseCandidateKind::Shoreline | BaseCandidateKind::LiquidFlow
+            ) {
+                continue;
+            }
+            search_inputs_for_base(
+                &dry_ctx,
+                base,
+                actual_dx,
+                actual_dy,
+                actual_dz,
+                can_attack_slow,
+                false,
+                allow_web_exit,
+                &mut dry_best,
+            );
+        }
+        if was_on_ground && (vy0 - MC_GROUND_CARRIED_VY).abs() > 1e-4 {
+            search_inputs_for_base(
+                &dry_ctx,
+                BaseVelCandidate {
+                    vx: vx0,
+                    vy: MC_GROUND_CARRIED_VY,
+                    vz: vz0,
+                    kind: BaseCandidateKind::Normal,
+                },
+                actual_dx,
+                actual_dy,
+                actual_dz,
+                can_attack_slow,
+                false,
+                allow_web_exit,
+                &mut dry_best,
+            );
+        }
+        if dry_ctx.trig_mode == TrigMode::Vanilla
+            && dry_best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL)
+        {
+            let fast_dry_ctx = SimContext {
+                trig_mode: TrigMode::OptiFineFastMath,
+                ..dry_ctx
+            };
+            for &base in base_list.as_slice() {
+                if matches!(
+                    base.kind,
+                    BaseCandidateKind::Shoreline | BaseCandidateKind::LiquidFlow
+                ) {
+                    continue;
+                }
+                search_inputs_for_base(
+                    &fast_dry_ctx,
+                    base,
+                    actual_dx,
+                    actual_dy,
+                    actual_dz,
+                    can_attack_slow,
+                    false,
+                    allow_web_exit,
+                    &mut dry_best,
+                );
+            }
+        }
+        if let Some(db) = dry_best {
+            let beats_liquid = db.residual + 1e-9 < prev_best_res
+                || (prefer_dry_over_liquid_flow && db.residual <= BASE_RESIDUAL_TOL);
+            if beats_liquid {
+                best = Some(db);
+                sim_ctx.medium = dry_med;
+                used_dry_air_fallback = true;
+            }
+        }
+    }
+    let effective_in_water = !used_dry_air_fallback && (medium.in_water || used_shallow_water);
+    let effective_in_lava = !used_dry_air_fallback && medium.in_lava;
 
     // 4-ice. Exact 1.20+ (`mainSupportingBlockPos`) single-tick ice overhang exit retention:
     // when stepping off an ice edge onto air (`center_no_support`) with an adjacent non-ice corner,
@@ -5632,8 +6101,8 @@ pub fn predict_movement_tick(
     if input.protocol >= PROTOCOL_1_9
         && input.has_position
         && !was_on_ground
-        && !medium.in_water
-        && !medium.in_lava
+        && !effective_in_water
+        && !effective_in_lava
         && !medium.in_web
         && !medium.in_ladder
         && vy0 < 0.0
@@ -5720,8 +6189,8 @@ pub fn predict_movement_tick(
     if input.protocol >= PROTOCOL_1_9
         && input.has_position
         && !was_on_ground
-        && !medium.in_water
-        && !medium.in_lava
+        && !effective_in_water
+        && !effective_in_lava
         && !medium.in_web
         && !medium.in_ladder
         && vy0.abs() <= 0.05
@@ -5909,7 +6378,7 @@ pub fn predict_movement_tick(
     //         input search (`strafe`, `sprint`, `jump`, and `1.13+` `swim_pitch_boost`).
     if input.protocol >= 47
         && input.has_position
-        && (effective_in_water || medium.in_lava)
+        && (effective_in_water || effective_in_lava)
         && best.as_ref().is_none_or(|b| b.residual > BASE_RESIDUAL_TOL)
     {
         let mut liq_med = medium;
@@ -6464,6 +6933,114 @@ pub fn predict_movement_tick(
         }
     }
 
+    // 4-pushout. Bounded vanilla `EntityPlayerSP::pushOutOfBlocks` / `LocalPlayer::moveTowardsClosestSpace`
+    // horizontal push-out (`±0.10F`..`±0.11`) toward a free cardinal face when `start_aabb` already
+    // intersects a solid block (e.g. recently solidified cobble/obsidian in BuildUHC) and the player
+    // is NOT deepening into a solid block (`Phase3dOutcome::Clean | StillInside` only).
+    let mut used_push_out = false;
+    if best.horiz_residual > BASE_RESIDUAL_TOL
+        && !had_velocity_finding
+        && matches!(
+            phase_outcome,
+            Phase3dOutcome::Clean | Phase3dOutcome::StillInside
+        )
+    {
+        let push_faces =
+            detect_push_out_faces(input.cache, start_aabb, boxes.as_slice(), box_protocol);
+        if push_faces.iter().any(|&f| f) {
+            let prev_res = best.residual;
+            let mut push_best: Option<BestEval> = Some(best);
+            let try_push_vel = |pvx: f64, pvz: f64, out: &mut Option<BestEval>| {
+                let cand = BaseVelCandidate {
+                    vx: pvx,
+                    vy: vy0,
+                    vz: pvz,
+                    kind: BaseCandidateKind::Normal,
+                };
+                search_inputs_for_base(
+                    &sim_ctx,
+                    cand,
+                    actual_dx,
+                    actual_dy,
+                    actual_dz,
+                    can_attack_slow,
+                    false,
+                    allow_web_exit,
+                    out,
+                );
+            };
+
+            for &vel in &[MC_PUSH_OUT_VEL, MC_PUSH_OUT_MAX_VEL] {
+                if push_faces[0] {
+                    try_push_vel(-vel, vz0, &mut push_best);
+                }
+                if push_faces[1] {
+                    try_push_vel(vel, vz0, &mut push_best);
+                }
+                if push_faces[2] {
+                    try_push_vel(vx0, -vel, &mut push_best);
+                }
+                if push_faces[3] {
+                    try_push_vel(vx0, vel, &mut push_best);
+                }
+                if push_faces[0] && push_faces[2] {
+                    try_push_vel(-vel, -vel, &mut push_best);
+                }
+                if push_faces[0] && push_faces[3] {
+                    try_push_vel(-vel, vel, &mut push_best);
+                }
+                if push_faces[1] && push_faces[2] {
+                    try_push_vel(vel, -vel, &mut push_best);
+                }
+                if push_faces[1] && push_faces[3] {
+                    try_push_vel(vel, vel, &mut push_best);
+                }
+                if push_best
+                    .as_ref()
+                    .is_some_and(|pb| pb.horiz_residual <= BASE_RESIDUAL_TOL)
+                {
+                    break;
+                }
+            }
+
+            if push_best
+                .as_ref()
+                .is_none_or(|pb| pb.horiz_residual > BASE_RESIDUAL_TOL)
+            {
+                let cx = if push_faces[0] && actual_dx < 0.0 {
+                    Some(actual_dx.clamp(-MC_PUSH_OUT_MAX_VEL, 0.0))
+                } else if push_faces[1] && actual_dx > 0.0 {
+                    Some(actual_dx.clamp(0.0, MC_PUSH_OUT_MAX_VEL))
+                } else {
+                    None
+                };
+                let cz = if push_faces[2] && actual_dz < 0.0 {
+                    Some(actual_dz.clamp(-MC_PUSH_OUT_MAX_VEL, 0.0))
+                } else if push_faces[3] && actual_dz > 0.0 {
+                    Some(actual_dz.clamp(0.0, MC_PUSH_OUT_MAX_VEL))
+                } else {
+                    None
+                };
+                if let Some(px) = cx {
+                    try_push_vel(px, vz0, &mut push_best);
+                }
+                if let Some(pz) = cz {
+                    try_push_vel(vx0, pz, &mut push_best);
+                }
+                if let (Some(px), Some(pz)) = (cx, cz) {
+                    try_push_vel(px, pz, &mut push_best);
+                }
+            }
+
+            if let Some(pb) = push_best {
+                if pb.residual + 1e-9 < prev_res {
+                    best = pb;
+                    used_push_out = true;
+                }
+            }
+        }
+    }
+
     // 4g. In-combat Silent-Aim movement-yaw desync probe (`KillAura: SilentStrafe` / `SilentSprint`):
     //     When discrete 9-way WASD along `packet_yaw` fails (`horiz_residual > 0.022`) in clean open
     //     space during active combat, check if vanilla walk/sprint/sprint-jump along an unreported
@@ -6471,7 +7048,7 @@ pub fn predict_movement_tick(
     let mut silent_strafe_handled = false;
     let actual_horiz_pre = (actual_dx * actual_dx + actual_dz * actual_dz).sqrt();
     let in_special_medium_pre =
-        effective_in_water || medium.in_lava || medium.in_web || medium.in_ladder;
+        effective_in_water || effective_in_lava || medium.in_web || medium.in_ladder;
     let airborne_kb_tail = !player.pending_knockbacks.is_empty()
         || !player.confirmed_kbs.is_empty()
         || (!was_on_ground
@@ -6589,8 +7166,9 @@ pub fn predict_movement_tick(
         && !medium.on_ice
         && !player.pred_was_on_ice
         && !silent_strafe_handled
+        && !used_push_out
         && !effective_in_water
-        && !medium.in_lava
+        && !effective_in_lava
         && !medium.in_web
         && !medium.in_ladder
         && !entity_push_active
@@ -6671,7 +7249,7 @@ pub fn predict_movement_tick(
 
     // 6. Exact GroundSpoof / NoFall check.
     let in_special_medium =
-        effective_in_water || medium.in_lava || medium.in_web || medium.in_ladder;
+        effective_in_water || effective_in_lava || medium.in_web || medium.in_ladder;
     if let Some(nofall_finding) = check_ground_spoof(
         player,
         input,
@@ -6898,9 +7476,9 @@ pub fn predict_movement_tick(
                         format!("水中异常飞行上升 (dy={actual_dy:.3}, 预测={:.3})", best.step.col.dy),
                         2.0,
                     )
-                } else if medium.feet_over_liquid
+                } else if sim_ctx.medium.feet_over_liquid
                     && !effective_in_water
-                    && !medium.in_lava
+                    && !effective_in_lava
                     && !best.step.col.collided_ground
                     && !box_supported
                     && actual_dy.abs() < 0.06
@@ -7157,7 +7735,7 @@ pub fn predict_movement_tick(
                 } else {
                     0.8
                 }
-            } else if medium.in_lava {
+            } else if effective_in_lava {
                 0.5
             } else {
                 sim_ctx.pre_slip
@@ -7179,7 +7757,7 @@ pub fn predict_movement_tick(
     player.pred_collided_horizontally =
         best.step.col.collided_horizontally || best.tied_collided_horizontally;
     player.pred_was_in_water = effective_in_water;
-    player.pred_was_in_lava = medium.in_lava;
+    player.pred_was_in_lava = effective_in_lava;
     let to_on_ice = input.to_loc.on_ground
         && probe_surface(input.cache, to_aabb, true, input.protocol).on_ice;
     let post_on_ice = next_grounded
@@ -7259,7 +7837,7 @@ pub fn predict_movement_tick(
         stepped: best.step.col.stepped,
         matched_kb_idx,
         in_water: effective_in_water,
-        in_lava: medium.in_lava,
+        in_lava: effective_in_lava,
         in_web: medium.in_web,
         in_ladder: medium.in_ladder,
         findings,
@@ -11372,5 +11950,377 @@ mod tests {
             out_late.findings
         );
         assert!(late.recently_expired_kbs.is_empty());
+    }
+
+    #[test]
+    fn recent_liquid_bucket_1rtt_dry_air_fallback_zero_fp_and_real_water_cheats_still_flag() {
+        // 1. BuildUHC 1-RTT Lava & Water bucket placement under a sprinting/jumping player:
+        //    Server already has LAVA / FLOWING_WATER in world, client hasn't received BlockChange yet
+        //    and moves with vanilla dry-air sprint + sprint-jump physics -> ZERO Fly/Speed FP!
+        for &(liquid_id, label) in &[
+            (block::FLOWING_LAVA, "lava"),
+            (block::LAVA, "still_lava"),
+            (block::FLOWING_WATER, "flowing_water"),
+            (block::WATER, "still_water"),
+        ] {
+            let mut dry_world = TestWorld::new();
+            dry_world.flat_floor(63, 16, BlockState::new(block::STONE, 0));
+            let mut wet_world = TestWorld::new();
+            wet_world.flat_floor(63, 16, BlockState::new(block::STONE, 0));
+
+            let start = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+            let mut client = VanillaClient::new(start, 47);
+            let mut player = make_player(start, 47);
+            player.sprinting = true;
+
+            // Warm up 4 dry sprint ticks so pred_vx/vz are steady-state sprint velocity.
+            for t in 1..=4u64 {
+                let (prev, to) = client.step_tick(&dry_world, 1.0, 0.0, true, false, 0.0);
+                let out = run_tick(&mut player, &dry_world, prev, to, true, t);
+                assert!(out.findings.is_empty(), "{label} warmup tick {t}: {:?}", out.findings);
+            }
+
+            // Server places liquid bucket at player's feet + path ahead at t_place_ms = 250ms.
+            let place_ms = 250u64;
+            let mut recent_liquids: HashMap<BlockPos, u64> = HashMap::new();
+            for z in 0..=4 {
+                for y in 64..=65 {
+                    let pos = BlockPos::new(0, y, z);
+                    wet_world.set(pos.x, pos.y, pos.z, BlockState::new(liquid_id, 0));
+                    recent_liquids.insert(pos, place_ms);
+                }
+            }
+
+            // Next 4 ticks (250ms..400ms, within grace_ms = 450ms): client STILL runs dry-air
+            // sprint, sprint-jump (+0.42), and 2 airborne parabolic ticks through the liquid!
+            for (step_idx, &jump) in [false, true, false, false].iter().enumerate() {
+                let tick = 5 + step_idx as u64;
+                let now_ms = place_ms + (step_idx as u64) * 50;
+                let (prev, to) = client.step_tick(&dry_world, 1.0, 0.0, true, jump, 0.0);
+                let swept = Aabb::from_player_location(&prev)
+                    .expand_coord(to.x - prev.x, to.y - prev.y, to.z - prev.z)
+                    .expanded(1.0, 1.5, 1.0);
+                let cache = LocalWorldCache::sample(&wet_world, "world", swept);
+                let mut inp = PredictionInput::new(prev, to, true, 47, tick, now_ms, &cache);
+                inp.recent_world_liquid_places = Some(&recent_liquids);
+                inp.recent_place_grace_ms = 450;
+                let out = predict_movement_tick(&mut player, &inp);
+                assert!(
+                    out.findings.is_empty(),
+                    "{label} 1-RTT dry-air tick {tick} (jump={jump}) false-flagged: {:?} (res={:.4})",
+                    out.findings,
+                    out.best_residual
+                );
+                assert!(!out.in_water && !out.in_lava, "{label} tick {tick} should stay in dry-air fallback");
+            }
+        }
+
+        // 2. Real WaterFly & WaterSpeed WITHOUT recent liquid placement (and after grace expiry)
+        //    MUST STILL strictly flag!
+        let mut pool = TestWorld::new();
+        pool.flat_floor(60, 12, BlockState::new(block::STONE, 0));
+        for x in -4..=4 {
+            for z in -4..=4 {
+                for y in 61..=66 {
+                    pool.set(x, y, z, BlockState::new(block::WATER, 0));
+                }
+            }
+        }
+        let water_start = Location::new(0.5, 63.0, 0.5, 0.0, 0.0, false);
+
+        // 2a. WaterFly without recent liquid placement -> flags Fly (WaterFly)
+        let mut wf_player = make_player(water_start, 47);
+        wf_player.pred_initialized = true;
+        wf_player.pred_was_on_ground = false;
+        wf_player.pred_vy = -0.02;
+        let wf_to = Location::new(0.5, 63.35, 0.5, 0.0, 0.0, false);
+        let wf_out = run_tick(&mut wf_player, &pool, water_start, wf_to, true, 10);
+        assert!(
+            wf_out.findings.iter().any(|f| {
+                matches!(f, MovementViolationKind::Fly { subcheck: "WaterFly", .. })
+            }),
+            "real WaterFly without recent liquid placement must still flag: {:?}",
+            wf_out.findings
+        );
+
+        // 2b. WaterSpeed with EXPIRED recent liquid placement (age > grace_ms) -> flags Speed (WaterSpeed)
+        let mut ws_player = make_player(water_start, 47);
+        ws_player.pred_initialized = true;
+        ws_player.pred_was_on_ground = false;
+        ws_player.pred_vy = -0.02;
+        let mut expired_liquids = HashMap::new();
+        for y in 63..=64 {
+            expired_liquids.insert(BlockPos::new(0, y, 0), 1_000);
+        }
+        let ws_to = Location::new(0.5, 62.98, 0.85, 0.0, 0.0, false);
+        let swept = Aabb::from_player_location(&water_start)
+            .expand_coord(0.0, -0.02, 0.35)
+            .expanded(1.0, 1.0, 1.0);
+        let cache = LocalWorldCache::sample(&pool, "world", swept);
+        let mut ws_inp = PredictionInput::new(water_start, ws_to, true, 47, 20, 2_000, &cache);
+        ws_inp.recent_world_liquid_places = Some(&expired_liquids);
+        ws_inp.recent_place_grace_ms = 450; // age = 1000ms > 450ms -> expired!
+        let ws_out = predict_movement_tick(&mut ws_player, &ws_inp);
+        assert!(
+            ws_out.findings.iter().any(|f| {
+                matches!(f, MovementViolationKind::Speed { subcheck: "WaterSpeed", .. })
+            }),
+            "real WaterSpeed after recent liquid grace expires must still flag: {:?}",
+            ws_out.findings
+        );
+    }
+
+    #[test]
+    fn combo_duels_rapid_rotated_kbs_zero_fp_and_single_kb_micro_and_horiz_antikb_still_flag() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 20, BlockState::new(block::STONE, 0));
+        let start = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+
+        // Helper: rotated horizontal vector of magnitude `mag` at `angle_deg` from +X axis.
+        let kb_vec = |mag: f64, angle_deg: f64| -> (f64, f64) {
+            let rad = angle_deg.to_radians();
+            (mag * rad.cos(), mag * rad.sin())
+        };
+
+        // 1. Same-queue `confirmed_kbs` with 15° rotation (idx=0 enters `is_micro_antikb` range on
+        //    ground; MUST NOT early-break before checking idx=1 exact clean match!).
+        {
+            let mut p = make_player(start, 47);
+            p.pred_initialized = true;
+            p.pred_was_on_ground = true;
+            p.pred_vy = MC_GROUND_CARRIED_VY;
+            let (vx0, vz0) = kb_vec(0.40, 0.0);
+            let (vx1, vz1) = kb_vec(0.40, 15.0);
+            p.confirmed_kbs.push_back(make_kb(vx0, 0.36, vz0, false, 6));
+            p.confirmed_kbs.push_back(make_kb(vx1, 0.36, vz1, false, 6));
+            let to = Location::new(start.x + vx1, start.y + 0.36, start.z + vz1, 0.0, 0.0, false);
+            let out = run_tick(&mut p, &world, start, to, true, 1);
+            assert!(
+                out.findings.is_empty(),
+                "confirmed_kbs 15-deg rapid Combo KB must not false-flag MicroAntiKB: {:?}",
+                out.findings
+            );
+            assert_eq!(p.velocity_pred_buffer, 0.0);
+            assert!(p.confirmed_kbs.is_empty(), "older superseded confirmed KB must be cleared");
+        }
+
+        // 2. Cross-queue `confirmed_kbs` (older) + `pending_knockbacks` (newer) with BOTH 15°
+        //    (MicroAntiKB band on older confirmed KB) AND 28° (HorizontalAntiKB band on older
+        //    confirmed KB): newer clean match in `pending_knockbacks` MUST supersede older
+        //    non-explosion `confirmed_kbs` and discard tentative violation + buffer increment!
+        for &angle_deg in &[15.0_f64, 22.0, 28.0, 30.0] {
+            let mut p = make_player(start, 47);
+            p.pred_initialized = true;
+            p.pred_was_on_ground = true;
+            p.pred_vy = MC_GROUND_CARRIED_VY;
+            let (vx0, vz0) = kb_vec(0.40, 0.0);
+            let (vx1, vz1) = kb_vec(0.40, angle_deg);
+            p.confirmed_kbs.push_back(make_kb(vx0, 0.36, vz0, false, 6));
+            p.pending_knockbacks
+                .push_back(make_kb(vx1, 0.36, vz1, false, 10));
+            let to = Location::new(start.x + vx1, start.y + 0.36, start.z + vz1, 0.0, 0.0, false);
+            let out = run_tick(&mut p, &world, start, to, true, 2);
+            assert!(
+                out.findings.is_empty(),
+                "cross-queue Combo KB at {angle_deg}° must not false-flag Velocity: {:?}",
+                out.findings
+            );
+            assert_eq!(
+                p.velocity_pred_buffer, 0.0,
+                "cross-queue Combo KB at {angle_deg}° must not pollute velocity_pred_buffer"
+            );
+            assert!(
+                p.confirmed_kbs.is_empty(),
+                "older non-explosion confirmed KB must be superseded at {angle_deg}°"
+            );
+            assert!(p.pending_knockbacks.is_empty());
+        }
+
+        // 3. Same-queue `pending_knockbacks` with 15° rotation (with active tx tracker so idx=0
+        //    enters `is_micro_antikb` instead of loose `ground_friction_convex_ok`; MUST NOT
+        //    early-break before checking idx=1 exact clean match!) -> 0 FP!
+        {
+            let mut p = make_player(start, 47);
+            let tx_id = p
+                .tx_tracker
+                .send_and_record(10, crate::transaction::TxEvent::PingMarker);
+            let _ = p.tx_tracker.on_pong(tx_id, 60, 50);
+            p.pred_initialized = true;
+            p.pred_was_on_ground = true;
+            p.pred_vy = MC_GROUND_CARRIED_VY;
+            let (vx0, vz0) = kb_vec(0.40, 0.0);
+            let (vx1, vz1) = kb_vec(0.40, 15.0);
+            p.pending_knockbacks.push_back(make_kb(vx0, 0.36, vz0, false, 10));
+            p.pending_knockbacks.push_back(make_kb(vx1, 0.36, vz1, false, 10));
+            let to = Location::new(start.x + vx1, start.y + 0.36, start.z + vz1, 0.0, 0.0, false);
+            let out = run_tick(&mut p, &world, start, to, true, 3);
+            assert!(
+                out.findings.is_empty(),
+                "pending_knockbacks 15-deg rapid Combo KB must not false-flag MicroAntiKB: {:?}",
+                out.findings
+            );
+            assert_eq!(p.velocity_pred_buffer, 0.0);
+            assert!(p.pending_knockbacks.is_empty());
+        }
+
+        // 4. Genuine single-KB MicroAntiKB (92% horizontal on `confirmed_kbs`) MUST STILL flag!
+        {
+            let air_start = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, false);
+            let mut micro = make_player(air_start, 47);
+            let mut caught_micro = false;
+            for hit in 1..=5u64 {
+                micro.pred_initialized = true;
+                micro.pred_was_on_ground = false;
+                micro.pred_vx = 0.0;
+                micro.pred_vy = -0.0784;
+                micro.pred_vz = 0.0;
+                micro.confirmed_kbs.push_back(make_kb(0.40, 0.36, 0.0, false, 6));
+                // 92% of 0.40 = 0.368 (`0.40 - 0.0196 - 0.368 = 0.0124 > KB_RESIDUAL_TOL`)
+                let to = Location::new(air_start.x + 0.368, air_start.y + 0.36, air_start.z, 0.0, 0.0, false);
+                let out = run_tick(&mut micro, &world, air_start, to, true, hit);
+                if out.findings.iter().any(|f| {
+                    matches!(f, MovementViolationKind::Velocity { subcheck: "MicroAntiKB", .. })
+                }) {
+                    caught_micro = true;
+                    break;
+                }
+            }
+            assert!(
+                caught_micro,
+                "genuine single-KB 92% horizontal MicroAntiKB on confirmed_kbs must still flag"
+            );
+        }
+
+        // 5. Genuine single-KB HorizontalAntiKB (70% horizontal on `confirmed_kbs` and
+        //    `pending_knockbacks`) MUST STILL flag immediately!
+        for use_confirmed in [true, false] {
+            let air_start = Location::new(0.5, 65.0, 0.5, 0.0, 0.0, false);
+            let mut p = make_player(air_start, 47);
+            p.pred_initialized = true;
+            p.pred_was_on_ground = false;
+            p.pred_vy = -0.0784;
+            let kb = make_kb(0.40, 0.36, 0.0, false, 6);
+            if use_confirmed {
+                p.confirmed_kbs.push_back(kb);
+            } else {
+                p.pending_knockbacks.push_back(kb);
+            }
+            let to = Location::new(air_start.x + 0.28, air_start.y + 0.36, air_start.z, 0.0, 0.0, false);
+            let out = run_tick(&mut p, &world, air_start, to, true, 10);
+            assert!(
+                out.findings.iter().any(|f| {
+                    matches!(
+                        f,
+                        MovementViolationKind::Velocity { subcheck: "HorizontalAntiKB", .. }
+                    )
+                }),
+                "genuine single-KB 70% HorizontalAntiKB (confirmed={use_confirmed}) must still flag: {:?}",
+                out.findings
+            );
+        }
+    }
+
+    #[test]
+    fn push_out_of_blocks_solidified_block_escape_zero_fp_while_deep_phase_and_speed_still_flag() {
+        let mut world = TestWorld::new();
+        world.flat_floor(63, 16, BlockState::new(block::STONE, 0));
+        // Newly solidified cobble block at (1, 64, 0) with all 4 cardinal neighbors open.
+        world.set(1, 64, 0, BlockState::new(block::COBBLESTONE, 0));
+
+        // 1. Player already intersecting cobble at x = 1.05 (`start_aabb` x=[0.75, 1.35]) gets
+        //    pushed out toward free `-X` face by vanilla `EntityPlayerSP.pushOutOfBlocks` (`-0.10F`
+        //    and up to `-0.11`) while sneaking (0.3x max input accel) across consecutive ticks until
+        //    exiting the block -> ZERO Speed and ZERO Phase false positives!
+        let mut pos = Location::new(1.05, 64.0, 0.5, 0.0, 0.0, true);
+        let mut player = make_player(pos, 47);
+        player.pred_initialized = true;
+        player.pred_was_on_ground = true;
+        player.pred_vy = MC_GROUND_CARRIED_VY;
+        player.sneaking = true;
+        // Start with prior opposite velocity (+0.12 toward +X) overwritten by pushOutOfBlocks!
+        player.pred_vx = 0.12;
+        for (i, &push_dx) in [-MC_PUSH_OUT_VEL, -0.11, -MC_PUSH_OUT_VEL, -MC_PUSH_OUT_VEL]
+            .iter()
+            .enumerate()
+        {
+            let next = Location::new(pos.x + push_dx, pos.y, pos.z, 0.0, 0.0, true);
+            let out = run_tick(&mut player, &world, pos, next, true, 1 + i as u64);
+            assert!(
+                out.findings.is_empty(),
+                "pushOutOfBlocks escape tick {i} (x={:.3}->{:.3}) false-flagged: {:?}",
+                pos.x,
+                next.x,
+                out.findings
+            );
+            pos = next;
+        }
+        // Now completely outside the cobble (`pos.x = 0.64`, `max_x = 0.94 < 1.0`): next normal
+        // tick carrying `-0.10F * 0.546` velocity stays 0 FP too!
+        let post_exit = Location::new(
+            pos.x + (-MC_PUSH_OUT_VEL * 0.546),
+            pos.y,
+            pos.z,
+            0.0,
+            0.0,
+            true,
+        );
+        let out_post = run_tick(&mut player, &world, pos, post_exit, true, 5);
+        assert!(
+            out_post.findings.is_empty(),
+            "post-exit carried momentum tick false-flagged: {:?}",
+            out_post.findings
+        );
+
+        // 2. Deepening into the solid block (`x = 0.85 -> 0.98`) MUST STILL flag Phase (Phase3D)!
+        let deep_prev = Location::new(0.85, 64.0, 0.5, 0.0, 0.0, true);
+        let deep_to = Location::new(0.98, 64.0, 0.5, 0.0, 0.0, true);
+        let mut deep_player = make_player(deep_prev, 47);
+        deep_player.pred_initialized = true;
+        deep_player.pred_was_on_ground = true;
+        deep_player.pred_vy = MC_GROUND_CARRIED_VY;
+        let deep_out = run_tick(&mut deep_player, &world, deep_prev, deep_to, true, 1);
+        assert!(
+            deep_out.findings.iter().any(|f| {
+                matches!(f, MovementViolationKind::Phase { subcheck: "Phase3D", is_deep: true, .. })
+            }),
+            "deepening into solid block must still flag DeepPhase: {:?}",
+            deep_out.findings
+        );
+
+        // 3. Blatant Speed hack while escaping solid block (`dx = -0.60`) MUST STILL flag Speed!
+        let spd_prev = Location::new(1.05, 64.0, 0.5, 0.0, 0.0, true);
+        let spd_to = Location::new(0.45, 64.0, 0.5, 0.0, 0.0, true);
+        let mut spd_player = make_player(spd_prev, 47);
+        spd_player.pred_initialized = true;
+        spd_player.pred_was_on_ground = true;
+        spd_player.pred_vy = MC_GROUND_CARRIED_VY;
+        let spd_out = run_tick(&mut spd_player, &world, spd_prev, spd_to, true, 1);
+        assert!(
+            spd_out
+                .findings
+                .iter()
+                .any(|f| matches!(f, MovementViolationKind::Speed { .. })),
+            "blatant Speed hack during pushOutOfBlocks must still flag Speed: {:?}",
+            spd_out.findings
+        );
+
+        // 4. Flush contact outside the solid block (`x = 0.70`, `max_x = 1.00`) must NOT activate
+        //    pushOutOfBlocks faces!
+        let flush_loc = Location::new(0.70, 64.0, 0.5, 0.0, 0.0, true);
+        let flush_aabb = Aabb::from_player_location(&flush_loc);
+        let flush_cache = LocalWorldCache::sample(&world, "world", flush_aabb.expanded(1.0, 1.0, 1.0));
+        let mut flush_boxes = BoxList::new();
+        collect_movement_boxes(
+            &flush_cache,
+            flush_aabb.expanded(1.0, 1.0, 1.0),
+            flush_aabb,
+            47,
+            &mut flush_boxes,
+        );
+        assert_eq!(
+            detect_push_out_faces(&flush_cache, flush_aabb, flush_boxes.as_slice(), 47),
+            [false; 4],
+            "flush wall contact without intersection must not enable pushOutOfBlocks"
+        );
     }
 }

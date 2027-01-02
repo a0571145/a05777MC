@@ -1193,6 +1193,12 @@ impl PlayerCheckData {
             self.pending_server_slot_change = false;
             self.tracked_entities.clear();
             self.aim_ml_ring.reset();
+            // Cross-world transfer (`Respawn`) instantiates a fresh client `EntityPlayerSP`/`LocalPlayer`,
+            // clearing sneaking and sprinting state.
+            self.sneaking = false;
+            self.sneak_ticks = 0;
+            self.sprinting = false;
+            self.last_sprinted_tick = 0;
         } else {
             // Same-world teleport/setback cancels any pre-teleport velocity on the client;
             // neutralize in-flight Velocity tx events without breaking tx ID ordering or RTT.
@@ -1678,6 +1684,9 @@ mod tests {
         data.use_pulse_kept_sprint = true;
         data.use_pulse_move_ticks = 4;
         data.use_pulse_max_horiz = 0.28;
+        data.sneaking = true;
+        data.sneak_ticks = 14;
+        data.sprinting = true;
 
         let init_tx = data.tx_tracker.send_and_record(1000, TxEvent::PingMarker);
         let _ = data.tx_tracker.on_pong(init_tx, 1050, 50);
@@ -1800,6 +1809,10 @@ mod tests {
         assert!(!data.use_pulse_kept_sprint);
         assert_eq!(data.use_pulse_move_ticks, 0);
         assert_eq!(data.use_pulse_max_horiz, 0.0);
+        // Same-world teleport does not respawn EntityPlayerSP, preserving held sneaking/sprinting state.
+        assert!(data.sneaking);
+        assert_eq!(data.sneak_ticks, 14);
+        assert!(data.sprinting);
         assert!(matches!(
             data.tx_tracker.pending.front().map(|t| &t.event),
             Some(TxEvent::PingMarker)
@@ -1810,10 +1823,16 @@ mod tests {
         ));
 
         // Cross-world teleport strips ALL remaining non-marker tx events, closes open window,
-        // clears tracked combat entities & ML aim ring window, and preserves transaction
+        // clears tracked combat entities & ML aim ring window, clears sneaking/sprinting to match
+        // vanilla client `Respawn` fresh `EntityPlayerSP`/`LocalPlayer`, and preserves transaction
         // activity + smoothed RTT.
+        data.last_sprinted_tick = 99;
         let other_world_dest = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
         data.reset_on_teleport("arena_1", other_world_dest);
+        assert!(!data.sneaking);
+        assert_eq!(data.sneak_ticks, 0);
+        assert!(!data.sprinting);
+        assert_eq!(data.last_sprinted_tick, 0);
         assert_eq!(data.open_window_id, None);
         assert_eq!(data.open_window_since_ms, 0);
         assert_eq!(data.last_held_slot, None);

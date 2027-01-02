@@ -182,6 +182,10 @@ pub trait ServerHandle: Send + Sync {
         false
     }
 
+    /// Registers an additional persistent lobby world (e.g., `"bedwars_lobby"`, `"duels_lobby"`)
+    /// so host lobby protections and world routing recognize it.
+    fn register_lobby_world(&self, _world: &str) {}
+
     /// Transfers player `uuid` into `world` at `location`.
     fn transfer_player_world(&self, _uuid: Uuid, _world: &str, _location: Location) -> bool {
         false
@@ -506,6 +510,23 @@ pub trait ServerHandle: Send + Sync {
     /// Applies damage to `uuid` from optional `attacker` with `cause`.
     fn damage_player(&self, _uuid: Uuid, _amount: f32, _attacker: Option<Uuid>, _cause: DamageCause) {}
 
+    /// Overrides a player's maximum hurt-resistance (invulnerability) ticks (`20` = vanilla
+    /// 10-tick i-frames; e.g., `4` = 2-tick Combo i-frames).
+    fn set_player_max_no_damage_ticks(&self, _uuid: Uuid, _ticks: i32) {}
+
+    /// Enables or disables zero-damage melee mode for `uuid` (e.g., Boxing Duels: melee hits
+    /// deal `0.0` HP while preserving knockback, hurt flash `EntityStatus(2)`, hurt sound,
+    /// i-frames, and [`crate::event::PlayerDamageEvent`]).
+    fn set_player_zero_damage_melee(&self, _uuid: Uuid, _enabled: bool) {}
+
+    /// Enables or disables opt-in armor durability damage when `uuid` takes combat hits
+    /// (e.g., Combo and OP Duels with spare armor sets).
+    fn set_player_armor_durability_damage(&self, _uuid: Uuid, _enabled: bool) {}
+
+    /// Updates a player's flight abilities (`allow_flight`, `flying`) and syncs `PlayerAbilities`
+    /// (e.g., for Adventure + flying + invisible spectators and replay viewers).
+    fn set_player_flight(&self, _uuid: Uuid, _allow_flight: bool, _flying: bool) {}
+
     /// Sends an entity velocity vector `(vx, vy, vz)` to `uuid`.
     fn apply_velocity(&self, _uuid: Uuid, _vx: f64, _vy: f64, _vz: f64) {}
 
@@ -757,6 +778,17 @@ pub trait ServerHandle: Send + Sync {
     /// Updates an NPC's head/body yaw and pitch.
     fn update_npc_look(&self, _entity_id: EntityId, _yaw: f32, _pitch: f32) {}
 
+    /// Moves an existing NPC to `location` (updating position, yaw, pitch, and ground flag).
+    fn move_npc(&self, _entity_id: EntityId, _location: Location) {}
+
+    /// Updates an NPC's equipment slot (`0` = held item, `1` = boots, `2` = leggings,
+    /// `3` = chestplate, `4` = helmet).
+    fn set_npc_equipment(&self, _entity_id: EntityId, _slot: i16, _item: Slot) {}
+
+    /// Updates an NPC's entity metadata flags byte (index `0`: `0x01` fire, `0x02` sneak,
+    /// `0x08` sprint, `0x10` use-item, `0x20` invisible).
+    fn set_npc_flags(&self, _entity_id: EntityId, _flags: u8) {}
+
     /// Spawns a multi-line hologram and returns the [`EntityId`]s for each line.
     fn spawn_hologram(&self, _spec: HologramSpec) -> Vec<EntityId> {
         Vec::new()
@@ -843,6 +875,10 @@ pub trait ServerHandle: Send + Sync {
 
     /// Broadcasts an entity status byte (e.g., hurt `2`, death `3`) for `entity_id` in `world`.
     fn send_entity_status(&self, _world: &str, _entity_id: EntityId, _status: i8) {}
+
+    /// Broadcasts an entity animation packet (`0x0B`) for `entity_id` in `world`
+    /// (`0` = SwingArm, `1` = TakeDamage, `4` = Crit, `5` = MagicCrit).
+    fn send_entity_animation(&self, _world: &str, _entity_id: EntityId, _animation: u8) {}
 
     /// Returns the current [`Location`] of `entity_id` in `world`, if tracked.
     fn get_entity_location(&self, _world: &str, _entity_id: EntityId) -> Option<Location> {
@@ -1088,6 +1124,14 @@ pub mod testing {
         pub status: i8,
     }
 
+    /// Recorded `send_entity_animation` call on [`MockServerHandle`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RecordedEntityAnimation {
+        pub world: String,
+        pub entity_id: EntityId,
+        pub animation: u8,
+    }
+
     /// Recorded `update_chest_gui` call on [`MockServerHandle`].
     #[derive(Clone, Debug, PartialEq)]
     pub struct RecordedChestGuiUpdate {
@@ -1232,6 +1276,14 @@ pub mod testing {
         world_effects: Mutex<Vec<RecordedWorldEffect>>,
         experience_updates: Mutex<Vec<RecordedExperience>>,
         held_slot_changes: Mutex<Vec<(Uuid, u8)>>,
+        registered_lobby_worlds: RwLock<HashSet<String>>,
+        max_no_damage_ticks: RwLock<HashMap<Uuid, i32>>,
+        zero_damage_melee: RwLock<HashSet<Uuid>>,
+        armor_durability_damage: RwLock<HashSet<Uuid>>,
+        player_flights: RwLock<HashMap<Uuid, (bool, bool)>>,
+        npc_equipment: RwLock<HashMap<EntityId, HashMap<i16, ItemStack>>>,
+        npc_flags: RwLock<HashMap<EntityId, u8>>,
+        entity_animations: Mutex<Vec<RecordedEntityAnimation>>,
     }
 
     impl Default for MockServerHandle {
@@ -1319,6 +1371,14 @@ pub mod testing {
                 world_effects: Mutex::new(Vec::new()),
                 experience_updates: Mutex::new(Vec::new()),
                 held_slot_changes: Mutex::new(Vec::new()),
+                registered_lobby_worlds: RwLock::new(HashSet::new()),
+                max_no_damage_ticks: RwLock::new(HashMap::new()),
+                zero_damage_melee: RwLock::new(HashSet::new()),
+                armor_durability_damage: RwLock::new(HashSet::new()),
+                player_flights: RwLock::new(HashMap::new()),
+                npc_equipment: RwLock::new(HashMap::new()),
+                npc_flags: RwLock::new(HashMap::new()),
+                entity_animations: Mutex::new(Vec::new()),
             }
         }
 
@@ -1379,6 +1439,10 @@ pub mod testing {
             self.food_saturations.write().remove(&uuid);
             self.hunger_drain.write().remove(&uuid);
             self.player_experience.write().remove(&uuid);
+            self.max_no_damage_ticks.write().remove(&uuid);
+            self.zero_damage_melee.write().remove(&uuid);
+            self.armor_durability_damage.write().remove(&uuid);
+            self.player_flights.write().remove(&uuid);
             let mut players = self.players.write();
             let pos = players.iter().position(|p| p.uuid == uuid)?;
             Some(players.remove(pos))
@@ -1430,6 +1494,78 @@ pub mod testing {
         /// Returns all recorded `set_held_slot` calls `(uuid, slot)`.
         pub fn held_slot_changes(&self) -> Vec<(Uuid, u8)> {
             self.held_slot_changes.lock().clone()
+        }
+
+        /// Returns the configured max no-damage (hurt-resistance) ticks for `uuid` (default `20`).
+        pub fn player_max_no_damage_ticks(&self, uuid: Uuid) -> i32 {
+            self.max_no_damage_ticks
+                .read()
+                .get(&uuid)
+                .copied()
+                .unwrap_or(20)
+        }
+
+        /// Returns whether zero-damage melee mode is enabled for `uuid` (default `false`).
+        pub fn player_zero_damage_melee(&self, uuid: Uuid) -> bool {
+            self.zero_damage_melee.read().contains(&uuid)
+        }
+
+        /// Returns whether opt-in armor durability wear is enabled for `uuid` (default `false`).
+        pub fn player_armor_durability_damage(&self, uuid: Uuid) -> bool {
+            self.armor_durability_damage.read().contains(&uuid)
+        }
+
+        /// Returns `(allow_flight, flying)` for `uuid` (default `(false, false)`).
+        pub fn player_flight(&self, uuid: Uuid) -> (bool, bool) {
+            self.player_flights
+                .read()
+                .get(&uuid)
+                .copied()
+                .unwrap_or((false, false))
+        }
+
+        /// Returns all lobby worlds registered via [`ServerHandle::register_lobby_world`], sorted.
+        pub fn registered_lobby_worlds(&self) -> Vec<String> {
+            let mut worlds: Vec<String> = self
+                .registered_lobby_worlds
+                .read()
+                .iter()
+                .cloned()
+                .collect();
+            worlds.sort();
+            worlds
+        }
+
+        /// Returns the current [`Location`] of an active NPC by [`EntityId`], if spawned.
+        pub fn npc_location(&self, entity_id: EntityId) -> Option<Location> {
+            self.npcs.read().get(&entity_id).map(|npc| npc.location)
+        }
+
+        /// Returns the equipment item in `slot` for an active NPC, if set.
+        pub fn npc_equipment(&self, entity_id: EntityId, slot: i16) -> Slot {
+            self.npc_equipment
+                .read()
+                .get(&entity_id)
+                .and_then(|slots| slots.get(&slot).cloned())
+        }
+
+        /// Returns all non-empty equipment slots currently set on an active NPC.
+        pub fn npc_all_equipment(&self, entity_id: EntityId) -> HashMap<i16, ItemStack> {
+            self.npc_equipment
+                .read()
+                .get(&entity_id)
+                .cloned()
+                .unwrap_or_default()
+        }
+
+        /// Returns the entity metadata flags byte for an active NPC (default `0`).
+        pub fn npc_flags(&self, entity_id: EntityId) -> u8 {
+            self.npc_flags.read().get(&entity_id).copied().unwrap_or(0)
+        }
+
+        /// Returns all recorded `send_entity_animation` calls.
+        pub fn entity_animations(&self) -> Vec<RecordedEntityAnimation> {
+            self.entity_animations.lock().clone()
         }
 
         /// Sets the player's absorption health value (for testing).
@@ -1791,6 +1927,7 @@ pub mod testing {
             self.world_effects.lock().clear();
             self.experience_updates.lock().clear();
             self.held_slot_changes.lock().clear();
+            self.entity_animations.lock().clear();
         }
     }
 
@@ -1957,6 +2094,14 @@ pub mod testing {
                 self.world_chests.write().retain(|(w, _), _| w != name);
             }
             removed
+        }
+
+        fn register_lobby_world(&self, world: &str) {
+            if !world.is_empty() {
+                self.registered_lobby_worlds
+                    .write()
+                    .insert(world.to_string());
+            }
         }
 
         fn transfer_player_world(&self, uuid: Uuid, world: &str, location: Location) -> bool {
@@ -2490,6 +2635,37 @@ pub mod testing {
             });
         }
 
+        fn set_player_max_no_damage_ticks(&self, uuid: Uuid, ticks: i32) {
+            self.max_no_damage_ticks.write().insert(uuid, ticks.max(0));
+        }
+
+        fn set_player_zero_damage_melee(&self, uuid: Uuid, enabled: bool) {
+            if enabled {
+                self.zero_damage_melee.write().insert(uuid);
+            } else {
+                self.zero_damage_melee.write().remove(&uuid);
+            }
+        }
+
+        fn set_player_armor_durability_damage(&self, uuid: Uuid, enabled: bool) {
+            if enabled {
+                self.armor_durability_damage.write().insert(uuid);
+            } else {
+                self.armor_durability_damage.write().remove(&uuid);
+            }
+        }
+
+        fn set_player_flight(&self, uuid: Uuid, allow_flight: bool, flying: bool) {
+            let effective_flying = allow_flight && flying;
+            if !allow_flight && !effective_flying {
+                self.player_flights.write().remove(&uuid);
+            } else {
+                self.player_flights
+                    .write()
+                    .insert(uuid, (allow_flight, effective_flying));
+            }
+        }
+
         fn apply_velocity(&self, uuid: Uuid, vx: f64, vy: f64, vz: f64) {
             self.velocities.lock().push((uuid, vx, vy, vz));
         }
@@ -2849,6 +3025,8 @@ pub mod testing {
 
         fn despawn_npc(&self, entity_id: EntityId) {
             self.npcs.write().remove(&entity_id);
+            self.npc_equipment.write().remove(&entity_id);
+            self.npc_flags.write().remove(&entity_id);
         }
 
         fn update_npc_look(&self, entity_id: EntityId, yaw: f32, pitch: f32) {
@@ -2856,6 +3034,39 @@ pub mod testing {
                 npc.location.yaw = yaw;
                 npc.location.pitch = pitch;
             }
+        }
+
+        fn move_npc(&self, entity_id: EntityId, location: Location) {
+            if let Some(npc) = self.npcs.write().get_mut(&entity_id) {
+                npc.location = location;
+            }
+        }
+
+        fn set_npc_equipment(&self, entity_id: EntityId, slot: i16, item: Slot) {
+            if !self.npcs.read().contains_key(&entity_id) {
+                return;
+            }
+            let mut map = self.npc_equipment.write();
+            match item {
+                Some(stack) if !stack.is_empty() => {
+                    map.entry(entity_id).or_default().insert(slot, stack);
+                }
+                _ => {
+                    if let Some(slots) = map.get_mut(&entity_id) {
+                        slots.remove(&slot);
+                        if slots.is_empty() {
+                            map.remove(&entity_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn set_npc_flags(&self, entity_id: EntityId, flags: u8) {
+            if !self.npcs.read().contains_key(&entity_id) {
+                return;
+            }
+            self.npc_flags.write().insert(entity_id, flags);
         }
 
         fn spawn_hologram(&self, spec: HologramSpec) -> Vec<EntityId> {
@@ -2938,6 +3149,8 @@ pub mod testing {
 
         fn despawn_entity(&self, _world: &str, entity_id: EntityId) {
             self.npcs.write().remove(&entity_id);
+            self.npc_equipment.write().remove(&entity_id);
+            self.npc_flags.write().remove(&entity_id);
             self.holograms.write().remove(&entity_id);
             self.drops.write().remove(&entity_id);
             self.mobs.write().remove(&entity_id);
@@ -3051,6 +3264,14 @@ pub mod testing {
                 world: world.to_string(),
                 entity_id,
                 status,
+            });
+        }
+
+        fn send_entity_animation(&self, world: &str, entity_id: EntityId, animation: u8) {
+            self.entity_animations.lock().push(RecordedEntityAnimation {
+                world: world.to_string(),
+                entity_id,
+                animation,
             });
         }
 
@@ -3489,6 +3710,17 @@ mod tests {
         handle.set_experience(pid, 0.5, 12, 120);
         handle.set_food_saturation(pid, 5.0);
         handle.set_held_slot(pid, 3);
+
+        // Combat toggles, flight, multi-lobby, and replay NPC playback defaulted no-ops
+        handle.set_player_max_no_damage_ticks(pid, 4);
+        handle.set_player_zero_damage_melee(pid, true);
+        handle.set_player_armor_durability_damage(pid, true);
+        handle.set_player_flight(pid, true, true);
+        handle.register_lobby_world("bedwars_lobby");
+        handle.move_npc(EntityId(1), loc);
+        handle.set_npc_equipment(EntityId(1), 0, Some(ItemStack::new(276, 1, 0)));
+        handle.set_npc_flags(EntityId(1), 0x02);
+        handle.send_entity_animation("world", EntityId(1), 0);
     }
 
     #[test]
@@ -3635,5 +3867,153 @@ mod tests {
         assert_eq!(srv.get_fire_ticks(alice), 0);
         assert_eq!(mock.food_saturation(alice), None);
         assert_eq!(mock.player_experience(alice), None);
+    }
+
+    #[test]
+    fn mock_server_handle_combat_toggles_flight_lobby_worlds_and_npc_playback() {
+        let mock = MockServerHandle::new();
+        let srv: &dyn ServerHandle = &mock;
+        let alice = Uuid::new_v4();
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 25565));
+
+        mock.add_player(PlayerSnapshot::new(
+            EntityId(1),
+            alice,
+            "Alice",
+            Location::default(),
+            addr,
+        ));
+
+        // 1. Max no-damage ticks (default 20, Combo = 4, negative clamped to 0)
+        assert_eq!(mock.player_max_no_damage_ticks(alice), 20);
+        srv.set_player_max_no_damage_ticks(alice, 4);
+        assert_eq!(mock.player_max_no_damage_ticks(alice), 4);
+        srv.set_player_max_no_damage_ticks(alice, -10);
+        assert_eq!(mock.player_max_no_damage_ticks(alice), 0);
+        srv.set_player_max_no_damage_ticks(alice, 20);
+        assert_eq!(mock.player_max_no_damage_ticks(alice), 20);
+
+        // 2. Zero-damage melee toggle (Boxing)
+        assert!(!mock.player_zero_damage_melee(alice));
+        srv.set_player_zero_damage_melee(alice, true);
+        assert!(mock.player_zero_damage_melee(alice));
+        srv.set_player_zero_damage_melee(alice, false);
+        assert!(!mock.player_zero_damage_melee(alice));
+
+        // 3. Opt-in armor durability wear toggle (Combo / OP)
+        assert!(!mock.player_armor_durability_damage(alice));
+        srv.set_player_armor_durability_damage(alice, true);
+        assert!(mock.player_armor_durability_damage(alice));
+        srv.set_player_armor_durability_damage(alice, false);
+        assert!(!mock.player_armor_durability_damage(alice));
+
+        // 4. Flight abilities (spectator / replay viewer)
+        assert_eq!(mock.player_flight(alice), (false, false));
+        srv.set_player_flight(alice, true, false);
+        assert_eq!(mock.player_flight(alice), (true, false));
+        srv.set_player_flight(alice, true, true);
+        assert_eq!(mock.player_flight(alice), (true, true));
+        // flying cannot remain true if allow_flight is revoked
+        srv.set_player_flight(alice, false, true);
+        assert_eq!(mock.player_flight(alice), (false, false));
+
+        // 5. Additional persistent lobby worlds
+        assert!(mock.registered_lobby_worlds().is_empty());
+        srv.register_lobby_world("duels_lobby");
+        srv.register_lobby_world("bedwars_lobby");
+        srv.register_lobby_world("duels_lobby");
+        srv.register_lobby_world("");
+        assert_eq!(
+            mock.registered_lobby_worlds(),
+            vec!["bedwars_lobby".to_string(), "duels_lobby".to_string()]
+        );
+
+        // 6-8. Replay NPC movement, equipment, flags, and despawn cleanup
+        let start = Location::new(1.0, 64.0, 2.0, 0.0, 0.0, true);
+        let npc_id = srv.spawn_npc(NpcSpec::new("replay_p1", "Steve", "replay_1", start));
+        assert_eq!(mock.npc_location(npc_id), Some(start));
+        assert_eq!(mock.npc_equipment(npc_id, 0), None);
+        assert_eq!(mock.npc_flags(npc_id), 0);
+
+        let moved = Location::new(5.5, 66.0, -3.25, 135.0, -10.0, false);
+        srv.move_npc(npc_id, moved);
+        assert_eq!(mock.npc_location(npc_id), Some(moved));
+        assert_eq!(srv.get_entity_location("replay_1", npc_id), Some(moved));
+
+        let sword = ItemStack::new(276, 1, 0);
+        let helmet = ItemStack::new(310, 1, 0);
+        srv.set_npc_equipment(npc_id, 0, Some(sword.clone()));
+        srv.set_npc_equipment(npc_id, 4, Some(helmet.clone()));
+        assert_eq!(mock.npc_equipment(npc_id, 0), Some(sword));
+        assert_eq!(mock.npc_equipment(npc_id, 4), Some(helmet.clone()));
+        assert_eq!(mock.npc_all_equipment(npc_id).len(), 2);
+        // Clearing slot 0 with None removes only slot 0
+        srv.set_npc_equipment(npc_id, 0, None);
+        assert_eq!(mock.npc_equipment(npc_id, 0), None);
+        assert_eq!(mock.npc_equipment(npc_id, 4), Some(helmet));
+
+        srv.set_npc_flags(npc_id, 0x02 | 0x08);
+        assert_eq!(mock.npc_flags(npc_id), 0x0A);
+
+        // Unknown NPCs are ignored cleanly
+        let bogus_id = EntityId(999_999);
+        srv.move_npc(bogus_id, moved);
+        srv.set_npc_equipment(bogus_id, 0, Some(ItemStack::new(276, 1, 0)));
+        srv.set_npc_flags(bogus_id, 0x01);
+        assert_eq!(mock.npc_location(bogus_id), None);
+        assert_eq!(mock.npc_equipment(bogus_id, 0), None);
+        assert_eq!(mock.npc_flags(bogus_id), 0);
+
+        // 9. Entity animations (SwingArm = 0, TakeDamage = 1, Crit = 4, MagicCrit = 5)
+        srv.send_entity_animation("replay_1", npc_id, 0);
+        srv.send_entity_animation("replay_1", npc_id, 4);
+        assert_eq!(
+            mock.entity_animations(),
+            vec![
+                RecordedEntityAnimation {
+                    world: "replay_1".to_string(),
+                    entity_id: npc_id,
+                    animation: 0,
+                },
+                RecordedEntityAnimation {
+                    world: "replay_1".to_string(),
+                    entity_id: npc_id,
+                    animation: 4,
+                },
+            ]
+        );
+
+        // clear_recorded clears entity_animations while preserving live state
+        mock.clear_recorded();
+        assert!(mock.entity_animations().is_empty());
+        assert_eq!(mock.registered_lobby_worlds().len(), 2);
+        assert_eq!(mock.npc_flags(npc_id), 0x0A);
+
+        // despawn_npc cleans up location, equipment, and flags
+        srv.despawn_npc(npc_id);
+        assert_eq!(mock.npc_location(npc_id), None);
+        assert_eq!(mock.npc_equipment(npc_id, 4), None);
+        assert!(mock.npc_all_equipment(npc_id).is_empty());
+        assert_eq!(mock.npc_flags(npc_id), 0);
+
+        // despawn_entity also cleans up NPC equipment and flags
+        let npc2 = srv.spawn_npc(NpcSpec::new("replay_p2", "Alex", "replay_1", start));
+        srv.set_npc_equipment(npc2, 0, Some(ItemStack::new(261, 1, 0)));
+        srv.set_npc_flags(npc2, 0x10);
+        srv.despawn_entity("replay_1", npc2);
+        assert_eq!(mock.npc_location(npc2), None);
+        assert_eq!(mock.npc_equipment(npc2, 0), None);
+        assert_eq!(mock.npc_flags(npc2), 0);
+
+        // remove_player resets per-player combat & flight state back to defaults
+        srv.set_player_max_no_damage_ticks(alice, 4);
+        srv.set_player_zero_damage_melee(alice, true);
+        srv.set_player_armor_durability_damage(alice, true);
+        srv.set_player_flight(alice, true, true);
+        assert!(mock.remove_player(alice).is_some());
+        assert_eq!(mock.player_max_no_damage_ticks(alice), 20);
+        assert!(!mock.player_zero_damage_melee(alice));
+        assert!(!mock.player_armor_durability_damage(alice));
+        assert_eq!(mock.player_flight(alice), (false, false));
     }
 }

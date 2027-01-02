@@ -19,6 +19,32 @@ pub const SHOP_WINDOW_ID: u8 = 1;
 pub const UPGRADES_WINDOW_ID: u8 = 2;
 /// Chest window ID used for editing Quick Buy slots.
 pub const QUICK_BUY_EDITOR_WINDOW_ID: u8 = 3;
+/// Chest window ID used for the BedWars Spectator Teleporter GUI.
+pub const BEDWARS_SPECTATOR_TP_WINDOW_ID: u8 = 4;
+
+/// Equips the BedWars spectator utility hotbar:
+/// - Hotbar 0 (`slot 36`): Compass (`345`) — opens the Spectator Teleporter GUI (`window_id = 4`).
+/// - Hotbar 8 (`slot 44`): Red Bed (`355`) — returns the spectator to the BedWars lobby.
+pub fn equip_spectator_hotbar(server: &dyn ServerHandle, uuid: Uuid) {
+    let lang = server.language();
+    let compass = ItemStack::new(345, 1, 0).with_display(
+        lang.tr("§a§l传送观战玩家", "§a§lTeleport to Player"),
+        [lang.tr(
+            "§7右键打开存活玩家传送菜单",
+            "§7Right-click to teleport to an alive player",
+        )],
+    );
+    let bed = ItemStack::new(355, 1, 0).with_display(
+        lang.tr("§c§l离开观战", "§c§lReturn to Lobby"),
+        [lang.tr(
+            "§7右键离开观战并返回大厅",
+            "§7Right-click to leave spectating and return to the lobby",
+        )],
+    );
+    let _ = server.set_player_slot(uuid, 36, Some(compass));
+    let _ = server.set_player_slot(uuid, 44, Some(bed));
+    server.set_held_slot(uuid, 0);
+}
 
 /// Per-player match gear state preserved across normal deaths/respawns.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,6 +103,10 @@ pub enum OpenShopView {
     QuickBuyEditor {
         selected_item_id: Option<String>,
         page: usize,
+    },
+    SpectatorTeleporter {
+        /// Maps GUI slot index -> alive target player UUID captured when opening the menu.
+        targets: Vec<(usize, Uuid)>,
     },
 }
 

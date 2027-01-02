@@ -1,0 +1,36 @@
+# a05777MC 对局回放插件配置（支持决斗 & 起床战争 20 Hz 增量录制与实时 NPC 回放）
+# 默认路径：config/replay.toml
+
+enabled = true
+
+# 录制开关
+record_duels = true
+record_bedwars = true
+
+# 单局最大录制刻数（20 刻 = 1 秒；默认 24000 刻 = 20 分钟）
+max_record_ticks = 24000
+
+# 自动清理策略（仅清理未锁定的普通回放；被举报关联或管理员锁定的回放永久保留）
+max_unlocked_replays = 100
+max_age_days = 7
+
+# 增量压缩阈值（位移阈值与视角变化阈值）
+position_epsilon = 0.002
+rotation_epsilon = 0.5
+
+# 回放控制参数
+default_playback_speed = 1.0
+scrub_ticks = 200
+max_concurrent_playbacks = 32
+actionbar_update_interval_ticks = 5
+
+# 侧边栏页脚与兜底返回大厅设置
+scoreboard_footer = "§etest.rustmc.dev"
+fallback_lobby_world = "bw_lobby"
+
+[fallback_lobby_spawn]
+x = 0.5
+y = 65.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0

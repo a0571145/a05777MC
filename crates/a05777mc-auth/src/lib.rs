@@ -573,10 +573,10 @@ impl Plugin for AuthPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "a05777mc-auth".to_string(),
-            name: "a05777MC 登录验证".to_string(),
+            name: "Auth".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "AuthMe-style account registration, password authentication, session resume, and pre-login lockdown plugin".to_string(),
+            description: "Account registration, password authentication, session resume, and pre-login lockdown plugin".to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
         }
@@ -4000,5 +4000,228 @@ max_accounts_per_ip = 1
             !h.pre_login(fl_uuid, "ForceTarget", ip_fl_locked).cancelled,
             "/auth forcelogin must clear pair:*|forcetarget across IPs"
         );
+    }
+
+    #[test]
+    fn logout_unregister_blocked_in_duels_or_replay_and_admin_commands_evict_to_main_lobby() {
+        use a05777mc_plugin::{
+            DuelsApi, LobbyApi, LobbyKind, ReplayApi, ReplayMatchKind, ReplayParticipantSeed,
+            ServiceRegistry,
+        };
+        use a05777mc_types::{BlockPos, BlockState};
+        use parking_lot::Mutex;
+        use std::collections::HashSet;
+
+        #[derive(Default)]
+        struct MockDuels {
+            in_duel_or_queue: Mutex<HashSet<Uuid>>,
+        }
+        impl DuelsApi for MockDuels {
+            fn is_in_duel_or_queue(&self, uuid: Uuid) -> bool {
+                self.in_duel_or_queue.lock().contains(&uuid)
+            }
+            fn is_in_active_duel(&self, uuid: Uuid) -> bool {
+                self.in_duel_or_queue.lock().contains(&uuid)
+            }
+            fn player_match_world(&self, _uuid: Uuid) -> Option<String> {
+                None
+            }
+            fn live_counts(&self) -> (usize, usize) {
+                (0, 0)
+            }
+            fn mode_live_counts(&self, _mode_key: &str) -> (usize, usize) {
+                (0, 0)
+            }
+            fn open_mode_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+                false
+            }
+            fn open_kit_editor(
+                &self,
+                _server: &dyn ServerHandle,
+                _uuid: Uuid,
+                _mode_key: Option<&str>,
+            ) -> bool {
+                false
+            }
+            fn enqueue_mode_default(
+                &self,
+                _server: &dyn ServerHandle,
+                _services: &ServiceRegistry,
+                _uuid: Uuid,
+                _mode_key: &str,
+            ) -> bool {
+                false
+            }
+            fn start_party_duel(
+                &self,
+                _server: &dyn ServerHandle,
+                _services: &ServiceRegistry,
+                _leader: Uuid,
+                _team_a: Vec<Uuid>,
+                _team_b: Vec<Uuid>,
+                _mode_key: &str,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn player_wins_and_streak(&self, _uuid: Uuid) -> (u32, u32) {
+                (0, 0)
+            }
+        }
+
+        #[derive(Default)]
+        struct MockReplay {
+            watching: Mutex<HashSet<Uuid>>,
+        }
+        impl ReplayApi for MockReplay {
+            fn start_recording(
+                &self,
+                _kind: ReplayMatchKind,
+                _mode: &str,
+                _arena_world: &str,
+                _template_dir: &str,
+                _map_name: &str,
+                _participants: Vec<ReplayParticipantSeed>,
+            ) -> Option<String> {
+                None
+            }
+            fn record_block_change(
+                &self,
+                _arena_world: &str,
+                _pos: BlockPos,
+                _old_state: BlockState,
+                _new_state: BlockState,
+            ) {
+            }
+            fn record_custom_event(
+                &self,
+                _arena_world: &str,
+                _kind: &str,
+                _actor: Option<Uuid>,
+                _target: Option<Uuid>,
+                _detail: &str,
+            ) {
+            }
+            fn finish_recording(&self, _arena_world: &str, _winner_summary: &str) -> Option<String> {
+                None
+            }
+            fn abort_recording(&self, _arena_world: &str) {}
+            fn lock_replay(&self, _replay_id: &str, _reason: &str) -> bool {
+                false
+            }
+            fn active_replay_for_player(&self, _uuid: Uuid) -> Option<String> {
+                None
+            }
+            fn latest_replay_for_player(&self, _uuid: Uuid) -> Option<String> {
+                None
+            }
+            fn is_watching_replay(&self, uuid: Uuid) -> bool {
+                self.watching.lock().contains(&uuid)
+            }
+        }
+
+        struct MockLobby {
+            auth: Arc<dyn AuthApi>,
+            evictions: Mutex<Vec<(Uuid, LobbyKind, bool)>>,
+        }
+        impl LobbyApi for MockLobby {
+            fn main_lobby_world(&self) -> String {
+                "lobby".to_string()
+            }
+            fn bedwars_lobby_world(&self) -> Option<String> {
+                Some("bw_lobby".to_string())
+            }
+            fn duels_lobby_world(&self) -> Option<String> {
+                Some("duels_lobby".to_string())
+            }
+            fn is_lobby_world(&self, world: &str) -> bool {
+                matches!(world, "lobby" | "bw_lobby" | "duels_lobby")
+            }
+            fn lobby_kind_of(&self, world: &str) -> Option<LobbyKind> {
+                match world {
+                    "lobby" => Some(LobbyKind::Main),
+                    "bw_lobby" => Some(LobbyKind::BedWars),
+                    "duels_lobby" => Some(LobbyKind::Duels),
+                    _ => None,
+                }
+            }
+            fn send_to_lobby(&self, _server: &dyn ServerHandle, uuid: Uuid, kind: LobbyKind) -> bool {
+                // Record whether player was ALREADY locked when eviction ran (must be false!).
+                let was_locked = self.auth.is_locked(uuid);
+                self.evictions.lock().push((uuid, kind, was_locked));
+                true
+            }
+        }
+
+        let h = TestHarness::with_config(AuthConfig::default(), false);
+        let auth_api = h.services.get::<Arc<dyn AuthApi>>().unwrap();
+        let duels = Arc::new(MockDuels::default());
+        let replay = Arc::new(MockReplay::default());
+        let lobby = Arc::new(MockLobby {
+            auth: Arc::clone(&auth_api),
+            evictions: Mutex::new(Vec::new()),
+        });
+        h.services.register(Arc::clone(&duels) as Arc<dyn DuelsApi>);
+        h.services.register(Arc::clone(&replay) as Arc<dyn ReplayApi>);
+        h.services.register(Arc::clone(&lobby) as Arc<dyn LobbyApi>);
+
+        let alice = Uuid::new_v4();
+        let ip = [10, 0, 1, 1];
+        h.join_player(alice, "Alice", ip, GameMode::Survival, &[]);
+        h.run_player_cmd(alice, "Alice", "/register StrongPass9! StrongPass9!");
+        assert!(auth_api.is_authenticated(alice));
+
+        // 1. In Duels match/queue -> /logout and /unregister MUST be refused!
+        duels.in_duel_or_queue.lock().insert(alice);
+        h.run_player_cmd(alice, "Alice", "/logout");
+        assert!(
+            auth_api.is_authenticated(alice),
+            "/logout must be blocked while in Duels"
+        );
+        h.run_player_cmd(alice, "Alice", "/unregister StrongPass9!");
+        assert!(
+            auth_api.is_authenticated(alice) && auth_api.is_registered("Alice"),
+            "/unregister must be blocked while in Duels"
+        );
+
+        // 2. Admin `/auth changepassword` while in Duels -> MUST evict to LobbyKind::Main BEFORE lockdown!
+        assert_eq!(
+            h.run_console_cmd("/auth changepassword Alice NewStrongPass9!"),
+            CommandDispatchResult::Executed
+        );
+        assert!(auth_api.is_locked(alice));
+        {
+            let evs = lobby.evictions.lock();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0], (alice, LobbyKind::Main, false));
+        }
+        duels.in_duel_or_queue.lock().remove(&alice);
+        h.run_player_cmd(alice, "Alice", "/login NewStrongPass9!");
+        assert!(auth_api.is_authenticated(alice));
+
+        // 3. Watching Replay -> /logout and /unregister MUST be refused!
+        replay.watching.lock().insert(alice);
+        h.run_player_cmd(alice, "Alice", "/logout");
+        assert!(
+            auth_api.is_authenticated(alice),
+            "/logout must be blocked while watching Replay"
+        );
+        h.run_player_cmd(alice, "Alice", "/unregister NewStrongPass9!");
+        assert!(
+            auth_api.is_authenticated(alice) && auth_api.is_registered("Alice"),
+            "/unregister must be blocked while watching Replay"
+        );
+
+        // 4. Admin `/auth unregister` while watching Replay -> MUST evict to LobbyKind::Main BEFORE lockdown!
+        assert_eq!(
+            h.run_console_cmd("/auth unregister Alice"),
+            CommandDispatchResult::Executed
+        );
+        assert!(auth_api.is_locked(alice));
+        assert!(!auth_api.is_registered("Alice"));
+        {
+            let evs = lobby.evictions.lock();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[1], (alice, LobbyKind::Main, false));
+        }
     }
 }

@@ -907,6 +907,7 @@ pub struct AnticheatEngine {
     hide_enemy_health_and_enchants: AtomicBool,
     language: AtomicU8,
     recent_world_places: RecentWorldPlaces,
+    recent_world_liquid_places: RecentWorldPlaces,
     recent_world_breaks: RecentWorldBreaks,
     started_at: Instant,
     server_tick: AtomicU64,
@@ -943,6 +944,7 @@ impl AnticheatEngine {
             hide_enemy_health_and_enchants: AtomicBool::new(hide_enemy),
             language: AtomicU8::new(encode_language(language)),
             recent_world_places: RecentWorldPlaces::new(),
+            recent_world_liquid_places: RecentWorldPlaces::new(),
             recent_world_breaks: RecentWorldBreaks::new(),
             started_at: Instant::now(),
             server_tick: AtomicU64::new(0),
@@ -1532,15 +1534,18 @@ impl AnticheatEngine {
         }
     }
 
-    /// Clears `must_attack_slow` (and pending sprint-hit slowdown) when `handle_use_entity`
+    /// Clears strict `must_attack_slow` (`KeepSprint` enforcement) when `handle_use_entity`
     /// rejects/cancels an attack due to invulnerability frames, `PlayerDamageEvent` cancellation,
-    /// or a Creative/invulnerable target so `KeepSprint` never false-flags.
+    /// zero-damage hits, a Creative/invulnerable target, or `1.9+` non-legacy cooldown gating.
+    ///
+    /// Preserves permissive `pending_attack_slowdown` and `was_sprinting_on_attack` so legitimate
+    /// vanilla clients (`1.8.9`–`26.4.1`) that still applied `0.6x` horizontal hit slowdown locally
+    /// (e.g., on plugin-cancelled / `damage = 0.0` hits or fully-charged `1.9+` hits when
+    /// `legacy_pvp_1_8 = false`) remain 0-FP in movement prediction (`attack_modes = &[0, 1]`).
     pub fn clear_must_attack_slow(&self, uuid: Uuid) {
         if let Some(player) = self.player_mutex(uuid) {
             let mut data = player.lock();
             data.must_attack_slow = false;
-            data.pending_attack_slowdown = false;
-            data.was_sprinting_on_attack = false;
         }
     }
 
@@ -1558,6 +1563,24 @@ impl AnticheatEngine {
 
     fn record_recent_block_places_at(&self, world: &str, positions: &[BlockPos], now_ms: u64) {
         self.recent_world_places.record(world, positions, now_ms);
+    }
+
+    /// Records recently placed liquid (water/lava) world blocks so 1-RTT movement prediction
+    /// can lazily fall back to dry-air physics while the liquid `BlockChange` is still in flight.
+    pub fn record_recent_liquid_places(&self, world: &str, positions: &[BlockPos]) {
+        if positions.is_empty() {
+            return;
+        }
+        let now_ms = self
+            .last_seen_now_ms
+            .load(Ordering::Relaxed)
+            .max(self.elapsed_ms());
+        self.record_recent_liquid_places_at(world, positions, now_ms);
+    }
+
+    fn record_recent_liquid_places_at(&self, world: &str, positions: &[BlockPos], now_ms: u64) {
+        self.recent_world_liquid_places
+            .record(world, positions, now_ms);
     }
 
     /// Records recently removed solid/liquid/climbable world blocks for 1-RTT movement/scaffold grace.
@@ -3192,6 +3215,7 @@ impl AnticheatEngine {
 
         let prune_now = self.last_seen_now_ms.load(Ordering::Relaxed).max(now_ms);
         self.recent_world_places.maybe_prune(prune_now);
+        self.recent_world_liquid_places.maybe_prune(prune_now);
         self.recent_world_breaks.maybe_prune(prune_now);
     }
 
@@ -4398,6 +4422,10 @@ impl AnticheatEngine {
         let break_win_ms = eff_ping_ms + 250;
         let recent_places_shard = self.recent_world_places.world_shard(world);
         let recent_places_guard = recent_places_shard.as_deref().map(|s| s.map.read());
+        let recent_liquid_places_shard = self.recent_world_liquid_places.world_shard(world);
+        let recent_liquid_places_guard = recent_liquid_places_shard
+            .as_deref()
+            .map(|s| s.map.read());
 
         let mut pred_input = PredictionInput::new(
             prev,
@@ -4410,6 +4438,7 @@ impl AnticheatEngine {
         );
         pred_input.pose_height = pose_height;
         pred_input.recent_world_places = recent_places_guard.as_deref();
+        pred_input.recent_world_liquid_places = recent_liquid_places_guard.as_deref();
         pred_input.recent_place_grace_ms = place_win_ms;
         pred_input.recent_cancelled_breaks_grace_ms = eff_ping_ms + 250;
         pred_input.recent_toggled_blocks_grace_ms = eff_ping_ms + 200;
@@ -4564,6 +4593,7 @@ impl AnticheatEngine {
                     );
                     alt_input.pose_height = pose_height;
                     alt_input.recent_world_places = recent_places_guard.as_deref();
+                    alt_input.recent_world_liquid_places = recent_liquid_places_guard.as_deref();
                     alt_input.recent_place_grace_ms = place_win_ms;
                     alt_input.recent_cancelled_breaks_grace_ms = eff_ping_ms + 250;
                     alt_input.recent_toggled_blocks_grace_ms = eff_ping_ms + 200;
@@ -4632,6 +4662,7 @@ impl AnticheatEngine {
                 }
             }
         }
+        drop(recent_liquid_places_guard);
         drop(recent_places_guard);
 
         // Refresh dynamic `kb_grace_ticks` when a pending/confirmed knockback is consumed.

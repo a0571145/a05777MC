@@ -13,6 +13,7 @@ a05777mc-types = { workspace = true }
 a05777mc-plugin = { workspace = true }
 a05777mc-bedwars-api = { workspace = true }
 anyhow = { workspace = true }
+dashmap = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

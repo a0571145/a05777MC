@@ -1,5 +1,7 @@
 //! Deterministic builder for a05777MC's 100% original Minecraft 1.8.9 `.mca` world assets:
-//! - `bw_lobby`: BedWars Main Hub Lobby with 7-NPC Plaza, 11-step parkour, and leaderboard hall
+//! - `bw_lobby`: Main Hub Lobby with 7-NPC Plaza, 11-step parkour, and cathedral hall
+//! - `bedwars_lobby`: Exclusive BedWars Sky Archipelago Citadel Lobby with 8 NPCs & 10-step sky parkour
+//! - `duels_lobby`: Exclusive Duels Grand Martial Colosseum Lobby with 10 NPCs & sunken sparring ring
 //! - `arenas/<slug>`: All 18 original themed BedWars `.mca` worlds generating 36 arena configs
 //!   across `Solo`, `Doubles`, `Trios`, `Quads`, `4v4`, and `Rush`!
 
@@ -16,14 +18,17 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Builds and persists `bw_lobby` and all 18 original themed BedWars `.mca` worlds under
-/// `maps_root` (writing all 36 arena TOML configs when `configs_arenas_dir` is `Some`).
+/// Builds and persists all 3 lobbies (`bw_lobby`, `bedwars_lobby`, `duels_lobby`) and all 18
+/// original themed BedWars `.mca` worlds under `maps_root` (writing all 36 arena TOML configs
+/// when `configs_arenas_dir` is `Some`).
 pub fn build_all_maps_with_configs(
     maps_root: impl AsRef<Path>,
     configs_arenas_dir: Option<&Path>,
 ) -> Result<Vec<BuiltWorldReport>, AnvilError> {
     let root = maps_root.as_ref();
     build_bw_lobby(root.join("bw_lobby"))?;
+    build_bedwars_lobby(root.join("bedwars_lobby"))?;
+    build_duels_lobby(root.join("duels_lobby"))?;
     build_all_original_arenas(root.join("arenas"), configs_arenas_dir)
 }
 
@@ -292,6 +297,74 @@ pub fn build_bw_lobby_in_memory() -> World {
 
 fn populate_bw_lobby(world: &World) {
     crate::lobby_builder::populate_bw_lobby(world);
+}
+
+/// Builds the exclusive BedWars Sky Archipelago Citadel Lobby (`maps/bedwars_lobby`) with
+/// spawn dock at `(0.5, 65.0, 12.5)`, 8 unobstructed NPC pedestals, Twin Floating Bed Shrine,
+/// 4 satellite generator islands, West Tactical Armory, and 10-step East Sky-Parkour.
+pub fn build_bedwars_lobby(out_dir: impl AsRef<Path>) -> Result<(), AnvilError> {
+    let out_dir = out_dir.as_ref();
+    clear_region_dir(out_dir)?;
+    let storage = AnvilStorage::new(out_dir);
+    let world = World::new(
+        "bedwars_lobby",
+        Arc::new(EmptyGenerator::new()),
+        Some(storage),
+        Difficulty::Peaceful,
+        Dimension::Overworld,
+    );
+    crate::bedwars_lobby_builder::populate_bedwars_lobby(&world);
+    world.recalculate_all_lighting();
+    world.save_all_dirty()?;
+    Ok(())
+}
+
+/// Constructs the exact deterministic `bedwars_lobby` world in memory (without touching disk).
+pub fn build_bedwars_lobby_in_memory() -> World {
+    let world = World::new(
+        "bedwars_lobby",
+        Arc::new(EmptyGenerator::new()),
+        None,
+        Difficulty::Peaceful,
+        Dimension::Overworld,
+    );
+    crate::bedwars_lobby_builder::populate_bedwars_lobby(&world);
+    world.recalculate_all_lighting();
+    world
+}
+
+/// Builds the exclusive Duels Grand Martial Colosseum Lobby (`maps/duels_lobby`) with
+/// spawn medallion at `(0.5, 65.0, 14.5)`, sunken sparring ring, 10 unobstructed NPC pedestals,
+/// Triple-Bay Triumphal Arch with crossed-swords crest, West Armory, and East Hall of Chronicles.
+pub fn build_duels_lobby(out_dir: impl AsRef<Path>) -> Result<(), AnvilError> {
+    let out_dir = out_dir.as_ref();
+    clear_region_dir(out_dir)?;
+    let storage = AnvilStorage::new(out_dir);
+    let world = World::new(
+        "duels_lobby",
+        Arc::new(EmptyGenerator::new()),
+        Some(storage),
+        Difficulty::Peaceful,
+        Dimension::Overworld,
+    );
+    crate::duels_lobby_builder::populate_duels_lobby(&world);
+    world.recalculate_all_lighting();
+    world.save_all_dirty()?;
+    Ok(())
+}
+
+/// Constructs the exact deterministic `duels_lobby` world in memory (without touching disk).
+pub fn build_duels_lobby_in_memory() -> World {
+    let world = World::new(
+        "duels_lobby",
+        Arc::new(EmptyGenerator::new()),
+        None,
+        Difficulty::Peaceful,
+        Dimension::Overworld,
+    );
+    crate::duels_lobby_builder::populate_duels_lobby(&world);
+    world.recalculate_all_lighting();
+    world
 }
 
 /// Imports the downloaded Hypixel `Lighthouse` `.mca` region files from `downloaded_dir` into

@@ -2821,7 +2821,13 @@ pub fn check_reach_and_hitbox_tx(
         let hitbox_slack = hitbox_slack_for_protocol(player.protocol_version);
 
         let mut ray_hit = false;
-        'ray_loop: for aabb in std::iter::once(&latest_aabb).chain(active_aabbs.iter().rev()) {
+        'ray_loop: for (idx, aabb) in std::iter::once(&latest_aabb)
+            .chain(active_aabbs.iter().rev())
+            .enumerate()
+        {
+            if idx > 0 && !is_historical_aabb_within_melee_range(aabb, &eyes, player.gamemode) {
+                continue;
+            }
             let hitbox = aabb.expanded(hitbox_slack, hitbox_slack, hitbox_slack);
             for &eye in eyes.as_slice() {
                 for &look in looks {
@@ -2845,7 +2851,7 @@ pub fn check_reach_and_hitbox_tx(
                 player.killaura_buffer += 1.0;
                 player.last_killaura_fov_counted_tick = player.client_tick_counter;
             }
-            record_pending_attack_fov(player, active_aabbs, latest_aabb, now_ms, true, false);
+            record_pending_attack_fov(player, active_aabbs, latest_aabb, &eyes, now_ms, true, false);
             if !same_tick_ray_dup && player.killaura_buffer >= 1.8 {
                 player.killaura_buffer = 1.15;
                 findings.push(CombatFinding {
@@ -2870,10 +2876,30 @@ pub fn check_reach_and_hitbox_tx(
     findings
 }
 
+/// Returns `true` if a historical lag-comp / tx-tracked victim AABB lies within plausible melee
+/// range of at least one candidate attacker eye (`4.25` blocks Survival / `6.25` blocks Creative),
+/// preventing distant pre-teleport ghosts from granting free Hitbox / KillAura FOV passes.
+#[inline]
+fn is_historical_aabb_within_melee_range(
+    aabb: &Aabb,
+    eyes: &EyeList,
+    gamemode: GameMode,
+) -> bool {
+    let max_range = if matches!(gamemode, GameMode::Creative | GameMode::Spectator) {
+        6.25
+    } else {
+        4.25
+    };
+    eyes.as_slice()
+        .iter()
+        .any(|&(ex, ey, ez)| aabb.distance_to_point(ex, ey, ez) <= max_range)
+}
+
 fn record_pending_attack_fov(
     player: &mut PlayerCheckData,
     victim_aabbs: &[Aabb],
     latest_aabb: Aabb,
+    eyes: &EyeList,
     now_ms: u64,
     had_ray_miss: bool,
     had_fov_miss: bool,
@@ -2895,7 +2921,11 @@ fn record_pending_attack_fov(
             },
         );
     let mut pending_boxes = Vec::with_capacity(victim_aabbs.len() + 1);
-    pending_boxes.extend_from_slice(victim_aabbs);
+    for aabb in victim_aabbs {
+        if is_historical_aabb_within_melee_range(aabb, eyes, player.gamemode) {
+            pending_boxes.push(*aabb);
+        }
+    }
     if !pending_boxes.contains(&latest_aabb) {
         pending_boxes.push(latest_aabb);
     }
@@ -3191,7 +3221,13 @@ pub fn check_killaura_attack(
         let looks = &looks_buf[..looks_len];
         let mut best_dot = -1.0_f64;
 
-        'fov_loop: for aabb in std::iter::once(&latest_aabb).chain(victim_aabbs.iter().rev()) {
+        'fov_loop: for (idx, aabb) in std::iter::once(&latest_aabb)
+            .chain(victim_aabbs.iter().rev())
+            .enumerate()
+        {
+            if idx > 0 && !is_historical_aabb_within_melee_range(aabb, &eyes, player.gamemode) {
+                continue;
+            }
             let expanded = aabb.expanded(0.25, 0.20, 0.25);
             for &cand_eye in eyes.as_slice() {
                 if expanded.contains_point(cand_eye.0, cand_eye.1, cand_eye.2) {
@@ -3247,7 +3283,7 @@ pub fn check_killaura_attack(
                 player.killaura_fov_buffer += 1.0;
                 player.last_killaura_fov_counted_tick = player.client_tick_counter;
             }
-            record_pending_attack_fov(player, victim_aabbs, latest_aabb, now_ms, false, true);
+            record_pending_attack_fov(player, victim_aabbs, latest_aabb, &eyes, now_ms, false, true);
             if !same_tick_fov_dup && player.killaura_fov_buffer >= 1.8 {
                 player.killaura_fov_buffer = 1.0;
                 let blatant_backwards = best_angle_deg > 110.0 && min_center_dist >= 1.5;
@@ -8783,6 +8819,73 @@ mod tests {
         assert!(
             caught,
             "pitch-down 86° Scaffold snap-back with 1.8.9 C08-before-C03 ordering must be caught"
+        );
+    }
+
+    #[test]
+    fn distant_pre_teleport_ghost_cannot_bypass_killaura_fov_or_post_look() {
+        let world = EmptyBlockLookup;
+        // Attacker faces North-ish (yaw=160°); live victim is 2.0b South (+Z, 160° behind attacker),
+        // while a stale pre-teleport ghost sits 7.1b ahead inside the attacker's 65° FOV cone.
+        let atk_loc = Location::new(0.5, 4.0, 16.5, 160.0, 0.0, true);
+        let mut p = make_player(atk_loc);
+        p.has_received_movement = true;
+        p.client_tick_counter = 10;
+
+        let latest_aabb = Aabb::from_player_location(&Location::new(0.5, 4.0, 18.5, 180.0, 0.0, true));
+        let distant_ghost =
+            Aabb::from_player_location(&Location::new(4.35, 4.0, 10.5, 90.0, 0.0, true));
+        let hist = [distant_ghost, latest_aabb];
+
+        // Hit 1: distant ghost must NOT pass FOV or get recorded into `pending_attack_fov`.
+        let _ = check_reach_and_hitbox(&mut p, &hist, latest_aabb, &world, "world", 1_000);
+        let f1 = check_killaura_attack(
+            &mut p,
+            EntityId(2),
+            &hist,
+            latest_aabb,
+            &world,
+            "world",
+            None,
+            1_000,
+            20,
+        );
+        assert!(f1.is_empty(), "1st hit buffers FOV before emitting: {f1:?}");
+        assert!(
+            p.killaura_fov_buffer >= 1.0,
+            "distant pre-teleport ghost must not suppress KillAura FOV buffer"
+        );
+        assert!(
+            p.pending_attack_fov
+                .as_ref()
+                .is_some_and(|pf| !pf.target_aabbs.contains(&distant_ghost)),
+            "distant pre-teleport ghost must be excluded from pending_attack_fov"
+        );
+
+        // Next tick PosLook still facing 160° away must NOT refund `killaura_fov_buffer`.
+        p.client_tick_counter = 11;
+        let _ = resolve_pending_attack_look(&mut p, &atk_loc, "world", &world, 1_050);
+        assert!(
+            p.killaura_fov_buffer >= 1.0,
+            "post-look facing distant pre-teleport ghost must not refund KillAura FOV buffer"
+        );
+
+        // Hit 2: flags blatant backwards KillAura FOV with `force_cancel = true`.
+        let _ = check_reach_and_hitbox(&mut p, &hist, latest_aabb, &world, "world", 1_100);
+        let f2 = check_killaura_attack(
+            &mut p,
+            EntityId(2),
+            &hist,
+            latest_aabb,
+            &world,
+            "world",
+            None,
+            1_100,
+            22,
+        );
+        assert!(
+            f2.iter().any(|x| x.check == CheckType::KillAura && x.force_cancel),
+            "2nd backwards hit must flag & cancel KillAura FOV despite distant pre-teleport ghost: {f2:?}"
         );
     }
 }

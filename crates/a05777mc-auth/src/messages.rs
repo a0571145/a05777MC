@@ -474,6 +474,26 @@ pub fn cannot_unregister_in_match(lang: ServerLanguage) -> ChatComponent {
     )
 }
 
+pub fn cannot_logout_in_replay(lang: ServerLanguage) -> ChatComponent {
+    prefixed(
+        lang,
+        lang.tr(
+            "§c观看回放期间无法使用 §f/logout§c，请先输入 §f/replay leave §c退出回放。",
+            "§cYou cannot log out while watching a replay. Please run §f/replay leave §cfirst.",
+        ),
+    )
+}
+
+pub fn cannot_unregister_in_replay(lang: ServerLanguage) -> ChatComponent {
+    prefixed(
+        lang,
+        lang.tr(
+            "§c观看回放期间无法注销账号，请先输入 §f/replay leave §c退出回放。",
+            "§cYou cannot unregister your account while watching a replay. Please run §f/replay leave §cfirst.",
+        ),
+    )
+}
+
 pub fn logout_cooldown(lang: ServerLanguage, remaining_secs: u64) -> ChatComponent {
     let body = if lang.is_en() {
         format!("§cPlease wait §e{remaining_secs} §csecond(s) before logging out again.")
@@ -924,6 +944,8 @@ mod tests {
             assert_lang_text(lang, &storage_locked_read(lang));
             assert_lang_text(lang, &cannot_logout_in_match(lang));
             assert_lang_text(lang, &cannot_unregister_in_match(lang));
+            assert_lang_text(lang, &cannot_logout_in_replay(lang));
+            assert_lang_text(lang, &cannot_unregister_in_replay(lang));
             assert!(assert_lang_text(lang, &logout_cooldown(lang, 9)).contains('9'));
             assert_lang_text(lang, &player_only_command(lang));
             assert!(assert_lang_text(lang, &no_permission(lang)).contains(PERM_AUTH_ADMIN));

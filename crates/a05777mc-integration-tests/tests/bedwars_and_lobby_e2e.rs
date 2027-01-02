@@ -10,8 +10,10 @@ use a05777mc_bedwars_api::{
 };
 use a05777mc_integration_tests::MockMcClient;
 use a05777mc_lobby::{
-    LobbyConfig, LobbyPlugin, GAME_SELECTOR_WINDOW_ID, ITEM_COMPASS, ITEM_DYE, ITEM_EMERALD,
-    ITEM_NETHER_STAR, SLOT_GAME_SELECTOR, SLOT_QUICK_PLAY, SLOT_STATS, SLOT_VISIBILITY,
+    LobbyConfig, LobbyPlugin, GAME_SELECTOR_WINDOW_ID, ITEM_BOOK, ITEM_CLOCK, ITEM_COMPASS,
+    ITEM_DYE, ITEM_EMERALD, ITEM_NETHER_STAR, ITEM_PAPER, LOBBY_SWITCHER_WINDOW_ID,
+    SLOT_GAME_SELECTOR, SLOT_MAIN_FRIENDS, SLOT_MAIN_PARTY, SLOT_MAIN_SWITCHER, SLOT_QUICK_PLAY,
+    SLOT_REPLAYS, SLOT_STATS, SLOT_VISIBILITY,
 };
 use a05777mc_plugin::{
     EventPriority, Plugin, PluginContext, PluginMetadata, ServerHandle, PLUGIN_API_VERSION,
@@ -50,13 +52,21 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let repo = repo_root();
 
     let maps_lobby = repo.join("maps/bw_lobby");
+    let maps_bw_lobby = repo.join("maps/bedwars_lobby");
+    let maps_duels_lobby = repo.join("maps/duels_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
     let maps_invasion = repo.join("maps/arenas/invasion");
 
-    // 1. Rewritten lobby.toml pointing to real repo maps/bw_lobby
+    // 1. Rewritten lobby.toml pointing to real repo maps (bw_lobby, bedwars_lobby, duels_lobby)
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = maps_bw_lobby.display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = maps_duels_lobby.display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -177,19 +187,20 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
     assert_eq!(handle.player_world(legacy_uuid).as_deref(), Some("bw_lobby"));
     assert_eq!(handle.player_world(modern_uuid).as_deref(), Some("bw_lobby"));
 
-    // 1. Verify hotbar items, Chinese sidebar scoreboard, 7 Main Lobby NPCs, and holograms arrived on both clients
+    // 1. Verify MainHub (`bw_lobby`) hotbar items, Chinese sidebar scoreboard ("主大厅"),
+    //    20 total 3-tier NPCs (2 in bw_lobby, 8 in bedwars_lobby, 10 in duels_lobby), and holograms
     for (label, pkts) in [("1.8.9", &legacy_pkts), ("1.21.4", &modern_pkts)] {
         let has_scoreboard = pkts.iter().any(|p| {
             matches!(
                 p,
                 PlayClientbound::ScoreboardObjective {
-                    mode: ScoreboardObjectiveMode::Create,
+                    mode: ScoreboardObjectiveMode::Create | ScoreboardObjectiveMode::Update,
                     value: Some(val),
                     ..
-                } if val.contains("起床战争大厅")
+                } if val.contains("主大厅")
             )
         });
-        assert!(has_scoreboard, "{label} missing Chinese Lobby sidebar scoreboard (起床战争大厅)");
+        assert!(has_scoreboard, "{label} missing Chinese MainHub sidebar scoreboard (主大厅)");
 
         let has_tablist_branding = pkts.iter().any(|p| {
             matches!(
@@ -230,28 +241,35 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
             matches!(
                 p,
                 PlayClientbound::SetSlot { slot, item: Some(it), .. }
-                    if *slot as usize == SLOT_GAME_SELECTOR && it.item_id == ITEM_COMPASS
+                    if *slot as usize == SLOT_MAIN_SWITCHER && it.item_id == ITEM_COMPASS
             ) || matches!(
                 p,
                 PlayClientbound::WindowItems { slots, .. }
-                    if slots.get(SLOT_GAME_SELECTOR).and_then(|s| s.as_ref()).is_some_and(|it| it.item_id == ITEM_COMPASS)
+                    if slots.get(SLOT_MAIN_SWITCHER).and_then(|s| s.as_ref()).is_some_and(|it| it.item_id == ITEM_COMPASS)
             )
         });
-        assert!(has_compass, "{label} missing Game Selector Compass hotbar item");
+        assert!(has_compass, "{label} missing MainHub Lobby Switcher Compass hotbar item");
 
-        // Verify hotbar slots 37, 40, 44 exist in server inventory snapshot
-        let has_star = pkts.iter().any(|p| {
+        // Verify MainHub hotbar slots: 37 Book, 38 Paper, 40 Clock, 44 Dye
+        let has_book = pkts.iter().any(|p| {
             matches!(
                 p,
                 PlayClientbound::SetSlot { slot, item: Some(it), .. }
-                    if *slot as usize == SLOT_QUICK_PLAY && it.item_id == ITEM_NETHER_STAR
+                    if *slot as usize == SLOT_MAIN_FRIENDS && it.item_id == ITEM_BOOK
             )
         });
-        let has_emerald = pkts.iter().any(|p| {
+        let has_paper = pkts.iter().any(|p| {
             matches!(
                 p,
                 PlayClientbound::SetSlot { slot, item: Some(it), .. }
-                    if *slot as usize == SLOT_STATS && it.item_id == ITEM_EMERALD
+                    if *slot as usize == SLOT_MAIN_PARTY && it.item_id == ITEM_PAPER
+            )
+        });
+        let has_clock = pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                    if *slot as usize == SLOT_REPLAYS && it.item_id == ITEM_CLOCK
             )
         });
         let has_dye = pkts.iter().any(|p| {
@@ -262,15 +280,32 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
             )
         });
         assert!(
-            has_star && has_emerald && has_dye,
-            "{label} missing lobby hotbar items (star={has_star}, emerald={has_emerald}, dye={has_dye})"
+            has_book && has_paper && has_clock && has_dye,
+            "{label} missing MainHub hotbar items (book={has_book}, paper={has_paper}, clock={has_clock}, dye={has_dye})"
         );
     }
 
-    // Verify all 7 Chinese NPCs spawned in LobbyRuntime
+    // Verify all 20 3-tier Lobby NPCs spawned across bw_lobby (2), bedwars_lobby (8), duels_lobby (10)
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 7, "expected 7 Main Lobby NPCs");
+    assert_eq!(npcs.len(), 20, "expected 20 total 3-tier Lobby NPCs");
+    assert_eq!(
+        npcs.iter().filter(|n| n.world == "bw_lobby").count(),
+        2,
+        "expected 2 MainHub NPCs in bw_lobby"
+    );
+    assert_eq!(
+        npcs.iter().filter(|n| n.world == "bedwars_lobby").count(),
+        8,
+        "expected 8 BedWars Lobby NPCs in bedwars_lobby"
+    );
+    assert_eq!(
+        npcs.iter().filter(|n| n.world == "duels_lobby").count(),
+        10,
+        "expected 10 Duels Lobby NPCs in duels_lobby"
+    );
     for expected_name in [
+        "起床战争大厅",
+        "决斗竞技大厅",
         "起床战争 · 单人",
         "起床战争 · 双人",
         "起床战争 · 四人",
@@ -285,17 +320,21 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
             npcs.iter().map(|n| &n.name).collect::<Vec<_>>()
         );
     }
+    let goto_bw_npc = npcs
+        .iter()
+        .find(|n| n.world == "bw_lobby" && n.id == "goto_bedwars")
+        .expect("goto_bedwars NPC in bw_lobby");
     let solo_npc = npcs
         .iter()
-        .find(|n| n.id == "bw_solo")
-        .expect("bw_solo NPC");
-    // Verify SpawnPlayer for solo NPC and ArmorStand/SpawnMob holograms arrived on 1.8.9 client
+        .find(|n| n.world == "bedwars_lobby" && n.id == "bw_solo")
+        .expect("bw_solo NPC in bedwars_lobby");
+    // Verify SpawnPlayer for MainHub NPC and ArmorStand/SpawnMob holograms arrived on 1.8.9 client
     assert!(
         legacy_pkts.iter().any(|p| matches!(
             p,
-            PlayClientbound::SpawnPlayer { entity_id, .. } if *entity_id == solo_npc.entity_id
+            PlayClientbound::SpawnPlayer { entity_id, .. } if *entity_id == goto_bw_npc.entity_id
         )),
-        "1.8.9 client did not receive bw_solo NPC SpawnPlayer"
+        "1.8.9 client did not receive goto_bedwars NPC SpawnPlayer in bw_lobby"
     );
     assert!(
         legacy_pkts
@@ -348,7 +387,110 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         })
         .await?;
 
-    // 5. Right-click Game Selector Compass -> Chest GUI window_id = 40 opens -> click slot 10 joins Solo
+    // 5a. Right-click Compass in MainHub (`bw_lobby`) -> Lobby Switcher GUI (`window_id = 41`) opens
+    hub_modern.send_held_item_change(0).await?;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    hub_modern
+        .send_use_item(Some(ItemStack::new(ITEM_COMPASS, 1, 0)))
+        .await?;
+    let (switcher_title, _) = hub_modern
+        .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
+            PlayClientbound::OpenWindow {
+                window_id,
+                window_title,
+                ..
+            } if *window_id == LOBBY_SWITCHER_WINDOW_ID => Some(window_title.to_plain_text()),
+            _ => None,
+        })
+        .await?;
+    assert!(
+        switcher_title.contains("大厅与游戏切换"),
+        "unexpected MainHub switcher title: {switcher_title}"
+    );
+    hub_modern.send_close_window(LOBBY_SWITCHER_WINDOW_ID).await?;
+
+    // 5b. Transition both clients to `bedwars_lobby` via `/bwlobby` -> verify BedWars Lobby
+    //     scoreboard ("起床战争大厅"), hotbar (`ITEM_NETHER_STAR`, `ITEM_EMERALD`), and `bw_solo` NPC
+    hub_modern.send_command("bwlobby").await?;
+    let (_, mut mod_bw_pkts) = hub_modern
+        .recv_until(Duration::from_secs(3), true, |pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::PlayerPositionAndLook { y, z, .. }
+                    if (*y - 65.0).abs() < 1.5 && (*z - 12.5).abs() < 2.0
+            )
+            .then_some(())
+        })
+        .await?;
+    mod_bw_pkts.extend(hub_modern.collect_for(Duration::from_millis(250), true).await?);
+
+    hub_legacy.send_command("bwlobby").await?;
+    let (_, mut leg_bw_pkts) = hub_legacy
+        .recv_until(Duration::from_secs(3), true, |pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::PlayerPositionAndLook { y, z, .. }
+                    if (*y - 65.0).abs() < 1.5 && (*z - 12.5).abs() < 2.0
+            )
+            .then_some(())
+        })
+        .await?;
+    leg_bw_pkts.extend(hub_legacy.collect_for(Duration::from_millis(250), true).await?);
+
+    assert_eq!(handle.player_world(modern_uuid).as_deref(), Some("bedwars_lobby"));
+    assert_eq!(handle.player_world(legacy_uuid).as_deref(), Some("bedwars_lobby"));
+
+    for (label, pkts) in [("1.8.9", &leg_bw_pkts), ("1.21.4", &mod_bw_pkts)] {
+        let has_bw_scoreboard = pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::ScoreboardObjective {
+                    mode: ScoreboardObjectiveMode::Create | ScoreboardObjectiveMode::Update,
+                    value: Some(val),
+                    ..
+                } if val.contains("起床战争大厅")
+            )
+        });
+        assert!(
+            has_bw_scoreboard,
+            "{label} missing BedWars Lobby sidebar scoreboard (起床战争大厅)"
+        );
+
+        let has_star = pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                    if *slot as usize == SLOT_QUICK_PLAY && it.item_id == ITEM_NETHER_STAR
+            )
+        });
+        let has_emerald = pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                    if *slot as usize == SLOT_STATS && it.item_id == ITEM_EMERALD
+            )
+        });
+        let has_compass = pkts.iter().any(|p| {
+            matches!(
+                p,
+                PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                    if *slot as usize == SLOT_GAME_SELECTOR && it.item_id == ITEM_COMPASS
+            )
+        });
+        assert!(
+            has_compass && has_star && has_emerald,
+            "{label} missing BedWars Lobby hotbar items (compass={has_compass}, star={has_star}, emerald={has_emerald})"
+        );
+    }
+    assert!(
+        leg_bw_pkts.iter().any(|p| matches!(
+            p,
+            PlayClientbound::SpawnPlayer { entity_id, .. } if *entity_id == solo_npc.entity_id
+        )),
+        "1.8.9 client did not receive bw_solo NPC SpawnPlayer in bedwars_lobby"
+    );
+
+    // 5c. Right-click Game Selector Compass in `bedwars_lobby` -> Chest GUI window_id = 40 opens -> click slot 10 joins Solo
     hub_modern.send_held_item_change(0).await?;
     tokio::time::sleep(Duration::from_millis(40)).await;
     hub_modern
@@ -397,7 +539,7 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         Some("arena_sunspire")
     );
 
-    // 6. HubPlayer walks within NPC reach (<= 6.5 blocks) and right-clicks `bw_solo` NPC -> joins `arena_sunspire`
+    // 6. HubPlayer (in bedwars_lobby) walks within NPC reach (<= 6.5 blocks) and right-clicks `bw_solo` NPC -> joins `arena_sunspire`
     let near_solo_npc = Location::new(
         solo_npc.location.x + 1.5,
         solo_npc.location.y,
@@ -416,6 +558,16 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
             }
             _ => None,
         })
+        .await?;
+    hub_legacy
+        .send_position_and_look(
+            near_solo_npc.x,
+            near_solo_npc.y,
+            near_solo_npc.z,
+            near_solo_npc.yaw,
+            near_solo_npc.pitch,
+            true,
+        )
         .await?;
     hub_legacy
         .send_use_entity(solo_npc.entity_id, UseEntityAction::Interact)
@@ -648,8 +800,15 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
     let blue_team = bw_api.player_team(blue_uuid).expect("p_blue team");
     assert_ne!(red_team, blue_team);
 
-    // Wait out 10-tick teleport exemption before interacting with anticheat enabled
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Send vanilla 1.8.9 confirming PosLook after island spawn teleport so `pending_teleport`
+    // clears cleanly (matching real 1.8.9 clients) before using items with anticheat enabled.
+    if let Some(red_snap) = handle.get_player(red_uuid) {
+        let loc = red_snap.location;
+        p_red
+            .send_position_and_look(loc.x, loc.y, loc.z, loc.yaw, loc.pitch, true)
+            .await?;
+    }
+    let _ = p_red.collect_for(Duration::from_millis(120), true).await?;
 
     // 2. Give currencies and verify Item Shop (`/bw shop`), Team Upgrades (`/bw upgrades`), & Fireball
     assert!(handle.give_item(red_uuid, ItemStack::new(265, 64, 0))); // Iron
@@ -789,7 +948,18 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { z, .. } if (*z - near_bed.z).abs() < 1.0).then_some(())
         })
         .await?;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Confirm vanilla 1.8.9 teleport immediately so `pending_teleport` clears regardless of RTT scaling
+    p_red
+        .send_position_and_look(
+            near_bed.x,
+            near_bed.y,
+            near_bed.z,
+            near_bed.yaw,
+            near_bed.pitch,
+            near_bed.on_ground,
+        )
+        .await?;
+    let _ = p_red.collect_for(Duration::from_millis(120), true).await?;
 
     // Place a wool block on open spot (to verify fast O(changes) rollback restores it to AIR)
     let inv_now = handle.get_player_inventory(red_uuid);
@@ -866,7 +1036,18 @@ async fn full_cross_version_bedwars_match_shop_upgrades_rollback_stats_e2e() -> 
             matches!(pkt, PlayClientbound::PlayerPositionAndLook { z, .. } if (*z - near_over_void.z).abs() < 1.0).then_some(())
         })
         .await?;
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Confirm vanilla 1.8.9 teleport immediately so `pending_teleport` clears regardless of RTT scaling
+    p_red
+        .send_position_and_look(
+            near_over_void.x,
+            near_over_void.y,
+            near_over_void.z,
+            near_over_void.yaw,
+            near_over_void.pitch,
+            near_over_void.on_ground,
+        )
+        .await?;
+    let _ = p_red.collect_for(Duration::from_millis(120), true).await?;
     p_red
         .send_use_entity(blue_eid, UseEntityAction::Attack)
         .await?;

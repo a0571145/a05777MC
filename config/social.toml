@@ -1,0 +1,34 @@
+# a05777MC 社交系统插件配置（好友、私聊、组队、大厅跟随）
+# 默认路径：config/social.toml
+
+enabled = true
+
+# ---- 好友系统设置 ----
+# 单名玩家允许添加的最大好友数量
+max_friends = 100
+# 好友申请过期时间（单位：秒）
+friend_request_expiry_secs = 60
+# 好友上线 / 下线时发送提醒
+friend_join_quit_notify = true
+# /f list 每页显示的好友数量
+friends_list_page_size = 8
+
+# ---- 私聊系统设置 ----
+# 是否启用 /msg 与 /r 私聊功能
+private_message_enabled = true
+# 单条私聊消息最大字符长度
+private_message_max_len = 256
+
+# ---- 组队系统设置 ----
+# 单支队伍最大成员数（含队长）
+max_party_size = 8
+# 组队邀请过期时间（单位：秒）
+party_invite_expiry_secs = 60
+# 队员断线保留宽限时间（单位：秒；设为 0 表示断线立即离队）
+party_offline_grace_secs = 60
+# 队长在主大厅、起床战争大厅、决斗大厅间切换时自动跟随传送空闲队员
+party_auto_follow_lobby = true
+# /p duel 未指定模式时的默认决斗模式
+default_party_duel_mode = "classic"
+# 单条队伍聊天最大字符长度
+party_chat_max_len = 256

@@ -319,6 +319,35 @@ pub fn detonate_explosion_v2(
     arena_players: &[(Uuid, Option<TeamColor>)],
     server: &dyn ServerHandle,
 ) -> Vec<(Uuid, f32, Option<Uuid>, DamageCause)> {
+    detonate_explosion_v2_tracked(
+        world,
+        center,
+        kind,
+        owner,
+        owner_team,
+        tracker,
+        arena_players,
+        server,
+    )
+    .0
+}
+
+/// Same as [`detonate_explosion_v2`] but also returns every broken block `(pos, old_state)` for
+/// replay recording.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn detonate_explosion_v2_tracked(
+    world: &str,
+    center: Location,
+    kind: ExplosionKind,
+    owner: Option<Uuid>,
+    owner_team: Option<TeamColor>,
+    tracker: &mut ArenaBlockTracker,
+    arena_players: &[(Uuid, Option<TeamColor>)],
+    server: &dyn ServerHandle,
+) -> (
+    Vec<(Uuid, f32, Option<Uuid>, DamageCause)>,
+    Vec<(BlockPos, BlockState)>,
+) {
     let radius: f32 = match kind {
         ExplosionKind::Fireball => 2.6,
         ExplosionKind::Tnt => 4.2,
@@ -387,6 +416,7 @@ pub fn detonate_explosion_v2(
 
     let mut broken_batch = Vec::with_capacity(to_break.len());
     let mut broken_positions = Vec::with_capacity(to_break.len());
+    let mut broken_old_states = Vec::with_capacity(to_break.len());
     for pos in to_break {
         let current = server.get_block_in(world, pos);
         if current.is_air() || is_explosion_occluder(current, kind) {
@@ -395,6 +425,7 @@ pub fn detonate_explosion_v2(
         tracker.record_break(pos, current);
         broken_batch.push((pos, BlockState::AIR));
         broken_positions.push(pos);
+        broken_old_states.push((pos, current));
     }
     if !broken_batch.is_empty() {
         server.set_blocks_batch(world, &broken_batch);
@@ -484,7 +515,7 @@ pub fn detonate_explosion_v2(
         server.anticheat_movement_exempt_ticks(pid, grace);
     }
 
-    pending_damage
+    (pending_damage, broken_old_states)
 }
 
 /// Thin wrapper over [`detonate_explosion_v2`] preserved for external callers and legacy unit tests.
@@ -727,15 +758,16 @@ pub fn construct_popup_tower_oriented(
 }
 
 /// Absorbs nearby water blocks (`8` / `9`) within a 3-block cube around `center`.
-/// Returns all removed water coordinates so callers can clean up active flow tracking.
-pub fn absorb_water_around_positions(
+/// Returns all removed `(pos, old_state)` pairs so callers can clean up active flow tracking and
+/// record replay block transitions.
+pub fn absorb_water_around_tracked(
     world: &str,
     center: BlockPos,
     tracker: &mut ArenaBlockTracker,
     server: &dyn ServerHandle,
-) -> Vec<BlockPos> {
+) -> Vec<(BlockPos, BlockState)> {
     let mut updates = Vec::new();
-    let mut positions = Vec::new();
+    let mut removed = Vec::new();
     for dx in -3..=3 {
         for dy in -3..=3 {
             for dz in -3..=3 {
@@ -744,7 +776,7 @@ pub fn absorb_water_around_positions(
                 if matches!(state.block_id(), 8 | 9) {
                     tracker.record_break(pos, state);
                     updates.push((pos, BlockState::AIR));
-                    positions.push(pos);
+                    removed.push((pos, state));
                 }
             }
         }
@@ -752,7 +784,21 @@ pub fn absorb_water_around_positions(
     if !updates.is_empty() {
         server.set_blocks_batch(world, &updates);
     }
-    positions
+    removed
+}
+
+/// Absorbs nearby water blocks (`8` / `9`) within a 3-block cube around `center`.
+/// Returns all removed water coordinates so callers can clean up active flow tracking.
+pub fn absorb_water_around_positions(
+    world: &str,
+    center: BlockPos,
+    tracker: &mut ArenaBlockTracker,
+    server: &dyn ServerHandle,
+) -> Vec<BlockPos> {
+    absorb_water_around_tracked(world, center, tracker, server)
+        .into_iter()
+        .map(|(pos, _)| pos)
+        .collect()
 }
 
 /// Absorbs nearby water blocks (`8` / `9`) within a 3-block cube around `center`, returning count removed.
@@ -823,8 +869,35 @@ pub fn tick_bridge_eggs_v2(
     tracker: &mut ArenaBlockTracker,
     server: &dyn ServerHandle,
 ) -> usize {
+    tick_bridge_eggs_v2_tracked(
+        world,
+        eggs,
+        bounds,
+        protected_centers,
+        bed_blocks,
+        player_locs,
+        tracker,
+        server,
+    )
+    .len()
+}
+
+/// Same as [`tick_bridge_eggs_v2`] but returns every placed block transition
+/// `(pos, old_state, new_state)` for replay recording.
+#[allow(clippy::too_many_arguments)]
+pub fn tick_bridge_eggs_v2_tracked(
+    world: &str,
+    eggs: &mut Vec<ActiveBridgeEgg>,
+    bounds: Option<(BlockPos, BlockPos)>,
+    protected_centers: &[Location],
+    bed_blocks: &[BlockPos],
+    player_locs: &[Location],
+    tracker: &mut ArenaBlockTracker,
+    server: &dyn ServerHandle,
+) -> Vec<(BlockPos, BlockState, BlockState)> {
     let mut batch: Vec<(BlockPos, BlockState)> = Vec::new();
     let mut placed_positions: Vec<BlockPos> = Vec::new();
+    let mut placed_transitions: Vec<(BlockPos, BlockState, BlockState)> = Vec::new();
     let mut batch_set: HashSet<BlockPos> = HashSet::new();
 
     for egg in eggs.iter_mut() {
@@ -924,6 +997,7 @@ pub fn tick_bridge_eggs_v2(
                     tracker.record_change(pos, existing, true);
                     batch.push((pos, pending.state));
                     placed_positions.push(pos);
+                    placed_transitions.push((pos, existing, pending.state));
                     batch_set.insert(pos);
                 }
             }
@@ -934,7 +1008,7 @@ pub fn tick_bridge_eggs_v2(
     eggs.retain(|e| e.ticks_remaining > 0 || !e.pending_blocks.is_empty());
 
     if !batch.is_empty() {
-        let count = server.set_blocks_batch(world, &batch);
+        let _ = server.set_blocks_batch(world, &batch);
         server.notify_block_placed_for_anticheat(world, &placed_positions);
         if let Some(&last_bp) = placed_positions.last() {
             let loc = Location::new(
@@ -947,9 +1021,9 @@ pub fn tick_bridge_eggs_v2(
             );
             server.play_sound_world(world, "mob.chicken.plop", loc, 0.8, 1.2);
         }
-        count
+        placed_transitions
     } else {
-        0
+        Vec::new()
     }
 }
 

@@ -22,6 +22,11 @@ impl DuelsRuntime {
         if !npc_cfg.enabled {
             return;
         }
+        if let Some(lobby) = self.lobby_api() {
+            if lobby.duels_lobby_world().is_some() && npc_cfg.world == lobby.main_lobby_world() {
+                return;
+            }
+        }
         let lang = server.language();
         let (playing, queued) = self.live_counts();
         let lines = render_duels_npc_hologram(&npc_cfg.hologram_title, &npc_cfg.hologram_subtitle, playing, queued, lang);

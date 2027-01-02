@@ -2,8 +2,10 @@
 //! and player/entity state.
 
 pub mod anvil;
+pub mod bedwars_lobby_builder;
 pub mod block;
 pub mod chunk;
+pub mod duels_lobby_builder;
 pub mod duels_maps;
 pub mod entity;
 pub mod generator;

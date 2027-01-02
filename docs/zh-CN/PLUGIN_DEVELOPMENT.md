@@ -62,7 +62,7 @@ pub trait Plugin: Send + Sync {
 | `scheduler` | `Arc<TaskScheduler>` | 在 20 TPS 主循环中安排延迟或周期任务。 |
 | `permissions` | `Arc<dyn PermissionProvider>` | 查询玩家权限节点与 OP 状态。 |
 | `bungee` | `BungeeApi` | 向 BungeeCord/Waterfall 代理发送跨服与查询消息。 |
-| `services` | `Arc<ServiceRegistry>` | 向其他静态或 `cdylib` 插件暴露和查找共享服务，如 `Arc<dyn BedwarsApi>`。 |
+| `services` | `Arc<ServiceRegistry>` | 向其他静态或 `cdylib` 插件暴露和查找共享服务（`BedwarsApi`、`AuthApi`、`LobbyApi`、`DuelsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`）。 |
 
 上下文另提供四个常用快捷方法：`ctx.register_listener`、`ctx.register_command`、`ctx.schedule_later` 和 `ctx.schedule_timer`，会自动绑定当前 `plugin_id` 以便卸载时自动清理。
 
@@ -139,7 +139,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-仓库内置的全部 9 个官方插件均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-9-个动态插件)。
+仓库内置的全部 12 个官方插件（`a05777mc-auth`、`a05777mc-bedwars`、`a05777mc-bwaddons`、`a05777mc-duels`、`a05777mc-example-plugin`、`a05777mc-killtitle`、`a05777mc-lobby`、`a05777mc-moderation`、`a05777mc-owner-announcer`、`a05777mc-replay`、`a05777mc-skins`、`a05777mc-social`，中英统一短名称 `Auth`、`BedWars`、`BedWarsAddons`、`Duels`、`ExamplePlugin`、`KillTitle`、`Lobby`、`Moderation`、`OwnerAnnouncer`、`Replay`、`Skins`、`Social`）均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-12-个动态插件)。
 
 ### 2.2 静态插件
 
@@ -151,7 +151,7 @@ manager.register_static(Box::new(MyPlugin::default()))?;
 
 ## 3. 事件系统
 
-`EventBus` 是线程安全的同步事件总线，采用与 `ServiceRegistry` 相同的跨库类型匹配机制（详见 [第 8 节](#8-动态插件的-abi-与卸载安全)）。
+`EventBus` 是线程安全的同步事件总线，采用与 `ServiceRegistry` 相同的跨库类型解析方式（详见 [第 8 节](#8-动态插件的-abi-与卸载安全)）。
 
 ### 3.1 优先级与可取消事件
 

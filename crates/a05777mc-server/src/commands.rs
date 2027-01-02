@@ -18,19 +18,50 @@ use uuid::Uuid;
 
 /// Registers all built-in a05777MC server commands under plugin id `"a05777mc"`.
 pub fn register_builtin_commands(server: &Arc<ServerInner>) {
+    register_builtin_commands_inner(server, true);
+}
+
+/// Registers built-in a05777MC server commands before plugin enable, deferring core `/tell`
+/// (`/msg`, `/w`) until after plugins enable so social plugins such as `a05777mc-social` can
+/// own private messaging cleanly without command/alias collision warnings.
+pub(crate) fn register_builtin_commands_pre_plugins(server: &Arc<ServerInner>) {
+    register_builtin_commands_inner(server, false);
+}
+
+/// Registers the built-in `/tell` (`/msg`, `/w`) fallback command after plugins enable when no
+/// enabled plugin has already claimed `/tell` or `/msg`.
+pub(crate) fn register_builtin_tell_if_absent(server: &Arc<ServerInner>) {
+    let has_dm_cmd = server.commands.list_commands().iter().any(|spec| {
+        spec.name == "tell"
+            || spec.name == "msg"
+            || spec.aliases.iter().any(|a| a == "tell" || a == "msg")
+    });
+    if !has_dm_cmd {
+        server.commands.register(
+            "a05777mc",
+            Arc::new(TellCommand {
+                server: Some(Arc::downgrade(server)),
+                lang: server.config.language,
+            }),
+        );
+    }
+}
+
+fn register_builtin_commands_inner(server: &Arc<ServerInner>, include_tell: bool) {
     let reg = &server.commands;
     let reg_weak = Arc::downgrade(reg);
     let perms_weak = Arc::downgrade(&server.permissions);
     let ac_weak = Arc::downgrade(&server.anticheat);
     let srv_weak = Arc::downgrade(server);
 
-    register_with_deps_for_language(
+    register_with_deps_for_language_inner(
         reg,
         reg_weak,
         perms_weak,
         Some(ac_weak),
         Some(srv_weak),
         server.config.language,
+        include_tell,
     );
 }
 
@@ -62,7 +93,19 @@ pub fn register_with_deps_for_language(
     srv_weak: Option<Weak<ServerInner>>,
     lang: ServerLanguage,
 ) {
-    let handlers: Vec<Arc<dyn CommandHandler>> = vec![
+    register_with_deps_for_language_inner(reg, reg_weak, perms_weak, ac_weak, srv_weak, lang, true);
+}
+
+fn register_with_deps_for_language_inner(
+    reg: &Arc<CommandRegistry>,
+    reg_weak: Weak<CommandRegistry>,
+    perms_weak: Weak<DefaultPermissionManager>,
+    ac_weak: Option<Weak<AnticheatEngine>>,
+    srv_weak: Option<Weak<ServerInner>>,
+    lang: ServerLanguage,
+    include_tell: bool,
+) {
+    let mut handlers: Vec<Arc<dyn CommandHandler>> = vec![
         Arc::new(HelpCommand { reg: reg_weak, lang }),
         Arc::new(ListCommand {
             server: srv_weak.clone(),
@@ -71,10 +114,6 @@ pub fn register_with_deps_for_language(
         Arc::new(PluginsCommand { lang }),
         Arc::new(VersionCommand { lang }),
         Arc::new(SayCommand { lang }),
-        Arc::new(TellCommand {
-            server: srv_weak.clone(),
-            lang,
-        }),
         Arc::new(GamemodeCommand {
             server: srv_weak.clone(),
             lang,
@@ -127,10 +166,16 @@ pub fn register_with_deps_for_language(
         }),
         Arc::new(AnticheatCommand {
             anticheat: ac_weak,
-            server: srv_weak,
+            server: srv_weak.clone(),
             lang,
         }),
     ];
+    if include_tell {
+        handlers.push(Arc::new(TellCommand {
+            server: srv_weak,
+            lang,
+        }));
+    }
 
     for handler in handlers {
         reg.register("a05777mc", handler);
@@ -323,30 +368,26 @@ pub fn redact_sensitive_command(raw: &str) -> String {
     }
 }
 
-/// Returns a localized display name for built-in plugins when running in English mode,
-/// falling back to `meta.name` for third-party plugins or Chinese mode.
+/// Returns the canonical display name for built-in plugins (identical in both Chinese and English
+/// server modes), falling back to `meta.name` for third-party plugins.
 pub fn localized_plugin_name(
     meta: &a05777mc_plugin::PluginMetadata,
-    lang: ServerLanguage,
+    _lang: ServerLanguage,
 ) -> &str {
-    if lang.is_en() {
-        match meta.id.as_str() {
-            "a05777mc-lobby" => "a05777MC BedWars Lobby",
-            "a05777mc-bedwars" => "a05777MC BedWars Engine",
-            "a05777mc-bwaddons" => "a05777MC BedWars Addons",
-            "a05777mc-killtitle" => "a05777MC Kill Titles",
-            "a05777mc-owner-announcer" => "a05777MC Owner Announcer",
-            "a05777mc-skins" => "a05777MC Skins",
-            "a05777mc-auth" => "a05777MC Auth",
-            "a05777mc-duels" => "a05777MC Duels",
-            "example-plugin" => "a05777MC Example Plugin",
-            _ => &meta.name,
-        }
-    } else {
-        match meta.id.as_str() {
-            "a05777mc-duels" => "a05777MC 决斗 (Duels)",
-            _ => &meta.name,
-        }
+    match meta.id.as_str() {
+        "a05777mc-auth" => "Auth",
+        "a05777mc-bedwars" => "BedWars",
+        "a05777mc-bwaddons" => "BedWarsAddons",
+        "a05777mc-duels" => "Duels",
+        "a05777mc-example-plugin" => "ExamplePlugin",
+        "a05777mc-killtitle" => "KillTitle",
+        "a05777mc-lobby" => "Lobby",
+        "a05777mc-moderation" => "Moderation",
+        "a05777mc-owner-announcer" => "OwnerAnnouncer",
+        "a05777mc-replay" => "Replay",
+        "a05777mc-skins" => "Skins",
+        "a05777mc-social" => "Social",
+        _ => &meta.name,
     }
 }
 
@@ -518,6 +559,35 @@ impl CommandHandler for TellCommand {
                 "§cUsage: /tell <player> <message>",
             )));
             return Ok(());
+        }
+        if let Some(sender_uuid) = ctx.sender.uuid() {
+            let mod_api = ctx
+                .services
+                .get::<Arc<dyn a05777mc_plugin::ModerationApi>>()
+                .or_else(|| {
+                    self.server
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .and_then(|srv| srv.services.get::<Arc<dyn a05777mc_plugin::ModerationApi>>())
+                });
+            if let Some(mute) = mod_api.and_then(|m| m.active_mute(sender_uuid)) {
+                let reason = mute.reason.trim();
+                let notice = if lang.is_en() {
+                    if reason.is_empty() {
+                        "§cYou are currently muted and cannot send private messages.".to_string()
+                    } else {
+                        format!(
+                            "§cYou are currently muted and cannot send private messages (reason: §f{reason}§c)."
+                        )
+                    }
+                } else if reason.is_empty() {
+                    "§c你当前正处于禁言状态，无法发送私聊消息。".to_string()
+                } else {
+                    format!("§c你当前正处于禁言状态，无法发送私聊消息（原因：§f{reason}§c）。")
+                };
+                ctx.reply(ChatComponent::from_legacy_str(&notice));
+                return Ok(());
+            }
         }
         let target_name = &ctx.args[0];
         let Some(target) = ctx.server.get_player_by_name(target_name) else {
@@ -1420,7 +1490,28 @@ impl CommandHandler for UnbanCommand {
         };
 
         let target = &ctx.args[0];
-        if let Some(entry) = srv.unban_player(target) {
+        let perm_entry = srv.unban_player(target);
+        let mod_api = ctx
+            .services
+            .get::<Arc<dyn a05777mc_plugin::ModerationApi>>()
+            .or_else(|| srv.services.get::<Arc<dyn a05777mc_plugin::ModerationApi>>());
+        let mut removed_tempban = mod_api
+            .as_ref()
+            .is_some_and(|m| m.remove_tempban_by_target(target));
+        if let (Some(ref entry), Some(ref m)) = (&perm_entry, &mod_api) {
+            if let Some(ref name) = entry.name {
+                if !name.eq_ignore_ascii_case(target) {
+                    removed_tempban |= m.remove_tempban_by_target(name);
+                }
+            }
+            if let Some(uuid) = entry.uuid {
+                let uuid_str = uuid.to_string();
+                if !uuid_str.eq_ignore_ascii_case(target) {
+                    removed_tempban |= m.remove_tempban_by_target(&uuid_str);
+                }
+            }
+        }
+        if let Some(entry) = perm_entry {
             let label = match (entry.name.as_deref(), entry.uuid) {
                 (Some(name), Some(uuid)) => format!("{name} ({uuid})"),
                 (Some(name), None) => name.to_string(),
@@ -1431,6 +1522,12 @@ impl CommandHandler for UnbanCommand {
                 format!("§aUnbanned player {label}.")
             } else {
                 format!("§a已解除玩家 {label} 的封禁。")
+            }));
+        } else if removed_tempban {
+            ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                format!("§aUnbanned player {target}.")
+            } else {
+                format!("§a已解除玩家 {target} 的封禁。")
             }));
         } else {
             ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
@@ -3673,44 +3770,369 @@ mod tests {
     }
 
     #[test]
-    fn localized_plugin_name_supports_auth_plugin() {
-        let meta = a05777mc_plugin::PluginMetadata {
-            id: "a05777mc-auth".to_string(),
-            name: "a05777MC 离线登录认证".to_string(),
-            version: "0.1.0".to_string(),
-            authors: vec!["a05777MC".to_string()],
-            description: "Auth".to_string(),
-            dependencies: Vec::new(),
-            api_version: a05777mc_plugin::PLUGIN_API_VERSION,
-        };
-        assert_eq!(
-            localized_plugin_name(&meta, ServerLanguage::En),
-            "a05777MC Auth"
-        );
-        assert_eq!(
-            localized_plugin_name(&meta, ServerLanguage::Zh),
-            "a05777MC 离线登录认证"
-        );
+    fn localized_plugin_name_supports_all_builtin_plugins() {
+        for (id, expected) in [
+            ("a05777mc-auth", "Auth"),
+            ("a05777mc-bedwars", "BedWars"),
+            ("a05777mc-bwaddons", "BedWarsAddons"),
+            ("a05777mc-duels", "Duels"),
+            ("a05777mc-example-plugin", "ExamplePlugin"),
+            ("a05777mc-killtitle", "KillTitle"),
+            ("a05777mc-lobby", "Lobby"),
+            ("a05777mc-moderation", "Moderation"),
+            ("a05777mc-owner-announcer", "OwnerAnnouncer"),
+            ("a05777mc-replay", "Replay"),
+            ("a05777mc-skins", "Skins"),
+            ("a05777mc-social", "Social"),
+        ] {
+            let meta = a05777mc_plugin::PluginMetadata {
+                id: id.to_string(),
+                name: format!("Legacy {id}"),
+                version: "0.1.0".to_string(),
+                authors: vec!["a05777MC".to_string()],
+                description: expected.to_string(),
+                dependencies: Vec::new(),
+                api_version: a05777mc_plugin::PLUGIN_API_VERSION,
+            };
+            assert_eq!(
+                localized_plugin_name(&meta, ServerLanguage::En),
+                expected,
+                "En display name mismatch for {id}"
+            );
+            assert_eq!(
+                localized_plugin_name(&meta, ServerLanguage::Zh),
+                expected,
+                "Zh display name mismatch for {id}"
+            );
+        }
     }
 
     #[test]
-    fn localized_plugin_name_supports_duels_plugin() {
+    fn localized_plugin_name_supports_third_party_fallback() {
         let meta = a05777mc_plugin::PluginMetadata {
-            id: "a05777mc-duels".to_string(),
-            name: "a05777MC Duels".to_string(),
-            version: "0.1.0".to_string(),
-            authors: vec!["a05777MC".to_string()],
-            description: "Duels".to_string(),
+            id: "community-custom-plugin".to_string(),
+            name: "Community Custom Plugin".to_string(),
+            version: "1.2.3".to_string(),
+            authors: vec!["Community".to_string()],
+            description: "Custom third-party plugin".to_string(),
             dependencies: Vec::new(),
             api_version: a05777mc_plugin::PLUGIN_API_VERSION,
         };
         assert_eq!(
             localized_plugin_name(&meta, ServerLanguage::En),
-            "a05777MC Duels"
+            "Community Custom Plugin"
         );
         assert_eq!(
             localized_plugin_name(&meta, ServerLanguage::Zh),
-            "a05777MC 决斗 (Duels)"
+            "Community Custom Plugin"
         );
+    }
+
+    #[tokio::test]
+    async fn unban_command_removes_tempbans_via_moderation_api_and_perm_bans() {
+        use a05777mc_plugin::{BanSnapshot, ModerationApi, MuteSnapshot};
+        use parking_lot::Mutex;
+
+        struct MockModeration {
+            tempbans: Mutex<Vec<String>>,
+        }
+
+        impl ModerationApi for MockModeration {
+            fn active_mute(&self, _uuid: Uuid) -> Option<MuteSnapshot> {
+                None
+            }
+
+            fn active_tempban(
+                &self,
+                _uuid: Option<Uuid>,
+                username: Option<&str>,
+            ) -> Option<BanSnapshot> {
+                let target = username?;
+                let guard = self.tempbans.lock();
+                guard
+                    .iter()
+                    .find(|n| n.eq_ignore_ascii_case(target))
+                    .map(|n| BanSnapshot {
+                        uuid: None,
+                        username: Some(n.clone()),
+                        reason: "TempBan".to_string(),
+                        expires_unix_secs: Some(2_000_000_000),
+                        issued_by: "Staff".to_string(),
+                    })
+            }
+
+            fn remove_tempban_by_target(&self, target: &str) -> bool {
+                let mut guard = self.tempbans.lock();
+                let before = guard.len();
+                guard.retain(|n| !n.eq_ignore_ascii_case(target));
+                guard.len() < before
+            }
+
+            fn open_reports_count(&self) -> usize {
+                0
+            }
+        }
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.language = ServerLanguage::En;
+        let running = crate::server::ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let bungee = a05777mc_plugin::BungeeApi::new(Arc::clone(&handle));
+
+        let mod_svc: Arc<dyn ModerationApi> = Arc::new(MockModeration {
+            tempbans: Mutex::new(vec!["TempGriefer".to_string(), "BothBanned".to_string()]),
+        });
+        inner.services.register(Arc::clone(&mod_svc));
+        inner.ban_player(
+            Some(offline_uuid("BothBanned")),
+            Some("BothBanned"),
+            "Perm",
+            "Console",
+        );
+
+        // 1. Tempban-only target: `/unban TempGriefer` succeeds via ModerationApi!
+        let res1 = inner.commands.dispatch(
+            CommandSender::Console,
+            "/unban TempGriefer",
+            Arc::clone(&handle),
+            inner.permissions.clone(),
+            bungee.clone(),
+        );
+        assert!(matches!(
+            res1,
+            a05777mc_plugin::CommandDispatchResult::Executed
+        ));
+        assert!(mod_svc.active_tempban(None, Some("TempGriefer")).is_none());
+
+        // 2. Both perm ban AND tempban: `/unban BothBanned` clears both!
+        let res2 = inner.commands.dispatch(
+            CommandSender::Console,
+            "/unban BothBanned",
+            Arc::clone(&handle),
+            inner.permissions.clone(),
+            bungee,
+        );
+        assert!(matches!(
+            res2,
+            a05777mc_plugin::CommandDispatchResult::Executed
+        ));
+        assert!(inner.list_bans().is_empty());
+        assert!(mod_svc.active_tempban(None, Some("BothBanned")).is_none());
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn tell_command_blocks_muted_players_via_moderation_api() {
+        use crate::server::{ConnectedPlayer, OutboundPacket};
+        use a05777mc_plugin::{BanSnapshot, ModerationApi, MuteSnapshot};
+        use a05777mc_protocol::PlayClientbound;
+        use a05777mc_types::GameProfile;
+        use a05777mc_world::PlayerState;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        struct MuteMockModeration {
+            muted_uuid: Uuid,
+            reason: String,
+        }
+
+        impl ModerationApi for MuteMockModeration {
+            fn active_mute(&self, uuid: Uuid) -> Option<MuteSnapshot> {
+                (uuid == self.muted_uuid).then(|| MuteSnapshot {
+                    uuid,
+                    reason: self.reason.clone(),
+                    expires_unix_secs: Some(2_000_000_000),
+                    issued_by: "Staff".to_string(),
+                })
+            }
+
+            fn active_tempban(
+                &self,
+                _uuid: Option<Uuid>,
+                _username: Option<&str>,
+            ) -> Option<BanSnapshot> {
+                None
+            }
+
+            fn remove_tempban_by_target(&self, _target: &str) -> bool {
+                false
+            }
+
+            fn open_reports_count(&self) -> usize {
+                0
+            }
+        }
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.language = ServerLanguage::En;
+        let running = crate::server::ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let bungee = a05777mc_plugin::BungeeApi::new(Arc::clone(&handle));
+
+        let insert_player = |name: &str| {
+            let profile = GameProfile::offline(name);
+            let eid = inner.entity_ids.allocate();
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+            let state = PlayerState::new(
+                eid,
+                profile.clone(),
+                Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true),
+                GameMode::Survival,
+                addr,
+            );
+            let (player, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                PROTOCOL_VERSION_1_8_9,
+                MC_VERSION_1_8_9.to_string(),
+                inner.default_world_name.clone(),
+                state,
+            );
+            let arc = Arc::new(player);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            (arc, rx)
+        };
+
+        let (muted_p, mut rx_muted) = insert_player("MutedAlice");
+        let (unmuted_p, mut rx_unmuted) = insert_player("FreeBob");
+        let (target_p, mut rx_target) = insert_player("TargetCarol");
+
+        let mod_svc: Arc<dyn ModerationApi> = Arc::new(MuteMockModeration {
+            muted_uuid: muted_p.profile.uuid,
+            reason: "Spamming chat".to_string(),
+        });
+        inner.services.register(Arc::clone(&mod_svc));
+
+        let drain_chats = |rx: &mut tokio::sync::mpsc::Receiver<OutboundPacket>| -> Vec<String> {
+            let mut out = Vec::new();
+            while let Ok(pkt) = rx.try_recv() {
+                if let OutboundPacket::Play(inner_pkt) = pkt {
+                    if let PlayClientbound::ChatMessage { message, .. } = inner_pkt.as_ref() {
+                        out.push(message.to_plain_text());
+                    }
+                }
+            }
+            out
+        };
+
+        // 1. Muted player blocked via `dispatch_with_services` (`ctx.services`) and notified with reason.
+        let res_services = inner.commands.dispatch_with_services(
+            CommandSender::Player {
+                uuid: muted_p.profile.uuid,
+                name: muted_p.profile.name.clone(),
+            },
+            "/tell TargetCarol secret whisper",
+            Arc::clone(&handle),
+            inner.permissions.clone(),
+            bungee.clone(),
+            Arc::clone(&inner.services),
+        );
+        assert!(matches!(
+            res_services,
+            a05777mc_plugin::CommandDispatchResult::Executed
+        ));
+        assert!(
+            drain_chats(&mut rx_target).is_empty(),
+            "muted player's /tell must NOT reach target"
+        );
+        let muted_msgs = drain_chats(&mut rx_muted);
+        assert_eq!(muted_msgs.len(), 1);
+        assert!(
+            muted_msgs[0].contains("muted") && muted_msgs[0].contains("Spamming chat"),
+            "muted player must be notified with reason, got: {:?}",
+            muted_msgs
+        );
+
+        // 2. Muted player ALSO blocked via `dispatch` (empty ctx.services -> `srv.services` fallback) & `/msg` alias.
+        let res_fallback = inner.commands.dispatch(
+            CommandSender::Player {
+                uuid: muted_p.profile.uuid,
+                name: muted_p.profile.name.clone(),
+            },
+            "/msg TargetCarol bypass attempt",
+            Arc::clone(&handle),
+            inner.permissions.clone(),
+            bungee.clone(),
+        );
+        assert!(matches!(
+            res_fallback,
+            a05777mc_plugin::CommandDispatchResult::Executed
+        ));
+        assert!(
+            drain_chats(&mut rx_target).is_empty(),
+            "muted player's /msg via srv.services fallback must NOT reach target"
+        );
+        let fallback_msgs = drain_chats(&mut rx_muted);
+        assert_eq!(fallback_msgs.len(), 1);
+        assert!(
+            fallback_msgs[0].contains("Spamming chat"),
+            "fallback mute notice must include reason, got: {:?}",
+            fallback_msgs
+        );
+
+        // 3. Unmuted player's `/tell` succeeds and delivers to target + echoes to sender.
+        let res_unmuted = inner.commands.dispatch_with_services(
+            CommandSender::Player {
+                uuid: unmuted_p.profile.uuid,
+                name: unmuted_p.profile.name.clone(),
+            },
+            "/tell TargetCarol hello carol",
+            Arc::clone(&handle),
+            inner.permissions.clone(),
+            bungee.clone(),
+            Arc::clone(&inner.services),
+        );
+        assert!(matches!(
+            res_unmuted,
+            a05777mc_plugin::CommandDispatchResult::Executed
+        ));
+        let target_msgs = drain_chats(&mut rx_target);
+        assert_eq!(target_msgs.len(), 1);
+        assert!(
+            target_msgs[0].contains("hello carol") && target_msgs[0].contains("FreeBob"),
+            "unmuted whisper must reach target, got: {:?}",
+            target_msgs
+        );
+        assert_eq!(drain_chats(&mut rx_unmuted).len(), 1);
+
+        // 4. Console `/tell` is never muted and delivers to target.
+        let res_console = inner.commands.dispatch_with_services(
+            CommandSender::Console,
+            "/tell TargetCarol staff notice",
+            Arc::clone(&handle),
+            inner.permissions.clone(),
+            bungee,
+            Arc::clone(&inner.services),
+        );
+        assert!(matches!(
+            res_console,
+            a05777mc_plugin::CommandDispatchResult::Executed
+        ));
+        let console_target_msgs = drain_chats(&mut rx_target);
+        assert_eq!(console_target_msgs.len(), 1);
+        assert!(console_target_msgs[0].contains("staff notice"));
+        assert_eq!(target_p.profile.name, "TargetCarol");
+
+        running.shutdown();
+        running.wait_stopped().await;
     }
 }

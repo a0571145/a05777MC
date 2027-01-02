@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Classic & NoDebuff 1v1/2v2 Duels plugin for a05777MC"
+description = "7-Mode 1v1/2v2 Duels plugin with custom kit editor, party duels, and replays for a05777MC"
 
 [lib]
 crate-type = ["rlib", "cdylib"]

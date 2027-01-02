@@ -1187,7 +1187,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
         .map(|m| m.id)
         .collect();
     for expected in [
-        "example-plugin",
+        "a05777mc-example-plugin",
         "a05777mc-bedwars",
         "a05777mc-lobby",
         "a05777mc-bwaddons",
@@ -1262,7 +1262,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
     for cli in stress_clients {
         assert_eq!(
             handle.player_world(cli.uuid().unwrap()).as_deref(),
-            Some("bw_lobby")
+            Some("bedwars_lobby")
         );
         cli.disconnect().await?;
     }
@@ -1553,7 +1553,7 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
         })
         .await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(handle.player_world(u2).as_deref(), Some("bw_lobby"));
+        assert_eq!(handle.player_world(u2).as_deref(), Some("bedwars_lobby"));
         assert!(
             handle.get_player_cursor_item(u2).is_none(),
             "cursor Emeralds MUST be cleared on /bw leave (no lobby smuggling)"
@@ -1642,8 +1642,8 @@ async fn adversarial_bedwars_addons_lobby_and_cdylib_stress_e2e() -> anyhow::Res
         );
         assert_eq!(
             handle.player_world(u3).as_deref(),
-            Some("bw_lobby"),
-            "/npc tp must arrive in bw_lobby"
+            Some("bedwars_lobby"),
+            "/npc tp bw_solo must arrive in bedwars_lobby"
         );
     }
 

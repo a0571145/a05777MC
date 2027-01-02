@@ -53,17 +53,42 @@ pub fn peek_hurt_frames(
     damage: f32,
     cause: DamageCause,
 ) -> HurtFrameDecision {
-    let mut copy = *state;
-    evaluate_hurt_frames(&mut copy, damage, cause)
+    peek_hurt_frames_with_max(state, damage, cause, 20)
 }
 
-/// Evaluates and updates 1.8.9 hurt invulnerability frames for an incoming hit.
+/// Read-only preview of [`evaluate_hurt_frames_with_max`] without mutating `state`.
+pub fn peek_hurt_frames_with_max(
+    state: &HurtFrameState,
+    damage: f32,
+    cause: DamageCause,
+    max_no_damage_ticks: i32,
+) -> HurtFrameDecision {
+    let mut copy = *state;
+    evaluate_hurt_frames_with_max(&mut copy, damage, cause, max_no_damage_ticks)
+}
+
+/// Evaluates and updates 1.8.9 hurt invulnerability frames for an incoming hit using the vanilla
+/// 20-tick (`10`-tick active i-frame window) maximum.
 ///
 /// `DamageCause::Void` is always exempt from i-frames.
 pub fn evaluate_hurt_frames(
     state: &mut HurtFrameState,
     damage: f32,
     cause: DamageCause,
+) -> HurtFrameDecision {
+    evaluate_hurt_frames_with_max(state, damage, cause, 20)
+}
+
+/// Evaluates and updates hurt invulnerability frames for an incoming hit with a configurable
+/// `max_no_damage_ticks` (clamped to `0..=200`, default vanilla `20` -> `half = 10`; Combo `4` ->
+/// `half = 2`, allowing hits every 2 ticks).
+///
+/// `DamageCause::Void` is always exempt from i-frames.
+pub fn evaluate_hurt_frames_with_max(
+    state: &mut HurtFrameState,
+    damage: f32,
+    cause: DamageCause,
+    max_no_damage_ticks: i32,
 ) -> HurtFrameDecision {
     if !damage.is_finite() || damage <= 0.0 {
         return HurtFrameDecision::Rejected;
@@ -73,7 +98,9 @@ pub fn evaluate_hurt_frames(
             applied_damage: damage,
         };
     }
-    if state.hurt_resistant_ticks > 10 {
+    let max_ticks = max_no_damage_ticks.clamp(0, 200) as u8;
+    let half = max_ticks / 2;
+    if state.hurt_resistant_ticks > half {
         if damage <= state.last_damage {
             HurtFrameDecision::Rejected
         } else {
@@ -84,7 +111,7 @@ pub fn evaluate_hurt_frames(
             }
         }
     } else {
-        state.hurt_resistant_ticks = 20;
+        state.hurt_resistant_ticks = max_ticks;
         state.last_damage = damage;
         HurtFrameDecision::Full {
             applied_damage: damage,
@@ -193,25 +220,34 @@ pub fn melee_weapon_enchants_full(item: Option<&ItemStack>) -> (u8, u8, u8) {
 
 /// Extracts `(power_level, punch_level, has_infinity)` from a bow in a single NBT parse.
 pub fn bow_enchants(item: Option<&ItemStack>) -> (u8, u8, bool) {
+    let (power, punch, _, infinity) = bow_enchants_full(item);
+    (power, punch, infinity)
+}
+
+/// Extracts `(power_level, punch_level, has_flame, has_infinity)` from a bow in a single NBT parse
+/// (`48` = Power, `49` = Punch, `50` = Flame, `51` = Infinity).
+pub fn bow_enchants_full(item: Option<&ItemStack>) -> (u8, u8, bool, bool) {
     let Some(stack) = item else {
-        return (0, 0, false);
+        return (0, 0, false, false);
     };
     if stack.is_empty() || stack.nbt_bytes.is_none() {
-        return (0, 0, false);
+        return (0, 0, false, false);
     }
     let mut power = 0u8;
     let mut punch = 0u8;
+    let mut flame = false;
     let mut infinity = false;
     for (id, raw_lvl) in parse_item_enchants(stack) {
         let lvl = raw_lvl.clamp(0, 255) as u8;
         match id {
             48 => power = power.max(lvl),
             49 => punch = punch.max(lvl),
+            50 if lvl > 0 => flame = true,
             51 if lvl > 0 => infinity = true,
             _ => {}
         }
     }
-    (power, punch, infinity)
+    (power, punch, flame, infinity)
 }
 
 /// Authentic Minecraft 1.8.9 base melee weapon/tool damage table (fist = `1.0`).
@@ -239,6 +275,60 @@ pub const fn base_weapon_damage(item_id: i16) -> f32 {
         277 => 5.0,       // Diamond shovel
         _ => 1.0,
     }
+}
+
+/// Vanilla Minecraft 1.8.9 maximum durability for each wearable armor piece (`298..=317`).
+pub const fn armor_max_durability(item_id: i16) -> Option<i16> {
+    match item_id {
+        // Leather (298..=301)
+        298 => Some(55),
+        299 => Some(80),
+        300 => Some(75),
+        301 => Some(65),
+        // Chain (302..=305)
+        302 => Some(165),
+        303 => Some(240),
+        304 => Some(225),
+        305 => Some(195),
+        // Iron (306..=309)
+        306 => Some(165),
+        307 => Some(240),
+        308 => Some(225),
+        309 => Some(195),
+        // Diamond (310..=313)
+        310 => Some(363),
+        311 => Some(528),
+        312 => Some(495),
+        313 => Some(429),
+        // Gold (314..=317)
+        314 => Some(77),
+        315 => Some(112),
+        316 => Some(105),
+        317 => Some(91),
+        _ => None,
+    }
+}
+
+/// Computes vanilla 1.8.9 armor durability points lost for `wear` raw durability points on an
+/// armor piece with Unbreaking (`34`) level `unbreaking_level`.
+///
+/// Each point ignores damage with probability `0.4 * (1.0 - 1.0 / (unb_lvl + 1))`,
+/// i.e., takes damage with probability `0.6 + 0.4 / (unb_lvl + 1)`.
+pub fn roll_armor_durability_loss(wear: i16, unbreaking_level: u8, rng: &mut impl rand::Rng) -> i16 {
+    if wear <= 0 {
+        return 0;
+    }
+    if unbreaking_level == 0 {
+        return wear;
+    }
+    let take_prob = 0.6_f64 + 0.4_f64 / (f64::from(unbreaking_level) + 1.0);
+    let mut loss = 0i16;
+    for _ in 0..wear {
+        if rng.gen::<f64>() < take_prob {
+            loss = loss.saturating_add(1);
+        }
+    }
+    loss
 }
 
 /// Vanilla Minecraft 1.8.9 armor defense points for an individual armor item (`0..=8`).
@@ -1234,5 +1324,130 @@ mod tests {
         assert_eq!(splash_timed_duration(1800, 1.0), Some(1350));
         assert_eq!(splash_timed_duration(9600, 1.0), Some(7200));
         assert_eq!(splash_timed_duration(900, 0.025), None); // 16.875 < 20 ticks
+    }
+
+    #[test]
+    fn configurable_hurt_frames_combo_2_tick_and_clamping() {
+        let mut hs = HurtFrameState::default();
+
+        // Combo mode: max_no_damage_ticks = 4 -> half = 2 (hits land every 2 ticks).
+        assert_eq!(
+            evaluate_hurt_frames_with_max(&mut hs, 5.0, DamageCause::Melee, 4),
+            HurtFrameDecision::Full {
+                applied_damage: 5.0
+            }
+        );
+        assert_eq!(hs.hurt_resistant_ticks, 4);
+
+        // Tick 1: hrt 4 -> 3 (> 2): same damage rejected, higher damage differential.
+        hs.tick();
+        assert_eq!(hs.hurt_resistant_ticks, 3);
+        assert_eq!(
+            peek_hurt_frames_with_max(&hs, 5.0, DamageCause::Melee, 4),
+            HurtFrameDecision::Rejected
+        );
+        assert_eq!(
+            evaluate_hurt_frames_with_max(&mut hs, 7.0, DamageCause::Melee, 4),
+            HurtFrameDecision::Differential {
+                applied_damage: 2.0
+            }
+        );
+        assert_eq!(hs.hurt_resistant_ticks, 3);
+
+        // Tick 2: hrt 3 -> 2 (<= 2): full hit accepted and resets hrt = 4!
+        hs.tick();
+        assert_eq!(hs.hurt_resistant_ticks, 2);
+        assert_eq!(
+            evaluate_hurt_frames_with_max(&mut hs, 3.0, DamageCause::Melee, 4),
+            HurtFrameDecision::Full {
+                applied_damage: 3.0
+            }
+        );
+        assert_eq!(hs.hurt_resistant_ticks, 4);
+
+        // Zero i-frames (max = 0): every hit lands immediately.
+        hs.reset();
+        assert_eq!(
+            evaluate_hurt_frames_with_max(&mut hs, 2.0, DamageCause::Melee, 0),
+            HurtFrameDecision::Full {
+                applied_damage: 2.0
+            }
+        );
+        assert_eq!(hs.hurt_resistant_ticks, 0);
+        assert_eq!(
+            evaluate_hurt_frames_with_max(&mut hs, 2.0, DamageCause::Melee, -10),
+            HurtFrameDecision::Full {
+                applied_damage: 2.0
+            }
+        );
+
+        // Upper clamp at 200.
+        hs.reset();
+        assert_eq!(
+            evaluate_hurt_frames_with_max(&mut hs, 4.0, DamageCause::Melee, 999),
+            HurtFrameDecision::Full {
+                applied_damage: 4.0
+            }
+        );
+        assert_eq!(hs.hurt_resistant_ticks, 200);
+    }
+
+    #[test]
+    fn armor_max_durability_table_and_unbreaking_34_formula() {
+        let expected: &[(i16, i16)] = &[
+            (298, 55),
+            (299, 80),
+            (300, 75),
+            (301, 65),
+            (302, 165),
+            (303, 240),
+            (304, 225),
+            (305, 195),
+            (306, 165),
+            (307, 240),
+            (308, 225),
+            (309, 195),
+            (310, 363),
+            (311, 528),
+            (312, 495),
+            (313, 429),
+            (314, 77),
+            (315, 112),
+            (316, 105),
+            (317, 91),
+        ];
+        for &(id, max_dur) in expected {
+            assert_eq!(armor_max_durability(id), Some(max_dur), "item_id {id}");
+        }
+        assert_eq!(armor_max_durability(276), None);
+        assert_eq!(armor_max_durability(0), None);
+
+        // Unbreaking 0 always takes exact wear.
+        let mut rng = rand::thread_rng();
+        assert_eq!(roll_armor_durability_loss(4, 0, &mut rng), 4);
+        assert_eq!(roll_armor_durability_loss(0, 3, &mut rng), 0);
+
+        // Unbreaking III: take_prob = 0.6 + 0.4 / 4 = 0.70 -> statistical sanity check over 10k points.
+        let mut total_loss: u64 = 0;
+        for _ in 0..10_000 {
+            total_loss += roll_armor_durability_loss(1, 3, &mut rng) as u64;
+        }
+        assert!(
+            (6500..=7500).contains(&total_loss),
+            "Unbreaking III armor loss over 10k rolls should cluster near 7000, got {total_loss}"
+        );
+    }
+
+    #[test]
+    fn bow_enchants_full_extracts_flame_alongside_power_punch_infinity() {
+        let plain = ItemStack::new(261, 1, 0);
+        assert_eq!(bow_enchants_full(Some(&plain)), (0, 0, false, false));
+
+        let flame_bow = ItemStack::new(261, 1, 0).with_enchants(&[(48, 3), (49, 2), (50, 1), (51, 1)]);
+        assert_eq!(bow_enchants_full(Some(&flame_bow)), (3, 2, true, true));
+        assert_eq!(bow_enchants(Some(&flame_bow)), (3, 2, true));
+
+        let flame_only = ItemStack::new(261, 1, 0).with_enchants(&[(50, 1)]);
+        assert_eq!(bow_enchants_full(Some(&flame_only)), (0, 0, true, false));
     }
 }

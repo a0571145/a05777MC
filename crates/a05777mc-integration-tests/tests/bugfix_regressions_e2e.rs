@@ -47,11 +47,19 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let repo = repo_root();
 
     let maps_lobby = repo.join("maps/bw_lobby");
+    let maps_bw_lobby = repo.join("maps/bedwars_lobby");
+    let maps_duels_lobby = repo.join("maps/duels_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
 
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = maps_bw_lobby.display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = maps_duels_lobby.display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -539,7 +547,7 @@ async fn generator_fast_20hz_pickup_merging_splitting_and_caps_e2e() -> anyhow::
     ] {
         wait_pos_near(cli, 65.0).await?;
         let _ = cli.collect_for(Duration::from_millis(60), true).await?;
-        assert_eq!(handle.player_world(uid).as_deref(), Some("bw_lobby"));
+        assert_eq!(handle.player_world(uid).as_deref(), Some("bedwars_lobby"));
     }
 
     bw_api.set_party_hook(Arc::new(StaticPairPartyHook {

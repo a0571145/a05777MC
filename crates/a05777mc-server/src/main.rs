@@ -8,10 +8,13 @@ use a05777mc_duels::DuelsPlugin;
 use a05777mc_example_plugin::ExamplePlugin;
 use a05777mc_killtitle::KillTitlePlugin;
 use a05777mc_lobby::LobbyPlugin;
+use a05777mc_moderation::ModerationPlugin;
 use a05777mc_owner_announcer::OwnerAnnouncerPlugin;
 use a05777mc_plugin::{BungeeApi, CommandSender};
+use a05777mc_replay::ReplayPlugin;
 use a05777mc_server::{MojangSessionVerifier, ServerBuilder};
 use a05777mc_skins::SkinsPlugin;
+use a05777mc_social::SocialPlugin;
 use a05777mc_types::{ServerConfig, ServerLanguage, DEFAULT_MOTD_EN, DEFAULT_MOTD_ZH};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -73,7 +76,7 @@ struct Cli {
     #[arg(long)]
     no_bedwars: bool,
 
-    /// 不自动注册内置起床战争特殊玩法扩展 (BwAddons) 插件
+    /// 不自动注册内置起床战争特殊玩法扩展 (BedWarsAddons) 插件
     #[arg(long)]
     no_bwaddons: bool,
 
@@ -85,7 +88,7 @@ struct Cli {
     #[arg(long, default_value = "config/bedwars/bedwars.toml")]
     bedwars_config: PathBuf,
 
-    /// 起床战争特殊玩法扩展 (BwAddons) 配置文件路径
+    /// 起床战争特殊玩法扩展 (BedWarsAddons) 配置文件路径
     #[arg(long, default_value = "config/bwaddons.toml")]
     bwaddons_config: PathBuf,
 
@@ -144,6 +147,42 @@ struct Cli {
     /// 决斗 ELO 与战绩 JSON 持久化路径
     #[arg(long, default_value = "data/duels.json")]
     duels_data: PathBuf,
+
+    /// 不自动注册内置风纪管理 (Moderation) 插件
+    #[arg(long)]
+    no_moderation: bool,
+
+    /// 风纪管理插件配置文件路径
+    #[arg(long, default_value = "config/moderation.toml")]
+    moderation_config: PathBuf,
+
+    /// 风纪管理处罚与举报 JSON 持久化路径
+    #[arg(long, default_value = "data/moderation.json")]
+    moderation_data: PathBuf,
+
+    /// 不自动注册内置社交组队 (Social) 插件
+    #[arg(long)]
+    no_social: bool,
+
+    /// 社交组队插件配置文件路径
+    #[arg(long, default_value = "config/social.toml")]
+    social_config: PathBuf,
+
+    /// 社交好友与数据 JSON 持久化路径
+    #[arg(long, default_value = "data/social.json")]
+    social_data: PathBuf,
+
+    /// 不自动注册内置对局回放 (Replay) 插件
+    #[arg(long)]
+    no_replay: bool,
+
+    /// 对局回放插件配置文件路径
+    #[arg(long, default_value = "config/replay.toml")]
+    replay_config: PathBuf,
+
+    /// 对局回放数据存储目录路径
+    #[arg(long, default_value = "data/replays")]
+    replay_data: PathBuf,
 }
 
 fn bedwars_root_from_config(config_path: &Path) -> PathBuf {
@@ -200,6 +239,21 @@ fn main() -> anyhow::Result<()> {
         {
             cli.duels_config = PathBuf::from("config/duels.en.toml");
         }
+        if cli.moderation_config == Path::new("config/moderation.toml")
+            && Path::new("config/moderation.en.toml").is_file()
+        {
+            cli.moderation_config = PathBuf::from("config/moderation.en.toml");
+        }
+        if cli.social_config == Path::new("config/social.toml")
+            && Path::new("config/social.en.toml").is_file()
+        {
+            cli.social_config = PathBuf::from("config/social.en.toml");
+        }
+        if cli.replay_config == Path::new("config/replay.toml")
+            && Path::new("config/replay.en.toml").is_file()
+        {
+            cli.replay_config = PathBuf::from("config/replay.en.toml");
+        }
     }
     if let Some(bind) = cli.bind.take() {
         config.network.bind_address = bind;
@@ -234,13 +288,17 @@ fn main() -> anyhow::Result<()> {
 
 const DEFAULT_PLUGIN_LOAD_ORDER: &[&str] = &[
     "a05777mc-auth",
+    "a05777mc-moderation",
     "a05777mc-skins",
-    "a05777mc-bedwars",
+    "a05777mc-replay",
+    "a05777mc-example-plugin",
     "a05777mc-lobby",
+    "a05777mc-bedwars",
     "a05777mc-bwaddons",
+    "a05777mc-duels",
+    "a05777mc-social",
     "a05777mc-killtitle",
     "a05777mc-owner-announcer",
-    "a05777mc-duels",
 ];
 
 fn ensure_default_plugin_load_order(load_order: &mut Vec<String>) {
@@ -339,6 +397,24 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
         builder = builder.with_fallback_plugin(Box::new(DuelsPlugin::with_paths(
             cli.duels_config.clone(),
             cli.duels_data.clone(),
+        )));
+    }
+    if !cli.no_moderation && config.plugins.enabled {
+        builder = builder.with_fallback_plugin(Box::new(ModerationPlugin::with_paths(
+            cli.moderation_config.clone(),
+            cli.moderation_data.clone(),
+        )));
+    }
+    if !cli.no_social && config.plugins.enabled {
+        builder = builder.with_fallback_plugin(Box::new(SocialPlugin::with_paths(
+            cli.social_config.clone(),
+            cli.social_data.clone(),
+        )));
+    }
+    if !cli.no_replay && config.plugins.enabled {
+        builder = builder.with_fallback_plugin(Box::new(ReplayPlugin::with_paths(
+            cli.replay_config.clone(),
+            cli.replay_data.clone(),
         )));
     }
 
@@ -561,9 +637,94 @@ mod tests {
     }
 
     #[test]
-    fn default_plugin_load_order_places_duels_after_core_plugins() {
+    fn cli_moderation_social_replay_flags_defaults_and_overrides() {
+        let default_cli = Cli::try_parse_from(["a05777mc-server"]).expect("parse default cli");
+        assert!(!default_cli.no_moderation);
+        assert_eq!(
+            default_cli.moderation_config,
+            PathBuf::from("config/moderation.toml")
+        );
+        assert_eq!(
+            default_cli.moderation_data,
+            PathBuf::from("data/moderation.json")
+        );
+        assert!(!default_cli.no_social);
+        assert_eq!(
+            default_cli.social_config,
+            PathBuf::from("config/social.toml")
+        );
+        assert_eq!(default_cli.social_data, PathBuf::from("data/social.json"));
+        assert!(!default_cli.no_replay);
+        assert_eq!(
+            default_cli.replay_config,
+            PathBuf::from("config/replay.toml")
+        );
+        assert_eq!(default_cli.replay_data, PathBuf::from("data/replays"));
+
+        let custom_cli = Cli::try_parse_from([
+            "a05777mc-server",
+            "--no-moderation",
+            "--moderation-config",
+            "custom/moderation.toml",
+            "--moderation-data",
+            "custom/moderation.json",
+            "--no-social",
+            "--social-config",
+            "custom/social.toml",
+            "--social-data",
+            "custom/social.json",
+            "--no-replay",
+            "--replay-config",
+            "custom/replay.toml",
+            "--replay-data",
+            "custom/replays",
+        ])
+        .expect("parse moderation/social/replay flags");
+        assert!(custom_cli.no_moderation);
+        assert_eq!(
+            custom_cli.moderation_config,
+            PathBuf::from("custom/moderation.toml")
+        );
+        assert_eq!(
+            custom_cli.moderation_data,
+            PathBuf::from("custom/moderation.json")
+        );
+        assert!(custom_cli.no_social);
+        assert_eq!(
+            custom_cli.social_config,
+            PathBuf::from("custom/social.toml")
+        );
+        assert_eq!(custom_cli.social_data, PathBuf::from("custom/social.json"));
+        assert!(custom_cli.no_replay);
+        assert_eq!(
+            custom_cli.replay_config,
+            PathBuf::from("custom/replay.toml")
+        );
+        assert_eq!(custom_cli.replay_data, PathBuf::from("custom/replays"));
+    }
+
+    #[test]
+    fn default_plugin_load_order_matches_full_plugin_sequence_with_example_before_lobby() {
         let mut order = Vec::new();
         ensure_default_plugin_load_order(&mut order);
+
+        assert_eq!(
+            order,
+            vec![
+                "a05777mc-auth",
+                "a05777mc-moderation",
+                "a05777mc-skins",
+                "a05777mc-replay",
+                "a05777mc-example-plugin",
+                "a05777mc-lobby",
+                "a05777mc-bedwars",
+                "a05777mc-bwaddons",
+                "a05777mc-duels",
+                "a05777mc-social",
+                "a05777mc-killtitle",
+                "a05777mc-owner-announcer",
+            ]
+        );
 
         let pos = |id: &str| {
             order
@@ -571,18 +732,11 @@ mod tests {
                 .position(|p| p == id)
                 .unwrap_or_else(|| panic!("missing {id} in default load_order"))
         };
-        let duels_pos = pos("a05777mc-duels");
-        for prereq in [
-            "a05777mc-auth",
-            "a05777mc-skins",
-            "a05777mc-bedwars",
-            "a05777mc-lobby",
-        ] {
-            assert!(
-                pos(prereq) < duels_pos,
-                "{prereq} must appear before a05777mc-duels in default load_order"
-            );
-        }
+        assert!(pos("a05777mc-example-plugin") < pos("a05777mc-lobby"));
+        assert!(pos("a05777mc-replay") < pos("a05777mc-duels"));
+        assert!(pos("a05777mc-lobby") < pos("a05777mc-duels"));
+        assert!(pos("a05777mc-bedwars") < pos("a05777mc-social"));
+        assert!(pos("a05777mc-duels") < pos("a05777mc-social"));
 
         // Non-empty explicit user load_order must be preserved verbatim.
         let mut custom = vec!["a05777mc-lobby".to_string()];

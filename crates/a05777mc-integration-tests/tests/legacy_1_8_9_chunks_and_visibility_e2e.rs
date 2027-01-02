@@ -1060,12 +1060,26 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
 
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let abs_lobby = repo.join("maps/bw_lobby").display().to_string();
-    let rewritten_lobby = lobby_raw.replace(
-        "world_dir = \"maps/bw_lobby\"",
-        &format!("world_dir = \"{abs_lobby}\""),
-    );
-    if !rewritten_lobby.contains(&abs_lobby) {
-        bail!("failed to rewrite world_dir in config/lobby.toml");
+    let abs_bw_lobby = repo.join("maps/bedwars_lobby").display().to_string();
+    let abs_duels_lobby = repo.join("maps/duels_lobby").display().to_string();
+    let rewritten_lobby = lobby_raw
+        .replace(
+            "world_dir = \"maps/bw_lobby\"",
+            &format!("world_dir = \"{abs_lobby}\""),
+        )
+        .replace(
+            "world_dir = \"maps/bedwars_lobby\"",
+            &format!("world_dir = \"{abs_bw_lobby}\""),
+        )
+        .replace(
+            "world_dir = \"maps/duels_lobby\"",
+            &format!("world_dir = \"{abs_duels_lobby}\""),
+        );
+    if !rewritten_lobby.contains(&abs_lobby)
+        || !rewritten_lobby.contains(&abs_bw_lobby)
+        || !rewritten_lobby.contains(&abs_duels_lobby)
+    {
+        bail!("failed to rewrite 3-tier lobby world_dir paths in config/lobby.toml");
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, rewritten_lobby)?;
@@ -1390,15 +1404,17 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
         sim_a.duplicate_objective_creates
     );
 
-    // 4. Leave arena back to `bw_lobby` -> verify double-Respawn bounce cleans arena & reloads
-    //    all 21 `bw_lobby` banners cleanly with 0 in-place overwrites!
+    // 4. Leave arena -> returns cleanly to `bedwars_lobby` (z ≈ 12.5) via double-Respawn bounce
+    //    with 0 floating arena leaks; then `/hub` returns to `bw_lobby` (0.5, 65.0, 0.5) and
+    //    cleanly reloads all 21 `bw_lobby` banners with 0 in-place overwrites!
+    let arena_npc_members_saved = sim_a.scoreboard_teams["_a05777mc_npcs"].clone();
     bw_api.leave_arena(snap_a.uuid)?;
     let (back_pos, mut back_pkts) = c_a
         .recv_until(Duration::from_secs(5), true, |pkt| {
             matches!(
                 pkt,
                 PlayClientbound::PlayerPositionAndLook { x, y, z, .. }
-                    if (*x - 0.5).abs() < 1.0 && (*y - 65.0).abs() < 1.0 && (*z - 0.5).abs() < 1.0
+                    if (*x - 0.5).abs() < 1.0 && (*y - 65.0).abs() < 1.0 && (*z - 12.5).abs() < 1.5
             )
             .then(|| pkt.clone())
         })
@@ -1407,6 +1423,11 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     back_pkts.extend(c_a.collect_for(Duration::from_millis(450), true).await?);
     sim_a.apply_all(&back_pkts);
 
+    assert_eq!(
+        handle.player_world(snap_a.uuid).as_deref(),
+        Some("bedwars_lobby"),
+        "leaving BedWars arena must return player to bedwars_lobby"
+    );
     let back_respawns: Vec<Dimension> = back_pkts
         .iter()
         .filter_map(|p| match p {
@@ -1417,12 +1438,63 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     assert_eq!(
         back_respawns,
         vec![Dimension::Nether, Dimension::Overworld],
-        "returning arena_sunspire -> bw_lobby on 1.8.9 must also emit cross-dimension Respawn bounce"
+        "returning arena_sunspire -> bedwars_lobby on 1.8.9 must also emit cross-dimension Respawn bounce"
+    );
+    assert!(
+        arena_npc_members_saved
+            .iter()
+            .all(|m| !sim_a.scoreboard_teams["_a05777mc_npcs"].contains(m)),
+        "arena NPCs must not leak into bedwars_lobby _a05777mc_npcs team"
+    );
+    assert_eq!(sim_a.in_place_overwrites, 0);
+    assert!(sim_a.duplicate_team_creates.is_empty());
+    assert!(sim_a.missing_team_updates.is_empty());
+    assert!(sim_a.duplicate_objective_creates.is_empty());
+
+    // Confirm bedwars_lobby teleport cleanly before running `/hub` back to MainHub (`bw_lobby`)
+    c_a.send_position_and_look(0.5, 65.0, 12.5, 180.0, 0.0, true)
+        .await?;
+    for _ in 0..4 {
+        let _ = drain_into_sim(&mut c_a, &mut sim_a, 52).await?;
+        c_a.send_player_on_ground(true).await?;
+    }
+
+    c_a.send_command("hub").await?;
+    let (hub_pos, mut hub_pkts) = c_a
+        .recv_until(Duration::from_secs(5), true, |pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::PlayerPositionAndLook { x, y, z, .. }
+                    if (*x - 0.5).abs() < 1.0 && (*y - 65.0).abs() < 1.0 && (*z - 0.5).abs() < 1.0
+            )
+            .then(|| pkt.clone())
+        })
+        .await?;
+    hub_pkts.push(hub_pos);
+    hub_pkts.extend(c_a.collect_for(Duration::from_millis(450), true).await?);
+    sim_a.apply_all(&hub_pkts);
+
+    assert_eq!(
+        handle.player_world(snap_a.uuid).as_deref(),
+        Some("bw_lobby"),
+        "/hub must return player to bw_lobby"
+    );
+    let hub_respawns: Vec<Dimension> = hub_pkts
+        .iter()
+        .filter_map(|p| match p {
+            PlayClientbound::Respawn { dimension, .. } => Some(*dimension),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        hub_respawns,
+        vec![Dimension::Nether, Dimension::Overworld],
+        "transferring bedwars_lobby -> bw_lobby via /hub on 1.8.9 must emit cross-dimension Respawn bounce"
     );
     assert_eq!(
         sim_a.tile_entities.values().filter(|&&a| a == 6).count(),
         21,
-        "returning to bw_lobby must cleanly reload all 21 bw_lobby Banner TileEntities"
+        "returning to bw_lobby via /hub must cleanly reload all 21 bw_lobby Banner TileEntities"
     );
     assert_eq!(sim_a.in_place_overwrites, 0);
     assert!(sim_a.duplicate_team_creates.is_empty());

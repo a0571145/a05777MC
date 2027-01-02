@@ -326,10 +326,9 @@ async fn receive_and_confirm_velocity(
                     saw_vel = true;
                 }
                 PlayClientbound::TransactionPing { id } => {
+                    client.send_transaction_pong(id).await?;
                     if saw_vel {
                         vel_tx_id = Some(id);
-                    } else {
-                        client.send_transaction_pong(id).await?;
                     }
                 }
                 PlayClientbound::KeepAlive { keep_alive_id } => {
@@ -339,9 +338,8 @@ async fn receive_and_confirm_velocity(
             }
         }
     }
-    let vel_tx_id = vel_tx_id
+    let _vel_tx_id = vel_tx_id
         .with_context(|| format!("[{label}] missing trailing TransactionPing after EntityVelocity"))?;
-    client.send_transaction_pong(vel_tx_id).await?;
     tokio::time::sleep(Duration::from_millis(40)).await;
     Ok(())
 }

@@ -1,21 +1,23 @@
 //! Single-arena runtime state machine, generator/phase progression, combat/bed-break,
 //! map-block protection, O(changes) rollback, and live sidebar/tablist rendering.
 
+pub use crate::shop::BEDWARS_SPECTATOR_TP_WINDOW_ID;
+
 use crate::shop::{
     build_shop_categories_localized, check_permanent_gear_guard, consume_currency,
     count_currency_with_cursor, deliver_paid_shop_item, enchant_player_swords,
-    equip_team_armor_with_prot, execute_approved_shop_purchase, give_currency_chunks,
-    grant_spawn_kit_with_upgrades, is_category_tab_slot, is_locked_bedwars_item,
-    open_quick_buy_editor_gui_state, open_shop_gui, play_shop_feedback_sound, update_shop_gui,
-    validate_shop_purchase_def, OpenShopView, PlayerGearState, QUICK_BUY_EDITOR_WINDOW_ID,
-    SHOP_WINDOW_ID, UPGRADES_WINDOW_ID,
+    equip_spectator_hotbar, equip_team_armor_with_prot, execute_approved_shop_purchase,
+    give_currency_chunks, grant_spawn_kit_with_upgrades, is_category_tab_slot,
+    is_locked_bedwars_item, open_quick_buy_editor_gui_state, open_shop_gui,
+    play_shop_feedback_sound, update_shop_gui, validate_shop_purchase_def, OpenShopView,
+    PlayerGearState, QUICK_BUY_EDITOR_WINDOW_ID, SHOP_WINDOW_ID, UPGRADES_WINDOW_ID,
 };
 use crate::special_items::{
-    absorb_water_around_positions, block_overlaps_any_player, detonate_explosion_v2,
+    absorb_water_around_tracked, block_overlaps_any_player, detonate_explosion_v2_tracked,
     is_solid_collision, look_vector, plan_popup_tower_blocks, point_in_expanded_player_aabb,
-    tick_bridge_eggs_v2, ActiveArenaMob, ActiveBedbugSnowball, ActiveBridgeEgg, ActiveDragon,
-    ActiveEnderPearl, ActiveFireball, ActivePopupTower, ActiveTntFuse, ArenaBlockTracker,
-    ArenaMobKind, ExplosionKind,
+    tick_bridge_eggs_v2_tracked, ActiveArenaMob, ActiveBedbugSnowball, ActiveBridgeEgg,
+    ActiveDragon, ActiveEnderPearl, ActiveFireball, ActivePopupTower, ActiveTntFuse,
+    ArenaBlockTracker, ArenaMobKind, ExplosionKind,
 };
 use crate::stats::FileStatsStorage;
 use crate::upgrades::{
@@ -35,7 +37,9 @@ use a05777mc_bedwars_api::{
     ScoreboardProvider, ShopCategoryProvider, ShopItemDef, SpecialItemHandler, SpecialItemKind,
     StatsStorageBackend, TeamColor, TeamSnapshot, TeamUpgradeHandler,
 };
-use a05777mc_plugin::{DamageCause, ServerHandle};
+use a05777mc_plugin::{
+    DamageCause, ReplayApi, ReplayParticipantSeed, ServerHandle, ServiceRegistry, SocialApi,
+};
 use a05777mc_types::{
     BlockPos, BlockState, ChatColor, ChatComponent, Direction, EntityId, GameMode, HologramSpec,
     ItemStack, Location, NpcSpec, ServerLanguage,
@@ -68,6 +72,7 @@ pub struct ExtensionHooks {
     pub scoreboard_provider: Option<Arc<dyn ScoreboardProvider>>,
     pub placeholder_providers: Vec<Arc<dyn PlaceholderProvider>>,
     pub party_hook: Option<Arc<dyn PartyHook>>,
+    pub services: Option<Arc<ServiceRegistry>>,
     pub stats_storage: Arc<dyn StatsStorageBackend>,
     pub stats_io_lock: Mutex<()>,
 }
@@ -86,9 +91,24 @@ impl ExtensionHooks {
             scoreboard_provider: None,
             placeholder_providers: Vec::new(),
             party_hook: None,
+            services: None,
             stats_storage: default_storage as Arc<dyn StatsStorageBackend>,
             stats_io_lock: Mutex::new(()),
         }
+    }
+
+    /// Returns `true` if a [`ReplayApi`] service is registered in `services`.
+    pub fn has_replay_api(&self) -> bool {
+        self.services
+            .as_ref()
+            .is_some_and(|s| s.get::<Arc<dyn ReplayApi>>().is_some())
+    }
+
+    /// Returns the registered [`SocialApi`] service, if any.
+    pub fn social_api(&self) -> Option<Arc<dyn SocialApi>> {
+        self.services
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn SocialApi>>())
     }
 
     /// Atomically updates and saves stats for `uuid` across concurrent arenas.
@@ -331,9 +351,43 @@ pub enum DeferredEffect {
         clear_inv: bool,
         health: Option<(f32, i32)>,
         grant_kit: Option<(TeamColor, PlayerGearState, u8, u8)>,
+        equip_spectator_items: bool,
         arena_id: Option<ArenaId>,
         only_in_lobby_state: bool,
         seq: u64,
+    },
+    ReturnToLobby {
+        uuid: Uuid,
+        fallback_world: String,
+        fallback_location: Location,
+        seq: u64,
+    },
+    ReplayStart {
+        mode: String,
+        arena_world: String,
+        template_dir: String,
+        map_name: String,
+        participants: Vec<ReplayParticipantSeed>,
+    },
+    ReplayBlockChange {
+        arena_world: String,
+        pos: BlockPos,
+        old_state: BlockState,
+        new_state: BlockState,
+    },
+    ReplayCustomEvent {
+        arena_world: String,
+        kind: &'static str,
+        actor: Option<Uuid>,
+        target: Option<Uuid>,
+        detail: String,
+    },
+    ReplayFinish {
+        arena_world: String,
+        winner_summary: String,
+    },
+    ReplayAbort {
+        arena_world: String,
     },
     DamagePlayer {
         uuid: Uuid,
@@ -399,6 +453,9 @@ pub struct ArenaRuntime {
     started_solo_debug: bool,
     players: HashMap<Uuid, MatchPlayerState>,
     spectators: HashSet<Uuid>,
+    /// Active `(alive_viewer, permanent_spectator)` visibility-hidden pairs maintained so
+    /// Adventure-mode permanent spectators are completely invisible to alive players.
+    spectator_hidden_pairs: HashSet<(Uuid, Uuid)>,
     disconnected: HashMap<Uuid, DisconnectedPlayer>,
     teams: HashMap<TeamColor, TeamRuntime>,
     generators: Vec<DiamondEmeraldGenRuntime>,
@@ -422,6 +479,7 @@ pub struct ArenaRuntime {
     active_dragons: Vec<ActiveDragon>,
     forge_split_eids: HashMap<EntityId, (TeamColor, i8)>,
     last_shout_tick: HashMap<Uuid, u64>,
+    replay_recording_active: bool,
     transfer_epoch_bumps: Vec<Uuid>,
     pending_effects: Vec<DeferredEffect>,
 }
@@ -455,6 +513,7 @@ impl ArenaRuntime {
             started_solo_debug: false,
             players: HashMap::new(),
             spectators: HashSet::new(),
+            spectator_hidden_pairs: HashSet::new(),
             disconnected: HashMap::new(),
             teams: HashMap::new(),
             generators: Vec::new(),
@@ -478,8 +537,43 @@ impl ArenaRuntime {
             active_dragons: Vec::new(),
             forge_split_eids: HashMap::new(),
             last_shout_tick: HashMap::new(),
+            replay_recording_active: false,
             transfer_epoch_bumps: Vec::new(),
             pending_effects: Vec::new(),
+        }
+    }
+
+    fn push_replay_block_change(
+        &mut self,
+        pos: BlockPos,
+        old_state: BlockState,
+        new_state: BlockState,
+    ) {
+        if self.replay_recording_active && old_state != new_state {
+            self.pending_effects.push(DeferredEffect::ReplayBlockChange {
+                arena_world: self.config.world_name.clone(),
+                pos,
+                old_state,
+                new_state,
+            });
+        }
+    }
+
+    fn push_replay_custom_event(
+        &mut self,
+        kind: &'static str,
+        actor: Option<Uuid>,
+        target: Option<Uuid>,
+        detail: impl Into<String>,
+    ) {
+        if self.replay_recording_active {
+            self.pending_effects.push(DeferredEffect::ReplayCustomEvent {
+                arena_world: self.config.world_name.clone(),
+                kind,
+                actor,
+                target,
+                detail: detail.into(),
+            });
         }
     }
 
@@ -648,6 +742,8 @@ impl ArenaRuntime {
         self.players.shrink_to(0);
         self.spectators.clear();
         self.spectators.shrink_to(0);
+        self.spectator_hidden_pairs.clear();
+        self.spectator_hidden_pairs.shrink_to(0);
         self.disconnected.clear();
         self.disconnected.shrink_to(0);
         self.teams.shrink_to(0);
@@ -1053,6 +1149,82 @@ impl ArenaRuntime {
             || self.players.get(&uuid).is_some_and(|p| p.spectator)
     }
 
+    /// Hides a permanent soft-spectator from every non-permanent-spectator participant in this arena.
+    fn hide_spectator_from_alive_players(&mut self, spectator: Uuid, server: &dyn ServerHandle) {
+        let viewers: Vec<Uuid> = self
+            .players
+            .values()
+            .filter(|p| p.uuid != spectator && !p.spectator)
+            .map(|p| p.uuid)
+            .collect();
+        for viewer in viewers {
+            if self.spectator_hidden_pairs.insert((viewer, spectator)) {
+                let _ = server.set_player_hidden(viewer, spectator, true);
+            }
+        }
+    }
+
+    /// Hides every permanent soft-spectator in this arena from `viewer` (e.g. on join/start/respawn).
+    fn hide_all_permanent_spectators_from(&mut self, viewer: Uuid, server: &dyn ServerHandle) {
+        let specs: Vec<Uuid> = self
+            .spectators
+            .iter()
+            .copied()
+            .chain(
+                self.players
+                    .values()
+                    .filter(|p| p.spectator)
+                    .map(|p| p.uuid),
+            )
+            .filter(|&s| s != viewer)
+            .collect();
+        for spec in specs {
+            if self.spectator_hidden_pairs.insert((viewer, spec)) {
+                let _ = server.set_player_hidden(viewer, spec, true);
+            }
+        }
+    }
+
+    /// Reveals previously hidden permanent spectators to `viewer` when `viewer` becomes a permanent spectator.
+    fn unhide_spectators_for_viewer(&mut self, viewer: Uuid, server: &dyn ServerHandle) {
+        let mut to_unhide = Vec::new();
+        self.spectator_hidden_pairs.retain(|&(v, t)| {
+            if v == viewer {
+                to_unhide.push(t);
+                false
+            } else {
+                true
+            }
+        });
+        for target in to_unhide {
+            let _ = server.set_player_hidden(viewer, target, false);
+        }
+    }
+
+    /// Restores every BedWars-managed hidden-player visibility pair involving `uuid`.
+    fn clear_hidden_pairs_for(&mut self, uuid: Uuid, server: &dyn ServerHandle) {
+        let mut to_unhide = Vec::new();
+        self.spectator_hidden_pairs.retain(|&(v, t)| {
+            if v == uuid || t == uuid {
+                to_unhide.push((v, t));
+                false
+            } else {
+                true
+            }
+        });
+        for (viewer, target) in to_unhide {
+            let _ = server.set_player_hidden(viewer, target, false);
+        }
+    }
+
+    /// Restores every BedWars-managed hidden-player visibility pair in this arena (used on reset).
+    fn clear_all_hidden_pairs(&mut self, server: &dyn ServerHandle) {
+        let pairs: Vec<(Uuid, Uuid)> = self.spectator_hidden_pairs.drain().collect();
+        for (viewer, target) in pairs {
+            let _ = server.set_player_hidden(viewer, target, false);
+        }
+    }
+
     /// Returns `(team_color, spawn, forge)` for every configured team.
     pub fn team_spawns_and_forges(&self) -> Vec<(TeamColor, Location, Location)> {
         self.config
@@ -1092,9 +1264,11 @@ impl ArenaRuntime {
         }
     }
 
-    /// Validates join eligibility and prepares the arena world before firing `BedwarsPlayerJoinArenaEvent`.
-    pub fn prepare_join(
+    /// Validates join eligibility for `slots_needed` player(s) and prepares the arena world
+    /// before firing `BedwarsPlayerJoinArenaEvent`.
+    pub fn prepare_join_slots(
         &mut self,
+        slots_needed: usize,
         config_root: &Path,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
@@ -1109,13 +1283,41 @@ impl ArenaRuntime {
             }
             anyhow::bail!("地图 '{}' 当前不可加入（状态：{:?}）", self.config.id, self.state);
         }
-        if self.players.len() >= self.config.max_players {
+        let needed = slots_needed.max(1);
+        if self.players.len() + needed > self.config.max_players {
+            if needed > 1 {
+                if lang.is_en() {
+                    anyhow::bail!(
+                        "Arena '{}' does not have enough space for your party (needs {needed} slots)",
+                        self.config.id
+                    );
+                }
+                anyhow::bail!(
+                    "地图 '{}' 剩余空位不足以容纳全队（需要 {needed} 个空位）",
+                    self.config.id
+                );
+            }
             if lang.is_en() {
                 anyhow::bail!("Arena '{}' is full", self.config.id);
             }
             anyhow::bail!("地图 '{}' 人数已满", self.config.id);
         }
         self.ensure_world_ready(config_root, server)
+    }
+
+    /// Returns `true` if this arena is joinable and has room for `slots_needed` additional players.
+    pub fn has_capacity_for(&self, slots_needed: usize) -> bool {
+        matches!(self.state, ArenaState::Waiting | ArenaState::Starting)
+            && self.players.len() + slots_needed <= self.config.max_players
+    }
+
+    /// Validates join eligibility and prepares the arena world before firing `BedwarsPlayerJoinArenaEvent`.
+    pub fn prepare_join(
+        &mut self,
+        config_root: &Path,
+        server: &dyn ServerHandle,
+    ) -> anyhow::Result<()> {
+        self.prepare_join_slots(1, config_root, server)
     }
 
     /// Commits `player_uuid` into the waiting/starting arena lobby after event approval.
@@ -1158,8 +1360,10 @@ impl ArenaRuntime {
 
         self.force_close_and_clear_inventory(player_uuid, server);
         clear_player_potion_effects(server, player_uuid);
+        server.set_player_flight(player_uuid, false, false);
         server.set_invisible(player_uuid, false);
         server.clear_player_ender_chest(player_uuid);
+        self.hide_all_permanent_spectators_from(player_uuid, server);
 
         self.idle_ticks = 0;
         self.players.insert(
@@ -1193,6 +1397,7 @@ impl ArenaRuntime {
             clear_inv: true,
             health: Some((20.0, 20)),
             grant_kit: None,
+            equip_spectator_items: false,
             arena_id: Some(self.config.id.clone()),
             only_in_lobby_state: true,
             seq: 0,
@@ -1303,35 +1508,264 @@ impl ArenaRuntime {
         self.ensure_world_ready(config_root, server)
     }
 
-    /// Adds `player_uuid` as a spectator in this arena.
-    pub fn join_spectator(
+    /// Adds `player_uuid` as a spectator in this arena, optionally spawning directly at `custom_spawn`.
+    pub fn join_spectator_at(
         &mut self,
         player_uuid: Uuid,
+        custom_spawn: Option<Location>,
         config_root: &Path,
         server: &dyn ServerHandle,
     ) -> anyhow::Result<()> {
         self.prepare_spectator(player_uuid, config_root, server)?;
-        let spawn = self.spectator_spawn_location();
+        let spawn = custom_spawn.unwrap_or_else(|| self.spectator_spawn_location());
         self.force_close_and_clear_inventory(player_uuid, server);
         clear_player_potion_effects(server, player_uuid);
-        server.set_invisible(player_uuid, false);
         self.idle_ticks = 0;
         self.spectators.insert(player_uuid);
+        // Hide the permanent soft-spectator from every alive player BEFORE world transfer
+        // so alive fighters never see a 1-frame visible flash when the spectator arrives!
+        self.hide_spectator_from_alive_players(player_uuid, server);
         self.mark_membership_dirty();
         self.refresh_tablist(server);
         self.pending_effects.push(DeferredEffect::TransferWorld {
             uuid: player_uuid,
             world: self.config.world_name.clone(),
             location: spawn,
-            gamemode: Some(GameMode::Spectator),
+            gamemode: Some(GameMode::Adventure),
             clear_inv: true,
-            health: None,
+            health: Some((20.0, 20)),
             grant_kit: None,
+            equip_spectator_items: true,
             arena_id: Some(self.config.id.clone()),
             only_in_lobby_state: false,
             seq: 0,
         });
         Ok(())
+    }
+
+    /// Adds `player_uuid` as a spectator in this arena at the arena's spectator spawn.
+    pub fn join_spectator(
+        &mut self,
+        player_uuid: Uuid,
+        config_root: &Path,
+        server: &dyn ServerHandle,
+    ) -> anyhow::Result<()> {
+        self.join_spectator_at(player_uuid, None, config_root, server)
+    }
+
+    /// Returns sorted usernames of all currently alive players in this arena.
+    pub fn alive_player_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .players
+            .values()
+            .filter(|p| p.alive && !p.spectator)
+            .map(|p| p.username.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Returns the live arena location of an alive player in this arena, if online in the arena world.
+    pub fn alive_player_location(
+        &self,
+        target_uuid: Uuid,
+        server: &dyn ServerHandle,
+    ) -> Option<Location> {
+        let p = self.players.get(&target_uuid)?;
+        if !p.alive || p.spectator {
+            return None;
+        }
+        let snap = server.get_player(target_uuid)?;
+        if snap.world != self.config.world_name {
+            return None;
+        }
+        Some(snap.location)
+    }
+
+    /// Opens the BedWars Spectator Teleporter Chest GUI (`window_id = 4`) listing every alive player.
+    pub fn open_spectator_teleporter(
+        &mut self,
+        spectator_uuid: Uuid,
+        server: &dyn ServerHandle,
+    ) -> anyhow::Result<()> {
+        let lang = server.language();
+        if !self.is_spectator(spectator_uuid) {
+            anyhow::bail!(
+                "{}",
+                lang.tr("只有观战者才能打开观战传送菜单", "Only spectators can open the teleporter menu.")
+            );
+        }
+        let mut alive: Vec<(Uuid, String, Option<TeamColor>)> = self
+            .players
+            .values()
+            .filter(|p| p.alive && !p.spectator)
+            .map(|p| (p.uuid, p.username.clone(), p.team))
+            .collect();
+        alive.sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)));
+
+        let rows = (alive.len().max(1).div_ceil(9)).clamp(3, 6) as u8;
+        let max_slots = usize::from(rows) * 9;
+        let mut items: Vec<(usize, ItemStack)> = Vec::with_capacity(alive.len().max(1));
+        let mut targets: Vec<(usize, Uuid)> = Vec::with_capacity(alive.len());
+
+        if alive.is_empty() {
+            items.push((
+                13,
+                ItemStack::new(166, 1, 0).with_display(
+                    lang.tr("§c暂无存活玩家", "§cNo Alive Players"),
+                    [lang.tr(
+                        "§7当前对局中没有可传送的存活玩家",
+                        "§7There are no alive players to teleport to.",
+                    )],
+                ),
+            ));
+        } else {
+            for (slot, (target_uuid, username, team_opt)) in
+                alive.into_iter().take(max_slots).enumerate()
+            {
+                let hp = server
+                    .get_player(target_uuid)
+                    .map(|s| s.health)
+                    .unwrap_or(20.0);
+                let display_name = match team_opt {
+                    Some(team) => format!(
+                        "{}[{}] {}",
+                        team.color_code(),
+                        team.localized_short_code(lang),
+                        username
+                    ),
+                    None => format!("§f{username}"),
+                };
+                let team_lore = match team_opt {
+                    Some(team) => {
+                        if lang.is_en() {
+                            format!(
+                                "§7Team: {}{} Team",
+                                team.color_code(),
+                                team.localized_display_name(lang)
+                            )
+                        } else {
+                            format!("§7队伍：{}{}", team.color_code(), team.display_name())
+                        }
+                    }
+                    None => lang.tr("§7队伍：无", "§7Team: None").to_string(),
+                };
+                let hp_lore = if lang.is_en() {
+                    format!("§7Health: §c{hp:.1} §4❤")
+                } else {
+                    format!("§7生命值：§c{hp:.1} §4❤")
+                };
+                let click_lore = lang
+                    .tr("§e点击传送至该玩家", "§eClick to teleport!")
+                    .to_string();
+                let skull = ItemStack::new(397, 1, 3)
+                    .with_display(display_name, [team_lore, hp_lore, click_lore]);
+                items.push((slot, skull));
+                targets.push((slot, target_uuid));
+            }
+        }
+
+        let title = ChatComponent::from_legacy_str(lang.tr(
+            "§8传送观战玩家",
+            "§8Teleport to Player",
+        ));
+        server.open_chest_gui(
+            spectator_uuid,
+            BEDWARS_SPECTATOR_TP_WINDOW_ID,
+            title,
+            rows,
+            items,
+        );
+        self.open_guis
+            .insert(spectator_uuid, OpenShopView::SpectatorTeleporter { targets });
+        Ok(())
+    }
+
+    /// Teleports a spectator directly near an alive target player in this arena.
+    pub fn teleport_spectator_to_player(
+        &mut self,
+        spectator_uuid: Uuid,
+        target_uuid: Uuid,
+        server: &dyn ServerHandle,
+    ) -> anyhow::Result<()> {
+        let lang = server.language();
+        if !self.is_spectator(spectator_uuid) {
+            anyhow::bail!(
+                "{}",
+                lang.tr("只有观战者才能传送观战玩家", "Only spectators can teleport to players.")
+            );
+        }
+        let Some(target) = self.players.get(&target_uuid).cloned() else {
+            anyhow::bail!(
+                "{}",
+                lang.tr("目标玩家不在当前对局中", "Target player is not in this match.")
+            );
+        };
+        if !target.alive || target.spectator {
+            if lang.is_en() {
+                anyhow::bail!("Player '{}' is not currently alive.", target.username);
+            }
+            anyhow::bail!("玩家 '{}' 当前未处于存活状态", target.username);
+        }
+        let Some(snap) = server.get_player(target_uuid) else {
+            if lang.is_en() {
+                anyhow::bail!("Player '{}' is offline.", target.username);
+            }
+            anyhow::bail!("玩家 '{}' 已离线", target.username);
+        };
+        if snap.world != self.config.world_name {
+            if lang.is_en() {
+                anyhow::bail!("Player '{}' is not currently in this arena world.", target.username);
+            }
+            anyhow::bail!("玩家 '{}' 当前不在该竞技场世界中", target.username);
+        }
+        let dest = Location::new(
+            snap.location.x,
+            snap.location.y + 1.0,
+            snap.location.z,
+            snap.location.yaw,
+            snap.location.pitch,
+            false,
+        );
+        server.anticheat_movement_exempt_ticks(spectator_uuid, 20);
+        let _ = server.teleport_player(spectator_uuid, dest);
+        let color = target.team.map(|t| t.color_code()).unwrap_or("§f");
+        let msg = if lang.is_en() {
+            format!("§aTeleported to {color}{}§a!", target.username)
+        } else {
+            format!("§a已传送至玩家 {color}{}§a！", target.username)
+        };
+        let _ = server.send_message(spectator_uuid, ChatComponent::from_legacy_str(&msg));
+        Ok(())
+    }
+
+    /// Teleports a spectator directly near an alive target player matched case-insensitively by username.
+    pub fn teleport_spectator_to_name(
+        &mut self,
+        spectator_uuid: Uuid,
+        target_name: &str,
+        server: &dyn ServerHandle,
+    ) -> anyhow::Result<()> {
+        let lang = server.language();
+        if !self.is_spectator(spectator_uuid) {
+            anyhow::bail!(
+                "{}",
+                lang.tr("只有观战者才能传送观战玩家", "Only spectators can teleport to players.")
+            );
+        }
+        let target_uuid = self
+            .players
+            .values()
+            .find(|p| p.alive && !p.spectator && p.username.eq_ignore_ascii_case(target_name))
+            .map(|p| p.uuid)
+            .ok_or_else(|| {
+                if lang.is_en() {
+                    anyhow::anyhow!("No alive player named '{target_name}' found in this arena.")
+                } else {
+                    anyhow::anyhow!("当前对局中未找到存活的玩家 '{target_name}'")
+                }
+            })?;
+        self.teleport_spectator_to_player(spectator_uuid, target_uuid, server)
     }
 
     /// Marks `pos` as a plugin/player-placed block so players can break it and reset cleans it up.
@@ -1504,6 +1938,7 @@ impl ArenaRuntime {
                 OpenShopView::ItemShop { .. } => SHOP_WINDOW_ID,
                 OpenShopView::UpgradesShop => UPGRADES_WINDOW_ID,
                 OpenShopView::QuickBuyEditor { .. } => QUICK_BUY_EDITOR_WINDOW_ID,
+                OpenShopView::SpectatorTeleporter { .. } => BEDWARS_SPECTATOR_TP_WINDOW_ID,
             };
             server.close_window(player_uuid, wid);
         }
@@ -1610,6 +2045,30 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) {
+        self.leave_player_internal(player_uuid, is_disconnect, !is_disconnect, global, hooks, server);
+    }
+
+    /// Removes `player_uuid` from the arena without queueing a return-to-lobby transfer
+    /// (used for unmanaged external world departures where the player has already left the world).
+    pub fn leave_player_without_transfer(
+        &mut self,
+        player_uuid: Uuid,
+        global: &BedwarsGlobalConfig,
+        hooks: &Arc<RwLock<ExtensionHooks>>,
+        server: &dyn ServerHandle,
+    ) {
+        self.leave_player_internal(player_uuid, false, false, global, hooks, server);
+    }
+
+    fn leave_player_internal(
+        &mut self,
+        player_uuid: Uuid,
+        is_disconnect: bool,
+        send_to_lobby: bool,
+        global: &BedwarsGlobalConfig,
+        hooks: &Arc<RwLock<ExtensionHooks>>,
+        server: &dyn ServerHandle,
+    ) {
         self.clear_player_pearls(player_uuid, server);
         self.last_rendered_sidebar.lock().remove(&player_uuid);
         if self.spectators.remove(&player_uuid) && !self.players.contains_key(&player_uuid) {
@@ -1629,10 +2088,12 @@ impl ArenaRuntime {
             if !name.is_empty() {
                 self.remove_player_tablist_entries(player_uuid, &name, None, server);
             }
+            self.clear_hidden_pairs_for(player_uuid, server);
             clear_player_potion_effects(server, player_uuid);
+            server.set_player_flight(player_uuid, false, false);
             server.set_invisible(player_uuid, false);
             server.clear_sidebar_scoreboard(player_uuid);
-            if !is_disconnect {
+            if send_to_lobby {
                 self.queue_send_to_lobby(player_uuid, global, server);
             }
             return;
@@ -1700,6 +2161,12 @@ impl ArenaRuntime {
                             cause: KillCause::Disconnect,
                             is_final_kill: is_final_quit,
                         }));
+                    self.push_replay_custom_event(
+                        if is_final_quit { "final_kill" } else { "kill" },
+                        Some(kid),
+                        Some(player_uuid),
+                        "Disconnect",
+                    );
                     let msg = format_death_message(
                         &player.username,
                         victim_team,
@@ -1744,7 +2211,9 @@ impl ArenaRuntime {
                         player.team,
                         server,
                     );
+                    self.clear_hidden_pairs_for(player_uuid, server);
                     clear_player_potion_effects(server, player_uuid);
+                    server.set_player_flight(player_uuid, false, false);
                     server.set_invisible(player_uuid, false);
                     self.disconnected.insert(
                         player_uuid,
@@ -1782,11 +2251,13 @@ impl ArenaRuntime {
         ));
 
         self.remove_player_tablist_entries(player_uuid, &player.username, player.team, server);
+        self.clear_hidden_pairs_for(player_uuid, server);
         clear_player_potion_effects(server, player_uuid);
+        server.set_player_flight(player_uuid, false, false);
         server.set_invisible(player_uuid, false);
         server.clear_sidebar_scoreboard(player_uuid);
         server.clear_player_ender_chest(player_uuid);
-        if !is_disconnect {
+        if send_to_lobby {
             self.queue_send_to_lobby(player_uuid, global, server);
         }
 
@@ -1908,7 +2379,9 @@ impl ArenaRuntime {
 
         self.force_close_and_clear_inventory(player_uuid, server);
         clear_player_potion_effects(server, player_uuid);
+        server.set_player_flight(player_uuid, false, false);
         server.set_invisible(player_uuid, false);
+        self.hide_all_permanent_spectators_from(player_uuid, server);
 
         self.idle_ticks = 0;
         self.players.insert(
@@ -1958,6 +2431,7 @@ impl ArenaRuntime {
             clear_inv: true,
             health: Some((20.0, 20)),
             grant_kit: None,
+            equip_spectator_items: false,
             arena_id: Some(self.config.id.clone()),
             only_in_lobby_state: false,
             seq: 0,
@@ -2038,6 +2512,12 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) {
+        if self.replay_recording_active {
+            self.replay_recording_active = false;
+            self.pending_effects.push(DeferredEffect::ReplayAbort {
+                arena_world: self.config.world_name.clone(),
+            });
+        }
         if self.state == ArenaState::Playing {
             self.finish_match(None, global, hooks, server);
         }
@@ -2063,8 +2543,52 @@ impl ArenaRuntime {
         self.assign_teams_party_aware(hooks);
         self.mark_membership_dirty();
 
-        let mut active_teams = Vec::new();
         let world = self.config.world_name.clone();
+        if hooks.read().has_replay_api() {
+            self.replay_recording_active = true;
+            let raw_dir = Path::new(&self.config.world_dir);
+            let template_dir = if raw_dir.is_absolute() {
+                self.config.world_dir.clone()
+            } else {
+                let candidate = config_root.join(raw_dir);
+                if config_root != Path::new(".") && candidate.is_dir() {
+                    candidate.display().to_string()
+                } else {
+                    self.config.world_dir.clone()
+                }
+            };
+            let mut participant_seeds: Vec<ReplayParticipantSeed> = self
+                .players
+                .values()
+                .map(|p| {
+                    let (skin_value, skin_signature) = match server.get_player_skin(p.uuid) {
+                        Some((val, sig)) => (Some(val), sig),
+                        None => (None, None),
+                    };
+                    ReplayParticipantSeed {
+                        uuid: p.uuid,
+                        username: p.username.clone(),
+                        team: p
+                            .team
+                            .map(|t| t.localized_display_name(ServerLanguage::En).to_string()),
+                        skin_value,
+                        skin_signature,
+                    }
+                })
+                .collect();
+            participant_seeds.sort_by(|a, b| a.username.cmp(&b.username).then(a.uuid.cmp(&b.uuid)));
+            self.pending_effects.push(DeferredEffect::ReplayStart {
+                mode: self.config.mode.as_str().to_string(),
+                arena_world: world.clone(),
+                template_dir,
+                map_name: self.config.display_name.clone(),
+                participants: participant_seeds,
+            });
+        } else {
+            self.replay_recording_active = false;
+        }
+
+        let mut active_teams = Vec::new();
         let team_colors: Vec<TeamColor> = self.teams.keys().copied().collect();
 
         for color in team_colors {
@@ -2073,6 +2597,7 @@ impl ArenaRuntime {
                 .values()
                 .filter(|p| p.team == Some(color))
                 .count();
+            let mut removed_bed: Option<((BlockPos, BlockState), (BlockPos, BlockState))> = None;
             if let Some(team) = self.teams.get_mut(&color) {
                 if member_count == 0 {
                     team.bed_alive = false;
@@ -2081,6 +2606,10 @@ impl ArenaRuntime {
                         .record_change(team.bed_foot, team.bed_foot_orig, false);
                     self.block_tracker
                         .record_change(team.bed_head, team.bed_head_orig, false);
+                    removed_bed = Some((
+                        (team.bed_foot, team.bed_foot_orig),
+                        (team.bed_head, team.bed_head_orig),
+                    ));
                     server.set_blocks_batch(
                         &world,
                         &[
@@ -2093,6 +2622,10 @@ impl ArenaRuntime {
                     team.eliminated = false;
                     active_teams.push(color);
                 }
+            }
+            if let Some(((foot, foot_orig), (head, head_orig))) = removed_bed {
+                self.push_replay_block_change(foot, foot_orig, BlockState::AIR);
+                self.push_replay_block_change(head, head_orig, BlockState::AIR);
             }
         }
         active_teams.sort();
@@ -2113,6 +2646,8 @@ impl ArenaRuntime {
                 .map(|t| t.spawn)
                 .unwrap_or_else(|| self.config.waiting_lobby.to_location());
             self.force_close_and_clear_inventory(*pid, server);
+            server.set_player_flight(*pid, false, false);
+            self.hide_all_permanent_spectators_from(*pid, server);
             if server.player_world(*pid).as_deref() == Some(world.as_str()) {
                 self.transfer_epoch_bumps.push(*pid);
                 server.anticheat_exempt_ticks(*pid, 60);
@@ -2134,6 +2669,7 @@ impl ArenaRuntime {
                     clear_inv: true,
                     health: Some((20.0, 20)),
                     grant_kit: Some((team, gear, 0, 0)),
+                    equip_spectator_items: false,
                     arena_id: Some(self.config.id.clone()),
                     only_in_lobby_state: false,
                     seq: 0,
@@ -2185,7 +2721,10 @@ impl ArenaRuntime {
             return;
         }
 
-        let party_hook = hooks.read().party_hook.clone();
+        let (party_hook, social_api) = {
+            let g = hooks.read();
+            (g.party_hook.clone(), g.social_api())
+        };
         let mut unassigned: HashSet<Uuid> = self.players.keys().copied().collect();
         let mut groups: Vec<Vec<Uuid>> = Vec::new();
 
@@ -2200,12 +2739,18 @@ impl ArenaRuntime {
                 continue;
             }
             let mut group = vec![pid];
-            if let Some(ref hook) = party_hook {
-                if let Some(members) = hook.party_members(pid) {
-                    for member in members {
-                        if member != pid && unassigned.contains(&member) {
-                            group.push(member);
-                        }
+            let members_opt = party_hook
+                .as_ref()
+                .and_then(|hook| hook.party_members(pid))
+                .or_else(|| {
+                    social_api
+                        .as_ref()
+                        .and_then(|social| social.party_of(pid).map(|snap| snap.members))
+                });
+            if let Some(members) = members_opt {
+                for member in members {
+                    if member != pid && unassigned.contains(&member) {
+                        group.push(member);
                     }
                 }
             }
@@ -2388,9 +2933,11 @@ impl ArenaRuntime {
                 self.force_close_and_clear_inventory(pid, server);
                 self.transfer_epoch_bumps.push(pid);
                 server.anticheat_exempt_ticks(pid, 40);
+                server.set_player_flight(pid, false, false);
                 if server.get_player(pid).is_some_and(|p| p.invisible) {
                     server.set_invisible(pid, false);
                 }
+                self.hide_all_permanent_spectators_from(pid, server);
                 let _ = server.teleport_player(pid, spawn);
                 let _ = server.set_gamemode(pid, GameMode::Survival);
                 server.set_health(pid, 20.0, 20);
@@ -2432,7 +2979,7 @@ impl ArenaRuntime {
             ));
             let (protected_centers, bed_blocks) = self.protected_zones();
             let player_locs = self.alive_player_locations(&world, server);
-            tick_bridge_eggs_v2(
+            let placed = tick_bridge_eggs_v2_tracked(
                 &world,
                 &mut self.active_eggs,
                 bounds,
@@ -2442,6 +2989,9 @@ impl ArenaRuntime {
                 &mut self.block_tracker,
                 server,
             );
+            for (pos, old_state, new_state) in placed {
+                self.push_replay_block_change(pos, old_state, new_state);
+            }
         }
 
         // 6. Tick progressive Pop-Up Towers (3 blocks/tick)
@@ -2740,7 +3290,7 @@ impl ArenaRuntime {
 
         self.active_fireballs = remaining;
         for (center, owner, owner_team) in detonations {
-            let pending_dmg = detonate_explosion_v2(
+            let (pending_dmg, broken_blocks) = detonate_explosion_v2_tracked(
                 world,
                 center,
                 ExplosionKind::Fireball,
@@ -2750,6 +3300,9 @@ impl ArenaRuntime {
                 &arena_players,
                 server,
             );
+            for (pos, old_state) in broken_blocks {
+                self.push_replay_block_change(pos, old_state, BlockState::AIR);
+            }
             for (victim, amount, attacker, cause) in pending_dmg {
                 self.pending_effects.push(DeferredEffect::DamagePlayer {
                     uuid: victim,
@@ -2876,7 +3429,7 @@ impl ArenaRuntime {
 
         self.active_tnts = remaining;
         for (center, owner, owner_team) in detonated {
-            let pending_dmg = detonate_explosion_v2(
+            let (pending_dmg, broken_blocks) = detonate_explosion_v2_tracked(
                 world,
                 center,
                 ExplosionKind::Tnt,
@@ -2886,6 +3439,9 @@ impl ArenaRuntime {
                 &arena_players,
                 server,
             );
+            for (pos, old_state) in broken_blocks {
+                self.push_replay_block_change(pos, old_state, BlockState::AIR);
+            }
             for (victim, amount, attacker, cause) in pending_dmg {
                 self.pending_effects.push(DeferredEffect::DamagePlayer {
                     uuid: victim,
@@ -3073,6 +3629,7 @@ impl ArenaRuntime {
                     continue;
                 }
                 self.block_tracker.record_change(pos, existing, true);
+                self.push_replay_block_change(pos, existing, state);
                 batch.push((pos, state));
                 placed_positions.push(pos);
                 placed_this_tick += 1;
@@ -3133,6 +3690,7 @@ impl ArenaRuntime {
             let current = server.get_block_in(world, pos);
             if current.block_id() == 19 {
                 self.block_tracker.record_break(pos, current);
+                self.push_replay_block_change(pos, current, BlockState::AIR);
                 server.set_block_in(world, pos, BlockState::AIR);
                 let loc = Location::new(
                     f64::from(pos.x) + 0.5,
@@ -3149,8 +3707,10 @@ impl ArenaRuntime {
 
     fn tick_water_flow(&mut self, world: &str, server: &dyn ServerHandle) {
         let mut batch: Vec<(BlockPos, BlockState)> = Vec::new();
-        let mut processed = 0usize;
-        while processed < 16 {
+        let mut queued_in_wave: HashMap<BlockPos, u8> = HashMap::new();
+        let mut next_wave: Vec<(BlockPos, u8)> = Vec::new();
+        let wave_budget = self.pending_water_spread.len().min(16);
+        for _ in 0..wave_budget {
             let Some((pos, level)) = self.pending_water_spread.pop_front() else {
                 break;
             };
@@ -3158,7 +3718,6 @@ impl ArenaRuntime {
             if !matches!(cur.block_id(), 8 | 9) {
                 continue;
             }
-            processed += 1;
 
             // Downward flow (bounded by arena bounds & void_y)
             let below = pos.offset(Direction::Down);
@@ -3166,15 +3725,18 @@ impl ArenaRuntime {
             let below_is_water = matches!(below_state.block_id(), 8 | 9);
             let below_is_replaceable = below_state.is_air() || below_is_water;
             if below_state.is_air()
+                && !queued_in_wave.contains_key(&below)
                 && f64::from(below.y) >= self.config.void_y
                 && self.is_within_bounds(below)
                 && !self.is_in_protected_zone(below)
             {
                 self.block_tracker.record_change(below, below_state, false);
                 let falling = BlockState::new(8, 8);
+                self.push_replay_block_change(below, below_state, falling);
                 self.managed_water_blocks.insert(below, 8);
+                queued_in_wave.insert(below, 8);
                 batch.push((below, falling));
-                self.pending_water_spread.push_back((below, 0));
+                next_wave.push((below, 0));
             }
 
             // Horizontal spread (max 7 blocks) when resting on a solid block (or from source)
@@ -3190,6 +3752,12 @@ impl ArenaRuntime {
                     if !self.is_within_bounds(n) || self.is_in_protected_zone(n) {
                         continue;
                     }
+                    if queued_in_wave
+                        .get(&n)
+                        .is_some_and(|&existing_lvl| existing_lvl <= next_level)
+                    {
+                        continue;
+                    }
                     let existing = server.get_block_in(world, n);
                     let can_flow = existing.is_air()
                         || (existing.block_id() == 8
@@ -3198,9 +3766,11 @@ impl ArenaRuntime {
                     if can_flow {
                         self.block_tracker.record_change(n, existing, false);
                         let flow_state = BlockState::new(8, next_level);
+                        self.push_replay_block_change(n, existing, flow_state);
                         self.managed_water_blocks.insert(n, next_level);
+                        queued_in_wave.insert(n, next_level);
                         batch.push((n, flow_state));
-                        self.pending_water_spread.push_back((n, next_level));
+                        next_wave.push((n, next_level));
                     }
                 }
             }
@@ -3208,6 +3778,7 @@ impl ArenaRuntime {
         if !batch.is_empty() {
             server.set_blocks_batch(world, &batch);
         }
+        self.pending_water_spread.extend(next_wave);
     }
 
     fn drain_unfed_water(&mut self, world: &str, start: BlockPos, server: &dyn ServerHandle) {
@@ -3248,6 +3819,7 @@ impl ArenaRuntime {
             let cur = server.get_block_in(world, pos);
             if matches!(cur.block_id(), 8 | 9) {
                 self.block_tracker.record_break(pos, cur);
+                self.push_replay_block_change(pos, cur, BlockState::AIR);
                 batch.push((pos, BlockState::AIR));
             }
         }
@@ -3617,6 +4189,7 @@ impl ArenaRuntime {
             .collect();
 
         let mut broken_batch = Vec::new();
+        let mut replay_broken = Vec::new();
         let mut water_drain_origin: Option<BlockPos> = None;
         for dragon in &mut self.active_dragons {
             dragon.hit_cooldown.retain(|_, cd| {
@@ -3698,6 +4271,7 @@ impl ArenaRuntime {
                             let cur = server.get_block_in(world, bp);
                             if !cur.is_air() {
                                 self.block_tracker.record_break(bp, cur);
+                                replay_broken.push((bp, cur));
                                 broken_batch.push((bp, BlockState::AIR));
                             }
                             let removed_src = self.water_sources.remove(&bp);
@@ -3731,6 +4305,9 @@ impl ArenaRuntime {
         }
         if !broken_batch.is_empty() {
             server.set_blocks_batch(world, &broken_batch);
+        }
+        for (bp, cur) in replay_broken {
+            self.push_replay_block_change(bp, cur, BlockState::AIR);
         }
         if let Some(origin) = water_drain_origin {
             self.drain_unfed_water(world, origin, server);
@@ -3800,14 +4377,17 @@ impl ArenaRuntime {
         hooks: &Arc<RwLock<ExtensionHooks>>,
         server: &dyn ServerHandle,
     ) -> bool {
-        if self.state != ArenaState::Playing || self.spectators.contains(&attacker_uuid) {
+        if self.is_spectator(attacker_uuid) {
+            return true;
+        }
+        if self.state != ArenaState::Playing {
             return false;
         }
         let Some(attacker) = self.players.get(&attacker_uuid).cloned() else {
             return false;
         };
         if attacker.spectator || !attacker.alive {
-            return false;
+            return true;
         }
         let Some(att_snap) = server.get_player(attacker_uuid) else {
             return false;
@@ -4215,6 +4795,7 @@ impl ArenaRuntime {
             self.phase = GamePhase::BedDestruction;
             let world = self.config.world_name.clone();
             let mut batch = Vec::new();
+            let mut replay_beds = Vec::new();
             let mut destroyed_bed_teams = Vec::new();
             for team in self.teams.values_mut() {
                 if team.bed_alive {
@@ -4224,6 +4805,8 @@ impl ArenaRuntime {
                         .record_change(team.bed_foot, team.bed_foot_orig, false);
                     self.block_tracker
                         .record_change(team.bed_head, team.bed_head_orig, false);
+                    replay_beds.push((team.bed_foot, team.bed_foot_orig));
+                    replay_beds.push((team.bed_head, team.bed_head_orig));
                     batch.push((team.bed_foot, BlockState::AIR));
                     batch.push((team.bed_head, BlockState::AIR));
                 }
@@ -4231,6 +4814,12 @@ impl ArenaRuntime {
             destroyed_bed_teams.sort();
             if !batch.is_empty() {
                 server.set_blocks_batch(&world, &batch);
+            }
+            for (pos, orig) in replay_beds {
+                self.push_replay_block_change(pos, orig, BlockState::AIR);
+            }
+            if !destroyed_bed_teams.is_empty() {
+                self.push_replay_custom_event("bed_destruction", None, None, "all_beds_destroyed");
             }
             let fallback_loc = self.config.waiting_lobby.to_location();
             for pid in self.players.keys().chain(self.spectators.iter()) {
@@ -4980,9 +5569,16 @@ impl ArenaRuntime {
             });
         }
 
-        if self.block_tracker.is_player_placed(pos) {
+        if self.block_tracker.is_player_placed(pos) || self.water_sources.contains(&pos) {
             self.block_tracker.record_break(pos, previous_state);
             self.active_sponges.retain(|(p, _)| *p != pos);
+            self.push_replay_block_change(pos, previous_state, BlockState::AIR);
+            let removed_source = self.water_sources.remove(&pos);
+            let removed_managed = self.managed_water_blocks.remove(&pos).is_some();
+            if removed_source || removed_managed {
+                let world = self.config.world_name.clone();
+                self.drain_unfed_water(&world, pos, server);
+            }
             return BlockBreakPlan::AllowPlaced;
         }
 
@@ -5032,6 +5628,14 @@ impl ArenaRuntime {
         self.block_tracker.record_change(foot, foot_orig, false);
         self.block_tracker.record_change(head, head_orig, false);
         server.set_blocks_batch(&world, &[(foot, BlockState::AIR), (head, BlockState::AIR)]);
+        self.push_replay_block_change(foot, foot_orig, BlockState::AIR);
+        self.push_replay_block_change(head, head_orig, BlockState::AIR);
+        self.push_replay_custom_event(
+            "bed_break",
+            Some(player_uuid),
+            None,
+            bed_team.localized_display_name(ServerLanguage::En),
+        );
 
         if let Some(p_mut) = self.players.get_mut(&player_uuid) {
             p_mut.beds_broken += 1;
@@ -5196,6 +5800,7 @@ impl ArenaRuntime {
         }
 
         self.block_tracker.record_change(pos, prev, true);
+        self.push_replay_block_change(pos, prev, new_state);
         let removed_source = self.water_sources.remove(&pos);
         let removed_managed = self.managed_water_blocks.remove(&pos).is_some();
         if removed_source || removed_managed {
@@ -5290,10 +5895,11 @@ impl ArenaRuntime {
             }
             SpecialItemKind::Sponge => {
                 let absorbed =
-                    absorb_water_around_positions(&world, pos, &mut self.block_tracker, server);
-                for wpos in &absorbed {
-                    self.water_sources.remove(wpos);
-                    self.managed_water_blocks.remove(wpos);
+                    absorb_water_around_tracked(&world, pos, &mut self.block_tracker, server);
+                for &(wpos, old_water) in &absorbed {
+                    self.water_sources.remove(&wpos);
+                    self.managed_water_blocks.remove(&wpos);
+                    self.push_replay_block_change(wpos, old_water, BlockState::AIR);
                 }
                 let removed_self_src = self.water_sources.remove(&pos);
                 let removed_self_managed = self.managed_water_blocks.remove(&pos).is_some();
@@ -5303,6 +5909,7 @@ impl ArenaRuntime {
                 // Record AFTER absorption/draining so placing Sponge directly onto water still
                 // keeps `pos` marked as player-placed (breakable + rolled back on reset).
                 self.block_tracker.record_change(pos, prev_state, true);
+                self.push_replay_block_change(pos, prev_state, BlockState::new(19, 0));
                 let block_loc = Location::new(
                     f64::from(pos.x) + 0.5,
                     f64::from(pos.y) + 0.5,
@@ -5913,7 +6520,9 @@ impl ArenaRuntime {
             return true;
         }
         self.block_tracker.record_change(target_pos, existing, true);
-        server.set_block_in(&world, target_pos, BlockState::new(9, 0));
+        let water_source = BlockState::new(9, 0);
+        server.set_block_in(&world, target_pos, water_source);
+        self.push_replay_block_change(target_pos, existing, water_source);
         let target_loc = Location::new(
             f64::from(target_pos.x) + 0.5,
             f64::from(target_pos.y) + 0.5,
@@ -5983,6 +6592,7 @@ impl ArenaRuntime {
         let existing = server.get_block_in(&world, water_pos);
         self.block_tracker.record_break(water_pos, existing);
         server.set_block_in(&world, water_pos, BlockState::AIR);
+        self.push_replay_block_change(water_pos, existing, BlockState::AIR);
         self.water_sources.remove(&water_pos);
         self.managed_water_blocks.remove(&water_pos);
         self.drain_unfed_water(&world, water_pos, server);
@@ -6397,6 +7007,9 @@ impl ArenaRuntime {
         server: &dyn ServerHandle,
     ) -> InventoryClickPlan {
         if window_id == 0 {
+            if self.is_spectator(player_uuid) {
+                return InventoryClickPlan::Handled(true);
+            }
             if self.state == ArenaState::Playing
                 && (5..=8).contains(&slot)
                 && self
@@ -6407,6 +7020,27 @@ impl ArenaRuntime {
                 return InventoryClickPlan::Handled(true);
             }
             return InventoryClickPlan::Handled(false);
+        }
+
+        // Guard BedWars Spectator Teleporter GUI (`window_id == 4`): ALWAYS cancel clicks to
+        // prevent item theft, close window, and teleport spectator to the clicked alive player.
+        if window_id == BEDWARS_SPECTATOR_TP_WINDOW_ID {
+            let targets_opt = match self.open_guis.get(&player_uuid) {
+                Some(OpenShopView::SpectatorTeleporter { targets }) => Some(targets.clone()),
+                _ => None,
+            };
+            if let Some(targets) = targets_opt {
+                if self.is_spectator(player_uuid) && slot >= 0 && !matches!(mode, 3..=6) {
+                    if let Some(&(_, target_uuid)) =
+                        targets.iter().find(|&&(s, _)| s == slot as usize)
+                    {
+                        self.open_guis.remove(&player_uuid);
+                        server.close_window(player_uuid, BEDWARS_SPECTATOR_TP_WINDOW_ID);
+                        let _ = self.teleport_spectator_to_player(player_uuid, target_uuid, server);
+                    }
+                }
+            }
+            return InventoryClickPlan::Handled(true);
         }
 
         // Only treat the click as a BedWars shop/upgrade/quick-buy GUI when `window_id` matches
@@ -6422,11 +7056,11 @@ impl ArenaRuntime {
             )
         });
         let Some(view) = matched_gui_view else {
-            if self.state != ArenaState::Playing {
-                if matches!(window_id, 50 | 51) {
-                    return InventoryClickPlan::Handled(true);
-                }
+            if !matches!(window_id, 50 | 51) {
                 return InventoryClickPlan::Handled(false);
+            }
+            if self.state != ArenaState::Playing {
+                return InventoryClickPlan::Handled(true);
             }
             if self.spectators.contains(&player_uuid)
                 || self
@@ -7357,9 +7991,24 @@ impl ArenaRuntime {
         let spec_loc = self.spectator_spawn_location();
         self.transfer_epoch_bumps.push(victim_uuid);
         server.anticheat_exempt_ticks(victim_uuid, 40);
-        let _ = server.set_gamemode(victim_uuid, GameMode::Spectator);
-        let _ = server.teleport_player(victim_uuid, spec_loc);
-        server.set_health(victim_uuid, 20.0, 20);
+        if is_final_kill {
+            // Hypixel-style soft-spectator mode (`GameMode::Adventure` + flight + invisible +
+            // hidden from alive players) keeps the Compass & Red Bed hotbar visible and usable
+            // on vanilla 1.8.9–26.4 clients.
+            self.unhide_spectators_for_viewer(victim_uuid, server);
+            self.hide_spectator_from_alive_players(victim_uuid, server);
+            let _ = server.set_gamemode(victim_uuid, GameMode::Adventure);
+            server.set_player_flight(victim_uuid, true, true);
+            server.set_invisible(victim_uuid, true);
+            let _ = server.teleport_player(victim_uuid, spec_loc);
+            server.set_health(victim_uuid, 20.0, 20);
+            equip_spectator_hotbar(server, victim_uuid);
+        } else {
+            // Temporary 5s respawners stay in `GameMode::Spectator` (no hotbar needed).
+            let _ = server.set_gamemode(victim_uuid, GameMode::Spectator);
+            let _ = server.teleport_player(victim_uuid, spec_loc);
+            server.set_health(victim_uuid, 20.0, 20);
+        }
 
         let killer_name = killer_info.as_ref().map(|(_, n, _)| n.clone());
         let killer_team = killer_info.as_ref().and_then(|(_, _, t)| *t);
@@ -7376,6 +8025,12 @@ impl ArenaRuntime {
                 cause,
                 is_final_kill,
             }));
+        self.push_replay_custom_event(
+            if is_final_kill { "final_kill" } else { "kill" },
+            killer_info.as_ref().map(|(id, _, _)| *id),
+            Some(victim_uuid),
+            format!("{cause:?}"),
+        );
 
         let msg_text = format_death_message(
             &victim_prev.username,
@@ -7457,6 +8112,7 @@ impl ArenaRuntime {
 
         let world = self.config.world_name.clone();
         let mut destroy_bed_batch = Vec::new();
+        let mut replay_beds = Vec::new();
         let mut newly_eliminated = false;
         if let Some(team_rt) = self.teams.get_mut(&victim_team) {
             if team_rt.bed_alive {
@@ -7465,6 +8121,8 @@ impl ArenaRuntime {
                     .record_change(team_rt.bed_foot, team_rt.bed_foot_orig, false);
                 self.block_tracker
                     .record_change(team_rt.bed_head, team_rt.bed_head_orig, false);
+                replay_beds.push((team_rt.bed_foot, team_rt.bed_foot_orig));
+                replay_beds.push((team_rt.bed_head, team_rt.bed_head_orig));
                 destroy_bed_batch.push((team_rt.bed_foot, BlockState::AIR));
                 destroy_bed_batch.push((team_rt.bed_head, BlockState::AIR));
             }
@@ -7475,6 +8133,9 @@ impl ArenaRuntime {
         }
         if !destroy_bed_batch.is_empty() {
             server.set_blocks_batch(&world, &destroy_bed_batch);
+        }
+        for (pos, orig) in replay_beds {
+            self.push_replay_block_change(pos, orig, BlockState::AIR);
         }
         if !newly_eliminated {
             return false;
@@ -7534,6 +8195,12 @@ impl ArenaRuntime {
                 remaining_teams: remaining,
             },
         ));
+        self.push_replay_custom_event(
+            "team_eliminated",
+            None,
+            None,
+            victim_team.localized_display_name(ServerLanguage::En),
+        );
         true
     }
 
@@ -7680,6 +8347,30 @@ impl ArenaRuntime {
             });
         }
 
+        if self.replay_recording_active {
+            self.replay_recording_active = false;
+            let winner_summary = match winning_team {
+                Some(wt) => {
+                    let mut names: Vec<String> = winners
+                        .iter()
+                        .filter_map(|wid| self.players.get(wid).map(|p| p.username.clone()))
+                        .collect();
+                    names.sort();
+                    let team_label = wt.localized_display_name(ServerLanguage::En);
+                    if names.is_empty() {
+                        format!("{team_label} Team")
+                    } else {
+                        format!("{team_label} Team ({})", names.join(", "))
+                    }
+                }
+                None => "Draw".to_string(),
+            };
+            self.pending_effects.push(DeferredEffect::ReplayFinish {
+                arena_world: self.config.world_name.clone(),
+                winner_summary,
+            });
+        }
+
         self.pending_effects
             .push(DeferredEffect::GameEnd(BedwarsGameEndEvent {
                 arena_id: self.config.id.clone(),
@@ -7690,6 +8381,12 @@ impl ArenaRuntime {
     }
 
     fn perform_reset(&mut self, global: &BedwarsGlobalConfig, server: &dyn ServerHandle) {
+        if self.replay_recording_active {
+            self.replay_recording_active = false;
+            self.pending_effects.push(DeferredEffect::ReplayAbort {
+                arena_world: self.config.world_name.clone(),
+            });
+        }
         self.transition_state(ArenaState::Restarting);
 
         let all_players: Vec<(Uuid, Option<String>, Option<TeamColor>)> = self
@@ -7703,12 +8400,14 @@ impl ArenaRuntime {
                     .map(|u| (*u, server.get_player(*u).map(|s| s.username), None)),
             )
             .collect();
+        self.clear_all_hidden_pairs(server);
         for (pid, name_opt, team_opt) in all_players {
             self.force_close_and_clear_inventory(pid, server);
             if let Some(name) = name_opt {
                 self.remove_player_tablist_entries(pid, &name, team_opt, server);
             }
             clear_player_potion_effects(server, pid);
+            server.set_player_flight(pid, false, false);
             server.set_invisible(pid, false);
             server.clear_sidebar_scoreboard(pid);
             server.clear_player_ender_chest(pid);
@@ -7882,16 +8581,10 @@ impl ArenaRuntime {
         let location = server
             .world_spawn_location(&global.lobby_world)
             .unwrap_or_else(|| Location::new(0.5, 65.0, 0.5, 180.0, 0.0, true));
-        self.pending_effects.push(DeferredEffect::TransferWorld {
+        self.pending_effects.push(DeferredEffect::ReturnToLobby {
             uuid,
-            world: global.lobby_world.clone(),
-            location,
-            gamemode: Some(GameMode::Adventure),
-            clear_inv: true,
-            health: None,
-            grant_kit: None,
-            arena_id: None,
-            only_in_lobby_state: false,
+            fallback_world: global.lobby_world.clone(),
+            fallback_location: location,
             seq: 0,
         });
     }

@@ -69,6 +69,8 @@ fn minimal_lobby_config() -> LobbyConfig {
             pitch: 0.0,
         },
         npcs: Vec::new(),
+        bedwars_lobby: None,
+        duels_lobby: None,
         ..LobbyConfig::default()
     }
 }
@@ -2571,7 +2573,7 @@ async fn auth_e2e_bungeecord_forwarded_ip_and_english_locale() -> anyhow::Result
     assert_packets_no_cjk("en-register", &reg_en_pkts);
     assert!(api_b.is_authenticated(eng_uuid));
 
-    // Verify `/plugins` output in English mode contains `a05777MC Auth` and 0 CJK
+    // Verify `/plugins` output in English mode contains `Auth v` and 0 CJK
     eng.send_command("plugins").await?;
     let (plugins_reply, plugins_pkts) = eng
         .recv_until(Duration::from_secs(3), true, |pkt| match pkt {
@@ -2584,8 +2586,8 @@ async fn auth_e2e_bungeecord_forwarded_ip_and_english_locale() -> anyhow::Result
         })
         .await?;
     assert!(
-        plugins_reply.contains("a05777MC Auth"),
-        "English /plugins must show localized 'a05777MC Auth'; got: {plugins_reply}"
+        plugins_reply.contains("Auth v"),
+        "English /plugins must show canonical 'Auth v...'; got: {plugins_reply}"
     );
     assert!(!has_cjk(&plugins_reply), "/plugins contained CJK: {plugins_reply}");
     assert_packets_no_cjk("en-plugins", &plugins_pkts);

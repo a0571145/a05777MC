@@ -843,6 +843,9 @@ pub fn handle_play_packet(
                 *player.last_vy.lock() = 0.0;
                 *player.regen_ticks.lock() = 0;
                 player.hunger_drain_enabled.store(false, Ordering::Relaxed);
+                player.max_no_damage_ticks.store(20, Ordering::Relaxed);
+                player.zero_damage_melee.store(false, Ordering::Relaxed);
+                player.armor_durability_damage.store(false, Ordering::Relaxed);
                 *player.food_exhaustion.lock() = 0.0;
                 server.set_fire_ticks(player.profile.uuid, 0);
                 let _ = player.active_item_use.lock().take();
@@ -1080,6 +1083,10 @@ pub fn handle_play_packet(
                                 hide_particles: false,
                             });
                         }
+                        player.send(PlayClientbound::EntityMetadata {
+                            entity_id: player.entity_id,
+                            metadata: player.current_metadata(),
+                        });
 
                         if !client_clears_world {
                             for cpos in old_chunks {
@@ -1133,11 +1140,19 @@ pub fn handle_play_packet(
                             );
                         }
 
-                        // Refresh teleport grace right before sending `PlayerPositionAndLook` so
-                        // chunk unload/streaming duration does not drain the respawn grace window.
-                        server
+                        // Only re-arm if the teleport armed above was prematurely consumed or
+                        // expired; calling `on_player_teleport` unconditionally here sees
+                        // `dist_sq == 0` and would clobber the long-distance `max(20)` grace floor.
+                        if !server
                             .anticheat
-                            .on_player_teleport(player.profile.uuid, &cur_world, dest_loc);
+                            .has_pending_teleport(player.profile.uuid)
+                        {
+                            server.anticheat.on_player_teleport(
+                                player.profile.uuid,
+                                &cur_world,
+                                dest_loc,
+                            );
+                        }
                         player.send(PlayClientbound::PlayerPositionAndLook {
                             x: dest_loc.x,
                             y: dest_loc.y,
@@ -2006,6 +2021,157 @@ fn handle_use_entity(
         weakness_amp,
     });
 
+    // Opt-in Boxing zero-damage melee mode: full i-frames, cancellable PlayerDamageEvent(0.0),
+    // EntityStatus(2) + hurt sound + crit/sharpness FX, full 1.8.9 knockback, and attacker sprint
+    // slowdown — WITHOUT subtracting victim HP!
+    if victim.zero_damage_melee.load(Ordering::Relaxed) {
+        // Atomically claim the hurt invulnerability frame BEFORE firing `PlayerDamageEvent` so a
+        // concurrent second attacker (e.g. 2v2 Boxing) is rejected immediately while the first
+        // hit's event is in-flight. Restores `(prev_hrt, prev_last_damage)` cleanly on cancel/abort.
+        struct ZeroDamageHurtClaim<'a> {
+            victim: &'a ConnectedPlayer,
+            claimed_ticks: u8,
+            prev_hrt: u8,
+            prev_last_damage: f32,
+            committed: bool,
+        }
+        impl Drop for ZeroDamageHurtClaim<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let mut hurt = self.victim.hurt_state.lock();
+                    if hurt.last_damage == 0.0
+                        && (hurt.hurt_resistant_ticks == self.claimed_ticks
+                            || hurt.hurt_resistant_ticks > self.prev_hrt)
+                    {
+                        hurt.hurt_resistant_ticks = self.prev_hrt;
+                        hurt.last_damage = self.prev_last_damage;
+                    }
+                }
+            }
+        }
+
+        let max_ticks = victim.max_no_damage_ticks() as u8;
+        let half = max_ticks / 2;
+        let claimed = {
+            let mut hurt = victim.hurt_state.lock();
+            if hurt.hurt_resistant_ticks > half {
+                None
+            } else {
+                let prev = (hurt.hurt_resistant_ticks, hurt.last_damage);
+                hurt.hurt_resistant_ticks = max_ticks;
+                hurt.last_damage = 0.0;
+                Some(prev)
+            }
+        };
+        let Some((prev_hrt, prev_last_damage)) = claimed else {
+            if player.is_cooperative_teammate(&victim.profile.name) {
+                server.anticheat.clear_must_attack_slow(player.profile.uuid);
+            }
+            return;
+        };
+        let mut hurt_claim = ZeroDamageHurtClaim {
+            victim: &victim,
+            claimed_ticks: max_ticks,
+            prev_hrt,
+            prev_last_damage,
+            committed: false,
+        };
+
+        let vel_before = victim.velocity_seq.load(Ordering::Acquire);
+        let tp_before = victim.teleport_seq.load(Ordering::Acquire);
+        let mut dmg_ev = PlayerDamageEvent {
+            uuid: victim.profile.uuid,
+            attacker: Some(player.profile.uuid),
+            damage: 0.0,
+            cause: DamageCause::Melee,
+            cancelled: false,
+        };
+        server.events.fire(&mut dmg_ev);
+        if dmg_ev.cancelled
+            || victim.is_dead.load(Ordering::Acquire)
+            || player.is_dead.load(Ordering::Acquire)
+            || *player.world.read() != attacker_world
+            || *victim.world.read() != attacker_world
+        {
+            server.anticheat.clear_must_attack_slow(player.profile.uuid);
+            return;
+        }
+        let victim_immune = {
+            let vst = victim.state.read();
+            matches!(vst.gamemode, GameMode::Creative | GameMode::Spectator)
+                || vst.abilities.invulnerable
+        };
+        if victim_immune {
+            server.anticheat.clear_must_attack_slow(player.profile.uuid);
+            return;
+        }
+        hurt_claim.committed = true;
+        drop(hurt_claim);
+        let post_max = victim.max_no_damage_ticks() as u8;
+        if post_max != max_ticks {
+            let mut hurt = victim.hurt_state.lock();
+            if hurt.hurt_resistant_ticks == max_ticks && hurt.last_damage == 0.0 {
+                hurt.hurt_resistant_ticks = post_max;
+            }
+        }
+        if attack.is_crit {
+            server.broadcast_world(
+                &attacker_world,
+                PlayClientbound::Animation {
+                    entity_id: victim.entity_id,
+                    animation: 4,
+                },
+            );
+        }
+        if attack.sharpness_level > 0 {
+            server.broadcast_world(
+                &attacker_world,
+                PlayClientbound::Animation {
+                    entity_id: victim.entity_id,
+                    animation: 5,
+                },
+            );
+        }
+        server.broadcast_world(
+            &attacker_world,
+            PlayClientbound::EntityStatus {
+                entity_id: victim.entity_id,
+                status: 2,
+            },
+        );
+        let hurt_pitch = rand::thread_rng().gen_range(0.85_f32..=1.15_f32);
+        server.play_sound_world(
+            &attacker_world,
+            "game.player.hurt",
+            victim_loc,
+            1.0,
+            hurt_pitch,
+        );
+        if !victim.is_dead.load(Ordering::Acquire)
+            && victim.teleport_seq.load(Ordering::Acquire) == tp_before
+            && victim.velocity_seq.load(Ordering::Acquire) == vel_before
+        {
+            let (kx, ky, kz) = combat::compute_melee_knockback(
+                attacker_loc,
+                victim_loc,
+                attack.knockback_level,
+                attacker_sprinting,
+            );
+            server.apply_velocity(victim.profile.uuid, kx, ky, kz);
+        }
+        if attacker_sprinting {
+            player.state.write().sprinting = false;
+            server.broadcast_world(
+                &attacker_world,
+                PlayClientbound::EntityMetadata {
+                    entity_id: player.entity_id,
+                    metadata: player.current_metadata(),
+                },
+            );
+        }
+        return;
+    }
+
     let victim_armor = {
         let vst = victim.state.read();
         [
@@ -2028,13 +2194,15 @@ fn handle_use_entity(
         return;
     }
 
-    // Read-only i-frame peek before firing PlayerDamageEvent so rejected hits during the 10-tick
+    // Read-only i-frame peek before firing PlayerDamageEvent so rejected hits during the
     // hurt invulnerability window do not trigger knockback, sprint reset, or plugin side-effects,
     // and Differential hits report their actual effective HP delta (avoiding false-lethal kills).
-    let (event_damage, prior_window_damage) = match combat::peek_hurt_frames(
+    let max_no_dmg = victim.max_no_damage_ticks();
+    let (event_damage, prior_window_damage) = match combat::peek_hurt_frames_with_max(
         &victim.hurt_state.lock(),
         reduced_damage,
         DamageCause::Melee,
+        max_no_dmg,
     ) {
         HurtFrameDecision::Rejected => {
             // On vanilla clients (`EntityOtherPlayerMP.attackEntityFrom` / `RemotePlayer.hurt`),
@@ -2086,13 +2254,15 @@ fn handle_use_entity(
     }
 
     let decision = {
+        let max_ticks = victim.max_no_damage_ticks();
+        let half = (max_ticks / 2) as u8;
         let mut hurt = victim.hurt_state.lock();
-        let eval_amount = if hurt.hurt_resistant_ticks > 10 {
+        let eval_amount = if hurt.hurt_resistant_ticks > half {
             dmg_ev.damage + prior_window_damage
         } else {
             dmg_ev.damage
         };
-        combat::evaluate_hurt_frames(&mut hurt, eval_amount, DamageCause::Melee)
+        combat::evaluate_hurt_frames_with_max(&mut hurt, eval_amount, DamageCause::Melee, max_ticks)
     };
     match decision {
         HurtFrameDecision::Rejected => {
@@ -2103,11 +2273,12 @@ fn handle_use_entity(
         }
         HurtFrameDecision::Differential { .. } => {
             // Higher hit inside i-frame window: apply differential damage only (no KB / hurt FX).
-            let died = server.apply_post_event_damage_with_decision(
+            let died = server.apply_post_event_damage_with_decision_ex(
                 &victim,
                 decision,
                 Some(player.profile.uuid),
                 DamageCause::Melee,
+                Some(attack.raw_damage),
             );
             server.add_food_exhaustion(player, 0.3);
             if attack.fire_aspect_level > 0
@@ -2176,11 +2347,12 @@ fn handle_use_entity(
         );
     }
 
-    let died = server.apply_post_event_damage_with_decision(
+    let died = server.apply_post_event_damage_with_decision_ex(
         &victim,
         decision,
         Some(player.profile.uuid),
         DamageCause::Melee,
+        Some(attack.raw_damage),
     );
     server.add_food_exhaustion(player, 0.3);
     if attack.fire_aspect_level > 0
@@ -3100,8 +3272,8 @@ fn handle_digging(
                         && shoot_ev.force.is_finite()
                         && shoot_ev.force > 0.0
                     {
-                        let (power_level, punch_level, has_infinity) =
-                            combat::bow_enchants(Some(&shoot_ev.bow));
+                        let (power_level, punch_level, flame, has_infinity) =
+                            combat::bow_enchants_full(Some(&shoot_ev.bow));
                         let infinite = gamemode == GameMode::Creative || has_infinity;
                         if infinite || consume_one_arrow(server, player, &world_name) {
                             let eye_h = if sneaking {
@@ -3140,6 +3312,7 @@ fn handle_digging(
                                 is_crit: shoot_ev.force >= 0.99,
                                 power_level,
                                 punch_level,
+                                flame,
                                 in_ground: false,
                                 in_ground_block: None,
                                 age_ticks: 0,
@@ -4318,6 +4491,751 @@ fn handle_flint_and_steel_use(
     }
 }
 
+/// Returns `Some(326)` for a water source block (`WATER (9)` or `FLOWING_WATER (8)` with `meta == 0`),
+/// `Some(327)` for a lava source block (`LAVA (11)` or `FLOWING_LAVA (10)` with `meta == 0`), or `None`.
+const fn liquid_source_bucket_item(state: BlockState) -> Option<i16> {
+    if state.metadata() != 0 {
+        return None;
+    }
+    match state.block_id() {
+        block::WATER | block::FLOWING_WATER => Some(326),
+        block::LAVA | block::FLOWING_LAVA => Some(327),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `state` is a non-source flowing liquid cell matching `is_water`.
+const fn is_matching_flowing_liquid(state: BlockState, is_water: bool) -> bool {
+    if state.metadata() == 0 {
+        return false;
+    }
+    if is_water {
+        state.block_id() == block::FLOWING_WATER
+    } else {
+        state.block_id() == block::FLOWING_LAVA
+    }
+}
+
+/// Returns `true` if `pos` has another matching liquid source adjacent to it (excluding `excluded_source`).
+fn has_other_adjacent_liquid_source(
+    world: &a05777mc_world::World,
+    pos: BlockPos,
+    excluded_source: BlockPos,
+    is_water: bool,
+) -> bool {
+    let expected_bucket = if is_water { 326 } else { 327 };
+    for dir in [
+        Direction::North,
+        Direction::South,
+        Direction::East,
+        Direction::West,
+        Direction::Up,
+    ] {
+        let nb = pos.offset(dir);
+        if nb == excluded_source || !(0..256).contains(&nb.y) {
+            continue;
+        }
+        if world
+            .get_block_if_loaded_or_empty(nb)
+            .and_then(liquid_source_bucket_item)
+            == Some(expected_bucket)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fires a cancellable `BlockPlaceEvent` for a secondary liquid/reaction cell and applies it if allowed.
+/// Returns `true` if a `0.6 × 1.8` player AABB at `loc` overlaps the unit block cube at `pos`.
+#[inline]
+fn block_overlaps_player_aabb(pos: BlockPos, loc: Location) -> bool {
+    let bx0 = pos.x as f64;
+    let by0 = pos.y as f64;
+    let bz0 = pos.z as f64;
+    (bx0 + 1.0) > (loc.x - 0.3)
+        && bx0 < (loc.x + 0.3)
+        && (by0 + 1.0) > loc.y
+        && by0 < (loc.y + 1.8)
+        && (bz0 + 1.0) > (loc.z - 0.3)
+        && bz0 < (loc.z + 0.3)
+}
+
+/// Returns `true` if any live non-spectator player in `world_name` overlaps `pos`.
+fn any_live_player_overlaps_block(
+    server: &Arc<ServerInner>,
+    world_name: &str,
+    pos: BlockPos,
+) -> bool {
+    server.players_in_world(world_name).into_iter().any(|p| {
+        if p.is_dead.load(Ordering::Acquire) {
+            return false;
+        }
+        let invisible = p.invisible.load(Ordering::Relaxed);
+        let st = p.state.read();
+        if crate::server::is_soft_spectator(st.gamemode, st.abilities, invisible) {
+            return false;
+        }
+        block_overlaps_player_aabb(pos, st.location)
+    })
+}
+
+fn fire_and_apply_liquid_place(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    pos: BlockPos,
+    placed_against: BlockPos,
+    new_state: BlockState,
+) -> bool {
+    if matches!(new_state.block_id(), block::OBSIDIAN | block::COBBLESTONE)
+        && any_live_player_overlaps_block(server, world_name, pos)
+    {
+        return false;
+    }
+    let mut ev = BlockPlaceEvent {
+        uuid: player.profile.uuid,
+        pos,
+        placed_against,
+        new_state,
+        cancelled: false,
+    };
+    server.events.fire(&mut ev);
+    if ev.cancelled || *player.world.read() != world_name {
+        return false;
+    }
+    server.set_block_in(world_name, pos, ev.new_state)
+}
+
+/// Checks all 6 neighbors around `water_pos` for lava: converts adjacent lava sources (`11` / `10:0`)
+/// to `OBSIDIAN (49)` and flowing lava (`10:meta>0`) to `COBBLESTONE (4)`, firing `BlockPlaceEvent`.
+fn react_water_adjacent_lava(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    world: &Arc<a05777mc_world::World>,
+    water_pos: BlockPos,
+) {
+    for dir in [
+        Direction::North,
+        Direction::South,
+        Direction::East,
+        Direction::West,
+        Direction::Up,
+        Direction::Down,
+    ] {
+        let adj = water_pos.offset(dir);
+        if !(0..256).contains(&adj.y) {
+            continue;
+        }
+        let Some(adj_state) = world.get_block_if_loaded_or_empty(adj) else {
+            continue;
+        };
+        let converted = if adj_state.block_id() == block::LAVA
+            || (adj_state.block_id() == block::FLOWING_LAVA && adj_state.metadata() == 0)
+        {
+            Some(BlockState::new(block::OBSIDIAN, 0))
+        } else if adj_state.block_id() == block::FLOWING_LAVA {
+            Some(BlockState::new(block::COBBLESTONE, 0))
+        } else {
+            None
+        };
+        if let Some(new_state) = converted {
+            if fire_and_apply_liquid_place(server, player, world_name, adj, water_pos, new_state) {
+                let fizz_loc = Location::new(
+                    adj.x as f64 + 0.5,
+                    adj.y as f64 + 0.5,
+                    adj.z as f64 + 0.5,
+                    0.0,
+                    0.0,
+                    false,
+                );
+                server.play_sound_world(world_name, "random.fizz", fizz_loc, 0.5, 2.0);
+            }
+        }
+    }
+}
+
+/// Checks neighbors of a newly placed lava source at `lava_pos` for water:
+/// - Adjacent water on North/South/East/West/Up converts `lava_pos` to `OBSIDIAN (49)` and returns `true`.
+/// - Adjacent water directly below (`Down`) converts the water cell below to `COBBLESTONE (4)`.
+fn react_lava_adjacent_water(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    world: &Arc<a05777mc_world::World>,
+    lava_pos: BlockPos,
+) -> bool {
+    let touches_side_or_top_water = [
+        Direction::North,
+        Direction::South,
+        Direction::East,
+        Direction::West,
+        Direction::Up,
+    ]
+    .into_iter()
+    .any(|dir| {
+        let adj = lava_pos.offset(dir);
+        (0..256).contains(&adj.y)
+            && world.get_block_if_loaded_or_empty(adj).is_some_and(|s| {
+                matches!(s.block_id(), block::WATER | block::FLOWING_WATER)
+            })
+    });
+    if touches_side_or_top_water
+        && fire_and_apply_liquid_place(
+            server,
+            player,
+            world_name,
+            lava_pos,
+            lava_pos,
+            BlockState::new(block::OBSIDIAN, 0),
+        )
+    {
+        let fizz_loc = Location::new(
+            lava_pos.x as f64 + 0.5,
+            lava_pos.y as f64 + 0.5,
+            lava_pos.z as f64 + 0.5,
+            0.0,
+            0.0,
+            false,
+        );
+        server.play_sound_world(world_name, "random.fizz", fizz_loc, 0.5, 2.0);
+        return true;
+    }
+    let below = lava_pos.offset(Direction::Down);
+    if (0..256).contains(&below.y)
+        && world.get_block_if_loaded_or_empty(below).is_some_and(|s| {
+            matches!(s.block_id(), block::WATER | block::FLOWING_WATER)
+        })
+        && fire_and_apply_liquid_place(
+            server,
+            player,
+            world_name,
+            below,
+            lava_pos,
+            BlockState::new(block::COBBLESTONE, 0),
+        )
+    {
+        let fizz_loc = Location::new(
+            below.x as f64 + 0.5,
+            below.y as f64 + 0.5,
+            below.z as f64 + 0.5,
+            0.0,
+            0.0,
+            false,
+        );
+        server.play_sound_world(world_name, "random.fizz", fizz_loc, 0.5, 2.0);
+    }
+    false
+}
+
+/// Handles Water Bucket (`326`) and Lava Bucket (`327`) placement with cancellable `BlockPlaceEvent`,
+/// bounded Cobblestone/Obsidian reactions, and bounded 1-step/downward liquid flow.
+#[allow(clippy::too_many_arguments)]
+fn handle_filled_bucket_use(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    world: &Arc<a05777mc_world::World>,
+    clicked_pos: BlockPos,
+    clicked_state: BlockState,
+    dir: Direction,
+    item: &ItemStack,
+    gamemode: GameMode,
+) {
+    let is_water = item.item_id == 326;
+    let replacing_in_place = is_replaceable_clicked_block(clicked_state.block_id());
+    let valid_clicked_support = replacing_in_place
+        || (!clicked_state.is_air() && !block::is_liquid(clicked_state.block_id()));
+    let target_pos = if replacing_in_place {
+        clicked_pos
+    } else {
+        clicked_pos.offset(dir)
+    };
+    if !(0..256).contains(&target_pos.y) {
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: BlockState::AIR,
+        });
+        if valid_clicked_support {
+            record_cancelled_place_with_tx(
+                server,
+                player,
+                target_pos,
+                BlockState::AIR,
+                server.anticheat.elapsed_ms(),
+            );
+        }
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    let Some(existing_target) = world.get_block_if_loaded_or_empty(target_pos) else {
+        resync_held_slot(player, gamemode);
+        return;
+    };
+
+    if !matches!(gamemode, GameMode::Survival | GameMode::Creative) {
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: existing_target,
+        });
+        if valid_clicked_support {
+            record_cancelled_place_with_tx(
+                server,
+                player,
+                target_pos,
+                existing_target,
+                server.anticheat.elapsed_ms(),
+            );
+        }
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    if !is_replaceable_target(existing_target.block_id()) {
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: existing_target,
+        });
+        if valid_clicked_support {
+            record_cancelled_place_with_tx(
+                server,
+                player,
+                target_pos,
+                existing_target,
+                server.anticheat.elapsed_ms(),
+            );
+        }
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    let placed_state = if is_water {
+        BlockState::new(block::WATER, 0)
+    } else {
+        BlockState::new(block::LAVA, 0)
+    };
+    let mut ev = BlockPlaceEvent {
+        uuid: player.profile.uuid,
+        pos: target_pos,
+        placed_against: clicked_pos,
+        new_state: placed_state,
+        cancelled: false,
+    };
+    server.events.fire(&mut ev);
+    if *player.world.read() != world_name {
+        return;
+    }
+    if ev.cancelled {
+        let existing = world
+            .get_block_if_loaded_or_empty(target_pos)
+            .unwrap_or(existing_target);
+        player.send(PlayClientbound::BlockChange {
+            location: target_pos,
+            block_state: existing,
+        });
+        resync_held_slot(player, gamemode);
+        record_cancelled_place_with_tx(
+            server,
+            player,
+            target_pos,
+            existing,
+            server.anticheat.elapsed_ms(),
+        );
+        return;
+    }
+
+    if gamemode == GameMode::Survival {
+        let active_idx = HOTBAR_START + (player.state.read().inventory.held_slot() as usize);
+        if !server.convert_one_item_in_slot(
+            player.profile.uuid,
+            active_idx,
+            item.item_id,
+            ItemStack::new(325, 1, 0),
+        ) {
+            let existing = world
+                .get_block_if_loaded_or_empty(target_pos)
+                .unwrap_or(existing_target);
+            player.send(PlayClientbound::BlockChange {
+                location: target_pos,
+                block_state: existing,
+            });
+            resync_held_slot(player, gamemode);
+            return;
+        }
+    }
+
+    let _ = server.set_block_in(world_name, target_pos, ev.new_state);
+    let sound_loc = Location::new(
+        target_pos.x as f64 + 0.5,
+        target_pos.y as f64 + 0.5,
+        target_pos.z as f64 + 0.5,
+        0.0,
+        0.0,
+        false,
+    );
+    let sound = if is_water {
+        "game.neutral.swim.splash"
+    } else {
+        "liquid.lavapop"
+    };
+    server.play_sound_world(world_name, sound, sound_loc, 1.0, 1.0);
+
+    // Bounded Cobble/Obsidian reactions.
+    let solidified = if is_water {
+        react_water_adjacent_lava(server, player, world_name, world, target_pos);
+        false
+    } else {
+        react_lava_adjacent_water(server, player, world_name, world, target_pos)
+    };
+    if solidified || *player.world.read() != world_name {
+        return;
+    }
+
+    // Bounded liquid flow:
+    // - If cell directly below (`y - 1`) is `AIR`, cascade falling liquid (`meta=8`) down up to 6 blocks.
+    // - If cell directly below is solid and placing Water, spread 1 cardinal ring of `FLOWING_WATER (8, meta=1)`.
+    let below_pos = target_pos.offset(Direction::Down);
+    let below_state = (below_pos.y >= 0)
+        .then(|| world.get_block_if_loaded_or_empty(below_pos))
+        .flatten();
+    if below_state.is_some_and(|s| s.is_air()) {
+        let falling_state = if is_water {
+            BlockState::new(block::FLOWING_WATER, 8)
+        } else {
+            BlockState::new(block::FLOWING_LAVA, 8)
+        };
+        for depth in 1..=6 {
+            let p = BlockPos::new(target_pos.x, target_pos.y - depth, target_pos.z);
+            if p.y < 0 {
+                break;
+            }
+            let Some(cur) = world.get_block_if_loaded_or_empty(p) else {
+                break;
+            };
+            if is_water {
+                if cur.block_id() == block::LAVA
+                    || (cur.block_id() == block::FLOWING_LAVA && cur.metadata() == 0)
+                {
+                    let _ = fire_and_apply_liquid_place(
+                        server,
+                        player,
+                        world_name,
+                        p,
+                        BlockPos::new(p.x, p.y + 1, p.z),
+                        BlockState::new(block::OBSIDIAN, 0),
+                    );
+                    break;
+                }
+                if cur.block_id() == block::FLOWING_LAVA {
+                    let _ = fire_and_apply_liquid_place(
+                        server,
+                        player,
+                        world_name,
+                        p,
+                        BlockPos::new(p.x, p.y + 1, p.z),
+                        BlockState::new(block::COBBLESTONE, 0),
+                    );
+                    break;
+                }
+            } else if matches!(cur.block_id(), block::WATER | block::FLOWING_WATER) {
+                let _ = fire_and_apply_liquid_place(
+                    server,
+                    player,
+                    world_name,
+                    p,
+                    BlockPos::new(p.x, p.y + 1, p.z),
+                    BlockState::new(block::COBBLESTONE, 0),
+                );
+                break;
+            }
+            if !cur.is_air() {
+                break;
+            }
+            if !fire_and_apply_liquid_place(
+                server,
+                player,
+                world_name,
+                p,
+                BlockPos::new(p.x, p.y + 1, p.z),
+                falling_state,
+            ) {
+                break;
+            }
+            if is_water {
+                react_water_adjacent_lava(server, player, world_name, world, p);
+            }
+        }
+    } else if is_water && below_state.is_some_and(|s| block::is_solid(s.block_id())) {
+        let spread_state = BlockState::new(block::FLOWING_WATER, 1);
+        for card in [
+            Direction::North,
+            Direction::South,
+            Direction::East,
+            Direction::West,
+        ] {
+            let sp = target_pos.offset(card);
+            let Some(cur) = world.get_block_if_loaded_or_empty(sp) else {
+                continue;
+            };
+            if !cur.is_air() && !is_replaceable_clicked_block(cur.block_id()) {
+                continue;
+            }
+            if fire_and_apply_liquid_place(server, player, world_name, sp, target_pos, spread_state)
+            {
+                react_water_adjacent_lava(server, player, world_name, world, sp);
+            }
+            if *player.world.read() != world_name {
+                break;
+            }
+        }
+    }
+}
+
+/// Raycasts up to `5.0` blocks along the player's look vector for a scoopable liquid source block.
+fn raycast_liquid_source(
+    player: &ConnectedPlayer,
+    world: &a05777mc_world::World,
+    loc: Location,
+    is_sneaking: bool,
+) -> Option<(BlockPos, BlockState, i16)> {
+    let eye = player_eye_pos(player, loc, is_sneaking);
+    let yaw_rad = f64::from(loc.yaw).to_radians();
+    let pitch_rad = f64::from(loc.pitch).to_radians();
+    let dx = -yaw_rad.sin() * pitch_rad.cos();
+    let dy = -pitch_rad.sin();
+    let dz = yaw_rad.cos() * pitch_rad.cos();
+    let mut prev_pos: Option<BlockPos> = None;
+    for step in 1..=50 {
+        let dist = f64::from(step) * 0.1;
+        let pos = BlockPos::new(
+            (eye.0 + dx * dist).floor() as i32,
+            (eye.1 + dy * dist).floor() as i32,
+            (eye.2 + dz * dist).floor() as i32,
+        );
+        if prev_pos == Some(pos) {
+            continue;
+        }
+        prev_pos = Some(pos);
+        if !(0..256).contains(&pos.y) {
+            continue;
+        }
+        let Some(state) = world.get_block_if_loaded_or_empty(pos) else {
+            continue;
+        };
+        if let Some(filled_id) = liquid_source_bucket_item(state) {
+            return Some((pos, state, filled_id));
+        }
+        if block::is_solid(state.block_id()) {
+            break;
+        }
+    }
+    None
+}
+
+/// Attempts to scoop a confirmed liquid source block at `source_pos` using an Empty Bucket (`325`),
+/// firing `BlockBreakEvent`, clearing adjacent flowing child cells, and converting `325` -> `326`/`327`.
+#[allow(clippy::too_many_arguments)]
+fn try_scoop_liquid_source(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    world: &Arc<a05777mc_world::World>,
+    source_pos: BlockPos,
+    source_state: BlockState,
+    filled_id: i16,
+    gamemode: GameMode,
+) {
+    if !matches!(gamemode, GameMode::Survival | GameMode::Creative) {
+        player.send(PlayClientbound::BlockChange {
+            location: source_pos,
+            block_state: source_state,
+        });
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    let mut ev = BlockBreakEvent {
+        uuid: player.profile.uuid,
+        pos: source_pos,
+        previous_state: source_state,
+        cancelled: false,
+    };
+    server.events.fire(&mut ev);
+    if *player.world.read() != world_name {
+        return;
+    }
+    if ev.cancelled {
+        player.send(PlayClientbound::BlockChange {
+            location: source_pos,
+            block_state: source_state,
+        });
+        resync_held_slot(player, gamemode);
+        return;
+    }
+
+    if gamemode == GameMode::Survival {
+        let active_idx = HOTBAR_START + (player.state.read().inventory.held_slot() as usize);
+        if !server.convert_one_item_in_slot(
+            player.profile.uuid,
+            active_idx,
+            325,
+            ItemStack::new(filled_id, 1, 0),
+        ) {
+            player.send(PlayClientbound::BlockChange {
+                location: source_pos,
+                block_state: source_state,
+            });
+            resync_held_slot(player, gamemode);
+            return;
+        }
+    }
+
+    let is_water = filled_id == 326;
+    let _ = server.set_block_in(world_name, source_pos, BlockState::AIR);
+    let sound_loc = Location::new(
+        source_pos.x as f64 + 0.5,
+        source_pos.y as f64 + 0.5,
+        source_pos.z as f64 + 0.5,
+        0.0,
+        0.0,
+        false,
+    );
+    let sound = if is_water {
+        "game.neutral.swim.splash"
+    } else {
+        "liquid.lavapop"
+    };
+    server.play_sound_world(world_name, sound, sound_loc, 1.0, 1.0);
+
+    // Clear immediately adjacent flowing child cells (cardinal ring + falling column below).
+    for card in [
+        Direction::North,
+        Direction::South,
+        Direction::East,
+        Direction::West,
+    ] {
+        let adj = source_pos.offset(card);
+        let Some(st) = world.get_block_if_loaded_or_empty(adj) else {
+            continue;
+        };
+        if !is_matching_flowing_liquid(st, is_water)
+            || has_other_adjacent_liquid_source(world, adj, source_pos, is_water)
+        {
+            continue;
+        }
+        let mut child_ev = BlockBreakEvent {
+            uuid: player.profile.uuid,
+            pos: adj,
+            previous_state: st,
+            cancelled: false,
+        };
+        server.events.fire(&mut child_ev);
+        if *player.world.read() != world_name {
+            return;
+        }
+        if !child_ev.cancelled {
+            let _ = server.set_block_in(world_name, adj, BlockState::AIR);
+        }
+    }
+    for depth in 1..=6 {
+        let p = BlockPos::new(source_pos.x, source_pos.y - depth, source_pos.z);
+        if p.y < 0 {
+            break;
+        }
+        let Some(st) = world.get_block_if_loaded_or_empty(p) else {
+            break;
+        };
+        if !is_matching_flowing_liquid(st, is_water) {
+            break;
+        }
+        let mut child_ev = BlockBreakEvent {
+            uuid: player.profile.uuid,
+            pos: p,
+            previous_state: st,
+            cancelled: false,
+        };
+        server.events.fire(&mut child_ev);
+        if *player.world.read() != world_name {
+            return;
+        }
+        if child_ev.cancelled {
+            break;
+        }
+        let _ = server.set_block_in(world_name, p, BlockState::AIR);
+    }
+}
+
+/// Handles Empty Bucket (`325`) scooping on air right-click (`face == -1`) via 5-block liquid raycast.
+fn handle_empty_bucket_air_scoop(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    gamemode: GameMode,
+    loc: Location,
+    is_sneaking: bool,
+) {
+    let Some(world) = server.worlds.get_world(world_name) else {
+        return;
+    };
+    if let Some((pos, state, filled_id)) = raycast_liquid_source(player, &world, loc, is_sneaking) {
+        try_scoop_liquid_source(
+            server, player, world_name, &world, pos, state, filled_id, gamemode,
+        );
+    } else {
+        resync_held_slot(player, gamemode);
+    }
+}
+
+/// Handles Empty Bucket (`325`) scooping on block-face right-click (`face in 0..=5`):
+/// checks `location.offset(dir)` first, then `location`, then falls back to 5-block liquid raycast.
+#[allow(clippy::too_many_arguments)]
+fn handle_empty_bucket_block_scoop(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    world: &Arc<a05777mc_world::World>,
+    clicked_pos: BlockPos,
+    clicked_state: BlockState,
+    dir: Direction,
+    gamemode: GameMode,
+    loc: Location,
+    is_sneaking: bool,
+) {
+    let adj = clicked_pos.offset(dir);
+    if (0..256).contains(&adj.y) {
+        if let Some(adj_state) = world.get_block_if_loaded_or_empty(adj) {
+            if let Some(filled_id) = liquid_source_bucket_item(adj_state) {
+                try_scoop_liquid_source(
+                    server, player, world_name, world, adj, adj_state, filled_id, gamemode,
+                );
+                return;
+            }
+        }
+    }
+    if let Some(filled_id) = liquid_source_bucket_item(clicked_state) {
+        try_scoop_liquid_source(
+            server,
+            player,
+            world_name,
+            world,
+            clicked_pos,
+            clicked_state,
+            filled_id,
+            gamemode,
+        );
+        return;
+    }
+    if let Some((pos, state, filled_id)) = raycast_liquid_source(player, world, loc, is_sneaking) {
+        try_scoop_liquid_source(
+            server, player, world_name, world, pos, state, filled_id, gamemode,
+        );
+        return;
+    }
+    resync_held_slot(player, gamemode);
+}
+
 /// Maps a horizontal [`Direction`] to the standard 1.8.9 facing metadata (`North=2, South=3, West=4, East=5`).
 const fn horizontal_facing_meta_2_to_5(dir: Direction) -> u8 {
     match dir {
@@ -4518,6 +5436,19 @@ fn handle_block_placement(
         )
     };
     if gamemode == GameMode::Spectator {
+        if !server.anticheat.has_pending_teleport(player.profile.uuid)
+            && effective_item.as_ref().is_some_and(|i| !i.is_empty())
+        {
+            let mut interact_ev = PlayerInteractEvent {
+                uuid: player.profile.uuid,
+                item: effective_item,
+                clicked_block: None,
+                face: None,
+                is_right_click: true,
+                cancelled: false,
+            };
+            server.events.fire(&mut interact_ev);
+        }
         return;
     }
 
@@ -4777,7 +5708,8 @@ fn handle_block_placement(
     });
 
     let Some(dir) = face_dir else {
-        // Right-clicking air (face = -1): Fishing Rod, Splash Potion, or Bow / Consume / SwordBlock.
+        // Right-clicking air (face = -1): Fishing Rod, Splash Potion, Empty Bucket liquid raycast,
+        // or Bow / Consume / SwordBlock.
         if let Some(ref stack) = effective_item {
             if !stack.is_empty() && stack.item_id == 346 {
                 handle_fishing_rod_use(server, player, &world_name);
@@ -4785,6 +5717,17 @@ fn handle_block_placement(
             }
             if combat::is_splash_potion(stack) {
                 handle_splash_potion_throw(server, player, &world_name, stack, gamemode);
+                return;
+            }
+            if !stack.is_empty() && stack.item_id == 325 {
+                handle_empty_bucket_air_scoop(
+                    server,
+                    player,
+                    &world_name,
+                    gamemode,
+                    loc,
+                    is_sneaking,
+                );
                 return;
             }
         }
@@ -4938,6 +5881,35 @@ fn handle_block_placement(
                 stack,
                 gamemode,
                 loc,
+            );
+            return;
+        }
+        if !stack.is_empty() && matches!(stack.item_id, 326 | 327) {
+            handle_filled_bucket_use(
+                server,
+                player,
+                &world_name,
+                &world,
+                location,
+                clicked_state,
+                dir,
+                stack,
+                gamemode,
+            );
+            return;
+        }
+        if !stack.is_empty() && stack.item_id == 325 {
+            handle_empty_bucket_block_scoop(
+                server,
+                player,
+                &world_name,
+                &world,
+                location,
+                clicked_state,
+                dir,
+                gamemode,
+                loc,
+                is_sneaking,
             );
             return;
         }
@@ -5129,6 +6101,7 @@ fn handle_block_placement(
             && (bz0 + 1.0) > (loc.z - 0.24)
             && bz0 < (loc.z + 0.24);
         // Full 0.6 x 1.8 AABB overlap check against all OTHER alive non-spectator players in the world.
+        let has_hidden = !server.hidden_players.is_empty();
         let overlaps_other = !overlaps_self
             && server.players_in_world(&world_name).into_iter().any(|other| {
                 if other.profile.uuid == player.profile.uuid
@@ -5136,8 +6109,16 @@ fn handle_block_placement(
                 {
                     return false;
                 }
+                if has_hidden
+                    && server
+                        .hidden_players
+                        .contains(&(player.profile.uuid, other.profile.uuid))
+                {
+                    return false;
+                }
+                let other_invisible = other.invisible.load(Ordering::Relaxed);
                 let ost = other.state.read();
-                if ost.gamemode == GameMode::Spectator {
+                if crate::server::is_soft_spectator(ost.gamemode, ost.abilities, other_invisible) {
                     return false;
                 }
                 let oloc = ost.location;
@@ -5399,12 +6380,13 @@ pub(crate) fn update_fall_damage(
     }
     let uuid = player.profile.uuid;
     let current_tick = server.current_tick();
-    let (gamemode, invulnerable, flying, is_sneaking) = {
+    let (gamemode, invulnerable, flying, allow_flying, is_sneaking) = {
         let st = player.state.read();
         (
             st.gamemode,
             st.abilities.invulnerable,
             st.abilities.flying,
+            st.abilities.allow_flying,
             st.sneaking,
         )
     };
@@ -5413,6 +6395,7 @@ pub(crate) fn update_fall_damage(
         || !matches!(gamemode, GameMode::Survival | GameMode::Adventure)
         || invulnerable
         || flying
+        || allow_flying
         || slow_falling
     {
         player.reset_fall();
@@ -9677,6 +10660,576 @@ mod tests {
         assert!(
             staff_msgs.is_empty(),
             "added_vl <= 0.0 violation must skip staff alert broadcast, got {staff_msgs:?}"
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn buckets_rejected_in_adventure_mode_and_allowed_in_survival_and_creative() {
+        use crate::server::{OutboundPacket, ServerBuilder};
+        use a05777mc_plugin::{BlockBreakEvent, BlockPlaceEvent, EventPriority};
+        use a05777mc_types::ServerConfig;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.anticheat.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+        let world = inner.default_world();
+
+        let place_count = Arc::new(AtomicUsize::new(0));
+        let place_count_cb = Arc::clone(&place_count);
+        inner.events.register::<BlockPlaceEvent, _>(
+            "adv_bucket_place_count",
+            EventPriority::Normal,
+            move |_| {
+                place_count_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        let break_count = Arc::new(AtomicUsize::new(0));
+        let break_count_cb = Arc::clone(&break_count);
+        inner.events.register::<BlockBreakEvent, _>(
+            "adv_bucket_break_count",
+            EventPriority::Normal,
+            move |_| {
+                break_count_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+
+        for x in 0..=12 {
+            for z in 0..=12 {
+                world.set_block(BlockPos::new(x, 3, z), BlockState::new(block::STONE, 0));
+                world.set_block(BlockPos::new(x, 4, z), BlockState::AIR);
+            }
+        }
+
+        let player_loc = Location::new(5.5, 4.0, 3.5, 0.0, 29.0, true);
+        let (player, mut rx) =
+            insert_handler_test_player(&inner, "AdvBucketTester", player_loc, GameMode::Adventure);
+        while rx.try_recv().is_ok() {}
+
+        let drain_play = |rx: &mut tokio::sync::mpsc::Receiver<OutboundPacket>| {
+            let mut pkts = Vec::new();
+            while let Ok(pkt) = rx.try_recv() {
+                if let OutboundPacket::Play(inner_pkt) = pkt {
+                    pkts.push(inner_pkt);
+                }
+            }
+            pkts
+        };
+
+        // 1. Adventure mode: Water Bucket (326) placement rejected with revert BlockChange + SetSlot.
+        let water_bucket = ItemStack::new(326, 1, 0);
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(water_bucket.clone()));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1,
+                held_item: Some(water_bucket),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(5, 4, 5)), BlockState::AIR);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(326)
+        );
+        assert_eq!(place_count.load(Ordering::Relaxed), 0);
+        let pkts = drain_play(&mut rx);
+        assert!(
+            pkts.iter().any(|p| matches!(
+                p.as_ref(),
+                PlayClientbound::BlockChange { location, block_state }
+                    if *location == BlockPos::new(5, 4, 5) && *block_state == BlockState::AIR
+            )),
+            "Adventure Water Bucket rejection must send revert BlockChange: {pkts:?}"
+        );
+        assert!(
+            pkts.iter().any(|p| matches!(
+                p.as_ref(),
+                PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                    if *slot == HOTBAR_START as i16 && it.item_id == 326
+            )),
+            "Adventure Water Bucket rejection must resync held slot: {pkts:?}"
+        );
+
+        // 2. Adventure mode: Lava Bucket (327) placement rejected with revert BlockChange + SetSlot.
+        let lava_bucket = ItemStack::new(327, 1, 0);
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(lava_bucket.clone()));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(6, 3, 5),
+                face: 1,
+                held_item: Some(lava_bucket),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(6, 4, 5)), BlockState::AIR);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(327)
+        );
+        assert_eq!(place_count.load(Ordering::Relaxed), 0);
+        let pkts = drain_play(&mut rx);
+        assert!(pkts.iter().any(|p| matches!(
+            p.as_ref(),
+            PlayClientbound::BlockChange { location, block_state }
+                if *location == BlockPos::new(6, 4, 5) && *block_state == BlockState::AIR
+        )));
+        assert!(pkts.iter().any(|p| matches!(
+            p.as_ref(),
+            PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                if *slot == HOTBAR_START as i16 && it.item_id == 327
+        )));
+
+        // 3. Adventure mode: Empty Bucket (325) block-scoop AND air-scoop rejected with revert BlockChange + SetSlot.
+        let water_src = BlockState::new(block::WATER, 0);
+        world.set_block(BlockPos::new(5, 4, 5), water_src);
+        let empty_bucket = ItemStack::new(325, 1, 0);
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(empty_bucket.clone()));
+        // 3a. Block-face scoop (`adj == (5, 4, 5)`).
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1,
+                held_item: Some(empty_bucket.clone()),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(5, 4, 5)), water_src);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(325)
+        );
+        assert_eq!(break_count.load(Ordering::Relaxed), 0);
+        let pkts = drain_play(&mut rx);
+        assert!(
+            pkts.iter().any(|p| matches!(
+                p.as_ref(),
+                PlayClientbound::BlockChange { location, block_state }
+                    if *location == BlockPos::new(5, 4, 5) && *block_state == water_src
+            )),
+            "Adventure Empty Bucket block-scoop rejection must send revert BlockChange: {pkts:?}"
+        );
+        assert!(pkts.iter().any(|p| matches!(
+            p.as_ref(),
+            PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                if *slot == HOTBAR_START as i16 && it.item_id == 325
+        )));
+
+        // 3b. Air raycast scoop (`face == -1`, looking directly at `(5, 4, 5)`).
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(empty_bucket.clone()),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(5, 4, 5)), water_src);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(325)
+        );
+        assert_eq!(break_count.load(Ordering::Relaxed), 0);
+        let pkts = drain_play(&mut rx);
+        assert!(
+            pkts.iter().any(|p| matches!(
+                p.as_ref(),
+                PlayClientbound::BlockChange { location, block_state }
+                    if *location == BlockPos::new(5, 4, 5) && *block_state == water_src
+            )),
+            "Adventure Empty Bucket air-scoop rejection must send revert BlockChange: {pkts:?}"
+        );
+        assert!(pkts.iter().any(|p| matches!(
+            p.as_ref(),
+            PlayClientbound::SetSlot { slot, item: Some(it), .. }
+                if *slot == HOTBAR_START as i16 && it.item_id == 325
+        )));
+
+        // 4. Survival mode: Water Bucket places + converts 326 -> 325, Empty Bucket scoops + converts 325 -> 326.
+        player.state.write().gamemode = GameMode::Survival;
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(326, 1, 0)));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(7, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(7, 4, 5)), water_src);
+        assert!(place_count.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(325)
+        );
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(7, 3, 5),
+                face: 1,
+                held_item: Some(empty_bucket.clone()),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(7, 4, 5)), BlockState::AIR);
+        assert!(break_count.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(326)
+        );
+
+        // 5. Creative mode: Lava Bucket places (preserving 327), Empty Bucket scoops (preserving 325).
+        player.state.write().gamemode = GameMode::Creative;
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(327, 1, 0)));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(8, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(327, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(8, 4, 5)),
+            BlockState::new(block::LAVA, 0)
+        );
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(327)
+        );
+        player
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(empty_bucket.clone()));
+        handle_play_packet(
+            &inner,
+            &player,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(8, 3, 5),
+                face: 1,
+                held_item: Some(empty_bucket),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(8, 4, 5)), BlockState::AIR);
+        assert_eq!(
+            player
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|i| i.item_id),
+            Some(325)
+        );
+
+        running.shutdown();
+        running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn zero_damage_melee_restores_hurt_frames_on_cancel_and_blocks_concurrent_double_hit() {
+        use crate::server::{OutboundPacket, ServerBuilder};
+        use a05777mc_plugin::{EventPriority, PlayerDamageEvent};
+        use a05777mc_protocol::UseEntityAction;
+        use a05777mc_types::ServerConfig;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{mpsc, Mutex as StdMutex};
+        use uuid::Uuid;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = false;
+        let running = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server")
+            .start()
+            .expect("start server");
+        let inner = running.server_inner_for_test();
+
+        let (victim, mut rx_victim) = insert_handler_test_player(
+            &inner,
+            "BoxVictim",
+            Location::new(0.5, 4.0, 2.5, 180.0, 0.0, true),
+            GameMode::Survival,
+        );
+        let (atk1, _rx_atk1) = insert_handler_test_player(
+            &inner,
+            "BoxAttacker1",
+            Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        let (atk2, _rx_atk2) = insert_handler_test_player(
+            &inner,
+            "BoxAttacker2",
+            Location::new(1.2, 4.0, 0.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        victim.zero_damage_melee.store(true, Ordering::Relaxed);
+        victim.max_no_damage_ticks.store(20, Ordering::Relaxed);
+
+        let cancel_ev = Arc::new(AtomicBool::new(true));
+        let cancel_ev_cb = Arc::clone(&cancel_ev);
+        let seen_attackers: Arc<StdMutex<Vec<Option<Uuid>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_attackers_cb = Arc::clone(&seen_attackers);
+        let seen_hrt_inside_ev: Arc<StdMutex<Vec<(u8, f32)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let seen_hrt_inside_ev_cb = Arc::clone(&seen_hrt_inside_ev);
+        let victim_for_cb = Arc::clone(&victim);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (atk2_done_tx, atk2_done_rx) = mpsc::channel::<()>();
+        let pause_for_race = Arc::new(AtomicBool::new(false));
+        let pause_for_race_cb = Arc::clone(&pause_for_race);
+        let entered_tx_cb = Arc::new(StdMutex::new(Some(entered_tx)));
+        let atk2_done_rx_cb = Arc::new(StdMutex::new(atk2_done_rx));
+
+        inner.events.register::<PlayerDamageEvent, _>(
+            "boxing_toctou_test",
+            EventPriority::Normal,
+            move |ev| {
+                seen_attackers_cb.lock().unwrap().push(ev.attacker);
+                {
+                    let hurt = victim_for_cb.hurt_state.lock();
+                    seen_hrt_inside_ev_cb
+                        .lock()
+                        .unwrap()
+                        .push((hurt.hurt_resistant_ticks, hurt.last_damage));
+                }
+                if cancel_ev_cb.load(Ordering::Relaxed) {
+                    ev.cancelled = true;
+                    return;
+                }
+                if pause_for_race_cb.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = entered_tx_cb.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = atk2_done_rx_cb
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            },
+        );
+
+        let attack_pkt = || PlayServerbound::UseEntity {
+            target_entity_id: victim.entity_id,
+            action: UseEntityAction::Attack,
+        };
+
+        // 1. Cancelled `PlayerDamageEvent`: hurt frame is claimed BEFORE event fires, then cleanly
+        //    restored to `(prev_hrt, prev_last_damage)` on cancel!
+        {
+            let mut hurt = victim.hurt_state.lock();
+            hurt.hurt_resistant_ticks = 6;
+            hurt.last_damage = 3.5;
+        }
+        handle_play_packet(&inner, &atk1, attack_pkt());
+        assert_eq!(*seen_attackers.lock().unwrap(), vec![Some(atk1.profile.uuid)]);
+        assert_eq!(
+            *seen_hrt_inside_ev.lock().unwrap(),
+            vec![(20, 0.0)],
+            "hurt_resistant_ticks must already be atomically claimed BEFORE PlayerDamageEvent fires"
+        );
+        {
+            let hurt = victim.hurt_state.lock();
+            assert_eq!(
+                hurt.hurt_resistant_ticks, 6,
+                "cancelled PlayerDamageEvent must restore previous hurt_resistant_ticks"
+            );
+            assert_eq!(
+                hurt.last_damage, 3.5,
+                "cancelled PlayerDamageEvent must restore previous last_damage"
+            );
+        }
+
+        // 2. Concurrent 2v2 Boxing double-hit race: while `atk1` is inside `PlayerDamageEvent`,
+        //    `atk2` attacks on another OS thread and MUST be rejected immediately before firing
+        //    a second `PlayerDamageEvent`!
+        victim.reset_hurt_frames();
+        seen_attackers.lock().unwrap().clear();
+        seen_hrt_inside_ev.lock().unwrap().clear();
+        while rx_victim.try_recv().is_ok() {}
+        cancel_ev.store(false, Ordering::Relaxed);
+        pause_for_race.store(true, Ordering::Release);
+
+        let inner_t = Arc::clone(&inner);
+        let atk2_t = Arc::clone(&atk2);
+        let victim_eid = victim.entity_id;
+        let race_thread = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("atk1 must enter PlayerDamageEvent");
+            handle_play_packet(
+                &inner_t,
+                &atk2_t,
+                PlayServerbound::UseEntity {
+                    target_entity_id: victim_eid,
+                    action: UseEntityAction::Attack,
+                },
+            );
+            let _ = atk2_done_tx.send(());
+        });
+
+        handle_play_packet(&inner, &atk1, attack_pkt());
+        race_thread.join().expect("race thread join");
+
+        assert_eq!(
+            *seen_attackers.lock().unwrap(),
+            vec![Some(atk1.profile.uuid)],
+            "concurrent 2nd Boxing attacker must be rejected BEFORE firing PlayerDamageEvent"
+        );
+        assert_eq!(victim.hurt_state.lock().hurt_resistant_ticks, 20);
+        assert_eq!(victim.state.read().health, 20.0);
+
+        let mut status2_count = 0usize;
+        let mut codec = a05777mc_protocol::PacketCodec::new();
+        if victim.compression_threshold >= 0 {
+            codec.set_compression(victim.compression_threshold);
+        }
+        while let Ok(pkt) = rx_victim.try_recv() {
+            match pkt {
+                OutboundPacket::Play(inner_pkt) => {
+                    if matches!(
+                        inner_pkt.as_ref(),
+                        PlayClientbound::EntityStatus { entity_id, status: 2 }
+                            if *entity_id == victim.entity_id
+                    ) {
+                        status2_count += 1;
+                    }
+                }
+                OutboundPacket::PreFramed(frame)
+                | OutboundPacket::PreFramedLowPriority(frame) => {
+                    let mut buf = bytes::BytesMut::from(&frame[..]);
+                    while let Ok(Some((pkt_id, payload))) = codec.try_decode_frame(&mut buf) {
+                        let mut reader = a05777mc_protocol::PacketReader::new(&payload);
+                        if let Ok(PlayClientbound::EntityStatus {
+                            entity_id,
+                            status: 2,
+                        }) = <PlayClientbound as a05777mc_protocol::PacketDecode>::decode(
+                            pkt_id,
+                            &mut reader,
+                        ) {
+                            if entity_id == victim.entity_id {
+                                status2_count += 1;
+                            }
+                        }
+                    }
+                }
+                OutboundPacket::TxBoundary(_) => {}
+            }
+        }
+        assert_eq!(
+            status2_count, 1,
+            "concurrent 2v2 Boxing double-hit must broadcast EntityStatus(2) exactly once"
         );
 
         running.shutdown();

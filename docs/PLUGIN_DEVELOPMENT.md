@@ -68,7 +68,7 @@ if let Some(bw) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
 }
 ```
 
-`ServiceRegistry` exposes `register`, `register_scoped` (auto-unregistered on disable), `get`, `remove`, `contains`, and `unregister_plugin`. See [BEDWARS_API.md](./BEDWARS_API.md) for a full addon example.
+`ServiceRegistry` exposes `register`, `register_scoped` (auto-unregistered on disable), `get`, `remove`, `contains`, and `unregister_plugin`. Built-in plugins share cross-DSO traits through it (`BedwarsApi`, `AuthApi`, `LobbyApi`, `DuelsApi`, `SocialApi`, `ModerationApi`, and `ReplayApi`). See [BEDWARS_API.md](./BEDWARS_API.md) for a full addon example.
 
 ## 2. Static vs. Dynamic `cdylib` Plugins
 
@@ -133,7 +133,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 9 built-in plugins (`a05777mc-example-plugin`, `a05777mc-bedwars`, `a05777mc-duels`, `a05777mc-lobby`, `a05777mc-bwaddons`, `a05777mc-killtitle`, `a05777mc-owner-announcer`, `a05777mc-skins`, `a05777mc-auth`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
+When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 12 built-in plugins (`a05777mc-auth`, `a05777mc-bedwars`, `a05777mc-bwaddons`, `a05777mc-duels`, `a05777mc-example-plugin`, `a05777mc-killtitle`, `a05777mc-lobby`, `a05777mc-moderation`, `a05777mc-owner-announcer`, `a05777mc-replay`, `a05777mc-skins`, `a05777mc-social`, with standardized short display names `Auth`, `BedWars`, `BedWarsAddons`, `Duels`, `ExamplePlugin`, `KillTitle`, `Lobby`, `Moderation`, `OwnerAnnouncer`, `Replay`, `Skins`, `Social`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
 
 ### 2.2 Static Plugins
 

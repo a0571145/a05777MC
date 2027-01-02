@@ -1,11 +1,11 @@
-//! Duel match data structures, participant state, fire tracking, and pending challenges.
+//! Duel match data structures, participant state, fire/build tracking, and pending challenges.
 
 use crate::config::ArenaTemplateConfig;
 use crate::kit::{DuelMode, DuelTeam, TeamSize};
 use crate::pearl::ActiveDuelPearl;
 use crate::stats::EloDelta;
-use a05777mc_types::{BlockPos, Location};
-use std::collections::HashSet;
+use a05777mc_types::{BlockPos, BlockState, Location};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Unique monotonic match identifier.
@@ -53,6 +53,8 @@ pub struct MatchParticipant {
     pub spawn_loc: Location,
     pub alive: bool,
     pub hits_landed: u32,
+    pub current_combo: u32,
+    pub best_combo: u32,
     pub last_attacker: Option<(Uuid, u64)>,
     pub pearl_cooldown_ticks: u32,
     pub final_hp: f32,
@@ -74,12 +76,17 @@ pub struct DuelMatch {
     pub template: ArenaTemplateConfig,
     pub mode: DuelMode,
     pub team_size: TeamSize,
+    pub is_private: bool,
     pub phase: MatchPhase,
     pub participants: Vec<MatchParticipant>,
     pub spectators: HashSet<Uuid>,
     pub placed_fires: Vec<PlacedFire>,
+    /// First-write-wins original block states modified during BuildUHC for instant O(changes) rollback.
+    pub modified_blocks: HashMap<BlockPos, BlockState>,
     pub active_pearls: Vec<ActiveDuelPearl>,
     pub elo_deltas: Vec<EloDelta>,
+    pub replay_started: bool,
+    pub replay_finalized: bool,
 }
 
 impl DuelMatch {
@@ -102,6 +109,14 @@ impl DuelMatch {
             .count()
     }
 
+    pub fn team_hits(&self, team: DuelTeam) -> u32 {
+        self.participants
+            .iter()
+            .filter(|p| p.team == team)
+            .map(|p| p.hits_landed)
+            .fold(0u32, u32::saturating_add)
+    }
+
     pub fn team_members(&self, team: DuelTeam) -> Vec<(Uuid, String)> {
         self.participants
             .iter()
@@ -114,6 +129,17 @@ impl DuelMatch {
         let mut viewers: Vec<Uuid> = self.participants.iter().map(|p| p.uuid).collect();
         viewers.extend(self.spectators.iter().copied());
         viewers
+    }
+
+    /// Returns all spectator UUIDs in this match (external spectators + eliminated `!alive` teammates).
+    pub fn all_spectator_uuids(&self) -> Vec<Uuid> {
+        let mut out: Vec<Uuid> = self.spectators.iter().copied().collect();
+        for p in &self.participants {
+            if !p.alive && !out.contains(&p.uuid) {
+                out.push(p.uuid);
+            }
+        }
+        out
     }
 
     /// Tracks a newly placed Classic fire block (or refreshes its expiry if already tracked).
@@ -148,9 +174,20 @@ impl DuelMatch {
     pub fn drain_all_fires(&mut self) -> Vec<BlockPos> {
         self.placed_fires.drain(..).map(|f| f.pos).collect()
     }
+
+    /// Records the original [`BlockState`] at `pos` using first-write-wins semantics so repeated
+    /// edits to the same cell always roll back to the untouched arena template state.
+    pub fn record_modified_block(&mut self, pos: BlockPos, original_state: BlockState) {
+        self.modified_blocks.entry(pos).or_insert(original_state);
+    }
+
+    /// Drains all BuildUHC modified cells for instant O(changes) rollback on match end.
+    pub fn drain_modified_blocks(&mut self) -> Vec<(BlockPos, BlockState)> {
+        self.modified_blocks.drain().collect()
+    }
 }
 
-/// Pending 1v1 challenge sent via `/duel <player> [classic|nodebuff]`.
+/// Pending 1v1 challenge sent via `/duel <player> [mode]`.
 #[derive(Clone, Debug)]
 pub struct PendingChallenge {
     pub challenger: Uuid,

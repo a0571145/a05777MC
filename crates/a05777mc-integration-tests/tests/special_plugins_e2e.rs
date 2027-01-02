@@ -55,6 +55,12 @@ fn prepare_special_env() -> anyhow::Result<SpecialTestEnv> {
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = repo.join("maps/bw_lobby").display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -801,13 +807,38 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
         .expect("BedwarsApi registered");
 
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 7, "expected all 7 Main Lobby NPCs");
-    let rush_npc = npcs.iter().find(|n| n.id == "bw_rush").expect("bw_rush NPC");
+    assert_eq!(
+        npcs.len(),
+        20,
+        "expected all 20 3-tier Lobby NPCs (2 Main + 8 BedWars + 10 Duels)"
+    );
+    let rush_npc = npcs
+        .iter()
+        .find(|n| n.world == "bedwars_lobby" && n.id == "bw_rush")
+        .expect("bw_rush NPC in bedwars_lobby");
 
     let (mut p1, _) = login_wait_ready(addr, ProtocolVersion::V1_8_9, "LobbySeven1").await?;
     let (mut p2, _) = login_wait_ready(addr, ProtocolVersion::V1_21_4, "LobbySeven2").await?;
     let p1_uuid = p1.uuid().unwrap();
     let p2_uuid = p2.uuid().unwrap();
+
+    // Enter BedWars Exclusive Lobby (`bedwars_lobby`) via `/bwlobby`
+    p1.send_command("bwlobby").await?;
+    p1.recv_until(Duration::from_secs(3), true, |pkt| {
+        matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, z, .. } if (*y - 65.0).abs() < 1.5 && (*z - 12.5).abs() < 1.5)
+            .then_some(())
+    })
+    .await?;
+    p2.send_command("bwlobby").await?;
+    p2.recv_until(Duration::from_secs(3), true, |pkt| {
+        matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, z, .. } if (*y - 65.0).abs() < 1.5 && (*z - 12.5).abs() < 1.5)
+            .then_some(())
+    })
+    .await?;
+    let _ = p1.collect_for(Duration::from_millis(120), true).await?;
+    let _ = p2.collect_for(Duration::from_millis(120), true).await?;
+    assert_eq!(handle.player_world(p1_uuid).as_deref(), Some("bedwars_lobby"));
+    assert_eq!(handle.player_world(p2_uuid).as_deref(), Some("bedwars_lobby"));
 
     let rush_cfg: ArenaConfig = toml::from_str(&std::fs::read_to_string(
         repo_root().join("config/bedwars/arenas/rush_sunspire.toml"),
@@ -1195,7 +1226,7 @@ async fn rush_fast_bridge_with_anticheat_mining_fb_and_lobby_return_e2e() -> any
         );
     }
 
-    // 5. Returning from Rush arena to Main Lobby via `/bw leave` preserves Lobby hotbar items!
+    // 5. Returning from Rush arena to BedWars Lobby via `/bw leave` preserves Lobby hotbar items!
     p1.send_command("bw leave").await?;
     p1.recv_until(Duration::from_secs(3), true, |pkt| {
         matches!(pkt, PlayClientbound::PlayerPositionAndLook { y, .. } if (*y - 65.0).abs() < 1.5)
@@ -1205,8 +1236,8 @@ async fn rush_fast_bridge_with_anticheat_mining_fb_and_lobby_return_e2e() -> any
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         handle.player_world(p1_uuid).as_deref(),
-        Some("bw_lobby"),
-        "p1 should return to bw_lobby"
+        Some("bedwars_lobby"),
+        "p1 should return to bedwars_lobby"
     );
     assert_eq!(
         handle.get_player_slot(p1_uuid, 36).map(|s| s.item_id),

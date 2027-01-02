@@ -48,6 +48,7 @@ dependencies = [
  "a05777mc-types",
  "anyhow",
  "chrono",
+ "dashmap",
  "parking_lot",
  "serde_json",
  "tempfile",
@@ -130,11 +131,14 @@ dependencies = [
  "a05777mc-example-plugin",
  "a05777mc-killtitle",
  "a05777mc-lobby",
+ "a05777mc-moderation",
  "a05777mc-owner-announcer",
  "a05777mc-plugin",
  "a05777mc-protocol",
+ "a05777mc-replay",
  "a05777mc-server",
  "a05777mc-skins",
+ "a05777mc-social",
  "a05777mc-types",
  "a05777mc-world",
  "anyhow",
@@ -175,6 +179,23 @@ dependencies = [
  "dashmap",
  "parking_lot",
  "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-moderation"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "tracing",
@@ -236,6 +257,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "a05777mc-replay"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "dashmap",
+ "flate2",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "a05777mc-server"
 version = "0.1.0"
 dependencies = [
@@ -247,11 +288,14 @@ dependencies = [
  "a05777mc-example-plugin",
  "a05777mc-killtitle",
  "a05777mc-lobby",
+ "a05777mc-moderation",
  "a05777mc-nbt",
  "a05777mc-owner-announcer",
  "a05777mc-plugin",
  "a05777mc-protocol",
+ "a05777mc-replay",
  "a05777mc-skins",
+ "a05777mc-social",
  "a05777mc-types",
  "a05777mc-world",
  "anyhow",
@@ -290,6 +334,24 @@ dependencies = [
  "toml",
  "tracing",
  "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-social"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "anyhow",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
  "uuid",
 ]
 

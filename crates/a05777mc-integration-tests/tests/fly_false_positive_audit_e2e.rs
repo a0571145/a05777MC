@@ -548,18 +548,18 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
         .context("expected BlockChange revert for fence gate toggle")?;
     assert_eq!(gate_state, BlockState::new(block::FENCE_GATE, 4));
 
-    // Right-click water bucket (item_id 326) onto ground at (33,3,2) -> must revert BlockChange(33,4,2)
-    handle.set_player_slot(u18, 36, Some(ItemStack::new(326, 1, 0)));
+    // Right-click oak door item (item_id 324, client-predicted placeable >= 256) onto ground at (33,3,2) -> must revert BlockChange(33,4,2)
+    handle.set_player_slot(u18, 36, Some(ItemStack::new(324, 1, 0)));
     c18.send_block_placement(
         BlockPos::new(33, 3, 2),
         1,
-        Some(ItemStack::new(326, 1, 0)),
+        Some(ItemStack::new(324, 1, 0)),
         8,
         15,
         8,
     )
     .await?;
-    let (bucket_revert, _) = c18
+    let (door_revert, _) = c18
         .recv_until(Duration::from_secs(2), true, |pkt| match pkt {
             PlayClientbound::BlockChange {
                 location,
@@ -568,8 +568,8 @@ async fn fly_fp_remediation_blocks_physics_and_server_sync_e2e() -> anyhow::Resu
             _ => None,
         })
         .await
-        .context("expected BlockChange revert for water bucket item_id>=256")?;
-    assert_eq!(bucket_revert, BlockState::AIR);
+        .context("expected BlockChange revert for oak door item_id>=256")?;
+    assert_eq!(door_revert, BlockState::AIR);
 
     // Slab doubling: place STONE_SLAB (44:0) onto top of bottom STONE_SLAB at (35,4,0) -> DOUBLE_STONE_SLAB (43:0)!
     handle.set_player_slot(u18, 36, Some(ItemStack::new(44, 4, 0)));

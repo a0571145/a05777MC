@@ -8,8 +8,10 @@ use std::path::Path;
 pub const DEFAULT_CONFIG_PATH: &str = "config/duels.toml";
 /// Default English configuration file path.
 pub const DEFAULT_CONFIG_EN_PATH: &str = "config/duels.en.toml";
-/// Default persistent ELO/stats JSON file path.
+/// Default persistent stats JSON file path.
 pub const DEFAULT_DATA_PATH: &str = "data/duels.json";
+/// Default persistent custom kit layout JSON file path.
+pub const DEFAULT_KITS_PATH: &str = "data/duels_kits.json";
 
 /// Spawn coordinates and orientation inside a world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -43,7 +45,7 @@ impl SpawnPoint {
     }
 }
 
-/// Playable bounding box and fire placement altitude limits for a duel arena.
+/// Playable bounding box and fire/build altitude limits for a duel arena (`y = 85` ceiling).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArenaBoundsConfig {
     #[serde(default = "default_min_x")]
@@ -77,7 +79,7 @@ const fn default_max_x() -> i32 {
     21
 }
 const fn default_max_y() -> i32 {
-    76
+    82
 }
 const fn default_max_z() -> i32 {
     21
@@ -113,6 +115,17 @@ impl ArenaBoundsConfig {
             && pos.y <= self.max_y
             && pos.z >= self.min_z
             && pos.z <= self.max_z
+    }
+
+    /// Returns `true` if `pos` is inside the BuildUHC playable build volume
+    /// (`x,z in min..=max`, `y in (min_y + 1)..=max_y`, strictly above the permanent floor `y=64`).
+    pub const fn contains_build(&self, pos: BlockPos) -> bool {
+        pos.x >= self.min_x
+            && pos.x <= self.max_x
+            && pos.z >= self.min_z
+            && pos.z <= self.max_z
+            && pos.y > self.min_y
+            && pos.y <= self.max_y
     }
 
     /// Returns `true` if `pos` is inside the allowed Classic flint-and-steel fire placement bounds.
@@ -178,7 +191,7 @@ fn default_spawn_b() -> SpawnPoint {
 }
 
 fn default_spectator_spawn() -> SpawnPoint {
-    SpawnPoint::new(0.5, 72.0, 0.5, 0.0, 45.0)
+    SpawnPoint::new(0.5, 78.0, 0.5, 0.0, 45.0)
 }
 
 const fn default_void_y() -> f64 {
@@ -205,8 +218,13 @@ impl ArenaTemplateConfig {
     }
 
     /// Computes spawn location for a player on Team A or Team B, cleanly offsetting 2v2 teammates
-    /// (`-2.0` / `+2.0` along X -> `-1.5` and `+2.5` around `0.5`).
-    pub fn team_spawn_location(&self, is_team_a: bool, index_in_team: usize, team_size: usize) -> Location {
+    /// (`-2.0` / `+2.0` along X -> `-1.5` and `+2.5` around `0.5`) and spreading larger party teams.
+    pub fn team_spawn_location(
+        &self,
+        is_team_a: bool,
+        index_in_team: usize,
+        team_size: usize,
+    ) -> Location {
         let base = if is_team_a {
             &self.spawn_a
         } else {
@@ -214,15 +232,21 @@ impl ArenaTemplateConfig {
         };
         if team_size <= 1 {
             base.to_location()
-        } else if index_in_team == 0 {
-            base.with_x_offset(-2.0)
+        } else if team_size == 2 {
+            if index_in_team == 0 {
+                base.with_x_offset(-2.0)
+            } else {
+                base.with_x_offset(2.0)
+            }
         } else {
-            base.with_x_offset(2.0)
+            let center = (team_size as f64 - 1.0) * 0.5;
+            let dx = ((index_in_team as f64) - center) * 2.0;
+            base.with_x_offset(dx.clamp(-16.0, 16.0))
         }
     }
 }
 
-/// Configuration for the Duels NPC spawned in the main lobby.
+/// Configuration for the Duels NPC spawned in the lobby.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LobbyNpcConfig {
     #[serde(default = "default_true")]
@@ -253,7 +277,7 @@ pub struct LobbyNpcConfig {
     pub look_at_players: bool,
     #[serde(default = "default_npc_holo_title_zh")]
     pub hologram_title: String,
-    #[serde(default = "default_npc_holo_subtitle")]
+    #[serde(default = "default_npc_holo_subtitle_zh")]
     pub hologram_subtitle: String,
 }
 
@@ -287,8 +311,8 @@ fn default_npc_skin_username() -> String {
 fn default_npc_holo_title_zh() -> String {
     "§6§l决斗竞技场".to_string()
 }
-fn default_npc_holo_subtitle() -> String {
-    "§7Classic / NoDebuff".to_string()
+fn default_npc_holo_subtitle_zh() -> String {
+    "§77 种竞技模式 • 1v1 / 2v2".to_string()
 }
 
 impl Default for LobbyNpcConfig {
@@ -314,7 +338,9 @@ impl LobbyNpcConfig {
             skin_signature: None,
             look_at_players: true,
             hologram_title: lang.tr("§6§l决斗竞技场", "§6§lDUELS").to_string(),
-            hologram_subtitle: default_npc_holo_subtitle(),
+            hologram_subtitle: lang
+                .tr("§77 种竞技模式 • 1v1 / 2v2", "§77 PvP Modes • 1v1 / 2v2")
+                .to_string(),
         }
     }
 
@@ -344,6 +370,8 @@ pub struct DuelsConfig {
     pub pearl_cooldown_secs: u32,
     #[serde(default = "default_challenge_timeout_secs")]
     pub challenge_timeout_secs: u64,
+    #[serde(default = "default_boxing_hits_to_win")]
+    pub boxing_hits_to_win: u32,
     #[serde(default = "default_warm_instances")]
     pub warm_instances_per_map: usize,
     #[serde(default = "default_max_instances")]
@@ -384,6 +412,9 @@ const fn default_pearl_cooldown_secs() -> u32 {
 }
 const fn default_challenge_timeout_secs() -> u64 {
     60
+}
+const fn default_boxing_hits_to_win() -> u32 {
+    100
 }
 const fn default_warm_instances() -> usize {
     1
@@ -428,6 +459,16 @@ pub fn default_arenas_for_language(lang: ServerLanguage) -> Vec<ArenaTemplateCon
             lang.tr("沙石神殿", "Temple"),
             "maps/duels/temple",
         ),
+        ArenaTemplateConfig::standard(
+            "oasis",
+            lang.tr("沙漠绿洲", "Oasis"),
+            "maps/duels/oasis",
+        ),
+        ArenaTemplateConfig::standard(
+            "glacier",
+            lang.tr("冰川遗迹", "Glacier"),
+            "maps/duels/glacier",
+        ),
     ]
 }
 
@@ -450,6 +491,7 @@ impl DuelsConfig {
             classic_fire_duration_secs: default_fire_duration_secs(),
             pearl_cooldown_secs: default_pearl_cooldown_secs(),
             challenge_timeout_secs: default_challenge_timeout_secs(),
+            boxing_hits_to_win: default_boxing_hits_to_win(),
             warm_instances_per_map: default_warm_instances(),
             max_instances_per_map: default_max_instances(),
             idle_reap_secs: default_idle_reap_secs(),
@@ -483,6 +525,7 @@ impl DuelsConfig {
         self.classic_fire_duration_secs = self.classic_fire_duration_secs.clamp(1, 60);
         self.pearl_cooldown_secs = self.pearl_cooldown_secs.clamp(1, 120);
         self.challenge_timeout_secs = self.challenge_timeout_secs.clamp(10, 300);
+        self.boxing_hits_to_win = self.boxing_hits_to_win.clamp(1, 1000);
         self.max_instances_per_map = self.max_instances_per_map.clamp(1, 64);
         self.warm_instances_per_map = self.warm_instances_per_map.min(self.max_instances_per_map);
         self.idle_reap_secs = self.idle_reap_secs.clamp(5, 3600);

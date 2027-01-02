@@ -1,26 +1,35 @@
-//! Runtime state, NPC/hologram management, hotbar & Chest GUI selector, sidebar scoreboard,
-//! and action dispatch for `a05777mc-lobby`.
+//! Runtime state, 3-tier lobby routing (`LobbyApi`), multi-world NPC/hologram management,
+//! tailored per-lobby hotbars, Game Selector (`window_id = 40`) & Lobby Switcher
+//! (`window_id = 41`) Chest GUIs, per-lobby sidebar scoreboards, and action dispatch for
+//! `a05777mc-lobby`.
 
-use crate::config::LobbyConfig;
-use chrono::Local;
-use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
+use crate::config::{LobbyConfig, LobbyNpcConfig};
 use a05777mc_bedwars_api::{BedwarsApi, BedwarsMode, BedwarsPlayerStats, LeaderboardMetric};
-use a05777mc_plugin::{BungeeApi, ServerHandle, ServiceRegistry};
+use a05777mc_plugin::{
+    BungeeApi, DuelsApi, LobbyApi, LobbyKind, ReplayApi, ServerHandle, ServiceRegistry, SocialApi,
+};
 use a05777mc_types::{
     hide_flags, ChatColor, ChatComponent, EntityId, GameMode, HologramSpec, ItemStack, Location,
     NpcSpec, ServerLanguage,
 };
+use chrono::Local;
+use dashmap::DashMap;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tracing::warn;
 use uuid::Uuid;
 
-/// Chest GUI window ID opened by the Game Selector compass.
+/// Chest GUI window ID opened by the BedWars Game Selector compass.
 pub const GAME_SELECTOR_WINDOW_ID: u8 = 40;
-/// Number of chest rows in the Game Selector GUI (`27` slots).
+/// Number of chest rows in the BedWars Game Selector GUI (`27` slots).
 pub const GAME_SELECTOR_ROWS: u8 = 3;
+/// Chest GUI window ID opened by the 3-Tier Lobby & Game Switcher compass / Eye of Ender.
+pub const LOBBY_SWITCHER_WINDOW_ID: u8 = 41;
+/// Number of chest rows in the Lobby Switcher GUI (`27` slots).
+pub const LOBBY_SWITCHER_ROWS: u8 = 3;
 /// Native world chest GUI window ID (`a05777mc-server`).
 pub const WINDOW_ID_CHEST: u8 = 50;
 /// Native personal ender chest GUI window ID (`a05777mc-server`).
@@ -29,43 +38,72 @@ pub const WINDOW_ID_ENDER_CHEST: u8 = 51;
 /// Hotbar window slots (MC 1.8.9 player window `36..=44`).
 pub const SLOT_GAME_SELECTOR: usize = 36;
 pub const SLOT_QUICK_PLAY: usize = 37;
+pub const SLOT_LOBBY_SWITCHER: usize = 38;
 pub const SLOT_STATS: usize = 40;
 pub const SLOT_VISIBILITY: usize = 44;
 
-/// 0-indexed hotbar slot (`0..=8`) holding the lobby Game Selector compass.
+/// Semantic aliases for Main Hub & Duels Lobby hotbar slots.
+pub const SLOT_MAIN_SWITCHER: usize = 36;
+pub const SLOT_MAIN_FRIENDS: usize = 37;
+pub const SLOT_MAIN_PARTY: usize = 38;
+pub const SLOT_REPLAYS: usize = 40;
+pub const SLOT_DUELS_SELECTOR: usize = 36;
+pub const SLOT_DUELS_KIT_EDITOR: usize = 37;
+
+/// 0-indexed hotbar slot (`0..=8`) holding the slot-36 primary selector item.
 pub const HOTBAR_SLOT_GAME_SELECTOR: u8 = (SLOT_GAME_SELECTOR - 36) as u8;
-/// 0-indexed hotbar slot (`0..=8`) holding the lobby Quick Play Nether Star.
+/// 0-indexed hotbar slot (`0..=8`) holding the slot-37 secondary item.
 pub const HOTBAR_SLOT_QUICK_PLAY: u8 = (SLOT_QUICK_PLAY - 36) as u8;
-/// 0-indexed hotbar slot (`0..=8`) holding the lobby Personal Stats emerald.
+/// 0-indexed hotbar slot (`0..=8`) holding the slot-38 Lobby Switcher / Party item.
+pub const HOTBAR_SLOT_LOBBY_SWITCHER: u8 = (SLOT_LOBBY_SWITCHER - 36) as u8;
+/// 0-indexed hotbar slot (`0..=8`) holding the slot-40 Stats / Replays item.
 pub const HOTBAR_SLOT_STATS: u8 = (SLOT_STATS - 36) as u8;
-/// 0-indexed hotbar slot (`0..=8`) holding the lobby Player Visibility dye.
+/// 0-indexed hotbar slot (`0..=8`) holding the slot-44 Player Visibility dye.
 pub const HOTBAR_SLOT_VISIBILITY: u8 = (SLOT_VISIBILITY - 36) as u8;
 
-/// Maximum 3D interaction reach (in blocks) allowed for clicking a Main Lobby NPC.
+/// Maximum 3D interaction reach (in blocks) allowed for clicking a Lobby NPC.
 pub const LOBBY_NPC_MAX_REACH: f64 = 6.5;
 const LOBBY_NPC_MAX_REACH_SQ: f64 = LOBBY_NPC_MAX_REACH * LOBBY_NPC_MAX_REACH;
 
 /// Per-player cooldown between lobby visibility dye toggles (`500ms` / 10 ticks).
 pub const VISIBILITY_TOGGLE_COOLDOWN: Duration = Duration::from_millis(500);
 
-/// Per-`(player, npc_id)` cooldown between lobby NPC clicks (`300ms` / 6 ticks) to suppress spam.
+/// Per-`(player, npc_key)` cooldown between lobby NPC clicks (`300ms` / 6 ticks) to suppress spam.
 pub const NPC_CLICK_COOLDOWN: Duration = Duration::from_millis(300);
 
-/// MC 1.8.9 item IDs used in the lobby hotbar and selector GUI.
+/// MC 1.8.9 item IDs used in lobby hotbars and Chest GUIs.
+pub const ITEM_ANVIL: i16 = 145;
+pub const ITEM_DIAMOND_SWORD: i16 = 276;
+pub const ITEM_FEATHER: i16 = 288;
+pub const ITEM_PAPER: i16 = 339;
+pub const ITEM_BOOK: i16 = 340;
 pub const ITEM_COMPASS: i16 = 345;
-pub const ITEM_NETHER_STAR: i16 = 399;
-pub const ITEM_EMERALD: i16 = 388;
+pub const ITEM_CLOCK: i16 = 347;
 pub const ITEM_DYE: i16 = 351;
 pub const ITEM_BED: i16 = 355;
-pub const ITEM_FEATHER: i16 = 288;
 pub const ITEM_EYE_OF_ENDER: i16 = 381;
+pub const ITEM_EMERALD: i16 = 388;
+pub const ITEM_NETHER_STAR: i16 = 399;
 
-/// Builds the lobby hotbar Game Selector compass item (slot 36, Chinese default).
+/// Effective UI profile (hotbar + scoreboard + tablist) for a lobby tier.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum LobbyProfile {
+    /// 3-tier Main Hub (`bw_lobby` when sub-lobbies are enabled).
+    MainHub,
+    /// BedWars Exclusive Lobby (`bedwars_lobby`).
+    BedWars,
+    /// Duels Exclusive Lobby (`duels_lobby`).
+    Duels,
+    /// Backwards-compatible single-lobby BedWars mode (`bedwars_lobby: None` & `duels_lobby: None`).
+    LegacySingleBedWars,
+}
+
+/// Builds the BedWars Lobby hotbar Game Selector compass item (slot 36, Chinese default).
 pub fn lobby_hotbar_game_selector() -> ItemStack {
     lobby_hotbar_game_selector_localized(ServerLanguage::Zh)
 }
 
-/// Builds the localized lobby hotbar Game Selector compass item (slot 36).
+/// Builds the localized BedWars Lobby hotbar Game Selector compass item (slot 36).
 pub fn lobby_hotbar_game_selector_localized(lang: ServerLanguage) -> ItemStack {
     match lang {
         ServerLanguage::Zh => ItemStack::new(ITEM_COMPASS, 1, 0)
@@ -89,18 +127,18 @@ pub fn lobby_hotbar_game_selector_localized(lang: ServerLanguage) -> ItemStack {
     }
 }
 
-/// Builds the lobby hotbar Quick Play Nether Star item (slot 37, Chinese default).
+/// Builds the BedWars Lobby hotbar Quick Play Nether Star item (slot 37, Chinese default).
 pub fn lobby_hotbar_quick_play() -> ItemStack {
     lobby_hotbar_quick_play_localized(ServerLanguage::Zh)
 }
 
-/// Builds the localized lobby hotbar Quick Play Nether Star item (slot 37).
+/// Builds the localized BedWars Lobby hotbar Quick Play Nether Star item (slot 37).
 pub fn lobby_hotbar_quick_play_localized(lang: ServerLanguage) -> ItemStack {
     match lang {
         ServerLanguage::Zh => ItemStack::new(ITEM_NETHER_STAR, 1, 0)
             .with_display(
                 "§b§l快速加入 §7(右键点击)",
-                ["§7一键匹配当前可加入的起床战争对局"],
+                ["§7一键加入当前最佳起床战争对局"],
             )
             .with_hide_flags(hide_flags::ALL),
         ServerLanguage::En => ItemStack::new(ITEM_NETHER_STAR, 1, 0)
@@ -112,12 +150,12 @@ pub fn lobby_hotbar_quick_play_localized(lang: ServerLanguage) -> ItemStack {
     }
 }
 
-/// Builds the lobby hotbar Personal Stats emerald item (slot 40, Chinese default).
+/// Builds the BedWars Lobby hotbar Personal Stats emerald item (slot 40, Chinese default).
 pub fn lobby_hotbar_stats() -> ItemStack {
     lobby_hotbar_stats_localized(ServerLanguage::Zh)
 }
 
-/// Builds the localized lobby hotbar Personal Stats emerald item (slot 40).
+/// Builds the localized BedWars Lobby hotbar Personal Stats emerald item (slot 40).
 pub fn lobby_hotbar_stats_localized(lang: ServerLanguage) -> ItemStack {
     match lang {
         ServerLanguage::Zh => ItemStack::new(ITEM_EMERALD, 1, 0)
@@ -130,6 +168,138 @@ pub fn lobby_hotbar_stats_localized(lang: ServerLanguage) -> ItemStack {
             .with_display(
                 "§e§lMy Stats §7(Right Click)",
                 ["§7View your BedWars lifetime stats & leaderboard"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Main Hub hotbar Lobby & Game Switcher compass item (slot 36).
+pub fn lobby_hotbar_main_switcher_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_COMPASS, 1, 0)
+            .with_display(
+                "§6§l大厅与游戏选择 §7(右键点击)",
+                [
+                    "§7快速切换主大厅、起床大厅与决斗大厅",
+                    "§7并访问好友、组队与对局录像",
+                ],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_COMPASS, 1, 0)
+            .with_display(
+                "§6§lLobby & Game Switcher §7(Right Click)",
+                [
+                    "§7Switch between Main, BedWars & Duels Lobbies",
+                    "§7Plus Friends, Party & Match Replays",
+                ],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Main Hub hotbar Friends book item (slot 37).
+pub fn lobby_hotbar_friends_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_BOOK, 1, 0)
+            .with_display(
+                "§a§l好友列表 §7(右键点击)",
+                ["§7查看在线好友与管理好友请求"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_BOOK, 1, 0)
+            .with_display(
+                "§a§lFriends §7(Right Click)",
+                ["§7View online friends and friend requests"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Main Hub hotbar Party paper item (slot 38).
+pub fn lobby_hotbar_party_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_PAPER, 1, 0)
+            .with_display(
+                "§b§l组队管理 §7(右键点击)",
+                ["§7创建队伍、邀请好友或一键传送队员"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_PAPER, 1, 0)
+            .with_display(
+                "§b§lParty §7(Right Click)",
+                ["§7Create a party, invite friends, or warp members"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Match Replays clock item (slot 40 in Main Hub and Duels Lobby).
+pub fn lobby_hotbar_replays_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_CLOCK, 1, 0)
+            .with_display(
+                "§d§l对局录像回放 §7(右键点击)",
+                ["§7浏览并回放最近的起床与决斗对局录像"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_CLOCK, 1, 0)
+            .with_display(
+                "§d§lMatch Replays §7(Right Click)",
+                ["§7Browse and watch recent BedWars & Duels replays"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Sub-Lobby hotbar Lobby Switcher Eye of Ender item (slot 38 in BedWars & Duels lobbies).
+pub fn lobby_hotbar_lobby_switcher_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_EYE_OF_ENDER, 1, 0)
+            .with_display(
+                "§6§l切换大厅 §7(右键点击)",
+                ["§7打开大厅切换菜单（主大厅 / 起床 / 决斗）"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_EYE_OF_ENDER, 1, 0)
+            .with_display(
+                "§6§lLobby Switcher §7(Right Click)",
+                ["§7Open the Lobby Switcher (Main / BedWars / Duels)"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Duels Lobby hotbar Duels Mode Selector Diamond Sword item (slot 36).
+pub fn lobby_hotbar_duels_selector_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)
+            .with_display(
+                "§c§l决斗模式选择 §7(右键点击)",
+                ["§7打开 7 大 1v1 / 2v2 决斗模式选择菜单"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)
+            .with_display(
+                "§c§lDuels Mode Selector §7(Right Click)",
+                ["§7Open the 7-mode 1v1 / 2v2 Duels selector"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+    }
+}
+
+/// Builds the Duels Lobby hotbar Duels Kit Layout Editor Anvil item (slot 37).
+pub fn lobby_hotbar_duels_kit_editor_localized(lang: ServerLanguage) -> ItemStack {
+    match lang {
+        ServerLanguage::Zh => ItemStack::new(ITEM_ANVIL, 1, 0)
+            .with_display(
+                "§e§l装备布局编辑器 §7(右键点击)",
+                ["§7自定义每个决斗模式的背包与快捷栏排布"],
+            )
+            .with_hide_flags(hide_flags::ALL),
+        ServerLanguage::En => ItemStack::new(ITEM_ANVIL, 1, 0)
+            .with_display(
+                "§e§lKit Layout Editor §7(Right Click)",
+                ["§7Customize your inventory layout for every mode"],
             )
             .with_hide_flags(hide_flags::ALL),
     }
@@ -158,22 +328,30 @@ pub fn lobby_hotbar_visibility_localized(hidden: bool, lang: ServerLanguage) -> 
         (true, ServerLanguage::En) => ItemStack::new(ITEM_DYE, 1, 8)
             .with_display(
                 "§fPlayers: §cHidden §7(Right Click)",
-                ["§7Other lobby players are currently hidden", "§eRight-click to show players"],
+                [
+                    "§7Other lobby players are currently hidden",
+                    "§eRight-click to show players",
+                ],
             )
             .with_hide_flags(hide_flags::ALL),
         (false, ServerLanguage::En) => ItemStack::new(ITEM_DYE, 1, 10)
             .with_display(
                 "§fPlayers: §aVisible §7(Right Click)",
-                ["§7Other lobby players are currently visible", "§eRight-click to hide players"],
+                [
+                    "§7Other lobby players are currently visible",
+                    "§eRight-click to hide players",
+                ],
             )
             .with_hide_flags(hide_flags::ALL),
     }
 }
 
-/// Runtime handle for a spawned Main Lobby NPC and its floating hologram entities.
+/// Runtime handle for a spawned Lobby NPC and its floating hologram entities.
 #[derive(Clone, Debug)]
 pub struct SpawnedLobbyNpc {
     pub id: String,
+    pub world: String,
+    pub lobby_kind: LobbyKind,
     pub name: String,
     pub entity_id: EntityId,
     pub action: String,
@@ -186,6 +364,8 @@ pub struct SpawnedLobbyNpc {
     pub last_pitch_byte: i8,
 }
 
+type LobbySwitcherRenderKey = (usize, usize, usize, usize, Option<LobbyKind>, ServerLanguage);
+
 /// Shared thread-safe state for [`crate::LobbyPlugin`].
 pub struct LobbyRuntime {
     pub config: RwLock<LobbyConfig>,
@@ -196,14 +376,63 @@ pub struct LobbyRuntime {
     pub visibility_cooldowns: RwLock<HashMap<Uuid, Instant>>,
     pub npc_click_cooldowns: RwLock<HashMap<(Uuid, String), Instant>>,
     pub open_selectors: RwLock<HashSet<Uuid>>,
+    pub open_lobby_switchers: RwLock<HashSet<Uuid>>,
     pub pending_lobby_transfers: RwLock<HashSet<Uuid>>,
     /// Last rendered sidebar `(title, lines)` per lobby player to suppress unchanged packet storms.
     pub last_scoreboard: DashMap<Uuid, (String, Vec<String>)>,
-    /// Last rendered `(mode_counts, language)` per open Game Selector viewer.
+    /// Last rendered `(mode_counts, language)` per open BedWars Game Selector viewer.
     pub(crate) selector_rendered_state: DashMap<Uuid, ([usize; 7], ServerLanguage)>,
+    /// Last rendered counts/tier/lang per open Lobby Switcher viewer.
+    pub(crate) lobby_switcher_rendered_state: DashMap<Uuid, LobbySwitcherRenderKey>,
     /// Serializes NPC spawn/despawn/config reload lifecycle transitions to prevent leaked ghost
     /// NPCs and ArmorStand holograms under concurrent `/npc reload`, `/setlobby`, or disable calls.
     pub(crate) npc_lifecycle_lock: Mutex<()>,
+}
+
+/// Cross-DSO [`LobbyApi`] service registered in [`ServiceRegistry`] as `Arc<dyn LobbyApi>`.
+pub struct LobbyApiService {
+    runtime: Arc<LobbyRuntime>,
+    services: Weak<ServiceRegistry>,
+}
+
+impl LobbyApiService {
+    pub fn new(runtime: Arc<LobbyRuntime>, services: &Arc<ServiceRegistry>) -> Self {
+        Self {
+            runtime,
+            services: Arc::downgrade(services),
+        }
+    }
+}
+
+impl LobbyApi for LobbyApiService {
+    fn main_lobby_world(&self) -> String {
+        self.runtime.world_name()
+    }
+
+    fn bedwars_lobby_world(&self) -> Option<String> {
+        self.runtime.bedwars_lobby_world()
+    }
+
+    fn duels_lobby_world(&self) -> Option<String> {
+        self.runtime.duels_lobby_world()
+    }
+
+    fn is_lobby_world(&self, world: &str) -> bool {
+        self.runtime.is_lobby_world(world)
+    }
+
+    fn lobby_kind_of(&self, world: &str) -> Option<LobbyKind> {
+        self.runtime.lobby_kind_of(world)
+    }
+
+    fn send_to_lobby(&self, server: &dyn ServerHandle, uuid: Uuid, kind: LobbyKind) -> bool {
+        let services = self
+            .services
+            .upgrade()
+            .unwrap_or_else(|| Arc::new(ServiceRegistry::new()));
+        self.runtime
+            .send_player_to_lobby_kind(server, &services, uuid, kind)
+    }
 }
 
 impl LobbyRuntime {
@@ -217,9 +446,11 @@ impl LobbyRuntime {
             visibility_cooldowns: RwLock::new(HashMap::new()),
             npc_click_cooldowns: RwLock::new(HashMap::new()),
             open_selectors: RwLock::new(HashSet::new()),
+            open_lobby_switchers: RwLock::new(HashSet::new()),
             pending_lobby_transfers: RwLock::new(HashSet::new()),
             last_scoreboard: DashMap::new(),
             selector_rendered_state: DashMap::new(),
+            lobby_switcher_rendered_state: DashMap::new(),
             npc_lifecycle_lock: Mutex::new(()),
         }
     }
@@ -228,12 +459,77 @@ impl LobbyRuntime {
         *self.language.read()
     }
 
+    /// Returns the Main Lobby world name.
     pub fn world_name(&self) -> String {
         self.config.read().world_name.clone()
     }
 
+    /// Returns the BedWars Exclusive Lobby world name, if configured and enabled.
+    pub fn bedwars_lobby_world(&self) -> Option<String> {
+        self.config
+            .read()
+            .active_bedwars_lobby()
+            .map(|sub| sub.world_name.clone())
+    }
+
+    /// Returns the Duels Exclusive Lobby world name, if configured and enabled.
+    pub fn duels_lobby_world(&self) -> Option<String> {
+        self.config
+            .read()
+            .active_duels_lobby()
+            .map(|sub| sub.world_name.clone())
+    }
+
+    /// Returns `true` when at least one sub-lobby (`bedwars_lobby` or `duels_lobby`) is active.
+    pub fn has_sub_lobbies(&self) -> bool {
+        self.config.read().has_sub_lobbies()
+    }
+
+    /// Returns `true` if `world` is any active lobby world (Main, BedWars, or Duels).
+    pub fn is_lobby_world(&self, world: &str) -> bool {
+        self.config.read().is_lobby_world(world)
+    }
+
+    /// Returns the [`LobbyKind`] for `world`, if it is an active lobby world.
+    pub fn lobby_kind_of(&self, world: &str) -> Option<LobbyKind> {
+        self.config.read().lobby_kind_of(world)
+    }
+
+    /// Returns the world name configured for `kind`, if active.
+    pub fn world_name_for_kind(&self, kind: LobbyKind) -> Option<String> {
+        self.config
+            .read()
+            .lobby_world_info(kind)
+            .map(|(w, _, _, _, _)| w.to_string())
+    }
+
+    /// Returns the Main Lobby spawn location.
     pub fn spawn_location(&self) -> Location {
         self.config.read().spawn.to_location()
+    }
+
+    /// Returns the spawn location for `kind`, if active.
+    pub fn spawn_location_for_kind(&self, kind: LobbyKind) -> Option<Location> {
+        self.config
+            .read()
+            .lobby_world_info(kind)
+            .map(|(_, _, spawn, _, _)| spawn.to_location())
+    }
+
+    /// Returns the effective UI profile for `kind` (distinguishing 3-tier Main Hub vs legacy
+    /// single-lobby BedWars mode).
+    pub fn effective_profile(&self, kind: LobbyKind) -> LobbyProfile {
+        match kind {
+            LobbyKind::Main => {
+                if self.has_sub_lobbies() {
+                    LobbyProfile::MainHub
+                } else {
+                    LobbyProfile::LegacySingleBedWars
+                }
+            }
+            LobbyKind::BedWars => LobbyProfile::BedWars,
+            LobbyKind::Duels => LobbyProfile::Duels,
+        }
     }
 
     pub fn active_npcs(&self) -> Vec<SpawnedLobbyNpc> {
@@ -244,7 +540,55 @@ impl LobbyRuntime {
         self.hidden_players.read().contains(&uuid)
     }
 
-    /// Spawns all NPCs and floating holograms defined in `self.config`.
+    /// Loads (read-only), sets world spawn, and calls [`ServerHandle::register_lobby_world`]
+    /// for the Main Lobby and every active sub-lobby (`bedwars_lobby`, `duels_lobby`).
+    pub fn load_and_register_all_lobby_worlds(&self, server: &dyn ServerHandle) {
+        let entries: Vec<(String, String, Location)> = {
+            let cfg = self.config.read();
+            let mut list = Vec::with_capacity(3);
+            list.push((
+                cfg.world_name.clone(),
+                cfg.world_dir.clone(),
+                cfg.spawn.to_location(),
+            ));
+            if let Some(bw) = cfg.active_bedwars_lobby() {
+                list.push((
+                    bw.world_name.clone(),
+                    bw.world_dir.clone(),
+                    bw.spawn.to_location(),
+                ));
+            }
+            if let Some(duels) = cfg.active_duels_lobby() {
+                list.push((
+                    duels.world_name.clone(),
+                    duels.world_dir.clone(),
+                    duels.spawn.to_location(),
+                ));
+            }
+            list
+        };
+
+        for (world_name, world_dir, spawn) in entries {
+            if world_name.trim().is_empty() {
+                continue;
+            }
+            if !world_dir.trim().is_empty() {
+                if let Err(err) =
+                    server.load_world_readonly(&world_name, Path::new(&world_dir), "empty")
+                {
+                    warn!("Could not load lobby world '{world_name}' from '{world_dir}': {err}");
+                }
+            } else if !server.world_names().iter().any(|w| w == &world_name) {
+                warn!(
+                    "Lobby world '{world_name}' is not loaded and `world_dir` is empty; configure `world_dir` in lobby.toml to auto-load it"
+                );
+            }
+            server.set_world_spawn_location(&world_name, spawn);
+            server.register_lobby_world(&world_name);
+        }
+    }
+
+    /// Spawns all NPCs and floating holograms defined across all active lobbies in `self.config`.
     ///
     /// Strictly serialized by `npc_lifecycle_lock` so concurrent `/npc reload`, `/setlobby`,
     /// or `despawn_all_npcs` calls cannot interleave and leak ghost NPCs or holograms.
@@ -263,62 +607,83 @@ impl LobbyRuntime {
         let cfg = self.config.read().clone();
         let lang = server.language();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
-        let mut spawned = Vec::with_capacity(cfg.npcs.len());
+        let duels_api = services.get::<Arc<dyn DuelsApi>>();
 
-        for npc_cfg in &cfg.npcs {
-            let loc = npc_cfg.to_location();
-            let rendered_lines = render_npc_hologram_lines(
-                &npc_cfg.hologram_lines,
-                &npc_cfg.action,
-                bw_api.as_deref(),
-                lang,
-            );
-
-            let (skin_value, skin_signature) = crate::npc_skins::resolve_lobby_npc_skin(
-                &npc_cfg.id,
-                npc_cfg.skin_name.as_deref(),
-                npc_cfg.skin_value.as_deref(),
-                npc_cfg.skin_signature.as_deref(),
-            );
-            let spec = NpcSpec {
-                id: npc_cfg.id.clone(),
-                name: npc_cfg.name.clone(),
-                world: cfg.world_name.clone(),
-                location: loc,
-                skin_value,
-                skin_signature,
-                hologram_lines: rendered_lines.clone(),
-                look_at_players: npc_cfg.look_at_players,
-            };
-            let entity_id = server.spawn_npc(spec);
-
-            let holo_loc = Location::new(loc.x, loc.y + 2.2, loc.z, 0.0, 0.0, false);
-            let holo_ids = server.spawn_hologram(HologramSpec::new(
-                format!("lobby_holo_{}", npc_cfg.id),
-                &cfg.world_name,
-                holo_loc,
-                rendered_lines.clone(),
+        let mut tier_batches: Vec<(LobbyKind, String, Vec<LobbyNpcConfig>)> = Vec::with_capacity(3);
+        tier_batches.push((LobbyKind::Main, cfg.world_name.clone(), cfg.npcs.clone()));
+        if let Some(bw) = cfg.active_bedwars_lobby() {
+            tier_batches.push((LobbyKind::BedWars, bw.world_name.clone(), bw.npcs.clone()));
+        }
+        if let Some(duels) = cfg.active_duels_lobby() {
+            tier_batches.push((
+                LobbyKind::Duels,
+                duels.world_name.clone(),
+                duels.npcs.clone(),
             ));
+        }
 
-            spawned.push(SpawnedLobbyNpc {
-                id: npc_cfg.id.clone(),
-                name: npc_cfg.name.clone(),
-                entity_id,
-                action: npc_cfg.action.clone(),
-                location: loc,
-                look_at_players: npc_cfg.look_at_players,
-                base_hologram_lines: npc_cfg.hologram_lines.clone(),
-                hologram_entity_ids: holo_ids,
-                last_rendered_lines: rendered_lines,
-                last_yaw_byte: angle_to_byte(loc.yaw),
-                last_pitch_byte: angle_to_byte(loc.pitch),
-            });
+        let total_npcs: usize = tier_batches.iter().map(|(_, _, list)| list.len()).sum();
+        let mut spawned = Vec::with_capacity(total_npcs);
+
+        for (lobby_kind, world_name, npcs) in tier_batches {
+            for npc_cfg in &npcs {
+                let loc = npc_cfg.to_location();
+                let rendered_lines = render_npc_hologram_lines(
+                    &npc_cfg.hologram_lines,
+                    &npc_cfg.action,
+                    bw_api.as_deref(),
+                    duels_api.as_deref(),
+                    lang,
+                );
+
+                let (skin_value, skin_signature) = crate::npc_skins::resolve_lobby_npc_skin(
+                    &npc_cfg.id,
+                    npc_cfg.skin_name.as_deref(),
+                    npc_cfg.skin_value.as_deref(),
+                    npc_cfg.skin_signature.as_deref(),
+                );
+                let spec = NpcSpec {
+                    id: npc_cfg.id.clone(),
+                    name: npc_cfg.name.clone(),
+                    world: world_name.clone(),
+                    location: loc,
+                    skin_value,
+                    skin_signature,
+                    hologram_lines: rendered_lines.clone(),
+                    look_at_players: npc_cfg.look_at_players,
+                };
+                let entity_id = server.spawn_npc(spec);
+
+                let holo_loc = Location::new(loc.x, loc.y + 2.2, loc.z, 0.0, 0.0, false);
+                let holo_ids = server.spawn_hologram(HologramSpec::new(
+                    format!("lobby_holo_{}_{}", world_name, npc_cfg.id),
+                    &world_name,
+                    holo_loc,
+                    rendered_lines.clone(),
+                ));
+
+                spawned.push(SpawnedLobbyNpc {
+                    id: npc_cfg.id.clone(),
+                    world: world_name.clone(),
+                    lobby_kind,
+                    name: npc_cfg.name.clone(),
+                    entity_id,
+                    action: npc_cfg.action.clone(),
+                    location: loc,
+                    look_at_players: npc_cfg.look_at_players,
+                    base_hologram_lines: npc_cfg.hologram_lines.clone(),
+                    hologram_entity_ids: holo_ids,
+                    last_rendered_lines: rendered_lines,
+                    last_yaw_byte: angle_to_byte(loc.yaw),
+                    last_pitch_byte: angle_to_byte(loc.pitch),
+                });
+            }
         }
 
         *self.npcs.write() = spawned;
     }
 
-    /// Despawns all tracked lobby NPCs and holograms.
+    /// Despawns all tracked lobby NPCs and holograms across every lobby tier.
     pub fn despawn_all_npcs(&self, server: &dyn ServerHandle) {
         let _lifecycle_guard = self.npc_lifecycle_lock.lock();
         self.despawn_all_npcs_locked(server);
@@ -334,10 +699,11 @@ impl LobbyRuntime {
         }
     }
 
-    /// Updates live player-count lines on NPC holograms when counts change.
+    /// Updates live player-count lines on NPC holograms across all 3 lobbies when counts change.
     pub fn refresh_holograms(&self, server: &dyn ServerHandle, services: &ServiceRegistry) {
         let lang = server.language();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
+        let duels_api = services.get::<Arc<dyn DuelsApi>>();
         let mut npcs = self.npcs.write();
         for npc in npcs.iter_mut() {
             if npc.hologram_entity_ids.is_empty() {
@@ -347,6 +713,7 @@ impl LobbyRuntime {
                 &npc.base_hologram_lines,
                 &npc.action,
                 bw_api.as_deref(),
+                duels_api.as_deref(),
                 lang,
             );
             if new_lines != npc.last_rendered_lines {
@@ -356,12 +723,23 @@ impl LobbyRuntime {
         }
     }
 
-    /// Rotates NPCs with `look_at_players == true` toward the nearest player within 10 blocks,
-    /// emitting packets only when the protocol-quantized `(yaw_byte, pitch_byte)` changes.
+    /// Rotates NPCs with `look_at_players == true` toward the nearest player in the same lobby
+    /// world within 10 blocks, emitting packets only when the protocol-quantized `(yaw, pitch)`
+    /// changes.
     pub fn update_npc_looks(&self, server: &dyn ServerHandle) {
-        let world_name = self.world_name();
-        let lobby_players = server.online_players_in_world(&world_name);
-        if lobby_players.is_empty() {
+        let active_worlds = self.config.read().active_lobby_worlds();
+        let mut players_by_world: HashMap<String, Vec<Location>> = HashMap::new();
+        for (_, world_name) in active_worlds {
+            let locs: Vec<Location> = server
+                .online_players_in_world(&world_name)
+                .into_iter()
+                .map(|p| p.location)
+                .collect();
+            if !locs.is_empty() {
+                players_by_world.insert(world_name, locs);
+            }
+        }
+        if players_by_world.is_empty() {
             return;
         }
 
@@ -370,11 +748,14 @@ impl LobbyRuntime {
             if !npc.look_at_players {
                 continue;
             }
+            let Some(world_players) = players_by_world.get(&npc.world) else {
+                continue;
+            };
             let mut best: Option<(f64, Location)> = None;
-            for p in &lobby_players {
-                let dist_sq = npc.location.distance_squared(&p.location);
+            for &loc in world_players {
+                let dist_sq = npc.location.distance_squared(&loc);
                 if dist_sq <= 100.0 && best.as_ref().is_none_or(|(b, _)| dist_sq < *b) {
-                    best = Some((dist_sq, p.location));
+                    best = Some((dist_sq, loc));
                 }
             }
             if let Some((_, target)) = best {
@@ -390,33 +771,74 @@ impl LobbyRuntime {
         }
     }
 
-    /// Transfers/teleports `uuid` to the hub spawn, sets Adventure mode, health/food,
-    /// equips the lobby hotbar, and sends sidebar + tablist.
+    /// Transfers/teleports `uuid` to the Main Lobby spawn, restoring lobby state.
     pub fn send_player_to_lobby(
         &self,
         server: &dyn ServerHandle,
         services: &ServiceRegistry,
         uuid: Uuid,
     ) {
-        let cfg = self.config.read().clone();
-        let spawn = cfg.spawn.to_location();
+        let _ = self.send_player_to_lobby_kind(server, services, uuid, LobbyKind::Main);
+    }
 
+    /// Transfers/teleports `uuid` to the lobby world corresponding to `kind`, restoring that
+    /// lobby's Adventure mode, health/food, tailored hotbar, scoreboard, tablist, and visibility.
+    ///
+    /// Returns `true` if `kind` is active and the player was transferred/teleported.
+    pub fn send_player_to_lobby_kind(
+        &self,
+        server: &dyn ServerHandle,
+        services: &ServiceRegistry,
+        uuid: Uuid,
+        kind: LobbyKind,
+    ) -> bool {
+        let Some((world_name, spawn)) = ({
+            let cfg = self.config.read();
+            cfg.lobby_world_info(kind)
+                .map(|(w, _, s, _, _)| (w.to_string(), s.to_location()))
+        }) else {
+            return false;
+        };
+
+        let Some(snap) = server.get_player(uuid) else {
+            return false;
+        };
+
+        self.close_open_lobby_guis(server, uuid);
         server.anticheat_exempt_ticks(uuid, 40);
-        if server.player_world(uuid).as_deref() != Some(&cfg.world_name) {
-            self.pending_lobby_transfers.write().insert(uuid);
-            let transferred = server.transfer_player_world(uuid, &cfg.world_name, spawn);
-            let handled_by_event = !self.pending_lobby_transfers.write().remove(&uuid);
-            if transferred && !handled_by_event {
-                self.apply_lobby_state(server, services, uuid);
+
+        if snap.world != world_name {
+            // Clear Spectator/Survival gamemode, invisibility, and flight BEFORE cross-world
+            // transfer so destination lobby viewers never see a translucent Spectator/invisible
+            // flash on `SpawnPlayer` and `Respawn` packets carry `Adventure` immediately.
+            // (Leave inventory intact until `EventPriority::Low` departure listeners run so
+            // BedWars combat-log loot transfer still works before wiping arena items.)
+            server.set_player_flight(uuid, false, false);
+            if snap.invisible {
+                server.set_invisible(uuid, false);
             }
+            if snap.gamemode != GameMode::Adventure {
+                let _ = server.set_gamemode(uuid, GameMode::Adventure);
+            }
+            self.pending_lobby_transfers.write().insert(uuid);
+            let transferred = server.transfer_player_world(uuid, &world_name, spawn);
+            let handled_by_event = !self.pending_lobby_transfers.write().remove(&uuid);
+            if !transferred {
+                return false;
+            }
+            if !handled_by_event {
+                self.apply_lobby_state_for_kind(server, services, uuid, kind);
+            }
+            true
         } else {
             let _ = server.teleport_player(uuid, spawn);
-            self.apply_lobby_state(server, services, uuid);
+            self.apply_lobby_state_for_kind(server, services, uuid, kind);
+            true
         }
     }
 
-    /// Applies lobby state on `PlayerJoinEvent`, transferring/teleporting only when the
-    /// joining player is not already spawned at the exact hub spawn in `lobby_world`.
+    /// Applies lobby state on `PlayerJoinEvent`, transferring/teleporting to the Main Lobby
+    /// only when the joining player is not already spawned at the exact hub spawn.
     pub fn send_player_to_lobby_on_join(
         &self,
         server: &dyn ServerHandle,
@@ -432,7 +854,7 @@ impl LobbyRuntime {
             let transferred = server.transfer_player_world(uuid, &cfg.world_name, spawn);
             let handled_by_event = !self.pending_lobby_transfers.write().remove(&uuid);
             if transferred && !handled_by_event {
-                self.apply_lobby_state(server, services, uuid);
+                self.apply_lobby_state_for_kind(server, services, uuid, LobbyKind::Main);
             }
         } else {
             let already_at_spawn = server.get_player(uuid).is_some_and(|p| {
@@ -443,41 +865,96 @@ impl LobbyRuntime {
             if !already_at_spawn {
                 let _ = server.teleport_player(uuid, spawn);
             }
-            self.apply_lobby_state(server, services, uuid);
+            self.apply_lobby_state_for_kind(server, services, uuid, LobbyKind::Main);
         }
     }
 
-    /// Applies Adventure mode, health/food, lobby hotbar, scoreboard, tablist,
-    /// and visibility preferences without teleporting.
+    /// Applies lobby state for the player's current lobby world (defaulting to `LobbyKind::Main`).
     pub fn apply_lobby_state(
         &self,
         server: &dyn ServerHandle,
         services: &ServiceRegistry,
         uuid: Uuid,
     ) {
+        let kind = server
+            .player_world(uuid)
+            .and_then(|w| self.lobby_kind_of(&w))
+            .unwrap_or(LobbyKind::Main);
+        self.apply_lobby_state_for_kind(server, services, uuid, kind);
+    }
+
+    /// Applies Adventure mode, health/food, tailored per-lobby hotbar, per-lobby scoreboard,
+    /// tablist header/footer, and visibility preferences for `kind` without teleporting.
+    pub fn apply_lobby_state_for_kind(
+        &self,
+        server: &dyn ServerHandle,
+        services: &ServiceRegistry,
+        uuid: Uuid,
+        kind: LobbyKind,
+    ) {
         let _ = server.set_gamemode(uuid, GameMode::Adventure);
         server.set_health(uuid, 20.0, 20);
         server.clear_potion_effects(uuid);
         server.set_invisible(uuid, false);
-        self.equip_lobby_hotbar(server, uuid);
+        self.equip_lobby_hotbar_for_kind(server, uuid, kind);
         self.last_scoreboard.remove(&uuid);
-        self.update_player_scoreboard(server, services, uuid);
+        self.update_player_scoreboard_for_kind(server, services, uuid, kind);
 
         let lang = server.language();
         let footer = self.config.read().scoreboard_footer.clone();
-        server.set_tablist_header_footer(
-            uuid,
-            ChatComponent::from_legacy_str(lang.tr(
+        let header = match self.effective_profile(kind) {
+            LobbyProfile::MainHub => lang.tr(
+                "§e§la05777MC §7• §6主大厅",
+                "§e§la05777MC §7• §6Main Lobby",
+            ),
+            LobbyProfile::BedWars | LobbyProfile::LegacySingleBedWars => lang.tr(
                 "§e§la05777MC §7• §b起床战争大厅",
                 "§e§la05777MC §7• §bBedWars Lobby",
-            )),
+            ),
+            LobbyProfile::Duels => lang.tr(
+                "§e§la05777MC §7• §c决斗竞技大厅",
+                "§e§la05777MC §7• §cDuels Lobby",
+            ),
+        };
+        server.set_tablist_header_footer(
+            uuid,
+            ChatComponent::from_legacy_str(header),
             ChatComponent::from_legacy_str(&footer),
         );
-        self.sync_visibility_on_enter(server, uuid);
+
+        let world_name = self
+            .world_name_for_kind(kind)
+            .unwrap_or_else(|| self.world_name());
+        self.sync_visibility_on_enter_world(server, uuid, &world_name);
     }
 
-    /// Synchronizes hidden-player visibility whenever `uuid` enters `lobby_world`.
+    /// Closes any open Lobby Chest GUIs (`GAME_SELECTOR_WINDOW_ID = 40` or
+    /// `LOBBY_SWITCHER_WINDOW_ID = 41`) tracked for `uuid`.
+    pub fn close_open_lobby_guis(&self, server: &dyn ServerHandle, uuid: Uuid) {
+        self.selector_rendered_state.remove(&uuid);
+        if self.open_selectors.write().remove(&uuid) {
+            server.close_window(uuid, GAME_SELECTOR_WINDOW_ID);
+        }
+        self.lobby_switcher_rendered_state.remove(&uuid);
+        if self.open_lobby_switchers.write().remove(&uuid) {
+            server.close_window(uuid, LOBBY_SWITCHER_WINDOW_ID);
+        }
+    }
+
+    /// Synchronizes hidden-player visibility whenever `uuid` enters a lobby world.
     pub fn sync_visibility_on_enter(&self, server: &dyn ServerHandle, uuid: Uuid) {
+        let world_name = server
+            .player_world(uuid)
+            .unwrap_or_else(|| self.world_name());
+        self.sync_visibility_on_enter_world(server, uuid, &world_name);
+    }
+
+    fn sync_visibility_on_enter_world(
+        &self,
+        server: &dyn ServerHandle,
+        uuid: Uuid,
+        world_name: &str,
+    ) {
         let (entering_is_hiding, hidden_snapshot) = {
             let set = self.hidden_players.read();
             if set.is_empty() {
@@ -485,8 +962,7 @@ impl LobbyRuntime {
             }
             (set.contains(&uuid), set.clone())
         };
-        let world_name = self.world_name();
-        let lobby_players = server.online_players_in_world(&world_name);
+        let lobby_players = server.online_players_in_world(world_name);
         if lobby_players.is_empty() {
             return;
         }
@@ -511,7 +987,7 @@ impl LobbyRuntime {
         }
     }
 
-    /// Reveals all player pairs involving `uuid` when leaving `lobby_world` or disconnecting.
+    /// Reveals all player pairs involving `uuid` when leaving a lobby world or disconnecting.
     pub fn clear_visibility_pairs(&self, server: &dyn ServerHandle, uuid: Uuid) {
         let (viewer_hides_others, hidden_snapshot) = {
             let set = self.hidden_players.read();
@@ -558,27 +1034,131 @@ impl LobbyRuntime {
         }
     }
 
-    /// Clears and equips the 4 standard BedWars lobby hotbar items.
+    /// Clears and equips the lobby hotbar appropriate for `uuid`'s current lobby world.
     pub fn equip_lobby_hotbar(&self, server: &dyn ServerHandle, uuid: Uuid) {
+        let kind = server
+            .player_world(uuid)
+            .and_then(|w| self.lobby_kind_of(&w))
+            .unwrap_or(LobbyKind::Main);
+        self.equip_lobby_hotbar_for_kind(server, uuid, kind);
+    }
+
+    /// Clears and equips the tailored hotbar for `kind`.
+    pub fn equip_lobby_hotbar_for_kind(
+        &self,
+        server: &dyn ServerHandle,
+        uuid: Uuid,
+        kind: LobbyKind,
+    ) {
         let lang = server.language();
         server.clear_inventory(uuid);
         let hidden = self.is_player_hidden(uuid);
-        server.set_player_slot(
-            uuid,
-            SLOT_GAME_SELECTOR,
-            Some(lobby_hotbar_game_selector_localized(lang)),
-        );
-        server.set_player_slot(
-            uuid,
-            SLOT_QUICK_PLAY,
-            Some(lobby_hotbar_quick_play_localized(lang)),
-        );
-        server.set_player_slot(uuid, SLOT_STATS, Some(lobby_hotbar_stats_localized(lang)));
-        server.set_player_slot(
-            uuid,
-            SLOT_VISIBILITY,
-            Some(lobby_hotbar_visibility_localized(hidden, lang)),
-        );
+
+        match self.effective_profile(kind) {
+            LobbyProfile::MainHub => {
+                server.set_player_slot(
+                    uuid,
+                    SLOT_MAIN_SWITCHER,
+                    Some(lobby_hotbar_main_switcher_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_MAIN_FRIENDS,
+                    Some(lobby_hotbar_friends_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_MAIN_PARTY,
+                    Some(lobby_hotbar_party_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_REPLAYS,
+                    Some(lobby_hotbar_replays_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_VISIBILITY,
+                    Some(lobby_hotbar_visibility_localized(hidden, lang)),
+                );
+            }
+            LobbyProfile::BedWars => {
+                server.set_player_slot(
+                    uuid,
+                    SLOT_GAME_SELECTOR,
+                    Some(lobby_hotbar_game_selector_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_QUICK_PLAY,
+                    Some(lobby_hotbar_quick_play_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_LOBBY_SWITCHER,
+                    Some(lobby_hotbar_lobby_switcher_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_STATS,
+                    Some(lobby_hotbar_stats_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_VISIBILITY,
+                    Some(lobby_hotbar_visibility_localized(hidden, lang)),
+                );
+            }
+            LobbyProfile::Duels => {
+                server.set_player_slot(
+                    uuid,
+                    SLOT_DUELS_SELECTOR,
+                    Some(lobby_hotbar_duels_selector_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_DUELS_KIT_EDITOR,
+                    Some(lobby_hotbar_duels_kit_editor_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_LOBBY_SWITCHER,
+                    Some(lobby_hotbar_lobby_switcher_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_REPLAYS,
+                    Some(lobby_hotbar_replays_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_VISIBILITY,
+                    Some(lobby_hotbar_visibility_localized(hidden, lang)),
+                );
+            }
+            LobbyProfile::LegacySingleBedWars => {
+                server.set_player_slot(
+                    uuid,
+                    SLOT_GAME_SELECTOR,
+                    Some(lobby_hotbar_game_selector_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_QUICK_PLAY,
+                    Some(lobby_hotbar_quick_play_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_STATS,
+                    Some(lobby_hotbar_stats_localized(lang)),
+                );
+                server.set_player_slot(
+                    uuid,
+                    SLOT_VISIBILITY,
+                    Some(lobby_hotbar_visibility_localized(hidden, lang)),
+                );
+            }
+        }
     }
 
     /// Attempts to toggle player visibility preference for `uuid`, respecting the per-player
@@ -607,7 +1187,9 @@ impl LobbyRuntime {
             }
         };
 
-        let world_name = self.world_name();
+        let world_name = server
+            .player_world(uuid)
+            .unwrap_or_else(|| self.world_name());
         let targets: Vec<Uuid> = server
             .online_players_in_world(&world_name)
             .into_iter()
@@ -627,7 +1209,11 @@ impl LobbyRuntime {
         let sound_loc = server
             .get_player(uuid)
             .map(|p| p.location)
-            .unwrap_or_else(|| self.spawn_location());
+            .unwrap_or_else(|| {
+                self.lobby_kind_of(&world_name)
+                    .and_then(|k| self.spawn_location_for_kind(k))
+                    .unwrap_or_else(|| self.spawn_location())
+            });
         server.play_sound(
             uuid,
             "random.click",
@@ -650,7 +1236,7 @@ impl LobbyRuntime {
     }
 
     /// Toggles player visibility preference for `uuid`, updating hotbar slot 44 and hiding/showing
-    /// all other players currently in `lobby_world` (subject to [`VISIBILITY_TOGGLE_COOLDOWN`]).
+    /// all other players currently in the same lobby world (subject to [`VISIBILITY_TOGGLE_COOLDOWN`]).
     pub fn toggle_visibility(&self, server: &dyn ServerHandle, uuid: Uuid) -> bool {
         self.try_toggle_visibility(server, uuid)
             .unwrap_or_else(|| self.is_player_hidden(uuid))
@@ -673,9 +1259,60 @@ impl LobbyRuntime {
         self.open_game_selector_inner(server, bw_api.as_deref(), uuid);
     }
 
-    /// Refreshes all currently open Game Selector GUIs in-place without resetting the player's cursor,
-    /// closing and cleaning up any tracked selector whose player has left the lobby world, and
-    /// skipping GUI rebuilds/updates when mode counts and language are unchanged.
+    /// Opens the 27-slot Lobby Switcher Chest GUI (`window_id = 41`) showing Main Hub, BedWars
+    /// Lobby, Duels Lobby, Friends, Party, and Match Replays with live player counts.
+    pub fn open_lobby_switcher(
+        &self,
+        server: &dyn ServerHandle,
+        services: &ServiceRegistry,
+        uuid: Uuid,
+    ) {
+        let lang = server.language();
+        let online_total = server.online_player_count();
+        let bw_playing = services
+            .get::<Arc<dyn BedwarsApi>>()
+            .map_or(0, |a| a.total_playing());
+        let (duels_playing, duels_queued) = services
+            .get::<Arc<dyn DuelsApi>>()
+            .map_or((0, 0), |a| a.live_counts());
+        let current_kind = server
+            .player_world(uuid)
+            .and_then(|w| self.lobby_kind_of(&w));
+        let items = build_lobby_switcher_items(
+            online_total,
+            bw_playing,
+            duels_playing,
+            duels_queued,
+            current_kind,
+            lang,
+        );
+        if server.open_chest_gui(
+            uuid,
+            LOBBY_SWITCHER_WINDOW_ID,
+            ChatComponent::from_legacy_str(lang.tr(
+                "§8大厅与游戏切换",
+                "§8Lobby & Game Switcher",
+            )),
+            LOBBY_SWITCHER_ROWS,
+            items,
+        ) {
+            self.open_lobby_switchers.write().insert(uuid);
+            self.lobby_switcher_rendered_state.insert(
+                uuid,
+                (
+                    online_total,
+                    bw_playing,
+                    duels_playing,
+                    duels_queued,
+                    current_kind,
+                    lang,
+                ),
+            );
+        }
+    }
+
+    /// Refreshes all currently open BedWars Game Selector GUIs (`window_id = 40`) in-place
+    /// without resetting the cursor, closing any tracked selector whose player has left lobby worlds.
     pub fn refresh_open_selectors(&self, server: &dyn ServerHandle, services: &ServiceRegistry) {
         let viewers: Vec<Uuid> = {
             let open = self.open_selectors.read();
@@ -685,12 +1322,11 @@ impl LobbyRuntime {
             open.iter().copied().collect()
         };
 
-        let lobby_world = self.world_name();
         let mut active_viewers = Vec::with_capacity(viewers.len());
         let mut stale = Vec::new();
         for uuid in viewers {
             match server.player_world(uuid) {
-                Some(ref w) if w == &lobby_world => active_viewers.push(uuid),
+                Some(ref w) if self.is_lobby_world(w) => active_viewers.push(uuid),
                 Some(_) => stale.push((uuid, true)),
                 None => stale.push((uuid, false)),
             }
@@ -737,6 +1373,91 @@ impl LobbyRuntime {
         }
     }
 
+    /// Refreshes all currently open Lobby Switcher GUIs (`window_id = 41`) in-place when counts,
+    /// current lobby tier, or language change, closing stale viewers that left lobby worlds.
+    pub fn refresh_open_lobby_switchers(
+        &self,
+        server: &dyn ServerHandle,
+        services: &ServiceRegistry,
+    ) {
+        let viewers: Vec<Uuid> = {
+            let open = self.open_lobby_switchers.read();
+            if open.is_empty() {
+                return;
+            }
+            open.iter().copied().collect()
+        };
+
+        let mut active_viewers: Vec<(Uuid, Option<LobbyKind>)> = Vec::with_capacity(viewers.len());
+        let mut stale = Vec::new();
+        for uuid in viewers {
+            match server.player_world(uuid) {
+                Some(ref w) => match self.lobby_kind_of(w) {
+                    Some(kind) => active_viewers.push((uuid, Some(kind))),
+                    None => stale.push((uuid, true)),
+                },
+                None => stale.push((uuid, false)),
+            }
+        }
+
+        if !active_viewers.is_empty() {
+            let lang = server.language();
+            let online_total = server.online_player_count();
+            let bw_playing = services
+                .get::<Arc<dyn BedwarsApi>>()
+                .map_or(0, |a| a.total_playing());
+            let (duels_playing, duels_queued) = services
+                .get::<Arc<dyn DuelsApi>>()
+                .map_or((0, 0), |a| a.live_counts());
+
+            for (uuid, current_kind) in active_viewers {
+                let key = (
+                    online_total,
+                    bw_playing,
+                    duels_playing,
+                    duels_queued,
+                    current_kind,
+                    lang,
+                );
+                if self
+                    .lobby_switcher_rendered_state
+                    .get(&uuid)
+                    .is_some_and(|prev| *prev == key)
+                {
+                    continue;
+                }
+                let items = build_lobby_switcher_items(
+                    online_total,
+                    bw_playing,
+                    duels_playing,
+                    duels_queued,
+                    current_kind,
+                    lang,
+                );
+                if server.update_chest_gui(
+                    uuid,
+                    LOBBY_SWITCHER_WINDOW_ID,
+                    LOBBY_SWITCHER_ROWS,
+                    items,
+                ) {
+                    self.lobby_switcher_rendered_state.insert(uuid, key);
+                } else {
+                    stale.push((uuid, false));
+                }
+            }
+        }
+
+        if !stale.is_empty() {
+            let mut open = self.open_lobby_switchers.write();
+            for (uuid, should_close) in stale {
+                self.lobby_switcher_rendered_state.remove(&uuid);
+                if open.remove(&uuid) && should_close {
+                    server.close_window(uuid, LOBBY_SWITCHER_WINDOW_ID);
+                }
+            }
+        }
+    }
+
     fn open_game_selector_inner(
         &self,
         server: &dyn ServerHandle,
@@ -761,32 +1482,73 @@ impl LobbyRuntime {
         }
     }
 
-    /// Renders and sends the BedWars Lobby sidebar scoreboard for `uuid`.
+    /// Renders and sends the appropriate sidebar scoreboard for `uuid`'s current lobby world.
     pub fn update_player_scoreboard(
         &self,
         server: &dyn ServerHandle,
         services: &ServiceRegistry,
         uuid: Uuid,
     ) {
+        let kind = server
+            .player_world(uuid)
+            .and_then(|w| self.lobby_kind_of(&w))
+            .unwrap_or(LobbyKind::Main);
+        self.update_player_scoreboard_for_kind(server, services, uuid, kind);
+    }
+
+    /// Renders and sends the sidebar scoreboard for `uuid` tailored to `kind`.
+    pub fn update_player_scoreboard_for_kind(
+        &self,
+        server: &dyn ServerHandle,
+        services: &ServiceRegistry,
+        uuid: Uuid,
+        kind: LobbyKind,
+    ) {
         let lang = server.language();
-        let (cfg_title, cfg_footer) = {
+        let (cfg_title, cfg_footer, profile) = {
             let cfg = self.config.read();
-            (cfg.scoreboard_title.clone(), cfg.scoreboard_footer.clone())
+            let title = cfg
+                .lobby_world_info(kind)
+                .map(|(_, _, _, _, t)| t.to_string())
+                .unwrap_or_else(|| cfg.scoreboard_title.clone());
+            let profile = match kind {
+                LobbyKind::Main => {
+                    if cfg.has_sub_lobbies() {
+                        LobbyProfile::MainHub
+                    } else {
+                        LobbyProfile::LegacySingleBedWars
+                    }
+                }
+                LobbyKind::BedWars => LobbyProfile::BedWars,
+                LobbyKind::Duels => LobbyProfile::Duels,
+            };
+            (title, cfg.scoreboard_footer.clone(), profile)
         };
+
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
+        let duels_api = services.get::<Arc<dyn DuelsApi>>();
+        let social_api = services.get::<Arc<dyn SocialApi>>();
         let online_count = server.online_player_count();
-        let total_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
+        let bw_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
+        let (duels_playing, duels_queued) = duels_api
+            .as_ref()
+            .map_or((0, 0), |api| api.live_counts());
         let date_str = Local::now().format("%m/%d/%y").to_string();
 
         self.send_player_scoreboard_with_context(
             server,
             uuid,
+            profile,
             bw_api.as_deref(),
+            duels_api.as_deref(),
+            social_api.as_deref(),
             lang,
             &cfg_title,
             &cfg_footer,
             online_count,
-            total_playing,
+            bw_playing,
+            duels_playing,
+            duels_queued,
             &date_str,
         );
     }
@@ -796,61 +1558,183 @@ impl LobbyRuntime {
         &self,
         server: &dyn ServerHandle,
         uuid: Uuid,
+        profile: LobbyProfile,
         bw_api: Option<&dyn BedwarsApi>,
+        duels_api: Option<&dyn DuelsApi>,
+        social_api: Option<&dyn SocialApi>,
         lang: ServerLanguage,
         cfg_title: &str,
         cfg_footer: &str,
         online_count: usize,
-        total_playing: usize,
+        bw_playing: usize,
+        duels_playing: usize,
+        duels_queued: usize,
         date_str: &str,
     ) {
-        let stats = bw_api
-            .and_then(|api| api.get_stats(uuid))
-            .unwrap_or_else(|| BedwarsPlayerStats::new(uuid, ""));
+        let (title, lines) = match profile {
+            LobbyProfile::MainHub => {
+                let online_friends = social_api
+                    .map_or(0, |api| api.online_friends_count(server, uuid));
+                match lang {
+                    ServerLanguage::Zh => (
+                        if cfg_title.trim().is_empty() {
+                            "§6§l主大厅"
+                        } else {
+                            cfg_title
+                        },
+                        vec![
+                            format!("§7{date_str} §8主大厅-1"),
+                            "§1".to_string(),
+                            format!("在线玩家: §a{online_count}"),
+                            format!("在线好友: §d{online_friends}"),
+                            "§2".to_string(),
+                            format!("起床战争: §e{bw_playing} 人游玩中"),
+                            format!("决斗竞技: §c{duels_playing} 人对战中"),
+                            "§3".to_string(),
+                            "§7点击指南针切换大厅".to_string(),
+                            cfg_footer.to_string(),
+                            "§7by a05777".to_string(),
+                        ],
+                    ),
+                    ServerLanguage::En => {
+                        let title = if cfg_title.trim().is_empty() || cfg_title == "§6§l主大厅"
+                        {
+                            "§6§lMain Lobby"
+                        } else {
+                            cfg_title
+                        };
+                        (
+                            title,
+                            vec![
+                                format!("§7{date_str} §8Hub-1"),
+                                "§1".to_string(),
+                                format!("Online Players: §a{online_count}"),
+                                format!("Online Friends: §d{online_friends}"),
+                                "§2".to_string(),
+                                format!("BedWars: §e{bw_playing} Playing"),
+                                format!("Duels: §c{duels_playing} Playing"),
+                                "§3".to_string(),
+                                "§7Use Compass to Switch".to_string(),
+                                cfg_footer.to_string(),
+                                "§7by a05777".to_string(),
+                            ],
+                        )
+                    }
+                }
+            }
+            LobbyProfile::BedWars | LobbyProfile::LegacySingleBedWars => {
+                let stats = bw_api
+                    .and_then(|api| api.get_stats(uuid))
+                    .unwrap_or_else(|| BedwarsPlayerStats::new(uuid, ""));
 
-        let (title, lines) = match lang {
-            ServerLanguage::Zh => (
-                cfg_title,
-                vec![
-                    format!("§7{date_str} §8大厅-1"),
-                    "§1".to_string(),
-                    format!("等级: §b{}★ §7[{}]", stats.level, stats.localized_prestige(lang)),
-                    "§2".to_string(),
-                    format!("硬币: §6{}", stats.coins),
-                    format!("胜场: §a{}", stats.wins),
-                    format!("最终击杀: §b{}", stats.final_kills),
-                    format!("拆床数: §e{}", stats.beds_broken),
-                    format!("连胜: §d{}", stats.winstreak),
-                    "§3".to_string(),
-                    format!("在线人数: §a{online_count} §7(游戏中: §e{total_playing}§7)"),
-                    cfg_footer.to_string(),
-                    "§7by a05777".to_string(),
-                ],
-            ),
-            ServerLanguage::En => {
-                let title = if cfg_title == "§e§l起床战争大厅" {
-                    "§e§lBED WARS LOBBY"
-                } else {
-                    cfg_title
-                };
-                (
-                    title,
-                    vec![
-                        format!("§7{date_str} §8Lobby-1"),
-                        "§1".to_string(),
-                        format!("Level: §b{}★ §7[{}]", stats.level, stats.localized_prestige(lang)),
-                        "§2".to_string(),
-                        format!("Coins: §6{}", stats.coins),
-                        format!("Wins: §a{}", stats.wins),
-                        format!("Final Kills: §b{}", stats.final_kills),
-                        format!("Beds Broken: §e{}", stats.beds_broken),
-                        format!("Winstreak: §d{}", stats.winstreak),
-                        "§3".to_string(),
-                        format!("Online: §a{online_count} §7(Playing: §e{total_playing}§7)"),
-                        cfg_footer.to_string(),
-                        "§7by a05777".to_string(),
-                    ],
-                )
+                match lang {
+                    ServerLanguage::Zh => (
+                        if cfg_title.trim().is_empty() {
+                            "§e§l起床战争大厅"
+                        } else {
+                            cfg_title
+                        },
+                        vec![
+                            format!("§7{date_str} §8大厅-1"),
+                            "§1".to_string(),
+                            format!(
+                                "等级: §b{}★ §7[{}]",
+                                stats.level,
+                                stats.localized_prestige(lang)
+                            ),
+                            "§2".to_string(),
+                            format!("硬币: §6{}", stats.coins),
+                            format!("胜场: §a{}", stats.wins),
+                            format!("最终击杀: §b{}", stats.final_kills),
+                            format!("拆床数: §e{}", stats.beds_broken),
+                            format!("连胜: §d{}", stats.winstreak),
+                            "§3".to_string(),
+                            format!("在线人数: §a{online_count} §7(游戏中: §e{bw_playing}§7)"),
+                            cfg_footer.to_string(),
+                            "§7by a05777".to_string(),
+                        ],
+                    ),
+                    ServerLanguage::En => {
+                        let title =
+                            if cfg_title.trim().is_empty() || cfg_title == "§e§l起床战争大厅" {
+                                "§e§lBedWars Lobby"
+                            } else {
+                                cfg_title
+                            };
+                        (
+                            title,
+                            vec![
+                                format!("§7{date_str} §8Lobby-1"),
+                                "§1".to_string(),
+                                format!(
+                                    "Level: §b{}★ §7[{}]",
+                                    stats.level,
+                                    stats.localized_prestige(lang)
+                                ),
+                                "§2".to_string(),
+                                format!("Coins: §6{}", stats.coins),
+                                format!("Wins: §a{}", stats.wins),
+                                format!("Final Kills: §b{}", stats.final_kills),
+                                format!("Beds Broken: §e{}", stats.beds_broken),
+                                format!("Winstreak: §d{}", stats.winstreak),
+                                "§3".to_string(),
+                                format!("Online: §a{online_count} §7(Playing: §e{bw_playing}§7)"),
+                                cfg_footer.to_string(),
+                                "§7by a05777".to_string(),
+                            ],
+                        )
+                    }
+                }
+            }
+            LobbyProfile::Duels => {
+                let (wins, streak) = duels_api
+                    .map_or((0, 0), |api| api.player_wins_and_streak(uuid));
+                match lang {
+                    ServerLanguage::Zh => (
+                        if cfg_title.trim().is_empty() {
+                            "§c§l决斗竞技大厅"
+                        } else {
+                            cfg_title
+                        },
+                        vec![
+                            format!("§7{date_str} §8决斗-1"),
+                            "§1".to_string(),
+                            format!("胜场: §a{wins}"),
+                            format!("连胜: §e{streak}"),
+                            "§2".to_string(),
+                            format!("对战中: §c{duels_playing}"),
+                            format!("排队中: §b{duels_queued}"),
+                            "§3".to_string(),
+                            format!("在线人数: §a{online_count}"),
+                            cfg_footer.to_string(),
+                            "§7by a05777".to_string(),
+                        ],
+                    ),
+                    ServerLanguage::En => {
+                        let title =
+                            if cfg_title.trim().is_empty() || cfg_title == "§c§l决斗竞技大厅" {
+                                "§c§lDuels Lobby"
+                            } else {
+                                cfg_title
+                            };
+                        (
+                            title,
+                            vec![
+                                format!("§7{date_str} §8Duels-1"),
+                                "§1".to_string(),
+                                format!("Wins: §a{wins}"),
+                                format!("Streak: §e{streak}"),
+                                "§2".to_string(),
+                                format!("Playing: §c{duels_playing}"),
+                                format!("Queued: §b{duels_queued}"),
+                                "§3".to_string(),
+                                format!("Online: §a{online_count}"),
+                                cfg_footer.to_string(),
+                                "§7by a05777".to_string(),
+                            ],
+                        )
+                    }
+                }
             }
         };
 
@@ -866,43 +1750,94 @@ impl LobbyRuntime {
             .insert(uuid, (title.to_string(), lines));
     }
 
-    /// Refreshes sidebar scoreboards for all players currently in the lobby world, hoisting
+    /// Refreshes sidebar scoreboards for all players across every active lobby world, hoisting
     /// shared queries outside the loop and skipping players whose rendered sidebar is unchanged.
     pub fn refresh_all_scoreboards(&self, server: &dyn ServerHandle, services: &ServiceRegistry) {
-        let (world_name, cfg_title, cfg_footer) = {
+        let (tiers, cfg_footer, has_subs) = {
             let cfg = self.config.read();
-            (
+            let mut list: Vec<(LobbyKind, String, String)> = Vec::with_capacity(3);
+            list.push((
+                LobbyKind::Main,
                 cfg.world_name.clone(),
                 cfg.scoreboard_title.clone(),
-                cfg.scoreboard_footer.clone(),
-            )
+            ));
+            if let Some(bw) = cfg.active_bedwars_lobby() {
+                list.push((
+                    LobbyKind::BedWars,
+                    bw.world_name.clone(),
+                    bw.scoreboard_title.clone(),
+                ));
+            }
+            if let Some(duels) = cfg.active_duels_lobby() {
+                list.push((
+                    LobbyKind::Duels,
+                    duels.world_name.clone(),
+                    duels.scoreboard_title.clone(),
+                ));
+            }
+            (list, cfg.scoreboard_footer.clone(), cfg.has_sub_lobbies())
         };
-        let lobby_players = server.online_players_in_world(&world_name);
-        if lobby_players.is_empty() {
+
+        let mut world_batches: Vec<(LobbyProfile, String, Vec<Uuid>)> = Vec::new();
+        for (kind, world_name, title) in tiers {
+            let players: Vec<Uuid> = server
+                .online_players_in_world(&world_name)
+                .into_iter()
+                .map(|p| p.uuid)
+                .collect();
+            if !players.is_empty() {
+                let profile = match kind {
+                    LobbyKind::Main => {
+                        if has_subs {
+                            LobbyProfile::MainHub
+                        } else {
+                            LobbyProfile::LegacySingleBedWars
+                        }
+                    }
+                    LobbyKind::BedWars => LobbyProfile::BedWars,
+                    LobbyKind::Duels => LobbyProfile::Duels,
+                };
+                world_batches.push((profile, title, players));
+            }
+        }
+        if world_batches.is_empty() {
             return;
         }
+
         let online_count = server.online_player_count();
         let bw_api = services.get::<Arc<dyn BedwarsApi>>();
-        let total_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
+        let duels_api = services.get::<Arc<dyn DuelsApi>>();
+        let social_api = services.get::<Arc<dyn SocialApi>>();
+        let bw_playing = bw_api.as_ref().map_or(0, |api| api.total_playing());
+        let (duels_playing, duels_queued) = duels_api
+            .as_ref()
+            .map_or((0, 0), |api| api.live_counts());
         let date_str = Local::now().format("%m/%d/%y").to_string();
         let lang = server.language();
 
-        for player in lobby_players {
-            self.send_player_scoreboard_with_context(
-                server,
-                player.uuid,
-                bw_api.as_deref(),
-                lang,
-                &cfg_title,
-                &cfg_footer,
-                online_count,
-                total_playing,
-                &date_str,
-            );
+        for (profile, cfg_title, players) in world_batches {
+            for uuid in players {
+                self.send_player_scoreboard_with_context(
+                    server,
+                    uuid,
+                    profile,
+                    bw_api.as_deref(),
+                    duels_api.as_deref(),
+                    social_api.as_deref(),
+                    lang,
+                    &cfg_title,
+                    &cfg_footer,
+                    online_count,
+                    bw_playing,
+                    duels_playing,
+                    duels_queued,
+                    &date_str,
+                );
+            }
         }
     }
 
-    /// Dispatches a lobby action triggered by clicking an NPC, hotbar item, or Selector GUI slot.
+    /// Dispatches a lobby action triggered by clicking an NPC, hotbar item, or Chest GUI slot.
     pub fn execute_action(
         &self,
         server: &dyn ServerHandle,
@@ -930,6 +1865,159 @@ impl LobbyRuntime {
         }
 
         match action {
+            "goto_main" => {
+                if self.send_player_to_lobby_kind(server, services, uuid, LobbyKind::Main) {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "已传送至主大厅！",
+                            "Teleported to the Main Lobby!",
+                        ))
+                        .color(ChatColor::Green),
+                    );
+                } else {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "主大厅当前暂不可用。",
+                            "Main Lobby is currently unavailable.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "goto_bedwars" => {
+                if self.send_player_to_lobby_kind(server, services, uuid, LobbyKind::BedWars) {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "已传送至起床战争大厅！",
+                            "Teleported to the BedWars Lobby!",
+                        ))
+                        .color(ChatColor::Green),
+                    );
+                } else {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "起床战争大厅当前未启用。",
+                            "BedWars Lobby is currently unavailable.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "goto_duels" => {
+                if self.send_player_to_lobby_kind(server, services, uuid, LobbyKind::Duels) {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "已传送至决斗竞技大厅！",
+                            "Teleported to the Duels Lobby!",
+                        ))
+                        .color(ChatColor::Green),
+                    );
+                } else {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "决斗竞技大厅当前未启用。",
+                            "Duels Lobby is currently unavailable.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "open_friends" => {
+                let opened = services
+                    .get::<Arc<dyn SocialApi>>()
+                    .is_some_and(|api| api.open_friends_gui(server, uuid));
+                if !opened {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "好友系统当前暂不可用，请稍后再试。",
+                            "Friends service is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "open_party" => {
+                let opened = services
+                    .get::<Arc<dyn SocialApi>>()
+                    .is_some_and(|api| api.open_party_gui(server, uuid));
+                if !opened {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "组队系统当前暂不可用，请稍后再试。",
+                            "Party service is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "open_replays" | "duels_replays" => {
+                let opened = services
+                    .get::<Arc<dyn ReplayApi>>()
+                    .is_some_and(|api| api.open_replay_browser(server, uuid));
+                if !opened {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "录像回放系统当前暂不可用，请稍后再试。",
+                            "Replay browser is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "duels_mode_selector" => {
+                let opened = services
+                    .get::<Arc<dyn DuelsApi>>()
+                    .is_some_and(|api| api.open_mode_selector(server, uuid));
+                if !opened {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "决斗服务当前暂不可用，请稍后再试。",
+                            "Duels service is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            "duels_kit_editor" => {
+                let opened = services
+                    .get::<Arc<dyn DuelsApi>>()
+                    .is_some_and(|api| api.open_kit_editor(server, uuid, None));
+                if !opened {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "决斗装备布局编辑器当前暂不可用，请稍后再试。",
+                            "Duels Kit Editor is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                }
+            }
+            _ if duels_mode_for_action(action).is_some() => {
+                let mode_key = duels_mode_for_action(action).unwrap();
+                let Some(duels_api) = services.get::<Arc<dyn DuelsApi>>() else {
+                    let _ = server.send_message(
+                        uuid,
+                        ChatComponent::text(lang.tr(
+                            "决斗服务当前暂不可用，请稍后再试。",
+                            "Duels service is currently unavailable. Please try again later.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                    return;
+                };
+                let _ = duels_api.enqueue_mode_default(server, services, uuid, mode_key);
+            }
             "stats" => {
                 self.send_stats_and_leaderboard(server, services, uuid);
             }
@@ -949,31 +2037,29 @@ impl LobbyRuntime {
                     return;
                 };
 
-                let result = if let Some((mode, label)) = mode_for_join_action_localized(action, lang) {
-                    bw_api.join_mode(uuid, mode).map(|arena| {
-                        if lang.is_en() {
-                            format!("Joined {label} arena: {arena}!")
-                        } else {
-                            format!("已加入{label}房间：{arena}！")
-                        }
-                    })
-                } else if action == "quick_join" {
-                    bw_api.quick_join(uuid).map(|arena| {
-                        if lang.is_en() {
-                            format!("Quick-joined BedWars arena: {arena}!")
-                        } else {
-                            format!("已快速加入对局：{arena}！")
-                        }
-                    })
-                } else {
-                    bw_api.open_quick_buy_editor(uuid).map(|()| {
-                        lang.tr(
-                            "已打开快捷购买配置界面。",
-                            "Opened Quick Buy editor.",
-                        )
-                        .to_string()
-                    })
-                };
+                let result =
+                    if let Some((mode, label)) = mode_for_join_action_localized(action, lang) {
+                        bw_api.join_mode(uuid, mode).map(|arena| {
+                            if lang.is_en() {
+                                format!("Joined {label} arena: {arena}!")
+                            } else {
+                                format!("已加入{label}房间：{arena}！")
+                            }
+                        })
+                    } else if action == "quick_join" {
+                        bw_api.quick_join(uuid).map(|arena| {
+                            if lang.is_en() {
+                                format!("Quick-joined BedWars arena: {arena}!")
+                            } else {
+                                format!("已快速加入对局：{arena}！")
+                            }
+                        })
+                    } else {
+                        bw_api.open_quick_buy_editor(uuid).map(|()| {
+                            lang.tr("已打开快捷购买配置界面。", "Opened Quick Buy editor.")
+                                .to_string()
+                        })
+                    };
 
                 match result {
                     Ok(msg) => {
@@ -1079,7 +2165,10 @@ impl LobbyRuntime {
         let _ = server.send_message(uuid, ChatComponent::from_legacy_str(&stats_msg));
 
         let mut lb_lines = vec![lang
-            .tr("§6§l=== 胜场排行榜 Top 5 ===", "§6§l=== Top 5 Wins Leaderboard ===")
+            .tr(
+                "§6§l=== 胜场排行榜 Top 5 ===",
+                "§6§l=== Top 5 Wins Leaderboard ===",
+            )
             .to_string()];
         if top.is_empty() {
             lb_lines.push(
@@ -1110,7 +2199,7 @@ impl LobbyRuntime {
             .map(|(action, _)| action)
     }
 
-    /// Maps an NPC `EntityId` or `npc_id` string to its `(id, action, location)`.
+    /// Maps an NPC `EntityId` or `npc_id` string to its `(id, action, location)` across all worlds.
     pub fn resolve_npc_click_target(
         &self,
         entity_id: EntityId,
@@ -1119,6 +2208,21 @@ impl LobbyRuntime {
         let npcs = self.npcs.read();
         npcs.iter()
             .find(|n| n.entity_id == entity_id || npc_id.is_some_and(|id| id == n.id))
+            .map(|n| (n.id.clone(), n.action.clone(), n.location))
+    }
+
+    /// Maps an NPC `EntityId` or `npc_id` string inside `world` to its `(id, action, location)`.
+    pub fn resolve_npc_click_target_in_world(
+        &self,
+        world: &str,
+        entity_id: EntityId,
+        npc_id: Option<&str>,
+    ) -> Option<(String, String, Location)> {
+        let npcs = self.npcs.read();
+        npcs.iter()
+            .find(|n| {
+                n.world == world && (n.entity_id == entity_id || npc_id.is_some_and(|id| id == n.id))
+            })
             .map(|n| (n.id.clone(), n.action.clone(), n.location))
     }
 
@@ -1132,12 +2236,12 @@ impl LobbyRuntime {
             .map(|(_, action, loc)| (action, loc))
     }
 
-    /// Enforces [`NPC_CLICK_COOLDOWN`] per `(uuid, npc_id)`. Returns `true` when the click is
+    /// Enforces [`NPC_CLICK_COOLDOWN`] per `(uuid, npc_key)`. Returns `true` when the click is
     /// allowed and records the timestamp, or `false` when suppressed as rapid duplicate spam.
-    pub fn try_acquire_npc_click_cooldown(&self, uuid: Uuid, npc_id: &str) -> bool {
+    pub fn try_acquire_npc_click_cooldown(&self, uuid: Uuid, npc_key: &str) -> bool {
         let now = Instant::now();
         let mut cooldowns = self.npc_click_cooldowns.write();
-        let key = (uuid, npc_id.to_string());
+        let key = (uuid, npc_key.to_string());
         if let Some(last) = cooldowns.get(&key) {
             if now.duration_since(*last) < NPC_CLICK_COOLDOWN {
                 return false;
@@ -1174,7 +2278,211 @@ fn selector_mode_counts(bw_api: Option<&dyn BedwarsApi>) -> [usize; 7] {
     ]
 }
 
-/// Builds the 27-slot Game Selector GUI items from pre-queried per-mode online counts.
+/// Builds the 27-slot Lobby Switcher Chest GUI (`window_id = 41`) items.
+fn build_lobby_switcher_items(
+    online_total: usize,
+    bw_playing: usize,
+    duels_playing: usize,
+    duels_queued: usize,
+    current_kind: Option<LobbyKind>,
+    lang: ServerLanguage,
+) -> Vec<(usize, ItemStack)> {
+    if lang.is_en() {
+        return vec![
+            (
+                11,
+                ItemStack::new(ITEM_NETHER_STAR, 1, 0)
+                    .with_display(
+                        "§6§lMain Lobby",
+                        [
+                            "§7Return to the server Main Hub".to_string(),
+                            format!("§7Server Online: §a{online_total}"),
+                            String::new(),
+                            if current_kind == Some(LobbyKind::Main) {
+                                "§a✔ You are currently here".to_string()
+                            } else {
+                                "§e▸ Click to enter Main Lobby!".to_string()
+                            },
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                13,
+                ItemStack::new(ITEM_BED, 1, 14)
+                    .with_display(
+                        "§e§lBedWars Lobby",
+                        [
+                            "§7Solo • Doubles • Quads • Rush Mode".to_string(),
+                            format!("§7Currently Playing: §a{bw_playing}"),
+                            String::new(),
+                            if current_kind == Some(LobbyKind::BedWars) {
+                                "§a✔ You are currently here".to_string()
+                            } else {
+                                "§e▸ Click to enter BedWars Lobby!".to_string()
+                            },
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                15,
+                ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)
+                    .with_display(
+                        "§c§lDuels Lobby",
+                        [
+                            "§77 Classic 1v1 / 2v2 PvP Modes".to_string(),
+                            format!("§7Playing: §a{duels_playing} §7| Queued: §e{duels_queued}"),
+                            String::new(),
+                            if current_kind == Some(LobbyKind::Duels) {
+                                "§a✔ You are currently here".to_string()
+                            } else {
+                                "§e▸ Click to enter Duels Lobby!".to_string()
+                            },
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                21,
+                ItemStack::new(ITEM_BOOK, 1, 0)
+                    .with_display(
+                        "§a§lFriends",
+                        [
+                            "§7View online friends and requests",
+                            "",
+                            "§e▸ Click to open Friends!",
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                22,
+                ItemStack::new(ITEM_PAPER, 1, 0)
+                    .with_display(
+                        "§b§lParty",
+                        [
+                            "§7Manage your party members & warps",
+                            "",
+                            "§e▸ Click to open Party!",
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+            (
+                23,
+                ItemStack::new(ITEM_CLOCK, 1, 0)
+                    .with_display(
+                        "§d§lMatch Replays",
+                        [
+                            "§7Browse & watch recent match replays",
+                            "",
+                            "§e▸ Click to open Replays!",
+                        ],
+                    )
+                    .with_hide_flags(hide_flags::ALL),
+            ),
+        ];
+    }
+
+    vec![
+        (
+            11,
+            ItemStack::new(ITEM_NETHER_STAR, 1, 0)
+                .with_display(
+                    "§6§l主大厅",
+                    [
+                        "§7返回服务器主大厅中心".to_string(),
+                        format!("§7当前在线：§a{online_total} 人"),
+                        String::new(),
+                        if current_kind == Some(LobbyKind::Main) {
+                            "§a✔ 你当前位于此大厅".to_string()
+                        } else {
+                            "§e▸ 点击传送至主大厅！".to_string()
+                        },
+                    ],
+                )
+                .with_hide_flags(hide_flags::ALL),
+        ),
+        (
+            13,
+            ItemStack::new(ITEM_BED, 1, 14)
+                .with_display(
+                    "§e§l起床战争大厅",
+                    [
+                        "§7单人 • 双人 • 四人 • 极速起床".to_string(),
+                        format!("§7正在游玩：§a{bw_playing} 人"),
+                        String::new(),
+                        if current_kind == Some(LobbyKind::BedWars) {
+                            "§a✔ 你当前位于此大厅".to_string()
+                        } else {
+                            "§e▸ 点击进入起床战争大厅！".to_string()
+                        },
+                    ],
+                )
+                .with_hide_flags(hide_flags::ALL),
+        ),
+        (
+            15,
+            ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)
+                .with_display(
+                    "§c§l决斗竞技大厅",
+                    [
+                        "§77 大经典 1v1 / 2v2 PvP 玩法".to_string(),
+                        format!("§7对战中：§a{duels_playing} 人 §7| 排队中：§e{duels_queued} 人"),
+                        String::new(),
+                        if current_kind == Some(LobbyKind::Duels) {
+                            "§a✔ 你当前位于此大厅".to_string()
+                        } else {
+                            "§e▸ 点击进入决斗竞技大厅！".to_string()
+                        },
+                    ],
+                )
+                .with_hide_flags(hide_flags::ALL),
+        ),
+        (
+            21,
+            ItemStack::new(ITEM_BOOK, 1, 0)
+                .with_display(
+                    "§a§l好友列表",
+                    [
+                        "§7查看在线好友与好友请求",
+                        "",
+                        "§e▸ 点击打开好友界面！",
+                    ],
+                )
+                .with_hide_flags(hide_flags::ALL),
+        ),
+        (
+            22,
+            ItemStack::new(ITEM_PAPER, 1, 0)
+                .with_display(
+                    "§b§l组队管理",
+                    [
+                        "§7管理队伍成员与一键传送",
+                        "",
+                        "§e▸ 点击打开组队界面！",
+                    ],
+                )
+                .with_hide_flags(hide_flags::ALL),
+        ),
+        (
+            23,
+            ItemStack::new(ITEM_CLOCK, 1, 0)
+                .with_display(
+                    "§d§l对局录像回放",
+                    [
+                        "§7浏览并回放近期起床与决斗对局",
+                        "",
+                        "§e▸ 点击打开录像列表！",
+                    ],
+                )
+                .with_hide_flags(hide_flags::ALL),
+        ),
+    ]
+}
+
+/// Builds the 27-slot BedWars Game Selector GUI items from pre-queried per-mode online counts.
 fn build_game_selector_items_from_counts(
     counts: [usize; 7],
     lang: ServerLanguage,
@@ -1361,10 +2669,10 @@ fn build_game_selector_items_from_counts(
                 .with_display(
                     "§6§l快速加入对局",
                     [
-                        "§7自动为你匹配最快开局的房间".to_string(),
+                        "§7自动为你选择最快开局的房间".to_string(),
                         format!("§7当前游戏人数：§a{total_playing} 人"),
                         String::new(),
-                        "§e点击快速匹配！".to_string(),
+                        "§e点击快速加入！".to_string(),
                     ],
                 )
                 .with_hide_flags(hide_flags::ALL),
@@ -1413,6 +2721,20 @@ fn build_game_selector_items_from_counts(
     ]
 }
 
+/// Maps a Duels Lobby NPC action to its canonical `DuelsApi` `mode_key`.
+pub fn duels_mode_for_action(action: &str) -> Option<&'static str> {
+    match action {
+        "duels_classic" => Some("classic"),
+        "duels_nodebuff" => Some("nodebuff"),
+        "duels_builduhc" => Some("builduhc"),
+        "duels_boxing" => Some("boxing"),
+        "duels_bow" => Some("bow"),
+        "duels_op" => Some("op"),
+        "duels_combo" => Some("combo"),
+        _ => None,
+    }
+}
+
 /// Maps a lobby mode-join action to `(BedwarsMode, Chinese success label)`.
 pub fn mode_for_join_action(action: &str) -> Option<(BedwarsMode, &'static str)> {
     mode_for_join_action_localized(action, ServerLanguage::Zh)
@@ -1448,7 +2770,7 @@ pub fn mode_for_join_action_localized(
     }
 }
 
-/// Maps a slot index inside the 27-slot Game Selector Chest GUI (`window_id = 40`) to an action.
+/// Maps a slot index inside the 27-slot BedWars Game Selector Chest GUI (`window_id = 40`) to an action.
 pub fn selector_action_for_slot(slot: i16) -> Option<&'static str> {
     match slot {
         4 => Some("join_rush"),
@@ -1463,25 +2785,54 @@ pub fn selector_action_for_slot(slot: i16) -> Option<&'static str> {
     }
 }
 
+/// Maps a slot index inside the 27-slot Lobby Switcher Chest GUI (`window_id = 41`) to an action.
+pub fn lobby_switcher_action_for_slot(slot: i16) -> Option<&'static str> {
+    match slot {
+        11 => Some("goto_main"),
+        13 => Some("goto_bedwars"),
+        15 => Some("goto_duels"),
+        21 => Some("open_friends"),
+        22 => Some("open_party"),
+        23 => Some("open_replays"),
+        _ => None,
+    }
+}
+
 fn render_npc_hologram_lines(
     base: &[String],
     action: &str,
     bw_api: Option<&dyn BedwarsApi>,
+    duels_api: Option<&dyn DuelsApi>,
     lang: ServerLanguage,
 ) -> Vec<String> {
     let mut lines = base.to_vec();
-    let count = if let Some((mode, _)) = mode_for_join_action(action) {
-        Some(bw_api.map_or(0, |a| a.online_in_mode(mode)))
-    } else if action == "quick_join" {
-        Some(bw_api.map_or(0, |a| a.total_playing()))
-    } else {
-        None
-    };
-    if let Some(n) = count {
+    if let Some((mode, _)) = mode_for_join_action(action) {
+        let n = bw_api.map_or(0, |a| a.online_in_mode(mode));
         lines.push(if lang.is_en() {
             format!("§a{n} Playing")
         } else {
             format!("§a{n} 人正在游玩")
+        });
+    } else if action == "quick_join" || action == "goto_bedwars" {
+        let n = bw_api.map_or(0, |a| a.total_playing());
+        lines.push(if lang.is_en() {
+            format!("§a{n} Playing")
+        } else {
+            format!("§a{n} 人正在游玩")
+        });
+    } else if action == "goto_duels" {
+        let (playing, queued) = duels_api.map_or((0, 0), |a| a.live_counts());
+        lines.push(if lang.is_en() {
+            format!("§a{playing} Playing §7| §e{queued} Queued")
+        } else {
+            format!("§a{playing} 人对战中 §7| §e{queued} 人排队中")
+        });
+    } else if let Some(mode_key) = duels_mode_for_action(action) {
+        let (playing, queued) = duels_api.map_or((0, 0), |a| a.mode_live_counts(mode_key));
+        lines.push(if lang.is_en() {
+            format!("§a{playing} Playing §7| §e{queued} Queued")
+        } else {
+            format!("§a{playing} 人对战中 §7| §e{queued} 人排队中")
         });
     }
     lines

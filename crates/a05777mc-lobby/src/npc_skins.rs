@@ -49,23 +49,14 @@ pub fn lookup_builtin_npc_skin(name: &str) -> Option<(&'static str, &'static str
     }
 }
 
-/// Returns the default built-in player skin name for a standard Main Lobby NPC ID.
-///
-/// Distribution has zero adjacent duplicates along the 6-NPC showcase arc plus the center-front
-/// showcase NPC:
-/// - `bw_rush` (center-front showcase): `a05777`
-/// - `bw_solo` (arc #1): `IKEv2`
-/// - `bw_doubles` (arc #2): `Kulomi_`
-/// - `bw_quads` (arc #3): `a057`
-/// - `bw_quick_join` (arc #4): `IKEv2`
-/// - `bw_stats` (arc #5): `Kulomi_`
-/// - `bw_shop` (arc #6): `a057`
+/// Returns the default built-in player skin name for a standard Lobby NPC ID across
+/// Main Lobby, BedWars Lobby, and Duels Lobby.
 pub fn default_skin_name_for_lobby_npc(npc_id: &str) -> Option<&'static str> {
     match npc_id {
-        "bw_rush" => Some("a05777"),
-        "bw_solo" | "bw_quick_join" => Some("IKEv2"),
-        "bw_doubles" | "bw_stats" => Some("Kulomi_"),
-        "bw_quads" | "bw_shop" => Some("a057"),
+        "goto_bedwars" | "goto_main" | "bw_rush" | "duels_nodebuff" | "duels_op" => Some("a05777"),
+        "goto_duels" | "bw_solo" | "bw_quick_join" | "duels_classic" | "duels_bow" => Some("IKEv2"),
+        "bw_doubles" | "bw_stats" | "duels_boxing" | "duels_kit_editor" => Some("Kulomi_"),
+        "bw_quads" | "bw_shop" | "duels_builduhc" | "duels_combo" | "duels_replays" => Some("a057"),
         _ => None,
     }
 }

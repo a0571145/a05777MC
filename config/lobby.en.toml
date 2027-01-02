@@ -1,12 +1,12 @@
-# a05777MC BedWars Main Lobby Configuration (English)
-# Coordinates strictly verified against maps/bw_lobby/region/*.mca
+# a05777MC 3-Tier Lobby Architecture Configuration (English)
+# Coordinates strictly verified against maps/bw_lobby, maps/bedwars_lobby, and maps/duels_lobby
 
 world_name = "bw_lobby"
 world_dir = "maps/bw_lobby"
 void_y = 40.0
 protect_blocks = true
 disable_pvp = true
-scoreboard_title = "§e§lBED WARS LOBBY"
+scoreboard_title = "§6§lMain Lobby"
 scoreboard_footer = "§etest.rustmc.dev"
 
 [spawn]
@@ -17,12 +17,60 @@ yaw = 180.0
 pitch = 0.0
 
 [[npcs]]
+id = "goto_bedwars"
+name = "§e§lBedWars Lobby"
+x = -1.5
+y = 66.0
+z = -13.5
+yaw = -8.0
+pitch = 0.0
+action = "goto_bedwars"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§e§lBED WARS",
+  "§7Solo • Doubles • Quads • Rush Mode",
+  "§e▸ Click to enter BedWars Lobby",
+]
+
+[[npcs]]
+id = "goto_duels"
+name = "§c§lDuels Lobby"
+x = 2.5
+y = 66.0
+z = -13.5
+yaw = 8.0
+pitch = 0.0
+action = "goto_duels"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§c§lPVP DUELS",
+  "§77 Classic 1v1 / 2v2 PvP Modes",
+  "§e▸ Click to enter Duels Lobby",
+]
+
+[bedwars_lobby]
+enabled = true
+world_name = "bedwars_lobby"
+world_dir = "maps/bedwars_lobby"
+void_y = 40.0
+scoreboard_title = "§e§lBedWars Lobby"
+
+[bedwars_lobby.spawn]
+x = 0.5
+y = 65.0
+z = 12.5
+yaw = 180.0
+pitch = 0.0
+
+[[bedwars_lobby.npcs]]
 id = "bw_solo"
 name = "§a§lBedWars • Solo"
-x = -9.5
+x = -10.5
 y = 66.0
-z = -10.5
-yaw = -42.0
+z = -7.5
+yaw = -32.0
 pitch = 0.0
 action = "join_solo"
 look_at_players = true
@@ -33,13 +81,13 @@ hologram_lines = [
   "§e▸ CLICK TO PLAY!",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_doubles"
 name = "§b§lBedWars • Doubles"
-x = -5.5
+x = -6.5
 y = 66.0
-z = -12.5
-yaw = -23.0
+z = -9.5
+yaw = -20.0
 pitch = 0.0
 action = "join_doubles"
 look_at_players = true
@@ -50,12 +98,12 @@ hologram_lines = [
   "§e▸ CLICK TO PLAY!",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_quads"
 name = "§e§lBedWars • Quads"
-x = -1.5
+x = -2.5
 y = 66.0
-z = -13.5
+z = -10.5
 yaw = -8.0
 pitch = 0.0
 action = "join_quads"
@@ -67,12 +115,12 @@ hologram_lines = [
   "§e▸ CLICK TO PLAY!",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_quick_join"
 name = "§6§lQuick Join"
-x = 2.5
+x = 1.5
 y = 66.0
-z = -13.5
+z = -10.5
 yaw = 8.0
 pitch = 0.0
 action = "quick_join"
@@ -84,13 +132,13 @@ hologram_lines = [
   "§e▸ CLICK TO JOIN!",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_stats"
 name = "§d§lStats & Leaderboard"
-x = 6.5
+x = 5.5
 y = 66.0
-z = -12.5
-yaw = 23.0
+z = -9.5
+yaw = 20.0
 pitch = 0.0
 action = "stats"
 look_at_players = true
@@ -101,13 +149,13 @@ hologram_lines = [
   "§e▸ CLICK TO VIEW!",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_shop"
 name = "§c§lQuick Buy & Shop"
-x = 10.5
+x = 9.5
 y = 66.0
-z = -10.5
-yaw = 42.0
+z = -7.5
+yaw = 32.0
 pitch = 0.0
 action = "quick_buy"
 look_at_players = true
@@ -118,12 +166,12 @@ hologram_lines = [
   "§e▸ CLICK TO CONFIGURE!",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_rush"
 name = "§c§lRush Mode"
 x = 0.5
 y = 65.0
-z = -5.5
+z = -3.5
 yaw = 0.0
 pitch = 0.0
 action = "join_rush"
@@ -133,4 +181,205 @@ hologram_lines = [
   "§c§lBED WARS RUSH MODE",
   "§7Auto Bed-Wrap • Max Forge • Fast Bridge",
   "§e▸ CLICK TO PLAY!",
+]
+
+[[bedwars_lobby.npcs]]
+id = "goto_main"
+name = "§6§lMain Lobby"
+x = 8.5
+y = 65.0
+z = 7.5
+yaw = 135.0
+pitch = 0.0
+action = "goto_main"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§6§lRETURN TO MAIN LOBBY",
+  "§7Switch to another game lobby",
+  "§e▸ Click to return",
+]
+
+[duels_lobby]
+enabled = true
+world_name = "duels_lobby"
+world_dir = "maps/duels_lobby"
+void_y = 40.0
+scoreboard_title = "§c§lDuels Lobby"
+
+[duels_lobby.spawn]
+x = 0.5
+y = 65.0
+z = 14.5
+yaw = 180.0
+pitch = 0.0
+
+[[duels_lobby.npcs]]
+id = "duels_classic"
+name = "§e§lClassic Duels"
+x = -12.5
+y = 66.0
+z = -6.5
+yaw = -38.0
+pitch = 0.0
+action = "duels_classic"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§e§lCLASSIC DUELS",
+  "§7Iron Armor • Bow • Rod • F&S",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_nodebuff"
+name = "§d§lNoDebuff Duels"
+x = -8.5
+y = 66.0
+z = -9.5
+yaw = -26.0
+pitch = 0.0
+action = "duels_nodebuff"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§d§lNODEBUFF DUELS",
+  "§7Diamond • Splash Heals • Pearls",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_builduhc"
+name = "§6§lBuildUHC Duels"
+x = -4.5
+y = 66.0
+z = -11.5
+yaw = -14.0
+pitch = 0.0
+action = "duels_builduhc"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§6§lBUILDUHC DUELS",
+  "§7Golden Heads • Lava • Building",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_boxing"
+name = "§c§lBoxing Duels"
+x = 0.5
+y = 66.0
+z = -12.5
+yaw = 0.0
+pitch = 0.0
+action = "duels_boxing"
+look_at_players = true
+skin_name = "Kulomi_"
+hologram_lines = [
+  "§c§lBOXING DUELS",
+  "§7First to 100 Hits Wins",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_bow"
+name = "§a§lBow Duels"
+x = 5.5
+y = 66.0
+z = -11.5
+yaw = 14.0
+pitch = 0.0
+action = "duels_bow"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§a§lBOW DUELS",
+  "§7Pure Ranged Archery Combat",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_op"
+name = "§b§lOP Duels"
+x = 9.5
+y = 66.0
+z = -9.5
+yaw = 26.0
+pitch = 0.0
+action = "duels_op"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§b§lOP DUELS",
+  "§7Enchanted Diamond • Gapples",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_combo"
+name = "§5§lCombo Duels"
+x = 13.5
+y = 66.0
+z = -6.5
+yaw = 38.0
+pitch = 0.0
+action = "duels_combo"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§5§lCOMBO DUELS",
+  "§7Rapid Hit Combos • Gapples",
+  "§e▸ Click to Queue",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_kit_editor"
+name = "§e§lKit Layout Editor"
+x = -9.5
+y = 65.0
+z = 5.5
+yaw = -125.0
+pitch = 0.0
+action = "duels_kit_editor"
+look_at_players = true
+skin_name = "Kulomi_"
+hologram_lines = [
+  "§e§lKIT LAYOUT EDITOR",
+  "§7Customize Per-Mode Hotbars",
+  "§e▸ Click to Edit Kits",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_replays"
+name = "§b§lMatch Replays"
+x = 10.5
+y = 65.0
+z = 5.5
+yaw = 125.0
+pitch = 0.0
+action = "duels_replays"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§b§lMATCH REPLAYS",
+  "§7Watch Recent Duel Replays",
+  "§e▸ Click to Browse",
+]
+
+[[duels_lobby.npcs]]
+id = "goto_main"
+name = "§6§lMain Lobby"
+x = 8.5
+y = 65.0
+z = 11.5
+yaw = 145.0
+pitch = 0.0
+action = "goto_main"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§6§lRETURN TO MAIN LOBBY",
+  "§7Switch to another game lobby",
+  "§e▸ Click to return",
 ]

@@ -75,11 +75,11 @@ impl ExamplePlugin {
 impl Plugin for ExamplePlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
-            id: "example-plugin".to_string(),
-            name: "a05777MC 示例插件".to_string(),
+            id: "a05777mc-example-plugin".to_string(),
+            name: "ExamplePlugin".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "展示事件监听、指令系统、调度器与 BungeeCord 跨服通信的示例插件"
+            description: "Reference plugin demonstrating event listeners, commands, scheduled tasks, and BungeeCord messaging"
                 .to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
@@ -221,10 +221,10 @@ impl Plugin for ExamplePlugin {
         let heartbeats = Arc::clone(&self.heartbeats);
         ctx.schedule_timer(20, 20, move |_server| {
             let count = heartbeats.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::debug!(heartbeat = count, "example-plugin heartbeat");
+            tracing::debug!(heartbeat = count, "a05777mc-example-plugin heartbeat");
         });
 
-        tracing::info!("example-plugin enabled");
+        tracing::info!("a05777mc-example-plugin enabled");
         Ok(())
     }
 
@@ -232,7 +232,7 @@ impl Plugin for ExamplePlugin {
         if let Ok(mut queue) = self.pending_console_queries.lock() {
             queue.clear();
         }
-        tracing::info!("example-plugin disabled");
+        tracing::info!("a05777mc-example-plugin disabled");
         Ok(())
     }
 }
@@ -724,7 +724,7 @@ mod tests {
         let meta = manager
             .register_static(Box::new(ExamplePlugin::default()))
             .unwrap();
-        assert_eq!(meta.id, "example-plugin");
+        assert_eq!(meta.id, "a05777mc-example-plugin");
         assert_eq!(meta.api_version, PLUGIN_API_VERSION);
 
         manager.enable_all(dir.path(), server_dyn).unwrap();
@@ -784,7 +784,7 @@ mod tests {
 
         let mut manager = PluginManager::new();
         let meta = manager.load_dynamic_file(&cdylib_path).unwrap();
-        assert_eq!(meta.id, "example-plugin");
+        assert_eq!(meta.id, "a05777mc-example-plugin");
         assert_eq!(meta.api_version, PLUGIN_API_VERSION);
 
         manager.enable_all(dir.path(), server_dyn).unwrap();
@@ -812,7 +812,7 @@ mod tests {
         let mut manager = PluginManager::new();
         let results = manager.load_directory(plugins_dir.path());
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].as_ref().unwrap().id, "example-plugin");
+        assert_eq!(results[0].as_ref().unwrap().id, "a05777mc-example-plugin");
         assert_eq!(manager.loaded_metadata().len(), 1);
 
         manager.enable_all(data_dir.path(), server_dyn).unwrap();
@@ -1122,7 +1122,7 @@ mod tests {
             Arc::new(a05777mc_plugin::DefaultPermissionManager::new());
         let server_dyn: Arc<dyn ServerHandle> = Arc::clone(&server) as Arc<dyn ServerHandle>;
         let ctx = PluginContext {
-            plugin_id: "example-plugin".to_string(),
+            plugin_id: "a05777mc-example-plugin".to_string(),
             data_dir: dir.path().to_path_buf(),
             server: Arc::clone(&server_dyn),
             events,

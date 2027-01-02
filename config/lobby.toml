@@ -1,12 +1,12 @@
-# a05777MC 起床战争主大厅配置
-# 坐标已与 maps/bw_lobby/region/*.mca 严格校验
+# a05777MC 三层大厅架构配置（主大厅 + 起床战争专属大厅 + 决斗竞技专属大厅）
+# 全部坐标已与 maps/bw_lobby、maps/bedwars_lobby、maps/duels_lobby 的 .mca 地图严格校验
 
 world_name = "bw_lobby"
 world_dir = "maps/bw_lobby"
 void_y = 40.0
 protect_blocks = true
 disable_pvp = true
-scoreboard_title = "§e§l起床战争大厅"
+scoreboard_title = "§6§l主大厅"
 scoreboard_footer = "§etest.rustmc.dev"
 
 [spawn]
@@ -17,12 +17,60 @@ yaw = 180.0
 pitch = 0.0
 
 [[npcs]]
+id = "goto_bedwars"
+name = "§e§l起床战争大厅"
+x = -1.5
+y = 66.0
+z = -13.5
+yaw = -8.0
+pitch = 0.0
+action = "goto_bedwars"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§e§l起床战争",
+  "§7经典单人 • 双人 • 四人 • 极速起床",
+  "§e▸ 点击进入起床大厅",
+]
+
+[[npcs]]
+id = "goto_duels"
+name = "§c§l决斗竞技大厅"
+x = 2.5
+y = 66.0
+z = -13.5
+yaw = 8.0
+pitch = 0.0
+action = "goto_duels"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§c§l决斗竞技场",
+  "§77 大经典 1v1 / 2v2 PvP 玩法",
+  "§e▸ 点击进入决斗大厅",
+]
+
+[bedwars_lobby]
+enabled = true
+world_name = "bedwars_lobby"
+world_dir = "maps/bedwars_lobby"
+void_y = 40.0
+scoreboard_title = "§e§l起床战争大厅"
+
+[bedwars_lobby.spawn]
+x = 0.5
+y = 65.0
+z = 12.5
+yaw = 180.0
+pitch = 0.0
+
+[[bedwars_lobby.npcs]]
 id = "bw_solo"
 name = "§a§l起床战争 · 单人"
-x = -9.5
+x = -10.5
 y = 66.0
-z = -10.5
-yaw = -42.0
+z = -7.5
+yaw = -32.0
 pitch = 0.0
 action = "join_solo"
 look_at_players = true
@@ -30,16 +78,16 @@ skin_name = "IKEv2"
 hologram_lines = [
   "§a§l起床战争 单人模式",
   "§78 支队伍 • 每队 1 人",
-  "§e▸ 点击开始匹配！",
+  "§e▸ 点击加入游戏！",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_doubles"
 name = "§b§l起床战争 · 双人"
-x = -5.5
+x = -6.5
 y = 66.0
-z = -12.5
-yaw = -23.0
+z = -9.5
+yaw = -20.0
 pitch = 0.0
 action = "join_doubles"
 look_at_players = true
@@ -47,15 +95,15 @@ skin_name = "Kulomi_"
 hologram_lines = [
   "§b§l起床战争 双人模式",
   "§78 支队伍 • 每队 2 人",
-  "§e▸ 点击开始匹配！",
+  "§e▸ 点击加入游戏！",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_quads"
 name = "§e§l起床战争 · 四人"
-x = -1.5
+x = -2.5
 y = 66.0
-z = -13.5
+z = -10.5
 yaw = -8.0
 pitch = 0.0
 action = "join_quads"
@@ -64,15 +112,15 @@ skin_name = "a057"
 hologram_lines = [
   "§e§l起床战争 4v4v4v4",
   "§74 支队伍 • 每队 4 人",
-  "§e▸ 点击开始匹配！",
+  "§e▸ 点击加入游戏！",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_quick_join"
 name = "§6§l快速加入对局"
-x = 2.5
+x = 1.5
 y = 66.0
-z = -13.5
+z = -10.5
 yaw = 8.0
 pitch = 0.0
 action = "quick_join"
@@ -80,17 +128,17 @@ look_at_players = true
 skin_name = "IKEv2"
 hologram_lines = [
   "§6§l快速开始游戏",
-  "§7自动匹配最佳房间",
+  "§7自动加入最佳房间",
   "§e▸ 点击立即加入！",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_stats"
 name = "§d§l战绩与排行榜"
-x = 6.5
+x = 5.5
 y = 66.0
-z = -12.5
-yaw = 23.0
+z = -9.5
+yaw = 20.0
 pitch = 0.0
 action = "stats"
 look_at_players = true
@@ -101,13 +149,13 @@ hologram_lines = [
   "§e▸ 点击查看详情！",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_shop"
 name = "§c§l快捷购买与装饰"
-x = 10.5
+x = 9.5
 y = 66.0
-z = -10.5
-yaw = 42.0
+z = -7.5
+yaw = 32.0
 pitch = 0.0
 action = "quick_buy"
 look_at_players = true
@@ -118,12 +166,12 @@ hologram_lines = [
   "§e▸ 点击打开配置！",
 ]
 
-[[npcs]]
+[[bedwars_lobby.npcs]]
 id = "bw_rush"
 name = "§c§l极速起床"
 x = 0.5
 y = 65.0
-z = -5.5
+z = -3.5
 yaw = 0.0
 pitch = 0.0
 action = "join_rush"
@@ -132,5 +180,206 @@ skin_name = "a05777"
 hologram_lines = [
   "§c§l极速起床模式",
   "§7自动三层包床 • 满级熔炉 • 极速搭桥",
-  "§e▸ 点击开始匹配！",
+  "§e▸ 点击加入游戏！",
+]
+
+[[bedwars_lobby.npcs]]
+id = "goto_main"
+name = "§6§l返回主大厅"
+x = 8.5
+y = 65.0
+z = 7.5
+yaw = 135.0
+pitch = 0.0
+action = "goto_main"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§6§l返回主大厅",
+  "§7切换至其他游戏大厅",
+  "§e▸ 点击返回主大厅",
+]
+
+[duels_lobby]
+enabled = true
+world_name = "duels_lobby"
+world_dir = "maps/duels_lobby"
+void_y = 40.0
+scoreboard_title = "§c§l决斗竞技大厅"
+
+[duels_lobby.spawn]
+x = 0.5
+y = 65.0
+z = 14.5
+yaw = 180.0
+pitch = 0.0
+
+[[duels_lobby.npcs]]
+id = "duels_classic"
+name = "§e§l经典决斗 · Classic"
+x = -12.5
+y = 66.0
+z = -6.5
+yaw = -38.0
+pitch = 0.0
+action = "duels_classic"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§e§l经典决斗 Classic",
+  "§7铁套 • 弓箭 • 鱼竿 • 打火石",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_nodebuff"
+name = "§d§l药水决斗 · NoDebuff"
+x = -8.5
+y = 66.0
+z = -9.5
+yaw = -26.0
+pitch = 0.0
+action = "duels_nodebuff"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§d§l药水决斗 NoDebuff",
+  "§7钻套 • 喷溅治疗 • 末影珍珠",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_builduhc"
+name = "§6§l建筑极限 · BuildUHC"
+x = -4.5
+y = 66.0
+z = -11.5
+yaw = -14.0
+pitch = 0.0
+action = "duels_builduhc"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§6§l建筑极限 BuildUHC",
+  "§7金头 • 岩浆水桶 • 方块搭架",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_boxing"
+name = "§c§l拳击决斗 · Boxing"
+x = 0.5
+y = 66.0
+z = -12.5
+yaw = 0.0
+pitch = 0.0
+action = "duels_boxing"
+look_at_players = true
+skin_name = "Kulomi_"
+hologram_lines = [
+  "§c§l拳击决斗 Boxing",
+  "§7先命中 100 次即可获胜",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_bow"
+name = "§a§l弓箭决斗 · Bow"
+x = 5.5
+y = 66.0
+z = -11.5
+yaw = 14.0
+pitch = 0.0
+action = "duels_bow"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§a§l弓箭决斗 Bow",
+  "§7精准远程射术对决",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_op"
+name = "§b§l神装决斗 · OP"
+x = 9.5
+y = 66.0
+z = -9.5
+yaw = 26.0
+pitch = 0.0
+action = "duels_op"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§b§l神装决斗 OP",
+  "§7附魔钻套 • 附魔金苹果 • 药水",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_combo"
+name = "§5§l连击决斗 · Combo"
+x = 13.5
+y = 66.0
+z = -6.5
+yaw = 38.0
+pitch = 0.0
+action = "duels_combo"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§5§l连击决斗 Combo",
+  "§7极速连击 • 附魔金苹果",
+  "§e▸ 点击加入队列",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_kit_editor"
+name = "§e§l装备布局编辑器"
+x = -9.5
+y = 65.0
+z = 5.5
+yaw = -125.0
+pitch = 0.0
+action = "duels_kit_editor"
+look_at_players = true
+skin_name = "Kulomi_"
+hologram_lines = [
+  "§e§l装备布局编辑器",
+  "§7自定义各模式背包排布",
+  "§e▸ 点击编辑布局",
+]
+
+[[duels_lobby.npcs]]
+id = "duels_replays"
+name = "§b§l对局录像回放"
+x = 10.5
+y = 65.0
+z = 5.5
+yaw = 125.0
+pitch = 0.0
+action = "duels_replays"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§b§l对局录像回放",
+  "§7重温近期精彩决斗录像",
+  "§e▸ 点击浏览录像",
+]
+
+[[duels_lobby.npcs]]
+id = "goto_main"
+name = "§6§l返回主大厅"
+x = 8.5
+y = 65.0
+z = 11.5
+yaw = 145.0
+pitch = 0.0
+action = "goto_main"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§6§l返回主大厅",
+  "§7切换至其他游戏大厅",
+  "§e▸ 点击返回主大厅",
 ]

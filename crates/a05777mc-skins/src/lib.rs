@@ -194,10 +194,11 @@ impl Plugin for SkinsPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "a05777mc-skins".to_string(),
-            name: "皮肤修复与换肤".to_string(),
+            name: "Skins".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "SkinsRestorer 风格零阻塞正版皮肤修复与实时换肤插件".to_string(),
+            description: "Non-blocking Mojang skin restoration and live skin switching plugin"
+                .to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
         }

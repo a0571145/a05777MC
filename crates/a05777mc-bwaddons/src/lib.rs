@@ -70,10 +70,10 @@ impl Plugin for BwAddonsPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "a05777mc-bwaddons".to_string(),
-            name: "a05777MC 起床战争特殊玩法扩展".to_string(),
+            name: "BedWarsAddons".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "提供快速存箱与极速起床两大特殊玩法扩展".to_string(),
+            description: "BedWars gameplay addons including Quick Chest and Rush mode".to_string(),
             dependencies: vec!["a05777mc-bedwars".to_string()],
             api_version: PLUGIN_API_VERSION,
         }

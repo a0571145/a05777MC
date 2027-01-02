@@ -1,8 +1,10 @@
 //! Bilingual (Simplified Chinese / English) message formatting for `a05777mc-duels`.
+//!
+//! Strictly avoids mentioning internal rating/ELO/MMR/matchmaking terms on any player-facing surface.
 
 use crate::kit::{DuelMode, QueueKey};
 use crate::stats::{LeaderboardRow, PlayerDuelStats};
-use a05777mc_types::{ChatComponent, ServerLanguage};
+use a05777mc_types::{ChatColor, ChatComponent, ClickEvent, HoverEvent, ServerLanguage};
 
 pub fn prefix(lang: ServerLanguage) -> &'static str {
     lang.tr("§6[决斗] §r", "§6[Duels] §r")
@@ -49,6 +51,22 @@ pub fn err_target_in_bedwars(lang: ServerLanguage, name: &str) -> ChatComponent 
     )
 }
 
+pub fn err_watching_replay(lang: ServerLanguage) -> ChatComponent {
+    msg(
+        lang,
+        "§c你当前正在观看回放，请先退出回放后再使用决斗功能。",
+        "§cYou are currently watching a replay. Exit the replay before using Duels.",
+    )
+}
+
+pub fn err_target_watching_replay(lang: ServerLanguage, name: &str) -> ChatComponent {
+    msg(
+        lang,
+        format!("§c玩家 {name} 当前正在观看回放。"),
+        format!("§c{name} is currently watching a replay."),
+    )
+}
+
 pub fn err_bedwars_blocked_in_duel(lang: ServerLanguage) -> ChatComponent {
     msg(
         lang,
@@ -81,13 +99,61 @@ pub fn err_console_only_stats(lang: ServerLanguage) -> ChatComponent {
     )
 }
 
-pub fn info_queued(lang: ServerLanguage, key: QueueKey, current: usize, needed: usize) -> ChatComponent {
-    let label = key.display_label(lang);
+pub fn err_unknown_mode(lang: ServerLanguage) -> ChatComponent {
     msg(
         lang,
-        format!("§a已加入 §e{label} §a排队 §7({current}/{needed})。输入 §f/duel leave §7可取消。"),
-        format!("§aJoined §e{label} §aqueue §7({current}/{needed}). Use §f/duel leave §7to cancel."),
+        "§c未知模式。可用模式：classic, nodebuff, builduhc, boxing, bow, op, combo",
+        "§cUnknown mode. Available: classic, nodebuff, builduhc, boxing, bow, op, combo",
     )
+}
+
+pub fn err_party_only_leader(lang: ServerLanguage) -> ChatComponent {
+    msg(
+        lang,
+        "§c你在队伍中，请由队长加入排队。",
+        "§cOnly the party leader can queue for Duels.",
+    )
+}
+
+pub fn err_party_size_for_1v1(lang: ServerLanguage, count: usize) -> ChatComponent {
+    msg(
+        lang,
+        format!("§c当前队伍有 {count} 人，无法排队 1v1，请改选 2v2 或使用队伍内战。"),
+        format!("§cYour party has {count} players — queue 2v2 or start a party duel instead."),
+    )
+}
+
+pub fn err_party_size_for_2v2(lang: ServerLanguage, count: usize) -> ChatComponent {
+    msg(
+        lang,
+        format!("§c2v2 组队排队需要恰好 2 名队员（当前 {count} 人）。"),
+        format!("§c2v2 party queue requires exactly 2 party members (currently {count})."),
+    )
+}
+
+pub fn info_queued(
+    lang: ServerLanguage,
+    key: QueueKey,
+    current: usize,
+    needed: usize,
+) -> ChatComponent {
+    let label = key.display_label(lang);
+    let prefix_text = if lang.is_en() {
+        format!("§6[Duels] §aJoined §e{label} §aqueue §7({current}/{needed}) ")
+    } else {
+        format!("§6[决斗] §a已加入 §e{label} §a排队 §7({current}/{needed}) ")
+    };
+    let cancel_btn = ChatComponent::text(lang.tr("[取消排队]", "[Leave Queue]"))
+        .color(ChatColor::Red)
+        .bold(true)
+        .click_event(ClickEvent::run_command("/duel leave"))
+        .hover_event(HoverEvent::show_text(ChatComponent::from_legacy_str(
+            lang.tr(
+                "§c点击立即退出排队\n§7也可右键快捷栏第 8 格红床取消",
+                "§cClick to leave the queue\n§7Or right-click the Red Bed in slot 8",
+            ),
+        )));
+    ChatComponent::from_legacy_str(&prefix_text).extra(cancel_btn)
 }
 
 pub fn info_left_queue(lang: ServerLanguage, key: QueueKey) -> ChatComponent {
@@ -97,6 +163,40 @@ pub fn info_left_queue(lang: ServerLanguage, key: QueueKey) -> ChatComponent {
         format!("§e已退出 §f{label} §e排队。"),
         format!("§eLeft the §f{label} §equeue."),
     )
+}
+
+pub fn info_teammate_cancelled_queue(
+    lang: ServerLanguage,
+    leaver_name: &str,
+    key: QueueKey,
+) -> ChatComponent {
+    let label = key.display_label(lang);
+    msg(
+        lang,
+        format!("§e队员 §f{leaver_name} §e取消了 §f{label} §e排队。"),
+        format!("§e{leaver_name} cancelled the §f{label} §equeue."),
+    )
+}
+
+pub fn format_queue_action_bar(
+    lang: ServerLanguage,
+    key: QueueKey,
+    current: usize,
+    needed: usize,
+    elapsed_secs: u64,
+) -> ChatComponent {
+    let label = key.display_label(lang);
+    let mins = elapsed_secs / 60;
+    let secs = elapsed_secs % 60;
+    if lang.is_en() {
+        ChatComponent::from_legacy_str(&format!(
+            "§eQueued: §b{label} §7({current}/{needed}) §8| §f{mins:02}:{secs:02} §8| §cRight-click Red Bed to leave"
+        ))
+    } else {
+        ChatComponent::from_legacy_str(&format!(
+            "§e正在排队：§b{label} §7({current}/{needed}) §8| §f{mins:02}:{secs:02} §8| §c右键红床取消"
+        ))
+    }
 }
 
 pub fn err_not_in_queue_or_duel(lang: ServerLanguage) -> ChatComponent {
@@ -167,43 +267,54 @@ pub fn pearl_ready_bar(lang: ServerLanguage) -> ChatComponent {
     ChatComponent::from_legacy_str(lang.tr("§a末影珍珠已就绪", "§aEnder Pearl ready"))
 }
 
-pub fn format_stats_message(lang: ServerLanguage, stats: &PlayerDuelStats) -> ChatComponent {
-    let text = if lang.is_en() {
-        format!(
-            "§6§l=== Duels Stats: {} ===\n\
-             §eClassic§7: §a{}W§7/§c{}L §7(WLR {:.2}) §8| §7Streak §d{} §7(Best {})\n\
-             §dNoDebuff§7: §a{}W§7/§c{}L §7(WLR {:.2}) §8| §7Streak §d{} §7(Best {})",
-            stats.username,
-            stats.classic.wins,
-            stats.classic.losses,
-            stats.classic.wlr(),
-            stats.classic.streak,
-            stats.classic.best_streak,
-            stats.nodebuff.wins,
-            stats.nodebuff.losses,
-            stats.nodebuff.wlr(),
-            stats.nodebuff.streak,
-            stats.nodebuff.best_streak,
-        )
+pub fn bow_hit_health_indicator(
+    lang: ServerLanguage,
+    target_name: &str,
+    remaining_hp: f32,
+) -> ChatComponent {
+    if lang.is_en() {
+        ChatComponent::from_legacy_str(&format!(
+            "§e{target_name} §7is at §c{remaining_hp:.1} ❤"
+        ))
     } else {
-        format!(
-            "§6§l=== 决斗战绩：{} ===\n\
-             §e经典 Classic§7：§a{}胜§7/§c{}负 §7(胜率 {:.2}) §8| §7连胜 §d{} §7(最高 {})\n\
-             §d药水 NoDebuff§7：§a{}胜§7/§c{}负 §7(胜率 {:.2}) §8| §7连胜 §d{} §7(最高 {})",
-            stats.username,
-            stats.classic.wins,
-            stats.classic.losses,
-            stats.classic.wlr(),
-            stats.classic.streak,
-            stats.classic.best_streak,
-            stats.nodebuff.wins,
-            stats.nodebuff.losses,
-            stats.nodebuff.wlr(),
-            stats.nodebuff.streak,
-            stats.nodebuff.best_streak,
-        )
-    };
-    ChatComponent::from_legacy_str(&text)
+        ChatComponent::from_legacy_str(&format!(
+            "§e{target_name} §7剩余生命：§c{remaining_hp:.1} ❤"
+        ))
+    }
+}
+
+pub fn format_stats_message(lang: ServerLanguage, stats: &PlayerDuelStats) -> ChatComponent {
+    let mut lines = Vec::with_capacity(DuelMode::ALL.len() + 2);
+    if lang.is_en() {
+        lines.push(format!("§6§l=== Duels Stats: {} ===", stats.username));
+        for mode in DuelMode::ALL {
+            let m = stats.for_mode(mode);
+            lines.push(format!(
+                "§e{}§7: §a{}W§7/§c{}L §7(WLR {:.2}) §8| §7Streak §d{} §7(Best {})",
+                mode.short_name(),
+                m.wins,
+                m.losses,
+                m.wlr(),
+                m.streak,
+                m.best_streak
+            ));
+        }
+    } else {
+        lines.push(format!("§6§l=== 决斗战绩：{} ===", stats.username));
+        for mode in DuelMode::ALL {
+            let m = stats.for_mode(mode);
+            lines.push(format!(
+                "§e{}§7：§a{}胜§7/§c{}负 §7(胜率 {:.2}) §8| §7连胜 §d{} §7(最高 {})",
+                mode.display_name(lang),
+                m.wins,
+                m.losses,
+                m.wlr(),
+                m.streak,
+                m.best_streak
+            ));
+        }
+    }
+    ChatComponent::from_legacy_str(&lines.join("\n"))
 }
 
 pub fn format_top_message(
@@ -212,7 +323,11 @@ pub fn format_top_message(
     rows: &[LeaderboardRow],
 ) -> ChatComponent {
     let header = if lang.is_en() {
-        format!("§6§l=== Duels Top {} ({}) ===", rows.len().max(10), mode.short_name())
+        format!(
+            "§6§l=== Duels Top {} ({}) ===",
+            rows.len().max(10),
+            mode.short_name()
+        )
     } else {
         format!("§6§l=== 决斗排行榜（{}） ===", mode.display_name(lang))
     };
@@ -244,22 +359,24 @@ pub fn format_help_message(lang: ServerLanguage) -> ChatComponent {
     let text = if lang.is_en() {
         "§6§l=== Duels Commands ===\n\
          §e/duel §7- Open the Duels mode selector GUI\n\
-         §e/duel queue <classic|nodebuff> [1v1|2v2] §7- Join queue\n\
-         §e/duel leave §7- Leave queue, spectate, or forfeit match\n\
-         §e/duel <player> [classic|nodebuff] §7- Challenge a player (1v1)\n\
+         §e/duel queue <mode> [1v1|2v2] §7- Join queue (classic/nodebuff/builduhc/boxing/bow/op/combo)\n\
+         §e/duel kit [mode] §7- Customize your kit slot layout\n\
+         §e/duel leave §7/ §e/duel cancel §7- Leave queue, spectate, or forfeit match\n\
+         §e/duel <player> [mode] §7- Challenge a player (1v1)\n\
          §e/duel accept [player] §7/ §e/duel decline [player]\n\
          §e/duel stats [player] §7- View Duels stats\n\
-         §e/duel top [classic|nodebuff] §7- View Duels leaderboard\n\
+         §e/duel top [mode] §7- View Duels leaderboard\n\
          §e/duel spectate <player> §7- Spectate an ongoing duel"
     } else {
         "§6§l=== 决斗指令帮助 ===\n\
          §e/duel §7- 打开决斗模式选择菜单\n\
-         §e/duel queue <classic|nodebuff> [1v1|2v2] §7- 加入排队\n\
-         §e/duel leave §7- 退出排队、观战或认输\n\
-         §e/duel <玩家> [classic|nodebuff] §7- 向玩家发起 1v1 决斗邀请\n\
+         §e/duel queue <模式> [1v1|2v2] §7- 加入排队 (classic/nodebuff/builduhc/boxing/bow/op/combo)\n\
+         §e/duel kit [模式] §7- 自定义各模式装备与快捷栏布局\n\
+         §e/duel leave §7/ §e/duel cancel §7- 退出排队、观战或认输\n\
+         §e/duel <玩家> [模式] §7- 向玩家发起 1v1 决斗邀请\n\
          §e/duel accept [玩家] §7/ §e/duel decline [玩家]\n\
          §e/duel stats [玩家] §7- 查看决斗战绩\n\
-         §e/duel top [classic|nodebuff] §7- 查看决斗排行榜\n\
+         §e/duel top [模式] §7- 查看决斗排行榜\n\
          §e/duel spectate <玩家> §7- 观战进行中的决斗"
     };
     ChatComponent::from_legacy_str(text)
@@ -272,10 +389,7 @@ pub fn format_post_match_summary(
     hits_line: &str,
 ) -> ChatComponent {
     let mut lines = Vec::new();
-    lines.push(
-        lang.tr("§6§m----------------------------------------", "§6§m----------------------------------------")
-            .to_string(),
-    );
+    lines.push("§6§m----------------------------------------".to_string());
     lines.push(if lang.is_en() {
         format!("§6§lMatch Summary §7({})", mode.short_name())
     } else {
@@ -283,10 +397,7 @@ pub fn format_post_match_summary(
     });
     lines.push(winner_line.to_string());
     lines.push(hits_line.to_string());
-    lines.push(
-        lang.tr("§6§m----------------------------------------", "§6§m----------------------------------------")
-            .to_string(),
-    );
+    lines.push("§6§m----------------------------------------".to_string());
     ChatComponent::from_legacy_str(&lines.join("\n"))
 }
 

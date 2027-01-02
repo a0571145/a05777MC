@@ -2,14 +2,17 @@
 
 [English](../SPECIAL_PLUGINS.md) | **简体中文**
 
-除了主大厅 `a05777mc-lobby` 和起床战争核心 `a05777mc-bedwars`，工作区还内置了 6 个独立的玩法与运营插件。它们默认由 `a05777mc-server` 静态注册兜底，同时支持编译为 `.so`/`.dylib`/`.dll` 放入 `plugins/` 覆盖运行：
+除了三层大厅 `a05777mc-lobby`（`Lobby`）和起床战争核心 `a05777mc-bedwars`（`BedWars`），工作区还内置了 9 个默认启用的独立玩法与运营插件（另含按需启用的示例插件 `a05777mc-example-plugin` `ExamplePlugin`，共 12 个内置插件）。它们默认由 `a05777mc-server` 静态注册兜底，同时支持编译为 `.so`/`.dylib`/`.dll` 放入 `plugins/` 覆盖运行：
 
-1. [`a05777mc-bwaddons`](../../crates/a05777mc-bwaddons/src/lib.rs) — 起床战争玩法扩展：快速存箱与极速起床。
-2. [`a05777mc-killtitle`](../../crates/a05777mc-killtitle/src/lib.rs) — 持久化累计击杀称号、聊天前缀与 Tablist 排序。
-3. [`a05777mc-owner-announcer`](../../crates/a05777mc-owner-announcer/src/lib.rs) — 服主与特邀玩家进服全服横幅。
-4. [`a05777mc-skins`](../../crates/a05777mc-skins/src/lib.rs) — 离线正版皮肤修复与实时 `/skin` 换肤。
-5. [`a05777mc-auth`](../../crates/a05777mc-auth/src/lib.rs) — AuthMe 风格离线账号注册、PBKDF2-HMAC-SHA256 密码登录、同 IP 会话恢复与未登录锁定。
-6. [`a05777mc-duels`](../../crates/a05777mc-duels/src/lib.rs) — Classic & NoDebuff `1v1`/`2v2` 决斗，提供 `/duel` 菜单、排队、玩家约战、观战、大厅 NPC、战绩排行榜与 3 张 `48×48` 平面竞技场。
+1. [`a05777mc-bwaddons`](../../crates/a05777mc-bwaddons/src/lib.rs)（`BedWarsAddons`）— 起床战争玩法扩展：快速存箱与极速起床。
+2. [`a05777mc-killtitle`](../../crates/a05777mc-killtitle/src/lib.rs)（`KillTitle`）— 持久化累计击杀称号、聊天前缀与 Tablist 排序。
+3. [`a05777mc-owner-announcer`](../../crates/a05777mc-owner-announcer/src/lib.rs)（`OwnerAnnouncer`）— 服主与特邀玩家进服全服横幅。
+4. [`a05777mc-skins`](../../crates/a05777mc-skins/src/lib.rs)（`Skins`）— 离线正版皮肤修复与实时 `/skin` 换肤。
+5. [`a05777mc-auth`](../../crates/a05777mc-auth/src/lib.rs)（`Auth`）— AuthMe 风格离线账号注册、PBKDF2-HMAC-SHA256 密码登录、同 IP 会话恢复与未登录锁定。
+6. [`a05777mc-duels`](../../crates/a05777mc-duels/src/lib.rs)（`Duels`）— 7 模式 `1v1`/`2v2` 决斗，含装备布局编辑器、排队、约战、观战传送器、战绩排行榜与 5 张 `48×48` 竞技场。
+7. [`a05777mc-social`](../../crates/a05777mc-social/src/lib.rs)（`Social`）— 好友、私聊与组队系统（`/f`、`/p`、`/pc`、`/msg`、`/r`、`/p warp`、`/p duel`、大厅自动跟随、起床组队同队拉入与交互 GUI）。
+8. [`a05777mc-replay`](../../crates/a05777mc-replay/src/lib.rs)（`Replay`）— 决斗与起床战争 20 Hz 增量 `.rplay.gz` 录像录制与实时只读 NPC 回放（带倒带快进/倍速控制栏、浏览器 GUI 与举报自动锁定）。
+9. [`a05777mc-moderation`](../../crates/a05777mc-moderation/src/lib.rs)（`Moderation`）— 风纪管理与玩家举报（`/mute`、`/tempban`、`/history`、`/unban` 联动同步、自动锁录像的 `/report` GUI 与 `/reports`）。
 
 > 熟悉传统 Java 版 `bwaddons` 的服主可能会问 QQ 群播报去哪了。移植时我们刻意砍掉了 QQ 机器人通知，只保留与局内玩法直接相关的快速存箱和极速起床——游戏主进程没必要耦合外部 IM 协议和容易阻塞的第三方回调，群通知交给外部日志采集或独立小工具更稳妥。
 
@@ -32,28 +35,28 @@
 - **开局 4 级满熔炉**：通过 `set_team_forge_rates` 将各队熔炉覆写为铁锭每 20 ticks 产 4 个（上限 120）、金锭每 40 ticks 产 4 个（上限 80）、绿宝石每 200 ticks 产 2 个（上限 20），并同步把升级菜单中的 `"iron_forge"` 设为 4 级。
 - **极速搭桥**：在 Rush 房间内手持可放置方块（ID `1..=255`）左键空气即可切换开关。开启后每次放块会沿放置方向每 `fast_bridge_period_ticks` 自动向前延伸最多 `fast_bridge_max_blocks` 个同种方块；遇到非空气、越界、比赛结束或与任意玩家碰撞箱重叠时立刻停止。离开房间、断线或对局结束时自动重置开关。
 
-仓库预置了两份复用原 `.mca` 世界的极速起床房间配置：`rush_speedway`（复用 `maps/arenas/speedway`）和 `rush_lighthouse`（复用 `maps/arenas/lighthouse`），均为 8 队单人 `mode = "rush"`，可通过大厅 NPC `bw_rush`、模式选择菜单或 `/bw join rush` 进入。
+仓库预置了四份复用原创 `.mca` 世界的极速起床房间配置：`rush_sunspire`、`rush_clockwork`、`rush_amber` 与 `rush_oasis_4v4`，可通过起床大厅 `bw_rush` NPC、模式选择菜单或 `/bw join rush` 进入；局内也支持用 `/fb [on|off|status]` 切换极速搭桥。
 
 ## 2. 持久化击杀称号（`a05777mc-killtitle`）
 
 实现见 [crates/a05777mc-killtitle/src/lib.rs](../../crates/a05777mc-killtitle/src/lib.rs)，插件 ID 为 `"a05777mc-killtitle"`。
 
-### 2.1 四阶段位与 Tablist 排序
+### 2.1 四阶称号与 Tablist 排序
 
 称号前缀通过 `KillTitleTier::localized_prefix` 随服务端语言自动切换：
 
-| 段位 | 累计击杀 | 中文前缀 (`zh`) | 英文前缀 (`en`) | Scoreboard 团队名 | 颜色索引 |
+| 称号阶位 | 累计击杀 | 中文前缀 (`zh`) | 英文前缀 (`en`) | Scoreboard 团队名 | 颜色索引 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `God` | `>= 2000` | `§e§l[战神]` | `§e§l[Warlord]` | `"kt_01_god"` | `14` Yellow |
 | `Elite` | `500..1999` | `§b[精锐]` | `§b[Elite]` | `"kt_02_elite"` | `11` Aqua |
 | `Warrior` | `100..499` | `§a[悍将]` | `§a[Fighter]` | `"kt_03_warrior"` | `10` Green |
 | `Newbie` | `0..99` | `§7[新兵]` | `§7[Recruit]` | `"kt_04_newbie"` | `7` Gray |
 
-原版客户端按 Scoreboard Team 名称字典序排列 Tab 列表，因此 `"kt_01_god"` 到 `"kt_04_newbie"` 可以自然把高段位排在前面。
+原版客户端按 Scoreboard Team 名称字典序排列 Tab 列表，因此 `"kt_01_god"` 到 `"kt_04_newbie"` 可以自然把高阶称号排在前面。
 
 ### 2.2 击杀去重、局内让位与落盘
 
-插件同时监听 `BedwarsPlayerKillEvent` 与 `PlayerDeathEvent`：只要检测到已注册 `BedwarsApi` 且击杀者或受害者处于起床对局中，兜底的 `PlayerDeathEvent` 就会跳过，避免同一场击杀被记两次。晋升新段位时会刷新全服 Tablist 团队、广播双语祝贺并播放升级音效；聊天前缀在 `PlayerChatEvent` 阶段检查是否已包含中/英文段位标签以防重复拼接。
+插件同时监听 `BedwarsPlayerKillEvent` 与 `PlayerDeathEvent`：只要检测到已注册 `BedwarsApi` 且击杀者或受害者处于起床对局中，兜底的 `PlayerDeathEvent` 就会跳过，避免同一场击杀被记两次。晋升新称号时会刷新全服 Tablist 团队、广播双语祝贺并播放升级音效；聊天前缀在 `PlayerChatEvent` 阶段检查是否已包含中/英文称号标签以防重复拼接。
 
 当玩家身处进行中的起床对局时，称号插件主动让位给起床战争的队色前缀；进服、切世界或重生后延迟 20 ticks 同步，赛后延迟 120 ticks（6 秒，刚好错开 5 秒胜利展示）恢复个人称号，离服时主动清理其他客户端里残留的 `kt_*` 团队条目。
 
@@ -145,24 +148,75 @@ a05777 = [
 | `/unregister <当前密码>` | — | 无 | 校验当前密码后注销自身账号。 |
 | `/auth <register\|changepassword\|unregister\|forcelogin\|info\|reload>` | — | `a05777mc.auth.admin` | 管理员维护账号、强制在线玩家登录、查询注册/会话状态或热重载 `config/auth.toml`。 |
 
-## 6. Classic & NoDebuff 决斗（`a05777mc-duels`）
+## 6. 7 模式 PvP 决斗（`a05777mc-duels`）
 
-实现见 [crates/a05777mc-duels/src/lib.rs](../../crates/a05777mc-duels/src/lib.rs)，中文默认读取 [config/duels.toml](../../config/duels.toml)（英文模式自动选用 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜与排行榜数据保存在 `data/duels.json`。
+实现见 [crates/a05777mc-duels/src/lib.rs](../../crates/a05777mc-duels/src/lib.rs)，中文默认读取 [config/duels.toml](../../config/duels.toml)（英文模式自动选用 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜、自定义装备布局与排行榜数据保存在 `data/duels.json`。
 
-- **模式与竞技场**：支持 `Classic`（铁套、铁剑、弓箭、钓鱼竿与打火石）与 `NoDebuff`（钻石套/剑、喷溅治疗 II、饮用迅捷 II 与抗火药水并返还空玻璃瓶、熟牛排及 16 秒冷却末影珍珠与饥饿消耗）的 `1v1` / `2v2` 对决，内置 3 张程序生成的 `48×48` 平面竞技场（`colosseum`、`courtyard`、`temple`），按池化并发实例运行并在闲置后自动回收。
-- **大厅 NPC 与状态隔离**：在 `bw_lobby` 生成可点击的决斗大厅 NPC，并与 `AuthApi` 及 `BedwarsApi` 联动隔离未登录玩家和起床战争局内玩家。
-- **`/duel` 指令**（别名 `/duels`、`/1v1`）：不带参数直接打开模式选择菜单，也支持 `queue <classic|nodebuff> [1v1|2v2]`、`leave`、`<玩家名> [classic|nodebuff]`、`accept [玩家]`、`decline [玩家]`、`spectate <玩家>`、`stats [玩家]`、`top [classic|nodebuff]` 与 `help`。
+- **7 种 `1v1` / `2v2` 竞技模式**：
+  - **Classic**：铁套、铁剑、弓箭、钓鱼竿与打火石。
+  - **NoDebuff**：钻石套/剑、喷溅治疗 II、饮用迅捷 II 与抗火药水并返还空玻璃瓶、熟牛排及 16 秒冷却末影珍珠与饥饿消耗。
+  - **BuildUHC**：金头、水桶/岩浆桶、搭建方块及赛后即时方块回滚。
+  - **Boxing**：先命中 100 次即获胜（`boxing_hits_to_win`）。
+  - **Bow**：火焰弓纯远程对决，禁用近战伤害。
+  - **OP**：附魔钻石套、附魔金苹果与护甲耐久消耗。
+  - **Combo**：高频无敌帧连击、附魔金苹果与护甲耐久消耗。
+- **5 张竞技场与实例池**：在 5 张程序生成的 `48×48` 竞技场（`colosseum`、`courtyard`、`temple`、`oasis`、`glacier`）上按池化并发实例运行，赛后即时回滚并在闲置后自动回收。
+- **装备布局编辑器、队列退出与观战传送器**：通过 `/duel kit`（或决斗大厅 `duels_kit_editor` NPC）自定义各模式快捷栏排布；排队期间提供 8 号槽红床退队物品、聊天栏可点击取消按钮、实时 ActionBar 排队计时、NPC/GUI 再次点击取消以及 `/duel cancel|exit|unqueue`（含 `/duel leave`）；观战者提供交互式观战传送器。
+- **跨插件联动**：注册 `DuelsApi`，对接 `duels_lobby` 专属大厅（7 大模式 NPC、装备布局编辑器、回放入口），支持 `/p duel <模式>` 组队私房决斗，通过 `ReplayApi` 自动录制对局，并与 `AuthApi` 及 `BedwarsApi` 隔离状态。
+- **`/duel` 指令**（别名 `/duels`、`/1v1`）：不带参数打开模式菜单，也支持 `queue <classic|nodebuff|builduhc|boxing|bow|op|combo> [1v1|2v2]`、`kit [模式]`、`leave`/`cancel`/`exit`/`unqueue`、`<玩家名> [模式]`、`accept [玩家]`、`decline [玩家]`、`spectate <玩家>`、`stats [玩家]`、`top [模式]` 与 `help`。
 
-## 7. CLI 控制与动态库部署
+## 7. 好友与组队系统（`a05777mc-social`）
 
-这 6 个插件的禁用开关与路径覆盖参数（`--no-bwaddons`、`--bwaddons-config`、`--no-killtitle`、`--killtitle-data`、`--no-owner-announcer`、`--owner-announcer-config`、`--no-skins`、`--skins-config`、`--skins-data`、`--no-auth`、`--auth-config`、`--auth-data`、`--no-duels`、`--duels-config`、`--duels-data`）统一收录在 [CONFIGURATION.md](./CONFIGURATION.md#3-cli-启动参数完整列表)。若 `plugins/` 目录下已放入同 ID 的 `.so`/`.dylib`/`.dll`，服务端会自动跳过对应内置兜底实例。
+实现见 [crates/a05777mc-social/src/lib.rs](../../crates/a05777mc-social/src/lib.rs)，读取 [config/social.toml](../../config/social.toml)（英文模式自动选用 [config/social.en.toml](../../config/social.en.toml)），好友关系保存在 `data/social.json`，并通过 `ServiceRegistry` 暴露 `SocialApi`。
 
-单独将这 6 个插件编译为外部动态库放入 `plugins/`：
+- **好友与私聊**：支持带超时机制的双向好友申请、好友上下线提醒、分页好友列表、交互式好友 GUI（`/f` / `/f gui`），以及联动禁言校验的 `/msg`（`/tell`、`/w`、`/whisper`）与 `/r`（`/reply`）私聊。
+- **组队与跨插件协同**：支持组队邀请、队长移交、`/pc` 队内聊天、交互式组队 GUI（`/p` / `/p gui`）、`/p warp` 一键拉人、`/p duel <模式>` 队内决斗、队长切换大厅时大厅空闲队员自动跟随（`party_auto_follow_lobby`），以及起床战争组队同步进房与同队分组。
+
+| 指令 | 别名 | 权限要求 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `/friend [gui\|add\|accept\|decline\|remove\|list\|requests\|help]` | `f`, `friends` | 无 | 打开好友 GUI 或管理好友与申请。 |
+| `/party [gui\|invite\|accept\|decline\|leave\|kick\|promote\|disband\|list\|warp\|chat\|duel <模式>\|<玩家>]` | `p`, `parties` | 无 | 打开组队 GUI、管理成员、一键拉人或发起队内决斗。 |
+| `/pc <消息>` | `pchat` | 无 | 在当前队伍频道发送消息。 |
+| `/msg <玩家> <消息>` | `tell`, `w`, `whisper` | 无 | 向在线玩家发私聊（联动 `ModerationApi` 禁言拦截）。 |
+| `/r <消息>` | `reply` | 无 | 快速回复最近一次私聊对象。 |
+
+## 8. 对局录像与实时回放（`a05777mc-replay`）
+
+实现见 [crates/a05777mc-replay/src/lib.rs](../../crates/a05777mc-replay/src/lib.rs)，读取 [config/replay.toml](../../config/replay.toml)（英文模式自动选用 [config/replay.en.toml](../../config/replay.en.toml)），20 Hz 增量录像（`.rplay.gz`）与索引存放在 `data/replays/`，并通过 `ServiceRegistry` 暴露 `ReplayApi`。
+
+- **自动录制与保留策略**：自动以 20 Hz 录制决斗与起床战争对局，增量记录移动/朝向、战斗装备与方块变动；未锁定录像按份数上限（`max_unlocked_replays`）与天数（`max_age_days`）自动清理，已锁定录像永久保留。
+- **只读 NPC 实时播放控制**：在独立只读回放世界中以 NPC 与悬浮名牌还原对局，观看者可通过快捷栏控制：传送指南针（槽位 `36`）、`-10s` 倒带并回滚方块（槽位 `38`）、减速（槽位 `39`）、暂停/继续（槽位 `40`）、加速（槽位 `41`，`0.25x`–`4x`）、`+10s` 快进（槽位 `42`）与退出床（槽位 `44`），配合实时 ActionBar 进度条显示。
+- **回放浏览器与举报自动锁定**：执行 `/replay`（别名 `/replays`、`/rp`）或点击决斗大厅 `duels_replays` NPC 打开浏览器 GUI；玩家提交 `/report` 时，`a05777mc-moderation` 自动调用 `ReplayApi::lock_replay` 锁定相关录像，管理员可直接 `/reports watch <id>` 或 `/replay watch <id>` 复盘（需 `a05777mc.replay.staff` / `a05777mc.replay.admin`）。
+
+## 9. 风纪管理与玩家举报（`a05777mc-moderation`）
+
+实现见 [crates/a05777mc-moderation/src/lib.rs](../../crates/a05777mc-moderation/src/lib.rs)，读取 [config/moderation.toml](../../config/moderation.toml)（英文模式自动选用 [config/moderation.en.toml](../../config/moderation.en.toml)），禁言、临时封禁、处罚历史与玩家举报保存在 `data/moderation.json`，并暴露 `ModerationApi`。
+
+- **全频道禁言与临封联动**：禁言覆盖公屏聊天、`/msg`/`/tell`、`/r`、`/pc` 及起床 `/bw shout`，并支持对离线玩家不区分大小写执行；临时封禁在 `PlayerPreLoginEvent` 阶段拦截，且与核心 `/unban` 指令联动，执行 `/unban <玩家>` 时同步清除临时封禁并记入历史。
+- **交互式 `/report` GUI 与自动锁录像**：玩家通过 `/report <玩家> [原因...]` 提交举报（带防刷冷却与离线不久玩家窗口）；开启 `auto_lock_replay_on_report = true` 时自动锁定被举报玩家的当前或最近一场录像。
+
+| 指令 | 别名 | 权限要求 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `/mute <玩家> [时长] [原因...]` | — | `a05777mc.moderation.mute` | 全频道禁言在线或离线玩家。 |
+| `/unmute <玩家>` | — | `a05777mc.moderation.mute` | 解除禁言。 |
+| `/mutelist` | — | `a05777mc.moderation.mute` | 查看生效中的禁言名单。 |
+| `/tempban <玩家> <时长> [原因...]` | — | `a05777mc.moderation.tempban` | 临时封禁玩家（如 `30m`、`12h`、`7d`）。 |
+| `/untempban <玩家>` | `pardon-temp` | `a05777mc.moderation.tempban` | 解除临时封禁。 |
+| `/tempbanlist` | — | `a05777mc.moderation.tempban` | 查看生效中的临时封禁名单。 |
+| `/history <玩家>` | `checkpunish`, `punishments` | `a05777mc.moderation.history` | 查询玩家处罚历史记录。 |
+| `/report <玩家> [原因...]` | — | 无 | 打开举报 GUI 或直接提交举报（自动锁定录像）。 |
+| `/reports [open\|all\|claim <id>\|close <id> [备注]\|watch <id>]` | — | `a05777mc.moderation.staff` | 查看、认领、关闭举报或直接观看关联录像。 |
+
+## 10. CLI 控制与动态库部署
+
+这 9 个独立插件的禁用开关与路径覆盖参数（`--no-bwaddons`、`--no-killtitle`、`--no-owner-announcer`、`--no-skins`、`--no-auth`、`--no-duels`、`--no-social`、`--no-replay`、`--no-moderation` 及各自 `--*-config`/`--*-data` 参数）统一收录在 [CONFIGURATION.md](./CONFIGURATION.md#3-cli-启动参数完整列表)。若 `plugins/` 目录下已放入同 ID 的 `.so`/`.dylib`/`.dll`，服务端会自动跳过对应内置兜底实例。
+
+单独将这 9 个插件编译为外部动态库放入 `plugins/`：
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels -p a05777mc-social -p a05777mc-replay -p a05777mc-moderation
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels,social,replay,moderation}.so plugins/
 ```
 
 外部动态库默认沿用上述相对配置和数据路径，且必须与宿主机使用相同的 `rustc` 版本、构建配置与 SDK 编译，ABI 要求见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。

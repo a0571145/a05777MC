@@ -14,7 +14,7 @@ Copy [server.toml.example](../server.toml.example) (Simplified Chinese default) 
 | :--- | :--- | :--- | :--- |
 | `language` | `ServerLanguage` | `"zh"` | Server UI, commands, BedWars/lobby/addon text, anticheat alerts, and log language (`"zh"` or `"en"`; accepts aliases `zh-CN`/`zh_CN`/`cn`/`chinese` and `en-US`/`en_US`/`english`). Overridable with `--lang <zh\|en>`. |
 
-When `language = "en"` (or `--lang en`), the CLI automatically replaces an untouched default Chinese MOTD with `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"` and switches the default `--lobby-config` path from `config/lobby.toml` to [config/lobby.en.toml](../config/lobby.en.toml).
+When `language = "en"` (or `--lang en`), the CLI automatically replaces an untouched default Chinese MOTD with `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"` and automatically selects the `.en.toml` bilingual configs when left at their default paths: [config/lobby.en.toml](../config/lobby.en.toml), [config/duels.en.toml](../config/duels.en.toml), [config/moderation.en.toml](../config/moderation.en.toml), [config/social.en.toml](../config/social.en.toml), and [config/replay.en.toml](../config/replay.en.toml).
 
 ### 1.1 `[network]` (`NetworkConfig`)
 
@@ -122,19 +122,21 @@ Default per-check thresholds under `[anticheat.checks.<name>]` (`AnticheatCheckC
 
 ### 2.1 `config/lobby.toml` and `config/lobby.en.toml` (`a05777mc-lobby`)
 
-[config/lobby.toml](../config/lobby.toml) (`zh`) and [config/lobby.en.toml](../config/lobby.en.toml) (`en`, auto-selected when `language = "en"` and `--lobby-config` is left at its default) share identical verified coordinates and NPC actions (`LobbyConfig`):
+[config/lobby.toml](../config/lobby.toml) (`zh`) and [config/lobby.en.toml](../config/lobby.en.toml) (`en`, auto-selected when `language = "en"` and `--lobby-config` is left at its default) configure the 3-tier lobby architecture (`LobbyConfig`): the Main Lobby (`maps/bw_lobby`), the dedicated BedWars Lobby (`maps/bedwars_lobby`), and the dedicated Duels Lobby (`maps/duels_lobby`):
 
 | Field | Default (`zh` / `en`) | Description |
 | :--- | :--- | :--- |
-| `world_name` | `"bw_lobby"` | Lobby world name. |
-| `world_dir` | `"maps/bw_lobby"` | Lobby `.mca` world directory. |
+| `world_name` | `"bw_lobby"` | Main Lobby world name. |
+| `world_dir` | `"maps/bw_lobby"` | Main Lobby `.mca` world directory. |
 | `void_y` | `40.0` | Teleport players back to spawn if they fall below this Y. |
-| `protect_blocks` | `true` | Block edits in the lobby without `a05777mc.lobby.build`. |
-| `disable_pvp` | `true` | Disable player damage inside the lobby. |
-| `scoreboard_title` | `"§e§l起床战争大厅"` / `"§e§lBED WARS LOBBY"` | Sidebar title (Tab header uses `a05777MC`; sidebar footer ends with `by a05777`). |
+| `protect_blocks` | `true` | Block edits across lobbies without `a05777mc.lobby.build`. |
+| `disable_pvp` | `true` | Disable player damage inside lobbies. |
+| `scoreboard_title` | `"§6§l主大厅"` / `"§6§lMain Lobby"` | Main Lobby sidebar title (Tab header uses `a05777MC`; sidebar footer ends with `by a05777`). |
 | `scoreboard_footer` | `"§etest.rustmc.dev"` | Footer address shown on sidebar and Tablist. |
-| `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | Lobby spawn coordinates and facing. |
-| `[[npcs]]` | 7 preset NPCs | Per-NPC `id`, `name`, `x/y/z/yaw/pitch`, `action`, `look_at_players`, `hologram_lines`, and optional `skin_value`/`skin_signature`. |
+| `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | Main Lobby spawn coordinates and facing. |
+| `[[npcs]]` | 2 Main Lobby gateway NPCs | `goto_bedwars` and `goto_duels` gateway NPCs (each with `id`, `name`, `x/y/z/yaw/pitch`, `action`, `look_at_players`, `skin_name`, `hologram_lines`). |
+| `[bedwars_lobby]` | `world_name = "bedwars_lobby"`, `world_dir = "maps/bedwars_lobby"` | Dedicated BedWars Lobby (`enabled`, `spawn`, `scoreboard_title`, and 8 `[[bedwars_lobby.npcs]]`: Solo, Doubles, Quads, Quick Join, Stats, Quick Buy, Rush, Return to Main Lobby). |
+| `[duels_lobby]` | `world_name = "duels_lobby"`, `world_dir = "maps/duels_lobby"` | Dedicated Duels Lobby (`enabled`, `spawn`, `scoreboard_title`, and 10 `[[duels_lobby.npcs]]`: 7 Duels modes, Kit Layout Editor, Match Replays, Return to Main Lobby). |
 
 ### 2.2 `config/bedwars/bedwars.toml` (`BedwarsGlobalConfig`)
 
@@ -178,7 +180,7 @@ participation_xp = 25
 
 ### 2.3 `config/bedwars/arenas/*.toml` (`ArenaConfig`)
 
-Arena configs under [config/bedwars/arenas/](../config/bedwars/arenas/) (examples: [lighthouse.toml](../config/bedwars/arenas/lighthouse.toml), [speedway.toml](../config/bedwars/arenas/speedway.toml), [aquarium_quads.toml](../config/bedwars/arenas/aquarium_quads.toml), [picnic_4v4.toml](../config/bedwars/arenas/picnic_4v4.toml), [invasion.toml](../config/bedwars/arenas/invasion.toml), [rush_speedway.toml](../config/bedwars/arenas/rush_speedway.toml), [rush_lighthouse.toml](../config/bedwars/arenas/rush_lighthouse.toml)) share one schema:
+All 36 original arena configs across 18 procedurally generated worlds under [config/bedwars/arenas/](../config/bedwars/arenas/) (examples: [sunspire.toml](../config/bedwars/arenas/sunspire.toml), [clockwork_foundry.toml](../config/bedwars/arenas/clockwork_foundry.toml), [invasion.toml](../config/bedwars/arenas/invasion.toml), [crimson_sanctum_4v4.toml](../config/bedwars/arenas/crimson_sanctum_4v4.toml), [rush_sunspire.toml](../config/bedwars/arenas/rush_sunspire.toml), [rush_clockwork.toml](../config/bedwars/arenas/rush_clockwork.toml)) share one schema:
 
 - Top-level metadata: `id`, `display_name`, `mode` (`"solo"`, `"doubles"`, `"trios"`, `"quads"`, `"4v4"`, `"rush"`), `min_players`, `max_players`, `team_size`, `world_name`, `world_dir`, `void_y`, `enabled`.
 - Shared points and bounds: `[waiting_lobby]`, `[spectator_spawn]`, `[bounds_min]`, `[bounds_max]`.
@@ -192,7 +194,7 @@ Defined in [config/bwaddons.toml](../config/bwaddons.toml) (`BwAddonsConfig`):
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `quick_deposit_enabled` | `bool` | `true` | Enable left-click currency deposit into chests and ender chests during matches. |
-| `rush` | `Vec<String>` | `["rush_speedway", "rush_lighthouse"]` | Arena IDs running Rush Mode (3-layer bed protection, Tier-4 forge, Fast Bridge). |
+| `rush` | `Vec<String>` | `["rush_sunspire", "rush_clockwork", "rush_amber", "rush_oasis_4v4"]` | Arena IDs running Rush Mode (3-layer bed protection, Tier-4 forge, Fast Bridge). |
 | `fast_bridge_max_blocks` | `usize` | `5` | Max blocks extended per placement in Fast Bridge (`0` disables). |
 | `fast_bridge_period_ticks` | `u64` | `2` | Ticks between extended blocks in Fast Bridge. |
 
@@ -246,11 +248,64 @@ Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`, 21 fields); a
 
 ### 2.8 `config/duels.toml` & `config/duels.en.toml` (`a05777mc-duels`)
 
-Settings in [config/duels.toml](../config/duels.toml) (Chinese) and [config/duels.en.toml](../config/duels.en.toml) (auto-selected in `language = "en"` mode when `--duels-config` is left at default). Player wins, losses, streaks, and leaderboard records persist to `data/duels.json`. Configures match timings (`countdown_secs`, `max_match_secs`, `ending_secs`), mode timings (`classic_fire_duration_secs`, `pearl_cooldown_secs`, `challenge_timeout_secs`), pooled concurrent arena instances (`warm_instances_per_map`, `max_instances_per_map`, `idle_reap_secs`), the `[lobby_npc]` entry in `bw_lobby`, and the `[[arenas]]` templates (`colosseum`, `courtyard`, `temple`).
+Settings in [config/duels.toml](../config/duels.toml) (Chinese) and [config/duels.en.toml](../config/duels.en.toml) (auto-selected in `language = "en"` mode when `--duels-config` is left at default). Player wins, losses, streaks, kit layouts, and leaderboard records persist to `data/duels.json`. Configures match timings (`countdown_secs`, `max_match_secs`, `ending_secs`), mode parameters (`classic_fire_duration_secs`, `pearl_cooldown_secs`, `challenge_timeout_secs`, `boxing_hits_to_win`), pooled concurrent arena instances (`warm_instances_per_map`, `max_instances_per_map`, `idle_reap_secs`), the `[lobby_npc]` entry, and the 5 `[[arenas]]` templates (`colosseum`, `courtyard`, `temple`, `oasis`, `glacier`) supporting all 7 modes (`Classic`, `NoDebuff`, `BuildUHC`, `Boxing`, `Bow`, `OP`, `Combo`).
+
+### 2.9 `config/social.toml` & `config/social.en.toml` (`a05777mc-social`)
+
+Settings in [config/social.toml](../config/social.toml) (Chinese) and [config/social.en.toml](../config/social.en.toml) (auto-selected in `language = "en"` mode); friends lists persist to `data/social.json`:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | Enable friends, private messaging, and party features. |
+| `max_friends` | `usize` | `100` | Maximum mutual friends per player. |
+| `friend_request_expiry_secs` | `u64` | `60` | Expiration window for pending friend requests (seconds). |
+| `friend_join_quit_notify` | `bool` | `true` | Notify online friends when a friend joins or leaves. |
+| `friends_list_page_size` | `usize` | `8` | Entries per page in `/f list`. |
+| `private_message_enabled` | `bool` | `true` | Enable `/msg` and `/r` direct messaging. |
+| `private_message_max_len` | `usize` | `256` | Maximum character length of a private message. |
+| `max_party_size` | `usize` | `8` | Maximum members allowed in one party (including leader). |
+| `party_invite_expiry_secs` | `u64` | `60` | Expiration window for pending party invites (seconds). |
+| `party_offline_grace_secs` | `u64` | `60` | Grace window before removing a disconnected member (`0` = immediate). |
+| `party_auto_follow_lobby` | `bool` | `true` | Auto-warp idle lobby party members when the leader switches lobby worlds. |
+| `default_party_duel_mode` | `String` | `"classic"` | Default Duels mode used by `/p duel` when no mode argument is passed. |
+| `party_chat_max_len` | `usize` | `256` | Maximum character length of a `/pc` message. |
+
+### 2.10 `config/replay.toml` & `config/replay.en.toml` (`a05777mc-replay`)
+
+Settings in [config/replay.toml](../config/replay.toml) (Chinese) and [config/replay.en.toml](../config/replay.en.toml) (auto-selected in `language = "en"` mode); 20 Hz delta `.rplay.gz` recordings are stored under `data/replays/`:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | Enable match recording and live NPC replay playback. |
+| `record_duels` / `record_bedwars` | `bool` | `true` / `true` | Toggle automatic recording for Duels and BedWars matches. |
+| `max_record_ticks` | `u32` | `24000` | Maximum ticks recorded per match (`24000` = 20 minutes). |
+| `max_unlocked_replays` | `usize` | `100` | Retention cap for unlocked replays (locked replays are kept permanently). |
+| `max_age_days` | `u64` | `7` | Auto-prune unlocked replays older than this many days. |
+| `position_epsilon` / `rotation_epsilon` | `f64` / `f32` | `0.002` / `0.5` | Delta compression thresholds for entity positions and rotations. |
+| `default_playback_speed` | `f32` | `1.0` | Initial playback speed (`0.25x`–`4x` selectable in hotbar). |
+| `scrub_ticks` | `u32` | `200` | Tick step for `-10s` rewind and `+10s` fast-forward hotbar buttons. |
+| `max_concurrent_playbacks` | `usize` | `32` | Maximum simultaneous replay playback sessions. |
+| `actionbar_update_interval_ticks` | `u32` | `5` | Refresh interval for playback ActionBar progress display. |
+| `scoreboard_footer` / `fallback_lobby_world` | `String` | `"§etest.rustmc.dev"` / `"bw_lobby"` | Replay sidebar footer and fallback return lobby world/spawn. |
+
+### 2.11 `config/moderation.toml` & `config/moderation.en.toml` (`a05777mc-moderation`)
+
+Settings in [config/moderation.toml](../config/moderation.toml) (Chinese) and [config/moderation.en.toml](../config/moderation.en.toml) (auto-selected in `language = "en"` mode); active mutes, temporary bans, punishment history, and player reports persist to `data/moderation.json`:
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | Enable moderation commands and player report workflows. |
+| `default_mute_duration` | `String` | `""` | Default duration when `/mute <player> [reason]` omits one (empty or `"perm"` = permanent). |
+| `default_mute_reason` / `default_tempban_reason` | `String` | Localized defaults | Fallback reasons when omitted by staff. |
+| `report_cooldown_secs` | `u64` | `60` | Per-player cooldown between `/report` submissions (`0` disables). |
+| `recent_player_window_secs` | `u64` | `600` | Window during which a recently disconnected player can still be reported. |
+| `notify_console_on_report` | `bool` | `true` | Mirror incoming player report alerts to the server console. |
+| `auto_lock_replay_on_report` | `bool` | `true` | Automatically lock the reported player's active or latest match replay via `ReplayApi`. |
+| `max_history_entries` / `max_closed_reports` | `usize` | `2000` / `1000` | Retention caps in `data/moderation.json`. |
 
 ## 3. CLI Flags
 
-All 30 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
+All 39 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -273,9 +328,12 @@ All 30 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--no-skins` | `false` | Disable built-in fallback `SkinsPlugin`. |
 | `--no-auth` | `false` | Disable built-in fallback `AuthPlugin`. |
 | `--no-duels` | `false` | Disable built-in fallback `DuelsPlugin`. |
+| `--no-moderation` | `false` | Disable built-in fallback `ModerationPlugin`. |
+| `--no-social` | `false` | Disable built-in fallback `SocialPlugin`. |
+| `--no-replay` | `false` | Disable built-in fallback `ReplayPlugin`. |
 | `--bedwars-config <PATH>` | `config/bedwars/bedwars.toml` | BedWars global config path (also locates `config/bedwars/`). |
 | `--bwaddons-config <PATH>` | `config/bwaddons.toml` | `BwAddonsPlugin` config path. |
-| `--lobby-config <PATH>` | `config/lobby.toml` | Hub lobby config path (auto-selects `config/lobby.en.toml` in `language = "en"` mode if left at default). |
+| `--lobby-config <PATH>` | `config/lobby.toml` | 3-tier lobby config path (auto-selects `config/lobby.en.toml` in `language = "en"` mode if left at default). |
 | `--killtitle-data <PATH>` | `data/kill_titles.json` | JSON persistence path for `KillTitlePlugin`. |
 | `--owner-announcer-config <PATH>` | `config/owner_announcer.toml` | `OwnerAnnouncerPlugin` config path. |
 | `--skins-config <PATH>` | `config/skins.toml` | `SkinsPlugin` config path. |
@@ -283,7 +341,13 @@ All 30 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--auth-config <PATH>` | `config/auth.toml` | `AuthPlugin` config path. |
 | `--auth-data <PATH>` | `data/auth.json` | JSON account storage path for `AuthPlugin`. |
 | `--duels-config <PATH>` | `config/duels.toml` | `DuelsPlugin` config path (auto-selects `config/duels.en.toml` in `language = "en"` mode if left at default). |
-| `--duels-data <PATH>` | `data/duels.json` | JSON stats and leaderboard storage path for `DuelsPlugin`. |
+| `--duels-data <PATH>` | `data/duels.json` | JSON stats, kit layouts, and leaderboard storage path for `DuelsPlugin`. |
+| `--moderation-config <PATH>` | `config/moderation.toml` | `ModerationPlugin` config path (auto-selects `config/moderation.en.toml` in `language = "en"` mode if left at default). |
+| `--moderation-data <PATH>` | `data/moderation.json` | JSON punishments and reports storage path for `ModerationPlugin`. |
+| `--social-config <PATH>` | `config/social.toml` | `SocialPlugin` config path (auto-selects `config/social.en.toml` in `language = "en"` mode if left at default). |
+| `--social-data <PATH>` | `data/social.json` | JSON friends persistence path for `SocialPlugin`. |
+| `--replay-config <PATH>` | `config/replay.toml` | `ReplayPlugin` config path (auto-selects `config/replay.en.toml` in `language = "en"` mode if left at default). |
+| `--replay-data <PATH>` | `data/replays` | Directory storing `.rplay.gz` replay recordings and index metadata. |
 
 ## 4. Migrating from Vanilla `server.properties`
 

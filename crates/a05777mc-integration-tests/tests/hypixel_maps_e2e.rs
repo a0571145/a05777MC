@@ -115,7 +115,7 @@ async fn wait_for_leave_to_lobby(
         })
         .await?;
     for _ in 0..30 {
-        if handle.player_world(uuid).as_deref() == Some("bw_lobby")
+        if handle.player_world(uuid).as_deref() == Some("bedwars_lobby")
             && bw_api.player_arena(uuid).is_none()
         {
             return Ok(());
@@ -123,7 +123,7 @@ async fn wait_for_leave_to_lobby(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     anyhow::bail!(
-        "player {uuid} failed returning to bw_lobby (world={:?}, arena={:?})",
+        "player {uuid} failed returning to bedwars_lobby (world={:?}, arena={:?})",
         handle.player_world(uuid),
         bw_api.player_arena(uuid)
     )
@@ -133,6 +133,12 @@ fn rewrite_temp_lobby_toml(dir: &Path, repo: &Path) -> anyhow::Result<PathBuf> {
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = repo.join("maps/bw_lobby").display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
     let path = dir.join("lobby.toml");
     std::fs::write(&path, toml::to_string_pretty(&lobby_cfg)?)?;
     Ok(path)

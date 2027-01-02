@@ -5,13 +5,18 @@
 pub mod auth_api;
 pub mod bungee_api;
 pub mod command;
+pub mod duels_api;
 pub mod event;
 pub mod loader;
+pub mod lobby_api;
+pub mod moderation_api;
 pub mod permission;
 pub mod plugin;
+pub mod replay_api;
 pub mod scheduler;
 pub mod server_api;
 pub mod services;
+pub mod social_api;
 
 pub use auth_api::{AuthApi, AUTH_API_SCHEMA_ID};
 pub use bungee_api::{
@@ -21,6 +26,7 @@ pub use command::{
     CommandContext, CommandDispatchResult, CommandHandler, CommandRegistry, CommandSender,
     CommandSpec,
 };
+pub use duels_api::{DuelsApi, DUELS_API_SCHEMA_ID};
 pub use event::{
     AnticheatPunishEvent, AnticheatViolationEvent, BlockBreakEvent, BlockPlaceEvent, Cancellable,
     DamageCause, EntityDismountEvent, Event, EventBus, EventPriority, InventoryClickEvent,
@@ -36,14 +42,18 @@ pub use loader::{
     PLUGIN_ABI_FINGERPRINT_SYMBOL, PLUGIN_API_VERSION_SYMBOL, PLUGIN_CREATE_SYMBOL,
     PLUGIN_DESTROY_SYMBOL,
 };
+pub use lobby_api::{LobbyApi, LobbyKind, LOBBY_API_SCHEMA_ID};
+pub use moderation_api::{BanSnapshot, ModerationApi, MuteSnapshot, MODERATION_API_SCHEMA_ID};
 pub use permission::{DefaultPermissionManager, PermissionProvider};
 pub use plugin::{
     Plugin, PluginContext, PluginMetadata, PLUGIN_ABI_FINGERPRINT, PLUGIN_ABI_FINGERPRINT_HASH,
     PLUGIN_API_VERSION,
 };
+pub use replay_api::{ReplayApi, ReplayMatchKind, ReplayParticipantSeed, REPLAY_API_SCHEMA_ID};
 pub use scheduler::{TaskId, TaskScheduler};
 pub use server_api::{testing, PlayerSnapshot, ServerHandle};
 pub use services::{CrossDsoService, ServiceRegistry};
+pub use social_api::{PartySnapshot, SocialApi, SOCIAL_API_SCHEMA_ID};
 pub use uuid::Uuid;
 
 use std::cell::RefCell;
@@ -283,5 +293,34 @@ mod tests {
         handle
             .join()
             .expect("thread exit must not panic on TLS access");
+    }
+
+    #[test]
+    fn all_cross_dso_service_api_schema_ids_are_unique_and_non_zero() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let ids: [u128; 12] = [
+            <dyn AuthApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn AuthApi> as CrossDsoService>::SCHEMA_ID,
+            <dyn LobbyApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn LobbyApi> as CrossDsoService>::SCHEMA_ID,
+            <dyn SocialApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn SocialApi> as CrossDsoService>::SCHEMA_ID,
+            <dyn ModerationApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn ModerationApi> as CrossDsoService>::SCHEMA_ID,
+            <dyn ReplayApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn ReplayApi> as CrossDsoService>::SCHEMA_ID,
+            <dyn DuelsApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn DuelsApi> as CrossDsoService>::SCHEMA_ID,
+        ];
+        let mut seen = HashSet::new();
+        for id in ids {
+            assert_ne!(id, 0, "CrossDsoService schema ID must be non-zero");
+            assert!(
+                seen.insert(id),
+                "duplicate CrossDsoService schema ID detected: {id:#034x}"
+            );
+        }
     }
 }

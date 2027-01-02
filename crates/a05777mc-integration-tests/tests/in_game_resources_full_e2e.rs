@@ -15,7 +15,7 @@ use a05777mc_bedwars_api::{ArenaConfig, ArenaState, BedwarsApi};
 use a05777mc_bwaddons::BwAddonsPlugin;
 use a05777mc_integration_tests::multiversion_codec::{decode_play_clientbound, DecodedBlockEntity};
 use a05777mc_integration_tests::{DecodedClientbound, MockMcClient};
-use a05777mc_lobby::{LobbyConfig, LobbyPlugin, ITEM_DYE, SLOT_VISIBILITY};
+use a05777mc_lobby::{LobbyConfig, LobbyPlugin, ITEM_BOOK, ITEM_DYE, SLOT_VISIBILITY};
 use a05777mc_plugin::{
     AnticheatViolationEvent, DamageCause, EventPriority, PlayerInteractEntityEvent, Plugin,
     PluginContext, PluginMetadata, PLUGIN_API_VERSION,
@@ -99,6 +99,12 @@ fn prepare_full_env(arenas: &[(&str, &str)]) -> anyhow::Result<FullTestEnv> {
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = repo.join("maps/bw_lobby").display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -1319,11 +1325,13 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
     // RemovePlayer within ~1.5s; `1.21.4` receives `listed == false` and NO RemovePlayer!)
     // -----------------------------------------------------------------------
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 7, "expected 7 Lobby NPCs");
+    assert_eq!(active_npcs.len(), 20, "expected 20 total 3-tier Lobby NPCs");
     let npc_profile_names: HashSet<String> = active_npcs
         .iter()
+        .filter(|n| n.world == "bw_lobby")
         .map(|n| format!("NPC_{}", n.entity_id.0))
         .collect();
+    assert_eq!(npc_profile_names.len(), 2, "expected 2 MainHub NPCs in bw_lobby");
 
     let mut c_legacy_npc =
         MockMcClient::connect_and_login_version(addr, ProtocolVersion::V1_8_9, "NpcTab189")
@@ -1465,11 +1473,11 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         "1.21.4 UseItemOn+UseItem MUST NOT double-toggle back to 10! updates={dye_updates:?}"
     );
 
-    // 7b: Back-to-back InteractAt + Interact on `bw_stats` NPC -> PlayerInteractEntityEvent fires ONCE!
+    // 7b: Back-to-back InteractAt + Interact on `goto_bedwars` NPC in `bw_lobby` -> PlayerInteractEntityEvent fires ONCE!
     let stats_npc = active_npcs
         .iter()
-        .find(|n| n.id == "bw_stats")
-        .unwrap_or(&active_npcs[0]);
+        .find(|n| n.world == "bw_lobby" && n.id == "goto_bedwars")
+        .expect("goto_bedwars NPC in bw_lobby");
     let stats_eid = stats_npc.entity_id;
     // Move within legitimate 6.5-block server reach of the NPC before clicking.
     let near_npc = Location::new(
@@ -1538,7 +1546,7 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         let mut c = MockMcClient::connect_and_login_version(addr, ver, name).await?;
         let u = c.uuid().expect("uuid");
         // Drain join + LobbyPlugin world-transfer packets (with full auto_reply_packet for
-        // ConfirmTeleportation & ChunkBatchReceived!) until lobby hotbar slot 37 (399) arrives.
+        // ConfirmTeleportation & ChunkBatchReceived!) until MainHub hotbar slot 37 (ITEM_BOOK = 340) arrives.
         let join_deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_lobby_slot_37 = false;
         while Instant::now() < join_deadline {
@@ -1550,7 +1558,7 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
                         window_id: 0,
                         slot: 37,
                         item: Some(it),
-                    } if it.item_id == 399
+                    } if it.item_id == ITEM_BOOK
                 )
             }) {
                 saw_lobby_slot_37 = true;
@@ -1559,7 +1567,7 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         }
         assert!(
             saw_lobby_slot_37,
-            "{name} ({ver}): did not receive lobby hotbar slot 37 (399) after join"
+            "{name} ({ver}): did not receive MainHub hotbar slot 37 (ITEM_BOOK={ITEM_BOOK}) after join"
         );
         let _ = strict_collect_for_with_meta(&mut c, Duration::from_millis(80)).await?;
         clients.push((ver, name, c, u));
@@ -1711,26 +1719,26 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
         );
         client0.send_close_window(51).await?;
 
-        // Leave BedWars -> returns to bw_lobby facing yaw == 180.0!
+        // Leave BedWars -> returns to bedwars_lobby (0.5, 65.0, 12.5) facing yaw == 180.0!
         client0.send_command("bw leave").await?;
         let (return_yaw, _) = client0
             .recv_until_with_meta(Duration::from_secs(4), true, |d| match d.packet {
                 PlayClientbound::PlayerPositionAndLook { x, y, z, yaw, .. }
-                    if (x - 0.5).abs() < 1.0 && (y - 65.0).abs() < 1.5 && (z - 0.5).abs() < 1.0 =>
+                    if (x - 0.5).abs() < 1.0 && (y - 65.0).abs() < 1.5 && (z - 12.5).abs() < 1.5 =>
                 {
                     Some(yaw)
                 }
                 _ => None,
             })
             .await
-            .context("waiting for return to default bw_lobby spawn")?;
+            .context("waiting for return to default bedwars_lobby spawn")?;
         assert!(
             (return_yaw - 180.0).abs() < 0.5,
             "leaving BedWars must return player facing yaw == 180.0, got {return_yaw}"
         );
-        assert_eq!(handle.player_world(*uuid0).as_deref(), Some("bw_lobby"));
+        assert_eq!(handle.player_world(*uuid0).as_deref(), Some("bedwars_lobby"));
 
-        // Now move to custom lobby spawn & execute `/setlobby` -> updates world_spawn_location!
+        // Now move to custom bedwars_lobby spawn & execute `/setlobby` -> updates world_spawn_location("bedwars_lobby")!
         let custom_spawn = Location::new(3.5, 65.0, -4.5, 90.0, 5.0, true);
         handle.teleport_player(*uuid0, custom_spawn)?;
         let _ = strict_collect_for_with_meta(client0, Duration::from_millis(120)).await?;
@@ -1753,16 +1761,16 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
             .context("waiting for /setlobby confirmation chat")?;
 
         let updated_spawn = handle
-            .world_spawn_location("bw_lobby")
-            .expect("bw_lobby spawn location");
+            .world_spawn_location("bedwars_lobby")
+            .expect("bedwars_lobby spawn location");
         assert!(
             (updated_spawn.x - 3.5).abs() < 0.1
                 && (updated_spawn.z - (-4.5)).abs() < 0.1
                 && (updated_spawn.yaw - 90.0).abs() < 0.5,
-            "/setlobby must update world_spawn_location('bw_lobby'), got {updated_spawn:?}"
+            "/setlobby must update world_spawn_location('bedwars_lobby'), got {updated_spawn:?}"
         );
 
-        // Re-join and leave BedWars -> must return to the UPDATED `/setlobby` spawn!
+        // Re-join and leave BedWars -> must return to the UPDATED `/setlobby` spawn in bedwars_lobby!
         client0.send_command("bw join sunspire").await?;
         client0
             .recv_until_with_meta(Duration::from_secs(4), true, |d| {
@@ -1794,6 +1802,7 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
                 && (new_yaw - 90.0).abs() < 0.5,
             "leaving BedWars must return to updated /setlobby spawn, got ({new_x}, {new_z}, yaw={new_yaw})"
         );
+        assert_eq!(handle.player_world(*uuid0).as_deref(), Some("bedwars_lobby"));
     }
 
     // -----------------------------------------------------------------------
@@ -1891,7 +1900,7 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
                     format!("{name} ({ver}) /bw leave must send RemoveEntityEffect for 1, 8, 3; saw {removed:?}")
                 })?;
             let _ = strict_collect_for_with_meta(client, Duration::from_millis(120)).await?;
-            assert_eq!(handle.player_world(*uuid).as_deref(), Some("bw_lobby"));
+            assert_eq!(handle.player_world(*uuid).as_deref(), Some("bedwars_lobby"));
         }
     }
 

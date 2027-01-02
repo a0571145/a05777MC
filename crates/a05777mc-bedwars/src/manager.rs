@@ -1,19 +1,22 @@
 //! Multi-arena manager implementing [`BedwarsApi`], config loader, and deadlock-free event router.
 
+pub use crate::shop::BEDWARS_SPECTATOR_TP_WINDOW_ID;
+
 use crate::arena::{
     ArenaNpcRole, ArenaRuntime, BlockBreakPlan, BlockPlaceOutcome, DeferredEffect,
     ExtensionHooks, InventoryClickPlan, PendingGeneratorSpawn, PickupPlan, ShopPurchaseCommitPlan,
 };
 use crate::shop::{
-    build_shop_categories_localized, default_quick_buy_slots, give_currency_chunks,
-    grant_spawn_kit_with_upgrades, handle_quick_buy_editor_click, is_locked_bedwars_item,
-    open_quick_buy_editor_gui_state, play_shop_feedback_sound, OpenShopView, PlayerGearState,
-    QUICK_BUY_EDITOR_WINDOW_ID, QUICK_BUY_SLOTS,
+    build_shop_categories_localized, default_quick_buy_slots, equip_spectator_hotbar,
+    give_currency_chunks, grant_spawn_kit_with_upgrades, handle_quick_buy_editor_click,
+    is_locked_bedwars_item, open_quick_buy_editor_gui_state, play_shop_feedback_sound,
+    OpenShopView, PlayerGearState, QUICK_BUY_EDITOR_WINDOW_ID, QUICK_BUY_SLOTS,
 };
 use crate::special_items::{classify_special_item, try_custom_special_item};
 use crate::stats::FileStatsStorage;
 use crate::upgrades::PendingTrapTrigger;
 use anyhow::bail;
+use dashmap::DashSet;
 use parking_lot::{Mutex, RwLock};
 use a05777mc_bedwars_api::{
     ArenaConfig, ArenaId, ArenaSnapshot, ArenaState, BedwarsApi, BedwarsGlobalConfig, BedwarsMode,
@@ -25,7 +28,8 @@ use a05777mc_bedwars_api::{
     SpecialItemHandler, SpecialItemKind, StatsStorageBackend, TeamColor, TeamUpgradeHandler,
 };
 use a05777mc_plugin::{
-    AuthApi, Cancellable, DamageCause, EventBus, ServerHandle, ServiceRegistry,
+    AuthApi, Cancellable, DamageCause, DuelsApi, EventBus, LobbyApi, LobbyKind, ModerationApi,
+    ReplayApi, ReplayMatchKind, ServerHandle, ServiceRegistry, SocialApi,
 };
 use a05777mc_types::{
     BlockPos, BlockState, ChatComponent, Direction, EntityId, GameMode, ItemStack, Location,
@@ -37,6 +41,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Resolved party snapshot queried from `PartyHook` or fallback `SocialApi`.
+#[derive(Clone, Debug)]
+struct ResolvedParty {
+    leader: Uuid,
+    members: Vec<Uuid>,
+}
+
+/// Action plan computed by party-aware join validation.
+enum PartyJoinPlan {
+    Solo,
+    AlreadyInLeadersArena,
+    Party { members: Vec<Uuid> },
+}
+
 /// Lightweight per-player routing metadata cached in `player_index` so hot-path movement checks
 /// can short-circuit `to.y >= void_y` without locking `ArenaRuntime` or cloning global config.
 #[derive(Clone, Debug)]
@@ -44,6 +62,33 @@ struct PlayerArenaEntry {
     arena_id: ArenaId,
     team: Option<TeamColor>,
     void_y: f64,
+}
+
+/// RAII guard marking a player UUID as undergoing a BedWars-initiated world transfer so
+/// `PlayerWorldChangeEvent` ignores managed arena entries/exits and only cleans up unmanaged departures.
+struct InternalTransferGuard<'a> {
+    set: &'a DashSet<Uuid>,
+    uuid: Uuid,
+    inserted: bool,
+}
+
+impl<'a> InternalTransferGuard<'a> {
+    fn new(set: &'a DashSet<Uuid>, uuid: Uuid) -> Self {
+        let inserted = set.insert(uuid);
+        Self {
+            set,
+            uuid,
+            inserted,
+        }
+    }
+}
+
+impl Drop for InternalTransferGuard<'_> {
+    fn drop(&mut self) {
+        if self.inserted {
+            self.set.remove(&self.uuid);
+        }
+    }
 }
 
 /// Multi-arena coordinator implementing [`BedwarsApi`] and routing player/world events.
@@ -71,6 +116,7 @@ pub struct BedwarsManager {
     reconnect_index: RwLock<HashMap<Uuid, ArenaId>>,
     transfer_seq_counter: AtomicU64,
     player_transfer_seq: RwLock<HashMap<Uuid, u64>>,
+    internal_transfers: DashSet<Uuid>,
     hooks: Arc<RwLock<ExtensionHooks>>,
     file_stats: Arc<FileStatsStorage>,
     events: Arc<EventBus>,
@@ -101,6 +147,7 @@ impl BedwarsManager {
             reconnect_index: RwLock::new(HashMap::new()),
             transfer_seq_counter: AtomicU64::new(0),
             player_transfer_seq: RwLock::new(HashMap::new()),
+            internal_transfers: DashSet::new(),
             hooks,
             file_stats,
             events,
@@ -114,9 +161,64 @@ impl BedwarsManager {
     }
 
     /// Attaches the shared [`ServiceRegistry`] so arena entry points can enforce cross-plugin
-    /// guards such as [`AuthApi::is_locked`].
+    /// guards such as [`AuthApi::is_locked`] and integrate with [`LobbyApi`], [`SocialApi`],
+    /// and [`ReplayApi`].
     pub fn set_services(&self, services: Arc<ServiceRegistry>) {
-        *self.services.write() = Some(services);
+        *self.services.write() = Some(Arc::clone(&services));
+        self.hooks.write().services = Some(services);
+    }
+
+    fn lobby_api(&self) -> Option<Arc<dyn LobbyApi>> {
+        self.services
+            .read()
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn LobbyApi>>())
+    }
+
+    fn replay_api(&self) -> Option<Arc<dyn ReplayApi>> {
+        self.services
+            .read()
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn ReplayApi>>())
+    }
+
+    fn social_api(&self) -> Option<Arc<dyn SocialApi>> {
+        self.services
+            .read()
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn SocialApi>>())
+    }
+
+    fn duels_api(&self) -> Option<Arc<dyn DuelsApi>> {
+        self.services
+            .read()
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn DuelsApi>>())
+    }
+
+    fn moderation_api(&self) -> Option<Arc<dyn ModerationApi>> {
+        self.services
+            .read()
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn ModerationApi>>())
+    }
+
+    fn is_in_duels_queue_or_replay(&self, player_uuid: Uuid) -> bool {
+        if self
+            .duels_api()
+            .is_some_and(|duels| duels.is_in_duel_or_queue(player_uuid))
+        {
+            return true;
+        }
+        self.replay_api()
+            .is_some_and(|replay| replay.is_watching_replay(player_uuid))
+    }
+
+    fn err_in_duels_or_replay(&self) -> anyhow::Error {
+        anyhow::anyhow!(self.language().tr(
+            "你当前正在决斗（或排队）或观看回放中，请先退出后再操作起床战争！",
+            "You are currently in Duels (or queued) or watching a Replay. Leave first before using BedWars.",
+        ))
     }
 
     fn is_auth_locked(&self, player_uuid: Uuid) -> bool {
@@ -249,8 +351,12 @@ impl BedwarsManager {
             let _ = self.next_transfer_seq(uid);
         }
         for effect in &mut effects {
-            if let DeferredEffect::TransferWorld { uuid, seq, .. } = effect {
-                *seq = self.next_transfer_seq(*uuid);
+            match effect {
+                DeferredEffect::TransferWorld { uuid, seq, .. }
+                | DeferredEffect::ReturnToLobby { uuid, seq, .. } => {
+                    *seq = self.next_transfer_seq(*uuid);
+                }
+                _ => {}
             }
         }
         effects
@@ -277,6 +383,7 @@ impl BedwarsManager {
                     clear_inv,
                     health,
                     grant_kit,
+                    equip_spectator_items,
                     arena_id,
                     only_in_lobby_state,
                     seq,
@@ -307,17 +414,26 @@ impl BedwarsManager {
                         self.server.close_window(uuid, 0);
                         self.server.clear_inventory(uuid);
                     }
-                    // Guarantee no player ever enters a destination world (e.g. `bw_lobby` or a
-                    // new match) still flagged invisible from a BedWars invisibility potion.
-                    if self.server.get_player(uuid).is_some_and(|p| p.invisible) {
-                        self.server.set_invisible(uuid, false);
+                    // Guarantee no non-spectator ever enters a destination world (e.g. `bw_lobby`
+                    // or a new match) still flagged invisible or flying from soft-spectator mode
+                    // or an invisibility potion. Permanent soft-spectators (`equip_spectator_items`)
+                    // stay invisible across transfer so other spectators never see a visible flash.
+                    if equip_spectator_items {
+                        self.server.set_invisible(uuid, true);
+                    } else {
+                        self.server.set_player_flight(uuid, false, false);
+                        if self.server.get_player(uuid).is_some_and(|p| p.invisible) {
+                            self.server.set_invisible(uuid, false);
+                        }
                     }
                     // Determine whether gamemode must be applied BEFORE `transfer_player_world`:
-                    // - Entering as `Spectator`: must be `Spectator` before spawning in arena.
-                    // - Returning to a non-waiting destination in `Adventure` (e.g. `bw_lobby`):
-                    //   switch to `Adventure` before transfer so destination viewers never receive
-                    //   `PlayerInfoUpdate(Spectator)` + `SpawnPlayer` (translucent/head-only on
-                    //   1.21.4) and cross-world `Respawn` packets carry `Adventure` immediately.
+                    // - Entering 5s temporary respawn (`GameMode::Spectator`): must be `Spectator`
+                    //   before spawning in arena.
+                    // - Entering permanent soft-spectator or returning to a non-waiting destination
+                    //   in `Adventure` (e.g. `bw_lobby`): switch to `Adventure` before transfer so
+                    //   destination viewers never receive `PlayerInfoUpdate(Spectator)` +
+                    //   `SpawnPlayer` (translucent/head-only on 1.21.4) and cross-world `Respawn`
+                    //   packets carry `Adventure` immediately.
                     // - Leaving `Spectator` for any other non-Spectator target (waiting lobby or
                     //   `start_match` fallback `Survival`): exit `Spectator` via safe `Adventure`
                     //   before transfer (never granting `Survival` block-breaking in the old world),
@@ -346,7 +462,11 @@ impl BedwarsManager {
                     if !is_valid() {
                         continue;
                     }
-                    self.server.transfer_player_world(uuid, &world, location);
+                    {
+                        let _transfer_guard =
+                            InternalTransferGuard::new(&self.internal_transfers, uuid);
+                        self.server.transfer_player_world(uuid, &world, location);
+                    }
                     // Re-verify transfer sequence after world transfer so a stale waiting transfer
                     // can never overwrite gamemode/inventory if `start_match` ran concurrently.
                     // Note: pre-transfer clear (above) already wiped arena inventory & cursor;
@@ -379,6 +499,143 @@ impl BedwarsManager {
                             sharp,
                             prot,
                         );
+                    }
+                    if equip_spectator_items {
+                        self.server.set_player_flight(uuid, true, true);
+                        self.server.set_invisible(uuid, true);
+                        equip_spectator_hotbar(self.server.as_ref(), uuid);
+                    }
+                }
+                DeferredEffect::ReturnToLobby {
+                    uuid,
+                    fallback_world,
+                    fallback_location,
+                    seq,
+                } => {
+                    let is_valid = || -> bool {
+                        seq == 0 || self.is_current_transfer_seq(uuid, seq)
+                    };
+                    if !is_valid() {
+                        continue;
+                    }
+                    self.server.anticheat_exempt_ticks(uuid, 40);
+                    self.server.clear_inventory(uuid);
+                    self.server.close_window(uuid, 0);
+                    self.server.clear_inventory(uuid);
+                    self.server.set_player_flight(uuid, false, false);
+                    if self.server.get_player(uuid).is_some_and(|p| p.invisible) {
+                        self.server.set_invisible(uuid, false);
+                    }
+                    if !is_valid() {
+                        continue;
+                    }
+                    let _ = self.server.set_gamemode(uuid, GameMode::Adventure);
+                    if !is_valid() {
+                        continue;
+                    }
+                    let mut sent_via_lobby_api = false;
+                    {
+                        let _transfer_guard =
+                            InternalTransferGuard::new(&self.internal_transfers, uuid);
+                        if let Some(lobby_api) = self.lobby_api() {
+                            if let Some(bw_lobby_world) = lobby_api.bedwars_lobby_world() {
+                                if self
+                                    .server
+                                    .world_names()
+                                    .iter()
+                                    .any(|w| w == &bw_lobby_world)
+                                {
+                                    if lobby_api.send_to_lobby(
+                                        self.server.as_ref(),
+                                        uuid,
+                                        LobbyKind::BedWars,
+                                    ) {
+                                        sent_via_lobby_api = true;
+                                    } else {
+                                        let spawn = self
+                                            .server
+                                            .world_spawn_location(&bw_lobby_world)
+                                            .unwrap_or_else(|| {
+                                                Location::new(0.5, 65.0, 0.5, 180.0, 0.0, true)
+                                            });
+                                        sent_via_lobby_api = self.server.transfer_player_world(
+                                            uuid,
+                                            &bw_lobby_world,
+                                            spawn,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if !sent_via_lobby_api {
+                            self.server.transfer_player_world(
+                                uuid,
+                                &fallback_world,
+                                fallback_location,
+                            );
+                        }
+                    }
+                    if !is_valid() {
+                        continue;
+                    }
+                    if self
+                        .server
+                        .get_player(uuid)
+                        .is_some_and(|p| p.gamemode != GameMode::Adventure)
+                    {
+                        let _ = self.server.set_gamemode(uuid, GameMode::Adventure);
+                    }
+                }
+                DeferredEffect::ReplayStart {
+                    mode,
+                    arena_world,
+                    template_dir,
+                    map_name,
+                    participants,
+                } => {
+                    if let Some(replay) = self.replay_api() {
+                        let _ = replay.start_recording(
+                            ReplayMatchKind::BedWars,
+                            &mode,
+                            &arena_world,
+                            &template_dir,
+                            &map_name,
+                            participants,
+                        );
+                    }
+                }
+                DeferredEffect::ReplayBlockChange {
+                    arena_world,
+                    pos,
+                    old_state,
+                    new_state,
+                } => {
+                    if let Some(replay) = self.replay_api() {
+                        replay.record_block_change(&arena_world, pos, old_state, new_state);
+                    }
+                }
+                DeferredEffect::ReplayCustomEvent {
+                    arena_world,
+                    kind,
+                    actor,
+                    target,
+                    detail,
+                } => {
+                    if let Some(replay) = self.replay_api() {
+                        replay.record_custom_event(&arena_world, kind, actor, target, &detail);
+                    }
+                }
+                DeferredEffect::ReplayFinish {
+                    arena_world,
+                    winner_summary,
+                } => {
+                    if let Some(replay) = self.replay_api() {
+                        let _ = replay.finish_recording(&arena_world, &winner_summary);
+                    }
+                }
+                DeferredEffect::ReplayAbort { arena_world } => {
+                    if let Some(replay) = self.replay_api() {
+                        replay.abort_recording(&arena_world);
                     }
                 }
                 DeferredEffect::DamagePlayer {
@@ -691,6 +948,51 @@ impl BedwarsManager {
         }
     }
 
+    /// Cleans up unmanaged external departures out of a BedWars arena world (e.g. external `/tp`)
+    /// without re-transferring the player back to lobby, so Spectator flight/noclip, invisibility,
+    /// BedWars gear, scoreboard, or zombie arena state can never leak into the destination world.
+    pub fn on_player_world_change(&self, uuid: Uuid, from_world: &str, to_world: &str) {
+        if from_world == to_world || self.internal_transfers.contains(&uuid) {
+            return;
+        }
+        self.leave_arena_without_transfer(uuid, from_world, to_world);
+    }
+
+    /// Removes `uuid` from their current BedWars arena when leaving `from_world -> to_world`
+    /// via an external world transfer, clearing BedWars state without emitting a lobby transfer.
+    pub fn leave_arena_without_transfer(&self, uuid: Uuid, from_world: &str, to_world: &str) {
+        let global = self.global_cfg();
+        let effects = {
+            let _guard = self.membership_lock.lock();
+            let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
+                return;
+            };
+            let mut arena = arena_arc.lock();
+            if !arena.contains_player(uuid)
+                || arena.config.world_name != from_world
+                || to_world == arena.config.world_name
+            {
+                return;
+            }
+            self.lobby_quick_buy_views.write().remove(&uuid);
+            let _ = self.next_transfer_seq(uuid);
+            arena.leave_player_without_transfer(uuid, &global, &self.hooks, self.server.as_ref());
+            self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule)
+        };
+
+        self.server.set_player_flight(uuid, false, false);
+        self.server.set_invisible(uuid, false);
+        self.server.clear_sidebar_scoreboard(uuid);
+        if self
+            .server
+            .get_player(uuid)
+            .is_some_and(|p| p.gamemode == GameMode::Spectator)
+        {
+            let _ = self.server.set_gamemode(uuid, GameMode::Adventure);
+        }
+        self.execute_effects(effects);
+    }
+
     /// Routes movement updates for void-kill / waiting-lobby void rescue checks.
     /// Returns `true` if `PlayerMoveEvent` should be cancelled to avoid overwriting teleport.
     pub fn on_player_move(&self, uuid: Uuid, to: Location) -> bool {
@@ -780,13 +1082,19 @@ impl BedwarsManager {
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
             return false;
         };
-        let outcome = {
+        let global = self.global_cfg();
+        let (outcome, prep_effects) = {
             let mut arena = arena_arc.lock();
             if !arena.contains_player(uuid) {
                 return false;
             }
-            arena.prepare_block_place(uuid, pos, new_state, self.server.as_ref())
+            let outcome = arena.prepare_block_place(uuid, pos, new_state, self.server.as_ref());
+            let effects = self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+            (outcome, effects)
         };
+        if !prep_effects.is_empty() {
+            self.execute_effects(prep_effects);
+        }
         match outcome {
             BlockPlaceOutcome::Allowed => false,
             BlockPlaceOutcome::Rejected => true,
@@ -807,13 +1115,23 @@ impl BedwarsManager {
                 if ev.cancelled {
                     return true;
                 }
-                arena_arc.lock().commit_special_block_place(
-                    uuid,
-                    pos,
-                    kind,
-                    prev_state,
-                    self.server.as_ref(),
-                )
+                let (cancel, effects) = {
+                    let mut arena = arena_arc.lock();
+                    let cancel = arena.commit_special_block_place(
+                        uuid,
+                        pos,
+                        kind,
+                        prev_state,
+                        self.server.as_ref(),
+                    );
+                    let effects =
+                        self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                    (cancel, effects)
+                };
+                if !effects.is_empty() {
+                    self.execute_effects(effects);
+                }
+                cancel
             }
         }
     }
@@ -822,7 +1140,7 @@ impl BedwarsManager {
     pub fn on_interact_entity(&self, uuid: Uuid, target_entity_id: EntityId) -> bool {
         self.with_player_arena(uuid, |arena, _global| {
             if arena.is_spectator(uuid) {
-                return false;
+                return true;
             }
             let Some((role, npc_loc)) = arena.npc_info(target_entity_id) else {
                 return false;
@@ -963,6 +1281,23 @@ impl BedwarsManager {
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
             return false;
         };
+        // Spectator hotbar interactions:
+        // - Compass (`345`, Hotbar 0 / slot 36): opens Spectator Teleporter GUI (`window_id = 4`)
+        // - Red Bed (`355`, Hotbar 8 / slot 44): leaves spectating back to bedwars_lobby / bw_lobby
+        // - Any other right-click by an Adventure-mode permanent spectator is cancelled.
+        if arena_arc.lock().is_spectator(uuid) {
+            if let Some(stack) = item {
+                if stack.item_id == 345 {
+                    let _ = self.open_spectator_teleporter(uuid);
+                    return true;
+                }
+                if stack.item_id == 355 {
+                    let _ = self.leave_arena(uuid);
+                    return true;
+                }
+            }
+            return true;
+        }
         if let Some(pos) = clicked_block {
             let (cancel_container, is_container) = {
                 let arena = arena_arc.lock();
@@ -1239,6 +1574,9 @@ impl BedwarsManager {
         // Always prioritize active arena routing BEFORE checking lobby Quick Buy editor state
         // so stale lobby views can never hijack clicks once a player joins an arena!
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
+            if window_id == BEDWARS_SPECTATOR_TP_WINDOW_ID {
+                return true;
+            }
             if window_id == QUICK_BUY_EDITOR_WINDOW_ID {
                 let view_opt = self.lobby_quick_buy_views.read().get(&uuid).cloned();
                 if let Some(OpenShopView::QuickBuyEditor {
@@ -1684,6 +2022,21 @@ impl BedwarsManager {
     /// Broadcasts a `[全图喊话]` / `[SHOUT]` message within the sender's arena (60s cooldown, sanitized `§`).
     pub fn shout(&self, uuid: Uuid, text: &str) -> anyhow::Result<()> {
         let lang = self.language();
+        if let Some(mute) = self.moderation_api().and_then(|m| m.active_mute(uuid)) {
+            if lang.is_en() {
+                if mute.reason.is_empty() {
+                    bail!("You are currently muted and cannot use /bw shout.");
+                }
+                bail!(
+                    "You are currently muted and cannot use /bw shout (reason: {}).",
+                    mute.reason
+                );
+            }
+            if mute.reason.is_empty() {
+                bail!("你当前已被禁言，无法使用全图喊话");
+            }
+            bail!("你当前已被禁言，无法使用全图喊话（原因：{}）", mute.reason);
+        }
         let Some(arena_arc) = self.arena_arc_for_player(uuid) else {
             bail!(
                 "{}",
@@ -1842,20 +2195,359 @@ impl BedwarsManager {
             .unwrap_or_else(|| format!("Player-{}", &player_uuid.to_string()[..8]))
     }
 
-    fn pick_best_arena(&self, mode: Option<&BedwarsMode>) -> Option<ArenaId> {
+    /// Opens the BedWars Spectator Teleporter Chest GUI (`window_id = 4`) for `spectator_uuid`.
+    pub fn open_spectator_teleporter(&self, spectator_uuid: Uuid) -> anyhow::Result<()> {
+        let lang = self.language();
+        let res = self.with_player_arena(spectator_uuid, |arena, _global| {
+            arena.open_spectator_teleporter(spectator_uuid, self.server.as_ref())
+        });
+        match res {
+            Some(inner) => inner,
+            None => bail!(
+                "{}",
+                lang.tr(
+                    "只有观战者才能打开观战传送菜单",
+                    "Only spectators in an active BedWars arena can open the teleporter menu.",
+                )
+            ),
+        }
+    }
+
+    /// Teleports a spectator directly near an alive target player matched by username.
+    pub fn spectator_teleport_to_name(
+        &self,
+        spectator_uuid: Uuid,
+        target_name: &str,
+    ) -> anyhow::Result<()> {
+        let lang = self.language();
+        let res = self.with_player_arena(spectator_uuid, |arena, _global| {
+            arena.teleport_spectator_to_name(spectator_uuid, target_name, self.server.as_ref())
+        });
+        match res {
+            Some(inner) => inner,
+            None => bail!(
+                "{}",
+                lang.tr(
+                    "只有观战者才能使用 /bw tp",
+                    "Only spectators in an active BedWars arena can use /bw tp.",
+                )
+            ),
+        }
+    }
+
+    /// Spectates the `Playing` BedWars arena containing `target_uuid` and teleports directly near them.
+    pub fn spectate_player(&self, spectator_uuid: Uuid, target_uuid: Uuid) -> anyhow::Result<ArenaId> {
+        let lang = self.language();
+        if self.is_auth_locked(spectator_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再观战起床战争房间",
+                    "Please log in before spectating a BedWars arena.",
+                )
+            );
+        }
+        if self.is_in_duels_queue_or_replay(spectator_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
+        if self.server.get_player(spectator_uuid).is_none() {
+            bail!(
+                "{}",
+                lang.tr(
+                    "玩家已离线，无法进入观战模式",
+                    "Player is offline and cannot spectate.",
+                )
+            );
+        }
+        if spectator_uuid == target_uuid {
+            bail!(
+                "{}",
+                lang.tr("你无法观战自己", "You cannot spectate yourself.")
+            );
+        }
+        let Some(arena_id) = self.player_arena(target_uuid) else {
+            bail!(
+                "{}",
+                lang.tr(
+                    "目标玩家当前不在任何进行中的起床战争对局中",
+                    "Target player is not currently in an active BedWars match.",
+                )
+            );
+        };
+        let arena_arc = self.get_arena_arc(&arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
+        // If spectator is already spectating this exact arena, just teleport directly to target!
+        if self.player_arena(spectator_uuid).as_deref() == Some(arena_id.as_str())
+            && self.is_player_spectator(spectator_uuid)
+        {
+            arena_arc
+                .lock()
+                .teleport_spectator_to_player(spectator_uuid, target_uuid, self.server.as_ref())?;
+            return Ok(arena_id);
+        }
+
+        let config_root = self.config_root.read().clone();
+        let global = self.global_cfg();
+        let target_loc = {
+            let mut arena = arena_arc.lock();
+            if arena.state != ArenaState::Playing {
+                bail!(
+                    "{}",
+                    lang.tr(
+                        "目标玩家所在的对局当前未在进行中",
+                        "Target player's arena is not currently in progress.",
+                    )
+                );
+            }
+            arena.prepare_spectator(spectator_uuid, &config_root, self.server.as_ref())?;
+            arena
+                .alive_player_location(target_uuid, self.server.as_ref())
+                .map(|loc| Location::new(loc.x, loc.y + 1.0, loc.z, loc.yaw, loc.pitch, false))
+        };
+
+        let (prev_effects, spec_res) = {
+            let _guard = self.membership_lock.lock();
+            self.lobby_quick_buy_views.write().remove(&spectator_uuid);
+            if self.is_auth_locked(spectator_uuid) {
+                (
+                    None,
+                    Err(anyhow::anyhow!(lang.tr(
+                        "请先完成登录验证后再观战起床战争房间",
+                        "Please log in before spectating a BedWars arena.",
+                    ))),
+                )
+            } else if self.is_in_duels_queue_or_replay(spectator_uuid) {
+                (None, Err(self.err_in_duels_or_replay()))
+            } else {
+                let prep = {
+                    let mut arena = arena_arc.lock();
+                    if arena.state != ArenaState::Playing {
+                        Err(anyhow::anyhow!(lang.tr(
+                            "目标玩家所在的对局当前未在进行中",
+                            "Target player's arena is not currently in progress.",
+                        )))
+                    } else {
+                        arena.prepare_spectator(spectator_uuid, &config_root, self.server.as_ref())
+                    }
+                };
+                if let Err(err) = prep {
+                    (None, Err(err))
+                } else {
+                    let prev_effects =
+                        self.leave_current_arena_locked(spectator_uuid, false, &global);
+                    let mut arena = arena_arc.lock();
+                    let live_loc = arena
+                        .alive_player_location(target_uuid, self.server.as_ref())
+                        .map(|loc| {
+                            Location::new(loc.x, loc.y + 1.0, loc.z, loc.yaw, loc.pitch, false)
+                        })
+                        .or(target_loc);
+                    match arena.join_spectator_at(
+                        spectator_uuid,
+                        live_loc,
+                        &config_root,
+                        self.server.as_ref(),
+                    ) {
+                        Ok(()) => {
+                            let effects = self
+                                .sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                            (prev_effects, Ok(effects))
+                        }
+                        Err(err) => {
+                            let effects = self
+                                .sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                            let mut combined = prev_effects.unwrap_or_default();
+                            combined.extend(effects);
+                            (Some(combined), Err(err))
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(pe) = prev_effects {
+            self.execute_effects(pe);
+        }
+        let effects = spec_res?;
+        self.execute_effects(effects);
+        self.server.anticheat_movement_exempt_ticks(spectator_uuid, 20);
+        Ok(arena_id)
+    }
+
+    /// Returns sorted alive player usernames in `spectator_uuid`'s arena (for `/bw tp` tab completion).
+    pub fn alive_players_in_spectator_arena(&self, spectator_uuid: Uuid) -> Vec<String> {
+        let Some(arena_arc) = self.arena_arc_for_player(spectator_uuid) else {
+            return Vec::new();
+        };
+        let arena = arena_arc.lock();
+        if !arena.is_spectator(spectator_uuid) {
+            return Vec::new();
+        }
+        arena.alive_player_names()
+    }
+
+    /// Returns sorted alive player usernames across all `Playing` BedWars arenas (for `/bw spectate` tab completion).
+    pub fn playing_player_names(&self) -> Vec<String> {
+        let arcs: Vec<Arc<Mutex<ArenaRuntime>>> = self.arenas.read().values().cloned().collect();
+        let mut names = Vec::new();
+        for arc in arcs {
+            let arena = arc.lock();
+            if arena.state == ArenaState::Playing {
+                names.extend(arena.alive_player_names());
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn resolve_party_for(&self, player_uuid: Uuid) -> Option<ResolvedParty> {
+        let party_hook = self.hooks.read().party_hook.clone();
+        if let Some(hook) = party_hook {
+            if let Some(raw_members) = hook.party_members(player_uuid) {
+                let mut members = Vec::with_capacity(raw_members.len());
+                for m in raw_members {
+                    if !members.contains(&m) {
+                        members.push(m);
+                    }
+                }
+                if !members.is_empty() {
+                    let leader = hook.party_leader(player_uuid).unwrap_or(members[0]);
+                    return Some(ResolvedParty { leader, members });
+                }
+            }
+        }
+        if let Some(social) = self.social_api() {
+            if let Some(snap) = social.party_of(player_uuid) {
+                let mut members = Vec::with_capacity(snap.members.len());
+                for m in snap.members {
+                    if !members.contains(&m) {
+                        members.push(m);
+                    }
+                }
+                if !members.is_empty() {
+                    return Some(ResolvedParty {
+                        leader: snap.leader,
+                        members,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn plan_party_join(
+        &self,
+        player_uuid: Uuid,
+        target_arena_id: Option<&str>,
+    ) -> anyhow::Result<PartyJoinPlan> {
+        let lang = self.language();
+        let Some(party) = self.resolve_party_for(player_uuid) else {
+            return Ok(PartyJoinPlan::Solo);
+        };
+        if party.members.len() < 2 {
+            return Ok(PartyJoinPlan::Solo);
+        }
+        if party.leader != player_uuid {
+            // Backwards-compatibility idempotency: if the party leader ALREADY warped this member
+            // into `target_arena_id`, calling `join_arena(member, target_arena_id)` is a safe no-op.
+            if let Some(aid) = target_arena_id {
+                if self.player_arena(player_uuid).as_deref() == Some(aid)
+                    && self.player_arena(party.leader).as_deref() == Some(aid)
+                    && self.snapshot_cache.read().get(aid).is_some_and(|s| {
+                        matches!(s.state, ArenaState::Waiting | ArenaState::Starting)
+                    })
+                {
+                    return Ok(PartyJoinPlan::AlreadyInLeadersArena);
+                }
+            }
+            bail!(
+                "{}",
+                lang.tr(
+                    "只有队长才能带领队伍加入起床战争。",
+                    "Only the party leader can join a BedWars match.",
+                )
+            );
+        }
+
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
+        let mut online_members = Vec::with_capacity(party.members.len());
+        online_members.push(player_uuid);
+        for m in party.members {
+            if m == player_uuid {
+                continue;
+            }
+            if self.server.get_player(m).is_none() {
+                continue;
+            }
+            if self.is_auth_locked(m) {
+                let mname = self.resolve_player_name(m);
+                if lang.is_en() {
+                    bail!("Party member {mname} must log in before joining a BedWars match.");
+                }
+                bail!("队伍成员 {mname} 尚未完成登录验证，无法加入起床战争房间。");
+            }
+            if self.is_in_duels_queue_or_replay(m) {
+                let mname = self.resolve_player_name(m);
+                if lang.is_en() {
+                    bail!(
+                        "Party member {mname} is currently in Duels or watching a Replay and cannot join BedWars."
+                    );
+                }
+                bail!("队伍成员 {mname} 当前正在决斗或观看回放中，无法带领全队加入起床战争。");
+            }
+            if let Some(other_arena) = self.player_arena(m) {
+                if target_arena_id != Some(other_arena.as_str()) {
+                    let in_active_match = self.snapshot_cache.read().get(&other_arena).is_some_and(
+                        |s| matches!(s.state, ArenaState::Playing | ArenaState::Ending),
+                    );
+                    if in_active_match {
+                        let mname = self.resolve_player_name(m);
+                        if lang.is_en() {
+                            bail!(
+                                "Party member {mname} is currently in an active BedWars match ({other_arena})."
+                            );
+                        }
+                        bail!(
+                            "队伍成员 {mname} 正在另一场进行中的起床战争对局（{other_arena}）中，无法带领全队加入。"
+                        );
+                    }
+                }
+            }
+            online_members.push(m);
+        }
+
+        if online_members.len() <= 1 {
+            Ok(PartyJoinPlan::Solo)
+        } else {
+            Ok(PartyJoinPlan::Party {
+                members: online_members,
+            })
+        }
+    }
+
+    fn pick_best_arena(&self, mode: Option<&BedwarsMode>, party_size: usize) -> Option<ArenaId> {
+        let needed = party_size.max(1);
         self.snapshot_cache
             .read()
             .values()
             .filter(|snap| {
                 matches!(snap.state, ArenaState::Waiting | ArenaState::Starting)
-                    && snap.player_count < snap.max_players
+                    && snap.player_count + needed <= snap.max_players
                     && mode.is_none_or(|m| &snap.mode == m)
             })
             .max_by_key(|snap| (snap.player_count, std::cmp::Reverse(snap.id.clone())))
             .map(|snap| snap.id.clone())
     }
 
-    fn pick_best_arena_by_prefix(&self, prefix: &str) -> Option<ArenaId> {
+    fn pick_best_arena_by_prefix(&self, prefix: &str, party_size: usize) -> Option<ArenaId> {
+        let needed = party_size.max(1);
         let lower = prefix.trim().to_ascii_lowercase();
         let prefix_underscore = format!("{lower}_");
         self.snapshot_cache
@@ -1863,7 +2555,7 @@ impl BedwarsManager {
             .values()
             .filter(|snap| {
                 matches!(snap.state, ArenaState::Waiting | ArenaState::Starting)
-                    && snap.player_count < snap.max_players
+                    && snap.player_count + needed <= snap.max_players
                     && {
                         let id_lower = snap.id.to_ascii_lowercase();
                         id_lower == lower || id_lower.starts_with(&prefix_underscore)
@@ -1871,6 +2563,271 @@ impl BedwarsManager {
             })
             .max_by_key(|snap| (snap.player_count, std::cmp::Reverse(snap.id.clone())))
             .map(|snap| snap.id.clone())
+    }
+
+    fn join_arena_party(
+        &self,
+        leader_uuid: Uuid,
+        members: Vec<Uuid>,
+        arena_id: &str,
+    ) -> anyhow::Result<()> {
+        let lang = self.language();
+        let arena_arc = self.get_arena_arc(arena_id).ok_or_else(|| {
+            if lang.is_en() {
+                anyhow::anyhow!("Unknown arena '{arena_id}'")
+            } else {
+                anyhow::anyhow!("未知地图 '{arena_id}'")
+            }
+        })?;
+
+        let to_join: Vec<(Uuid, String)> = members
+            .into_iter()
+            .filter(|&uid| self.player_arena(uid).as_deref() != Some(arena_id))
+            .map(|uid| (uid, self.resolve_player_name(uid)))
+            .collect();
+        if to_join.is_empty() {
+            bail!(
+                "{}",
+                lang.tr("你已经在该起床战争房间中", "You are already in this BedWars arena.")
+            );
+        }
+        if self.is_in_duels_queue_or_replay(leader_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
+        for &(uid, ref name) in &to_join {
+            if uid != leader_uuid && self.is_in_duels_queue_or_replay(uid) {
+                if lang.is_en() {
+                    bail!(
+                        "Party member {name} is currently in Duels or watching a Replay and cannot join BedWars."
+                    );
+                }
+                bail!("队伍成员 {name} 当前正在决斗或观看回放中，无法带领全队加入起床战争。");
+            }
+        }
+
+        let config_root = self.config_root.read().clone();
+        // Phase 1: check party-sized capacity & lazy-load target arena BEFORE leaving any previous arena
+        {
+            let mut arena = arena_arc.lock();
+            arena.prepare_join_slots(to_join.len(), &config_root, self.server.as_ref())?;
+        }
+
+        // Phase 2: fire cancellable BedwarsPlayerJoinArenaEvent for every party member with zero locks held
+        for &(uid, ref name) in &to_join {
+            let mut ev = BedwarsPlayerJoinArenaEvent {
+                arena_id: arena_id.to_string(),
+                player_uuid: uid,
+                player_name: name.clone(),
+                cancelled: false,
+            };
+            self.events.fire(&mut ev);
+            if ev.is_cancelled() {
+                bail!(
+                    "{}",
+                    lang.tr("加入请求已被插件拦截取消", "Join request was cancelled by a plugin.")
+                );
+            }
+        }
+
+        // Phase 3: serialize atomic party warp under `membership_lock` (never held across effects)
+        let global = self.global_cfg();
+        let leader_name = self.resolve_player_name(leader_uuid);
+        let arena_disp = self
+            .get_arena(arena_id)
+            .map(|a| a.localized_display_name(lang).to_string())
+            .unwrap_or_else(|| arena_id.to_string());
+
+        let (prev_effects, join_res, warped_members) = {
+            let _guard = self.membership_lock.lock();
+            if self.is_auth_locked(leader_uuid) {
+                (
+                    None,
+                    Err(anyhow::anyhow!(lang.tr(
+                        "请先完成登录验证后再加入起床战争房间",
+                        "Please log in before joining a BedWars arena.",
+                    ))),
+                    Vec::new(),
+                )
+            } else if self.is_in_duels_queue_or_replay(leader_uuid) {
+                (None, Err(self.err_in_duels_or_replay()), Vec::new())
+            } else if self.server.get_player(leader_uuid).is_none() {
+                (
+                    None,
+                    Err(if lang.is_en() {
+                        anyhow::anyhow!("Player is offline and cannot join arena '{arena_id}'")
+                    } else {
+                        anyhow::anyhow!("玩家已离线，无法加入地图 '{arena_id}'")
+                    }),
+                    Vec::new(),
+                )
+            } else {
+                // Re-filter live online eligible members under lock
+                let mut live_joiners: Vec<(Uuid, String)> = Vec::with_capacity(to_join.len());
+                let mut abort_err: Option<anyhow::Error> = None;
+                for (uid, name) in to_join {
+                    if self.player_arena(uid).as_deref() == Some(arena_id) {
+                        continue;
+                    }
+                    if self.server.get_player(uid).is_none() {
+                        continue;
+                    }
+                    if self.is_auth_locked(uid) {
+                        abort_err = Some(if lang.is_en() {
+                            anyhow::anyhow!(
+                                "Party member {name} must log in before joining a BedWars match."
+                            )
+                        } else {
+                            anyhow::anyhow!(
+                                "队伍成员 {name} 尚未完成登录验证，无法加入起床战争房间。"
+                            )
+                        });
+                        break;
+                    }
+                    if self.is_in_duels_queue_or_replay(uid) {
+                        abort_err = Some(if lang.is_en() {
+                            anyhow::anyhow!(
+                                "Party member {name} is currently in Duels or watching a Replay and cannot join BedWars."
+                            )
+                        } else {
+                            anyhow::anyhow!(
+                                "队伍成员 {name} 当前正在决斗或观看回放中，无法带领全队加入起床战争。"
+                            )
+                        });
+                        break;
+                    }
+                    if let Some(other_arena) = self.player_arena(uid) {
+                        if other_arena != arena_id
+                            && self.snapshot_cache.read().get(&other_arena).is_some_and(|s| {
+                                matches!(s.state, ArenaState::Playing | ArenaState::Ending)
+                            })
+                        {
+                            abort_err = Some(if lang.is_en() {
+                                anyhow::anyhow!(
+                                    "Party member {name} is currently in an active BedWars match ({other_arena})."
+                                )
+                            } else {
+                                anyhow::anyhow!(
+                                    "队伍成员 {name} 正在另一场进行中的起床战争对局（{other_arena}）中，无法带领全队加入。"
+                                )
+                            });
+                            break;
+                        }
+                    }
+                    live_joiners.push((uid, name));
+                }
+
+                if let Some(err) = abort_err {
+                    (None, Err(err), Vec::new())
+                } else if live_joiners.is_empty() {
+                    (
+                        None,
+                        Err(anyhow::anyhow!(lang.tr(
+                            "你已经在该起床战争房间中",
+                            "You are already in this BedWars arena.",
+                        ))),
+                        Vec::new(),
+                    )
+                } else if !arena_arc.lock().has_capacity_for(live_joiners.len()) {
+                    let needed = live_joiners.len();
+                    let err = if lang.is_en() {
+                        anyhow::anyhow!(
+                            "Arena '{arena_id}' does not have enough space for your party (needs {needed} slots)"
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "地图 '{arena_id}' 剩余空位不足以容纳全队（需要 {needed} 个空位）"
+                        )
+                    };
+                    (None, Err(err), Vec::new())
+                } else {
+                    let mut prev_all = Vec::new();
+                    for &(uid, _) in &live_joiners {
+                        self.lobby_quick_buy_views.write().remove(&uid);
+                        if let Some(pe) = self.leave_current_arena_locked(uid, false, &global) {
+                            prev_all.extend(pe);
+                        }
+                    }
+                    let prev_opt = (!prev_all.is_empty()).then_some(prev_all);
+
+                    let mut arena = arena_arc.lock();
+                    if !arena.has_capacity_for(live_joiners.len()) {
+                        let needed = live_joiners.len();
+                        let err = if lang.is_en() {
+                            anyhow::anyhow!(
+                                "Arena '{arena_id}' does not have enough space for your party (needs {needed} slots)"
+                            )
+                        } else {
+                            anyhow::anyhow!(
+                                "地图 '{arena_id}' 剩余空位不足以容纳全队（需要 {needed} 个空位）"
+                            )
+                        };
+                        let effects =
+                            self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                        drop(arena);
+                        let mut combined = prev_opt.unwrap_or_default();
+                        combined.extend(effects);
+                        (Some(combined), Err(err), Vec::new())
+                    } else {
+                        let mut committed: Vec<Uuid> = Vec::with_capacity(live_joiners.len());
+                        let mut commit_err: Option<anyhow::Error> = None;
+                        for &(uid, ref name) in &live_joiners {
+                            if let Err(err) =
+                                arena.commit_join(uid, name, &global, self.server.as_ref())
+                            {
+                                commit_err = Some(err);
+                                break;
+                            }
+                            committed.push(uid);
+                        }
+                        if let Some(err) = commit_err {
+                            // Roll back any partially committed members in this arena so party join remains atomic
+                            for uid in committed {
+                                arena.leave_player(
+                                    uid,
+                                    false,
+                                    &global,
+                                    &self.hooks,
+                                    self.server.as_ref(),
+                                );
+                            }
+                            let effects = self
+                                .sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                            drop(arena);
+                            let mut combined = prev_opt.unwrap_or_default();
+                            combined.extend(effects);
+                            (Some(combined), Err(err), Vec::new())
+                        } else {
+                            let effects = self
+                                .sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                            (prev_opt, Ok(effects), committed)
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(pe) = prev_effects {
+            self.execute_effects(pe);
+        }
+        let effects = join_res?;
+        self.execute_effects(effects);
+        for uid in warped_members {
+            if uid != leader_uuid {
+                let msg = if lang.is_en() {
+                    format!(
+                        "§aParty leader §e{leader_name} §awarped your party into BedWars arena §e{arena_disp}§a!"
+                    )
+                } else {
+                    format!(
+                        "§a队长 §e{leader_name} §a已将全队传送至起床战争地图 §e{arena_disp}§a！"
+                    )
+                };
+                let _ = self
+                    .server
+                    .send_message(uid, ChatComponent::from_legacy_str(&msg));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1886,11 +2843,21 @@ impl BedwarsApi for BedwarsManager {
                 )
             );
         }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
         if self.server.get_player(player_uuid).is_none() {
             if lang.is_en() {
                 bail!("Player is offline and cannot join arena '{arena_id}'");
             }
             bail!("玩家已离线，无法加入地图 '{arena_id}'");
+        }
+        match self.plan_party_join(player_uuid, Some(arena_id))? {
+            PartyJoinPlan::AlreadyInLeadersArena => return Ok(()),
+            PartyJoinPlan::Party { members } => {
+                return self.join_arena_party(player_uuid, members, arena_id);
+            }
+            PartyJoinPlan::Solo => {}
         }
         if self.player_arena(player_uuid).as_deref() == Some(arena_id) {
             bail!(
@@ -1942,6 +2909,8 @@ impl BedwarsApi for BedwarsManager {
                         "Please log in before joining a BedWars arena.",
                     ))),
                 )
+            } else if self.is_in_duels_queue_or_replay(player_uuid) {
+                (None, Err(self.err_in_duels_or_replay()))
             } else if self.server.get_player(player_uuid).is_none() {
                 (
                     None,
@@ -1989,7 +2958,41 @@ impl BedwarsApi for BedwarsManager {
 
     fn join_mode(&self, player_uuid: Uuid, mode: BedwarsMode) -> anyhow::Result<ArenaId> {
         let lang = self.language();
-        let Some(arena_id) = self.pick_best_arena(Some(&mode)) else {
+        if self.is_auth_locked(player_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再加入起床战争房间",
+                    "Please log in before joining a BedWars arena.",
+                )
+            );
+        }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
+        if self.server.get_player(player_uuid).is_none() {
+            bail!(
+                "{}",
+                lang.tr("玩家已离线，无法加入房间", "Player is offline and cannot join an arena.")
+            );
+        }
+        let party_size = match self.plan_party_join(player_uuid, None)? {
+            PartyJoinPlan::Party { members } => members.len(),
+            PartyJoinPlan::Solo | PartyJoinPlan::AlreadyInLeadersArena => 1,
+        };
+        let Some(arena_id) = self.pick_best_arena(Some(&mode), party_size) else {
+            if party_size > 1 {
+                if lang.is_en() {
+                    bail!(
+                        "No available {} arena has enough space for your party ({party_size} players).",
+                        mode.localized_display_name(lang)
+                    );
+                }
+                bail!(
+                    "当前没有可容纳全队（{party_size} 人）的 {} 房间",
+                    mode.display_name()
+                );
+            }
             if lang.is_en() {
                 bail!("No available {} arenas right now.", mode.localized_display_name(lang));
             }
@@ -2000,11 +3003,44 @@ impl BedwarsApi for BedwarsManager {
     }
 
     fn quick_join(&self, player_uuid: Uuid) -> anyhow::Result<ArenaId> {
-        let Some(arena_id) = self.pick_best_arena(None) else {
+        let lang = self.language();
+        if self.is_auth_locked(player_uuid) {
             bail!(
                 "{}",
-                self.language()
-                    .tr("当前没有可加入的起床战争房间", "No joinable BedWars arenas available right now.")
+                lang.tr(
+                    "请先完成登录验证后再加入起床战争房间",
+                    "Please log in before joining a BedWars arena.",
+                )
+            );
+        }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
+        if self.server.get_player(player_uuid).is_none() {
+            bail!(
+                "{}",
+                lang.tr("玩家已离线，无法加入房间", "Player is offline and cannot join an arena.")
+            );
+        }
+        let party_size = match self.plan_party_join(player_uuid, None)? {
+            PartyJoinPlan::Party { members } => members.len(),
+            PartyJoinPlan::Solo | PartyJoinPlan::AlreadyInLeadersArena => 1,
+        };
+        let Some(arena_id) = self.pick_best_arena(None, party_size) else {
+            if party_size > 1 {
+                if lang.is_en() {
+                    bail!(
+                        "No joinable BedWars arena has enough space for your party ({party_size} players)."
+                    );
+                }
+                bail!("当前没有可容纳全队（{party_size} 人）的起床战争房间");
+            }
+            bail!(
+                "{}",
+                lang.tr(
+                    "当前没有可加入的起床战争房间",
+                    "No joinable BedWars arenas available right now."
+                )
             );
         };
         self.join_arena(player_uuid, &arena_id)?;
@@ -2038,6 +3074,9 @@ impl BedwarsApi for BedwarsManager {
                     "Please log in before rejoining a BedWars match.",
                 )
             );
+        }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
         }
         if self.server.get_player(player_uuid).is_none() {
             bail!(
@@ -2093,6 +3132,8 @@ impl BedwarsApi for BedwarsManager {
                         "Please log in before rejoining a BedWars match.",
                     ))),
                 )
+            } else if self.is_in_duels_queue_or_replay(player_uuid) {
+                (None, Err(self.err_in_duels_or_replay()))
             } else if self.server.get_player(player_uuid).is_none() {
                 (
                     None,
@@ -2146,6 +3187,9 @@ impl BedwarsApi for BedwarsManager {
                 )
             );
         }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
         if self.server.get_player(player_uuid).is_none() {
             if lang.is_en() {
                 bail!("Player is offline and cannot spectate arena '{arena_id}'");
@@ -2172,29 +3216,41 @@ impl BedwarsApi for BedwarsManager {
         let (prev_effects, spec_res) = {
             let _guard = self.membership_lock.lock();
             self.lobby_quick_buy_views.write().remove(&player_uuid);
-            // Re-validate eligibility before leaving previous arena so rejected spectates do not
-            // kick the player out of their current arena! Drop `arena_arc.lock()` BEFORE entering
-            // the `if let` so the temporary MutexGuard does not outlive into the `else` branch!
-            let prep = arena_arc
-                .lock()
-                .prepare_spectator(player_uuid, &config_root, self.server.as_ref());
-            if let Err(err) = prep {
-                (None, Err(err))
+            if self.is_auth_locked(player_uuid) {
+                (
+                    None,
+                    Err(anyhow::anyhow!(lang.tr(
+                        "请先完成登录验证后再观战起床战争房间",
+                        "Please log in before spectating a BedWars arena.",
+                    ))),
+                )
+            } else if self.is_in_duels_queue_or_replay(player_uuid) {
+                (None, Err(self.err_in_duels_or_replay()))
             } else {
-                let prev_effects = self.leave_current_arena_locked(player_uuid, false, &global);
-                let mut arena = arena_arc.lock();
-                match arena.join_spectator(player_uuid, &config_root, self.server.as_ref()) {
-                    Ok(()) => {
-                        let effects =
-                            self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
-                        (prev_effects, Ok(effects))
-                    }
-                    Err(err) => {
-                        let effects =
-                            self.sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
-                        let mut combined = prev_effects.unwrap_or_default();
-                        combined.extend(effects);
-                        (Some(combined), Err(err))
+                // Re-validate eligibility before leaving previous arena so rejected spectates do not
+                // kick the player out of their current arena! Drop `arena_arc.lock()` BEFORE entering
+                // the `if let` so the temporary MutexGuard does not outlive into the `else` branch!
+                let prep = arena_arc
+                    .lock()
+                    .prepare_spectator(player_uuid, &config_root, self.server.as_ref());
+                if let Err(err) = prep {
+                    (None, Err(err))
+                } else {
+                    let prev_effects = self.leave_current_arena_locked(player_uuid, false, &global);
+                    let mut arena = arena_arc.lock();
+                    match arena.join_spectator(player_uuid, &config_root, self.server.as_ref()) {
+                        Ok(()) => {
+                            let effects = self
+                                .sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                            (prev_effects, Ok(effects))
+                        }
+                        Err(err) => {
+                            let effects = self
+                                .sync_caches_and_take_effects(&mut arena, &global.phase_schedule);
+                            let mut combined = prev_effects.unwrap_or_default();
+                            combined.extend(effects);
+                            (Some(combined), Err(err))
+                        }
                     }
                 }
             }
@@ -2343,6 +3399,20 @@ impl BedwarsApi for BedwarsManager {
             arena.open_quick_buy_editor(player_uuid, &self.hooks, self.server.as_ref())
         }) {
             return res;
+        }
+        // Outside arena, enforce Auth / Duels / Replay guards before opening Quick Buy editor
+        let lang = self.language();
+        if self.is_auth_locked(player_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再编辑快捷购买布局",
+                    "Please log in before editing your Quick Buy layout.",
+                )
+            );
+        }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
         }
         // Outside arena, open interactive Quick Buy editor using player's stats
         let name = self.resolve_player_name(player_uuid);
@@ -2629,7 +3699,39 @@ impl BedwarsApi for BedwarsManager {
 
     fn join_by_prefix(&self, player_uuid: Uuid, prefix: &str) -> anyhow::Result<ArenaId> {
         let lang = self.language();
-        let Some(arena_id) = self.pick_best_arena_by_prefix(prefix) else {
+        if self.is_auth_locked(player_uuid) {
+            bail!(
+                "{}",
+                lang.tr(
+                    "请先完成登录验证后再加入起床战争房间",
+                    "Please log in before joining a BedWars arena.",
+                )
+            );
+        }
+        if self.is_in_duels_queue_or_replay(player_uuid) {
+            return Err(self.err_in_duels_or_replay());
+        }
+        if self.server.get_player(player_uuid).is_none() {
+            bail!(
+                "{}",
+                lang.tr("玩家已离线，无法加入房间", "Player is offline and cannot join an arena.")
+            );
+        }
+        let party_size = match self.plan_party_join(player_uuid, None)? {
+            PartyJoinPlan::Party { members } => members.len(),
+            PartyJoinPlan::Solo | PartyJoinPlan::AlreadyInLeadersArena => 1,
+        };
+        let Some(arena_id) = self.pick_best_arena_by_prefix(prefix, party_size) else {
+            if party_size > 1 {
+                if lang.is_en() {
+                    bail!(
+                        "No available BedWars arena matching prefix '{prefix}' has enough space for your party ({party_size} players)."
+                    );
+                }
+                bail!(
+                    "未找到前缀为 '{prefix}' 且可容纳全队（{party_size} 人）的可用起床战争房间"
+                );
+            }
             if lang.is_en() {
                 bail!("No available BedWars arena found matching prefix '{prefix}'.");
             }

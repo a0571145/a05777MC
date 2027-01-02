@@ -1,7 +1,7 @@
 //! Comprehensive commercial BedWars unit, match simulation, special items,
 //! third-party addon extension, and dynamic `cdylib` loading tests.
 
-use a05777mc_bedwars::BedwarsPlugin;
+use a05777mc_bedwars::{BedwarsPlugin, BEDWARS_SPECTATOR_TP_WINDOW_ID};
 use a05777mc_bedwars_api::{
     ArenaConfig, ArenaSnapshot, ArenaState, BedwarsApi, BedwarsArenaResetEvent,
     BedwarsBedBreakEvent, BedwarsGameEndEvent, BedwarsGameStartEvent, BedwarsMode,
@@ -15,10 +15,11 @@ use a05777mc_bedwars_api::{
 use a05777mc_plugin::testing::MockServerHandle;
 use a05777mc_plugin::{
     BlockBreakEvent, BlockPlaceEvent, Cancellable, CommandSender, DamageCause, EventPriority,
-    InventoryClickEvent, PermissionProvider, PlayerDamageEvent, PlayerDeathEvent,
-    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerItemConsumeEvent,
-    PlayerMoveEvent, PlayerPickupItemEvent, PlayerQuitEvent, PlayerRespawnEvent, PlayerSnapshot,
-    PlayerWorldChangeEvent, PluginManager, ServerHandle,
+    InventoryClickEvent, LobbyApi, LobbyKind, PartySnapshot, PermissionProvider, PlayerDamageEvent,
+    PlayerDeathEvent, PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent,
+    PlayerItemConsumeEvent, PlayerMoveEvent, PlayerPickupItemEvent, PlayerQuitEvent,
+    PlayerRespawnEvent, PlayerSnapshot, PlayerWorldChangeEvent, PluginManager, ReplayApi,
+    ReplayMatchKind, ReplayParticipantSeed, ServerHandle, SocialApi,
 };
 use a05777mc_types::{BlockPos, BlockState, Direction, EntityId, GameMode, ItemStack, Location};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -4445,7 +4446,8 @@ fn domain7a_high_2_spectate_guards_no_deadlock_and_cleanup() {
         "disconnected player with reconnect reservation must be rejected from spectating own match"
     );
 
-    // Watcher has lobby items + potion effects + invisibility -> spectating Playing arena clears ALL & sets Spectator!
+    // Watcher has lobby items + potion effects + invisibility -> spectating Playing arena clears ALL
+    // pre-existing items, equips ONLY spectator hotbar utilities (Compass 345 + Bed 355), & sets Spectator!
     mock.set_player_slot(watcher, 36, Some(ItemStack::new(264, 5, 0)));
     mock.add_potion_effect(watcher, 1, 1, 500);
     mock.set_invisible(watcher, true);
@@ -4453,13 +4455,32 @@ fn domain7a_high_2_spectate_guards_no_deadlock_and_cleanup() {
     bw.spectate_arena(watcher, "d7_play").unwrap();
     assert!(bw.is_player_spectator(watcher));
     assert_eq!(bw.player_arena(watcher).as_deref(), Some("d7_play"));
-    assert!(mock.get_player_inventory(watcher).into_iter().flatten().next().is_none());
+    let watcher_inv = mock.get_player_inventory(watcher);
+    assert!(
+        !watcher_inv.iter().flatten().any(|s| s.item_id == 264),
+        "pre-existing Diamonds must be wiped on entering spectate"
+    );
+    assert_eq!(watcher_inv[36].as_ref().map(|s| s.item_id), Some(345));
+    assert_eq!(watcher_inv[44].as_ref().map(|s| s.item_id), Some(355));
+    assert_eq!(
+        watcher_inv.iter().flatten().count(),
+        2,
+        "spectator inventory must contain only Compass (36) and Return Bed (44)"
+    );
     assert!(mock.potion_effects(watcher).is_empty());
-    assert!(!mock.get_player(watcher).unwrap().invisible);
+    let watcher_snap = mock.get_player(watcher).unwrap();
+    assert_eq!(watcher_snap.gamemode, GameMode::Adventure);
+    assert!(watcher_snap.invisible, "permanent soft-spectator must be invisible");
+    assert_eq!(mock.player_flight(watcher), (true, true));
+    assert!(mock.is_player_hidden(alice, watcher));
     assert!(
         !mock.tablist_teams_ex().is_empty(),
         "spectate_arena must refresh tablist"
     );
+    bw.leave_arena(watcher).unwrap();
+    assert!(!mock.get_player(watcher).unwrap().invisible);
+    assert_eq!(mock.player_flight(watcher), (false, false));
+    assert!(!mock.is_player_hidden(alice, watcher));
 
     pm.disable_all();
 }
@@ -6291,7 +6312,28 @@ fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_tr
         cancelled: false,
     };
     pm.events().fire(&mut void_fall);
-    assert_eq!(mock.get_player(bob).unwrap().gamemode, GameMode::Spectator);
+    let bob_snap = mock.get_player(bob).unwrap();
+    assert_eq!(bob_snap.gamemode, GameMode::Adventure);
+    assert!(bob_snap.invisible, "final-killed permanent spectator must be invisible");
+    assert_eq!(
+        mock.player_flight(bob),
+        (true, true),
+        "final-killed permanent spectator must have flight enabled"
+    );
+    assert_eq!(
+        mock.get_player_slot(bob, 36).map(|s| s.item_id),
+        Some(345),
+        "final-killed permanent spectator must receive Compass (345)"
+    );
+    assert_eq!(
+        mock.get_player_slot(bob, 44).map(|s| s.item_id),
+        Some(355),
+        "final-killed permanent spectator must receive Red Bed (355)"
+    );
+    assert!(
+        mock.is_player_hidden(alice, bob),
+        "final-killed permanent spectator must be hidden from alive players"
+    );
     assert_eq!(bw.get_arena("spec_return").unwrap().state, ArenaState::Ending);
 
     observed.lock().clear();
@@ -6344,8 +6386,9 @@ fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_tr
         assert!(!mock.get_player(pid).unwrap().invisible);
     }
 
-    // 2. External spectator entering arena (must arrive as Spectator), then leaving to bw_lobby
-    //    (must exit Spectator & invisible BEFORE transfer_player_world)
+    // 2. External spectator entering arena (must arrive in Hypixel soft-spectator Adventure +
+    //    flight + invisible + hidden from alive players + Compass/Red Bed hotbar), then leaving
+    //    to bw_lobby (must clear flight, invisible, and hidden pairs BEFORE transfer_player_world)
     bw.join_arena(alice, "spec_return").unwrap();
     bw.join_arena(bob, "spec_return").unwrap();
     bw.force_start("spec_return").unwrap();
@@ -6360,14 +6403,21 @@ fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_tr
             .expect("Charlie must transfer into arena to spectate");
         assert_eq!(
             charlie_enter.3,
-            GameMode::Spectator,
-            "spectator entering arena must already be Spectator during transfer_player_world"
+            GameMode::Adventure,
+            "permanent spectator entering arena must use Adventure soft-spectator mode"
         );
-        assert!(!charlie_enter.4);
+        assert!(
+            charlie_enter.4,
+            "permanent spectator entering arena must already be invisible during transfer"
+        );
     }
+    assert_eq!(mock.player_flight(charlie), (true, true));
+    assert!(mock.get_player(charlie).unwrap().invisible);
+    assert!(mock.is_player_hidden(alice, charlie));
+    assert!(mock.is_player_hidden(bob, charlie));
+    assert_eq!(mock.get_player_slot(charlie, 36).map(|s| s.item_id), Some(345));
+    assert_eq!(mock.get_player_slot(charlie, 44).map(|s| s.item_id), Some(355));
 
-    // Even if spectator somehow became flagged invisible, leaving clears both before transfer
-    mock.set_invisible(charlie, true);
     observed.lock().clear();
     bw.leave_arena(charlie).unwrap();
     {
@@ -6379,17 +6429,22 @@ fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_tr
         assert_eq!(
             charlie_leave.3,
             GameMode::Adventure,
-            "spectator leaving via /bw leave must exit Spectator BEFORE transfer_player_world"
+            "spectator leaving via /bw leave must remain Adventure BEFORE transfer_player_world"
         );
         assert!(
             !charlie_leave.4,
             "spectator leaving via /bw leave must clear invisible BEFORE transfer_player_world"
         );
     }
+    assert_eq!(mock.player_flight(charlie), (false, false));
+    assert!(!mock.is_player_hidden(alice, charlie));
+    assert!(!mock.is_player_hidden(bob, charlie));
 
     // 3. Spectator joining another arena's waiting lobby directly (/bw join spec_next)
     bw.spectate_arena(charlie, "spec_return").unwrap();
-    assert_eq!(mock.get_player(charlie).unwrap().gamemode, GameMode::Spectator);
+    assert_eq!(mock.get_player(charlie).unwrap().gamemode, GameMode::Adventure);
+    assert_eq!(mock.player_flight(charlie), (true, true));
+    assert!(mock.get_player(charlie).unwrap().invisible);
     observed.lock().clear();
     bw.join_arena(charlie, "spec_next").unwrap();
     {
@@ -6401,10 +6456,12 @@ fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_tr
         assert_eq!(
             charlie_join_next.3,
             GameMode::Adventure,
-            "Spectator joining another arena must exit Spectator BEFORE transfer_player_world"
+            "Spectator joining another arena must be Adventure BEFORE transfer_player_world"
         );
         assert!(!charlie_join_next.4);
     }
+    assert_eq!(mock.player_flight(charlie), (false, false));
+    assert!(!mock.is_player_hidden(alice, charlie));
 
     // 4. Active player drinking Invisibility Potion then leaving mid-match via /bw leave
     mock.set_player_slot(alice, 36, Some(ItemStack::new(373, 1, 8238)));
@@ -6438,7 +6495,6 @@ fn spectator_returning_to_lobby_exits_spectator_and_invisibility_before_world_tr
 fn spectator_superseded_by_force_start_exits_spectator_before_transfer_and_receives_survival_kit() {
     let dir = tempfile::tempdir().unwrap();
     let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
-    mock.attach_event_bus(Arc::clone(pm.events()));
     mock.load_world("bw_lobby", std::path::Path::new("maps/bw_lobby"), "flat")
         .unwrap();
 
@@ -6483,6 +6539,7 @@ fn spectator_superseded_by_force_start_exits_spectator_before_transfer_and_recei
     mock.set_invisible(bob, true);
     mock.clear_inventory(bob);
     observed.lock().clear();
+    mock.attach_event_bus(Arc::clone(pm.events()));
 
     bw.force_start("spec_start_fallback").unwrap();
     {
@@ -6519,6 +6576,1564 @@ fn spectator_superseded_by_force_start_exits_spectator_before_transfer_and_recei
         GameMode::Adventure,
         "post-transfer verification must restore Adventure if a world-change listener mutated gamemode"
     );
+
+    pm.disable_all();
+}
+
+#[test]
+fn stage2_party_aware_arena_selection_and_atomic_party_warp() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+
+    // Two Doubles arenas (max_players = 4 each):
+    // - `party_almost_full` has 3/4 solo players (only 1 free slot -> cannot fit 2-player party!)
+    // - `party_roomy` has 1/4 solo player (3 free slots -> CAN fit 2-player party!)
+    let cfg_tight = test_arena_config("party_almost_full");
+    let cfg_roomy = test_arena_config("party_roomy");
+    let cfg_quick = test_arena_config("party_quick");
+    seed_arena_world(&mock, &cfg_tight);
+    seed_arena_world(&mock, &cfg_roomy);
+    seed_arena_world(&mock, &cfg_quick);
+    bw.register_arena(cfg_tight).unwrap();
+    bw.register_arena(cfg_roomy).unwrap();
+    bw.register_arena(cfg_quick).unwrap();
+
+    let solo1 = add_test_player(&mock, 1, "Solo1");
+    let solo2 = add_test_player(&mock, 2, "Solo2");
+    let solo3 = add_test_player(&mock, 3, "Solo3");
+    let solo4 = add_test_player(&mock, 4, "Solo4");
+    let solo5 = add_test_player(&mock, 5, "Solo5");
+    let leader = add_test_player(&mock, 6, "PartyLeader");
+    let member = add_test_player(&mock, 7, "PartyMember");
+    let offline_member = Uuid::new_v4(); // offline party member -> skipped cleanly
+
+    bw.join_arena(solo1, "party_almost_full").unwrap();
+    bw.join_arena(solo2, "party_almost_full").unwrap();
+    bw.join_arena(solo3, "party_almost_full").unwrap();
+    bw.join_arena(solo4, "party_roomy").unwrap();
+
+    // Register SocialApi (without PartyHook!) to verify SocialApi fallback works seamlessly.
+    struct MockSocial {
+        party: PartySnapshot,
+    }
+    impl SocialApi for MockSocial {
+        fn are_friends(&self, _: Uuid, _: Uuid) -> bool {
+            false
+        }
+        fn friends_of(&self, _: Uuid) -> Vec<Uuid> {
+            Vec::new()
+        }
+        fn online_friends_count(&self, _: &dyn ServerHandle, _: Uuid) -> usize {
+            0
+        }
+        fn party_of(&self, uuid: Uuid) -> Option<PartySnapshot> {
+            self.party
+                .members
+                .contains(&uuid)
+                .then(|| self.party.clone())
+        }
+        fn party_leader(&self, uuid: Uuid) -> Option<Uuid> {
+            self.party_of(uuid).map(|p| p.leader)
+        }
+        fn party_members_or_self(&self, uuid: Uuid) -> Vec<Uuid> {
+            self.party_of(uuid)
+                .map(|p| p.members)
+                .unwrap_or_else(|| vec![uuid])
+        }
+    }
+    pm.services().register(Arc::new(MockSocial {
+        party: PartySnapshot {
+            id: 7,
+            leader,
+            members: vec![leader, member, offline_member],
+        },
+    }) as Arc<dyn SocialApi>);
+
+    // 1. Non-leader party member MUST be rejected from join_mode, quick_join, join_by_prefix, and join_arena!
+    for err in [
+        bw.join_mode(member, BedwarsMode::Doubles).unwrap_err(),
+        bw.quick_join(member).unwrap_err(),
+        bw.join_by_prefix(member, "party").unwrap_err(),
+        bw.join_arena(member, "party_roomy").unwrap_err(),
+    ] {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("只有队长") || msg.contains("Only the party leader"),
+            "unexpected non-leader rejection error: {msg}"
+        );
+    }
+    assert!(bw.player_arena(member).is_none());
+    assert!(bw.player_arena(leader).is_none());
+
+    // 2. Party leader joining `join_mode(Doubles)` MUST skip `party_almost_full` (3/4, only 1 slot)
+    //    and atomically warp BOTH leader and online member into `party_roomy` (1/4 -> 3/4), skipping offline member!
+    let chosen = bw.join_mode(leader, BedwarsMode::Doubles).unwrap();
+    assert_eq!(chosen, "party_roomy");
+    assert_eq!(bw.player_arena(leader).as_deref(), Some("party_roomy"));
+    assert_eq!(bw.player_arena(member).as_deref(), Some("party_roomy"));
+    assert_eq!(bw.get_arena("party_roomy").unwrap().player_count, 3);
+
+    // 3. Force-start `party_roomy` -> SocialApi fallback places leader & member onto the SAME team!
+    bw.force_start("party_roomy").unwrap();
+    assert_eq!(
+        bw.player_team(leader),
+        bw.player_team(member),
+        "SocialApi fallback must assign party leader and member to the same BedWars team"
+    );
+    assert_ne!(bw.player_team(leader), bw.player_team(solo4));
+
+    // 4. Solo player (not in party) still fits into `party_almost_full` (3/4 -> 4/4) identically to before!
+    bw.join_arena(solo5, "party_almost_full").unwrap();
+    assert_eq!(bw.player_arena(solo5).as_deref(), Some("party_almost_full"));
+    assert_eq!(bw.get_arena("party_almost_full").unwrap().player_count, 4);
+
+    // 5. PartyHook takes priority over SocialApi; leader calling `quick_join` with a 2-player party
+    //    warps both atomically into `party_quick` (the only arena with >= 2 free slots), and rejects
+    //    if a party member is currently in an active `Playing` match!
+    let p_lead = add_test_player(&mock, 8, "HookLeader");
+    let p_mate = add_test_player(&mock, 9, "HookMate");
+    struct HookParty {
+        leader: Uuid,
+        members: parking_lot::Mutex<Vec<Uuid>>,
+    }
+    impl PartyHook for HookParty {
+        fn party_members(&self, u: Uuid) -> Option<Vec<Uuid>> {
+            let m = self.members.lock();
+            m.contains(&u).then(|| m.clone())
+        }
+        fn party_leader(&self, u: Uuid) -> Option<Uuid> {
+            self.members
+                .lock()
+                .contains(&u)
+                .then_some(self.leader)
+        }
+    }
+    let hook = Arc::new(HookParty {
+        leader: p_lead,
+        members: parking_lot::Mutex::new(vec![p_lead, member]), // `member` is currently in Playing `party_roomy`!
+    });
+    bw.set_party_hook(Arc::clone(&hook) as Arc<dyn PartyHook>);
+    assert!(
+        bw.quick_join(p_lead).is_err(),
+        "party join must reject when an online party member is currently in an active Playing arena"
+    );
+    assert!(bw.player_arena(p_lead).is_none());
+
+    // Now pair `(p_lead, p_mate)` -> `quick_join` atomically warps BOTH into `party_quick`!
+    *hook.members.lock() = vec![p_lead, p_mate];
+    assert!(bw.quick_join(p_mate).is_err(), "non-leader quick_join must be rejected");
+    let q_arena = bw.quick_join(p_lead).unwrap();
+    assert_eq!(q_arena, "party_quick");
+    assert_eq!(bw.player_arena(p_lead).as_deref(), Some("party_quick"));
+    assert_eq!(bw.player_arena(p_mate).as_deref(), Some("party_quick"));
+
+    pm.disable_all();
+}
+
+#[test]
+fn stage2_three_tier_sub_lobby_return_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    mock.load_world("bw_lobby", dir.path(), "void").unwrap();
+    mock.load_world("bedwars_lobby", dir.path(), "void").unwrap();
+
+    let cfg = test_arena_config("tier3_lobby");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg.clone()).unwrap();
+
+    struct MockLobbyApi {
+        bw_world: parking_lot::Mutex<Option<String>>,
+        sent: parking_lot::Mutex<Vec<(Uuid, LobbyKind)>>,
+    }
+    impl LobbyApi for MockLobbyApi {
+        fn main_lobby_world(&self) -> String {
+            "lobby".to_string()
+        }
+        fn bedwars_lobby_world(&self) -> Option<String> {
+            self.bw_world.lock().clone()
+        }
+        fn duels_lobby_world(&self) -> Option<String> {
+            Some("duels_lobby".to_string())
+        }
+        fn is_lobby_world(&self, world: &str) -> bool {
+            self.lobby_kind_of(world).is_some()
+        }
+        fn lobby_kind_of(&self, world: &str) -> Option<LobbyKind> {
+            match world {
+                "lobby" => Some(LobbyKind::Main),
+                "bedwars_lobby" => Some(LobbyKind::BedWars),
+                "duels_lobby" => Some(LobbyKind::Duels),
+                _ => None,
+            }
+        }
+        fn send_to_lobby(&self, server: &dyn ServerHandle, uuid: Uuid, kind: LobbyKind) -> bool {
+            self.sent.lock().push((uuid, kind));
+            let target = match kind {
+                LobbyKind::BedWars => self.bedwars_lobby_world().unwrap_or_else(|| "bw_lobby".into()),
+                LobbyKind::Duels => "duels_lobby".into(),
+                LobbyKind::Main => self.main_lobby_world(),
+            };
+            server.transfer_player_world(uuid, &target, Location::new(0.5, 65.0, 0.5, 180.0, 0.0, true))
+        }
+    }
+
+    let lobby = Arc::new(MockLobbyApi {
+        bw_world: parking_lot::Mutex::new(Some("bedwars_lobby".to_string())),
+        sent: parking_lot::Mutex::new(Vec::new()),
+    });
+    pm.services()
+        .register(Arc::clone(&lobby) as Arc<dyn LobbyApi>);
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+
+    // 1. With LobbyApi providing loaded `bedwars_lobby`, leaving routes to `bedwars_lobby` via LobbyKind::BedWars!
+    bw.join_arena(alice, "tier3_lobby").unwrap();
+    bw.leave_arena(alice).unwrap();
+    assert_eq!(mock.player_world(alice).as_deref(), Some("bedwars_lobby"));
+    assert_eq!(mock.get_player(alice).unwrap().gamemode, GameMode::Adventure);
+    assert_eq!(*lobby.sent.lock(), vec![(alice, LobbyKind::BedWars)]);
+
+    // 2. Match end & reset returns both winner & eliminated spectator to `bedwars_lobby` with clean inventory!
+    lobby.sent.lock().clear();
+    bw.join_arena(alice, "tier3_lobby").unwrap();
+    bw.join_arena(bob, "tier3_lobby").unwrap();
+    bw.force_start("tier3_lobby").unwrap();
+    let bob_team = bw.player_team(bob).unwrap();
+    let bob_bed = cfg
+        .teams
+        .iter()
+        .find(|t| t.color == bob_team)
+        .unwrap()
+        .bed_foot
+        .to_block_pos();
+    let mut break_bed = BlockBreakEvent {
+        uuid: alice,
+        pos: bob_bed,
+        previous_state: BlockState::new(26, 0),
+        cancelled: false,
+    };
+    pm.events().fire(&mut break_bed);
+    let mut lethal = PlayerDamageEvent {
+        uuid: bob,
+        attacker: Some(alice),
+        damage: 40.0,
+        cause: DamageCause::Melee,
+        cancelled: false,
+    };
+    pm.events().fire(&mut lethal);
+    assert_eq!(bw.get_arena("tier3_lobby").unwrap().state, ArenaState::Ending);
+
+    let mut tick = 0_u64;
+    tick_n(&pm, &mock, &mut tick, 120);
+    assert_eq!(mock.player_world(alice).as_deref(), Some("bedwars_lobby"));
+    assert_eq!(mock.player_world(bob).as_deref(), Some("bedwars_lobby"));
+    assert!(
+        mock.get_player_inventory(bob)
+            .into_iter()
+            .flatten()
+            .next()
+            .is_none(),
+        "spectator hotbar items must be wiped cleanly upon lobby return"
+    );
+    assert_eq!(lobby.sent.lock().len(), 2);
+
+    // 3. If LobbyApi points to an unloaded world, seamlessly fall back to global.lobby_world (`bw_lobby`)!
+    *lobby.bw_world.lock() = Some("nonexistent_bw_lobby".to_string());
+    lobby.sent.lock().clear();
+    bw.join_arena(alice, "tier3_lobby").unwrap();
+    bw.leave_arena(alice).unwrap();
+    assert_eq!(mock.player_world(alice).as_deref(), Some("bw_lobby"));
+    assert!(lobby.sent.lock().is_empty());
+
+    // 4. If LobbyApi returns None (or is removed), seamlessly fall back to `bw_lobby`!
+    *lobby.bw_world.lock() = None;
+    bw.join_arena(bob, "tier3_lobby").unwrap();
+    bw.leave_arena(bob).unwrap();
+    assert_eq!(mock.player_world(bob).as_deref(), Some("bw_lobby"));
+
+    pm.disable_all();
+}
+
+#[test]
+fn stage2_spectator_teleporter_gui_hotbar_and_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, server, bw) = setup_plugin(dir.path());
+    mock.load_world("bw_lobby", dir.path(), "void").unwrap();
+
+    let cfg = test_arena_config("spec_tp_gui");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg.clone()).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let watcher = add_test_player(&mock, 3, "Watcher");
+
+    bw.join_arena(alice, "spec_tp_gui").unwrap();
+    bw.join_arena(bob, "spec_tp_gui").unwrap();
+    bw.force_start("spec_tp_gui").unwrap();
+
+    // Place Alice and Bob at distinct coordinates so teleport jumps are unambiguous.
+    let alice_pos = Location::new(-20.5, 65.0, 0.5, 0.0, 0.0, true);
+    let bob_pos = Location::new(20.5, 65.0, 0.5, 180.0, 0.0, true);
+    mock.teleport_player(alice, alice_pos).unwrap();
+    mock.teleport_player(bob, bob_pos).unwrap();
+    mock.set_health(alice, 14.0, 20);
+    mock.set_health(bob, 18.0, 20);
+
+    let perms = Arc::clone(pm.permissions()) as Arc<dyn PermissionProvider>;
+    let bungee = a05777mc_plugin::BungeeApi::new(Arc::clone(&server));
+    let sender_watcher = CommandSender::Player {
+        uuid: watcher,
+        name: "Watcher".to_string(),
+    };
+    let sender_alice = CommandSender::Player {
+        uuid: alice,
+        name: "Alice".to_string(),
+    };
+
+    // 1. `/bw spectate Bob` enters Bob's Playing arena as GameMode::Spectator right near Bob & equips hotbar!
+    mock.clear_recorded();
+    assert_eq!(
+        pm.commands().dispatch(
+            sender_watcher.clone(),
+            "/bw spectate Bob",
+            Arc::clone(&server),
+            Arc::clone(&perms),
+            bungee.clone(),
+        ),
+        a05777mc_plugin::CommandDispatchResult::Executed
+    );
+    assert!(bw.is_player_spectator(watcher));
+    assert_eq!(bw.player_arena(watcher).as_deref(), Some("spec_tp_gui"));
+    let watcher_snap = mock.get_player(watcher).unwrap();
+    assert_eq!(watcher_snap.gamemode, GameMode::Adventure);
+    assert!(watcher_snap.invisible);
+    assert_eq!(mock.player_flight(watcher), (true, true));
+    assert!(mock.is_player_hidden(alice, watcher));
+    assert!(mock.is_player_hidden(bob, watcher));
+    let watcher_loc = mock.get_player(watcher).unwrap().location;
+    assert!(
+        (watcher_loc.x - bob_pos.x).abs() < 0.1 && (watcher_loc.z - bob_pos.z).abs() < 0.1,
+        "/bw spectate <player> must teleport spectator directly near Bob, got {watcher_loc:?}"
+    );
+    assert_eq!(
+        mock.get_player_slot(watcher, 36).map(|s| s.item_id),
+        Some(345),
+        "spectator slot 36 must hold Compass (345)"
+    );
+    assert_eq!(
+        mock.get_player_slot(watcher, 44).map(|s| s.item_id),
+        Some(355),
+        "spectator slot 44 must hold Red Bed (355)"
+    );
+
+    // 2. Right-clicking Compass (345) opens Spectator Teleporter Chest GUI (`window_id == 4`) listing alive players!
+    mock.clear_recorded();
+    let compass = mock.get_player_slot(watcher, 36).unwrap();
+    let mut use_compass = PlayerInteractEvent {
+        uuid: watcher,
+        is_right_click: true,
+        item: Some(compass),
+        clicked_block: None,
+        face: None,
+        cancelled: false,
+    };
+    pm.events().fire(&mut use_compass);
+    assert!(use_compass.is_cancelled());
+    let opened = mock.opened_guis();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].window_id, BEDWARS_SPECTATOR_TP_WINDOW_ID);
+    assert_eq!(BEDWARS_SPECTATOR_TP_WINDOW_ID, 4);
+    assert_eq!(
+        opened[0].items.len(),
+        2,
+        "teleporter GUI must list both alive players (Alice and Bob)"
+    );
+    // Find which slot belongs to Alice by display name
+    let alice_slot = opened[0]
+        .items
+        .iter()
+        .find(|(_, stack)| {
+            stack.item_id == 397
+                && stack.damage == 3
+                && stack
+                    .display_name()
+                    .as_deref()
+                    .is_some_and(|n| n.contains("Alice"))
+        })
+        .map(|(slot, _)| *slot as i16)
+        .expect("Alice must appear as a player head in Teleporter GUI");
+
+    // 3. Clicking Alice's slot in `window_id == 4` cancels click (no theft), closes window 4,
+    //    exempts movement anticheat for 20 ticks, and teleports watcher safely to Alice!
+    mock.clear_recorded();
+    let mut click_alice = InventoryClickEvent {
+        uuid: watcher,
+        window_id: BEDWARS_SPECTATOR_TP_WINDOW_ID,
+        slot: alice_slot,
+        button: 0,
+        mode: 0,
+        clicked_item: None,
+        cancelled: false,
+    };
+    pm.events().fire(&mut click_alice);
+    assert!(
+        click_alice.is_cancelled(),
+        "InventoryClickEvent on window_id=4 MUST always be cancelled to prevent item theft"
+    );
+    assert!(
+        mock.closed_windows()
+            .contains(&(watcher, BEDWARS_SPECTATOR_TP_WINDOW_ID)),
+        "clicking target must close window_id=4"
+    );
+    assert!(
+        mock.anticheat_movement_exemptions()
+            .iter()
+            .any(|&(u, ticks)| u == watcher && ticks >= 20),
+        "teleporting spectator must grant anticheat_movement_exempt_ticks(20)"
+    );
+    let after_tp = mock.get_player(watcher).unwrap().location;
+    assert!(
+        (after_tp.x - alice_pos.x).abs() < 0.1 && (after_tp.z - alice_pos.z).abs() < 0.1,
+        "clicking Alice in Teleporter GUI must teleport spectator to Alice, got {after_tp:?}"
+    );
+
+    // 4. Forged click on window_id=4 while GUI is closed MUST still be cancelled!
+    let mut forged_click = InventoryClickEvent {
+        uuid: watcher,
+        window_id: BEDWARS_SPECTATOR_TP_WINDOW_ID,
+        slot: 0,
+        button: 0,
+        mode: 0,
+        clicked_item: None,
+        cancelled: false,
+    };
+    pm.events().fire(&mut forged_click);
+    assert!(forged_click.is_cancelled());
+
+    // 5. `/bw tp` (no args) opens Teleporter GUI (`window_id = 4`); `/bw tp Bob` teleports directly to Bob!
+    mock.clear_recorded();
+    assert_eq!(
+        pm.commands().dispatch(
+            sender_watcher.clone(),
+            "/bw tp",
+            Arc::clone(&server),
+            Arc::clone(&perms),
+            bungee.clone(),
+        ),
+        a05777mc_plugin::CommandDispatchResult::Executed
+    );
+    assert_eq!(
+        mock.opened_guis().last().map(|g| g.window_id),
+        Some(BEDWARS_SPECTATOR_TP_WINDOW_ID)
+    );
+
+    mock.clear_recorded();
+    assert_eq!(
+        pm.commands().dispatch(
+            sender_watcher,
+            "/bw tp Bob",
+            Arc::clone(&server),
+            Arc::clone(&perms),
+            bungee.clone(),
+        ),
+        a05777mc_plugin::CommandDispatchResult::Executed
+    );
+    let after_cmd_tp = mock.get_player(watcher).unwrap().location;
+    assert!(
+        (after_cmd_tp.x - bob_pos.x).abs() < 0.1 && (after_cmd_tp.z - bob_pos.z).abs() < 0.1,
+        "/bw tp Bob must teleport spectator directly to Bob, got {after_cmd_tp:?}"
+    );
+    assert!(mock
+        .anticheat_movement_exemptions()
+        .iter()
+        .any(|&(u, ticks)| u == watcher && ticks >= 20));
+
+    // Non-spectator running `/bw tp` must NOT open GUI
+    mock.clear_recorded();
+    assert_eq!(
+        pm.commands().dispatch(
+            sender_alice,
+            "/bw tp",
+            Arc::clone(&server),
+            Arc::clone(&perms),
+            bungee,
+        ),
+        a05777mc_plugin::CommandDispatchResult::Executed
+    );
+    assert!(mock.opened_guis().is_empty());
+
+    // 6. Right-clicking Red Bed (355) leaves spectating cleanly back to `bw_lobby` and clears hotbar!
+    let bed = mock.get_player_slot(watcher, 44).unwrap();
+    let mut use_bed = PlayerInteractEvent {
+        uuid: watcher,
+        is_right_click: true,
+        item: Some(bed),
+        clicked_block: None,
+        face: None,
+        cancelled: false,
+    };
+    pm.events().fire(&mut use_bed);
+    assert!(use_bed.is_cancelled());
+    assert!(bw.player_arena(watcher).is_none());
+    assert_eq!(mock.player_world(watcher).as_deref(), Some("bw_lobby"));
+    assert_eq!(mock.get_player(watcher).unwrap().gamemode, GameMode::Adventure);
+    assert!(
+        mock.get_player_inventory(watcher)
+            .into_iter()
+            .flatten()
+            .next()
+            .is_none(),
+        "spectator hotbar items must be cleared cleanly on Red Bed lobby return"
+    );
+
+    pm.disable_all();
+}
+
+#[test]
+fn stage2_replay_recording_full_match_and_force_stop_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    mock.load_world("bw_lobby", dir.path(), "void").unwrap();
+
+    type StartedRec = (
+        ReplayMatchKind,
+        String,
+        String,
+        String,
+        String,
+        Vec<ReplayParticipantSeed>,
+    );
+    type BlockChangeRec = (String, BlockPos, BlockState, BlockState);
+    type CustomEventRec = (String, String, Option<Uuid>, Option<Uuid>, String);
+
+    #[derive(Default)]
+    struct MockReplayApi {
+        started: parking_lot::Mutex<Vec<StartedRec>>,
+        blocks: parking_lot::Mutex<Vec<BlockChangeRec>>,
+        events: parking_lot::Mutex<Vec<CustomEventRec>>,
+        finished: parking_lot::Mutex<Vec<(String, String)>>,
+        aborted: parking_lot::Mutex<Vec<String>>,
+    }
+    impl ReplayApi for MockReplayApi {
+        fn start_recording(
+            &self,
+            kind: ReplayMatchKind,
+            mode: &str,
+            arena_world: &str,
+            template_dir: &str,
+            map_name: &str,
+            participants: Vec<ReplayParticipantSeed>,
+        ) -> Option<String> {
+            self.started.lock().push((
+                kind,
+                mode.to_string(),
+                arena_world.to_string(),
+                template_dir.to_string(),
+                map_name.to_string(),
+                participants,
+            ));
+            Some(format!("bw-replay-{arena_world}"))
+        }
+        fn record_block_change(
+            &self,
+            arena_world: &str,
+            pos: BlockPos,
+            old_state: BlockState,
+            new_state: BlockState,
+        ) {
+            self.blocks
+                .lock()
+                .push((arena_world.to_string(), pos, old_state, new_state));
+        }
+        fn record_custom_event(
+            &self,
+            arena_world: &str,
+            kind: &str,
+            actor: Option<Uuid>,
+            target: Option<Uuid>,
+            detail: &str,
+        ) {
+            self.events.lock().push((
+                arena_world.to_string(),
+                kind.to_string(),
+                actor,
+                target,
+                detail.to_string(),
+            ));
+        }
+        fn finish_recording(&self, arena_world: &str, winner_summary: &str) -> Option<String> {
+            self.finished
+                .lock()
+                .push((arena_world.to_string(), winner_summary.to_string()));
+            Some(format!("bw-replay-{arena_world}"))
+        }
+        fn abort_recording(&self, arena_world: &str) {
+            self.aborted.lock().push(arena_world.to_string());
+        }
+        fn lock_replay(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn active_replay_for_player(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn latest_replay_for_player(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn is_watching_replay(&self, _: Uuid) -> bool {
+            false
+        }
+    }
+
+    let replay = Arc::new(MockReplayApi::default());
+    pm.services()
+        .register(Arc::clone(&replay) as Arc<dyn ReplayApi>);
+
+    let cfg = test_arena_config("replay_full");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg.clone()).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    mock.set_player_skin(alice, "alice_skin_val".into(), "alice_skin_sig".into());
+    mock.set_player_skin(bob, "bob_skin_val".into(), "bob_skin_sig".into());
+
+    bw.join_arena(alice, "replay_full").unwrap();
+    bw.join_arena(bob, "replay_full").unwrap();
+    bw.force_start("replay_full").unwrap();
+
+    // 1. Verify start_recording received ReplayMatchKind::BedWars, metadata, teams & skins!
+    {
+        let started = replay.started.lock();
+        assert_eq!(started.len(), 1);
+        let (kind, mode, world, template_dir, map_name, participants) = &started[0];
+        assert_eq!(*kind, ReplayMatchKind::BedWars);
+        assert_eq!(mode, "doubles");
+        assert_eq!(world, &cfg.world_name);
+        assert_eq!(template_dir, &cfg.world_dir);
+        assert_eq!(map_name, &cfg.display_name);
+        assert_eq!(participants.len(), 2);
+        let alice_seed = participants.iter().find(|p| p.uuid == alice).unwrap();
+        assert_eq!(alice_seed.username, "Alice");
+        assert!(alice_seed.team.is_some());
+        assert_eq!(alice_seed.skin_value.as_deref(), Some("alice_skin_val"));
+        assert_eq!(alice_seed.skin_signature.as_deref(), Some("alice_skin_sig"));
+    }
+
+    // 2. Player block place & break -> recorded via record_block_change!
+    let wool_pos = BlockPos::new(0, 66, 10);
+    let wool_state = BlockState::new(35, 14);
+    let mut place_ev = BlockPlaceEvent {
+        uuid: alice,
+        pos: wool_pos,
+        placed_against: BlockPos::new(0, 65, 10),
+        new_state: wool_state,
+        cancelled: false,
+    };
+    pm.events().fire(&mut place_ev);
+    assert!(!place_ev.is_cancelled());
+    mock.set_block_in(&cfg.world_name, wool_pos, wool_state);
+
+    let mut break_ev = BlockBreakEvent {
+        uuid: alice,
+        pos: wool_pos,
+        previous_state: wool_state,
+        cancelled: false,
+    };
+    pm.events().fire(&mut break_ev);
+    assert!(!break_ev.is_cancelled());
+    mock.set_block_in(&cfg.world_name, wool_pos, BlockState::AIR);
+
+    // 3. Explosion block destruction (TNT placed next to player wool) -> recorded via record_block_change!
+    let blast_wool = BlockPos::new(4, 66, 10);
+    let mut place_blast_wool = BlockPlaceEvent {
+        uuid: alice,
+        pos: blast_wool,
+        placed_against: BlockPos::new(4, 65, 10),
+        new_state: wool_state,
+        cancelled: false,
+    };
+    pm.events().fire(&mut place_blast_wool);
+    mock.set_block_in(&cfg.world_name, blast_wool, wool_state);
+    mock.set_block_in(&cfg.world_name, BlockPos::new(5, 65, 10), BlockState::new(1, 0));
+    mock.set_player_slot(alice, 36, Some(ItemStack::new(46, 1, 0)));
+    let mut place_tnt = BlockPlaceEvent {
+        uuid: alice,
+        pos: BlockPos::new(5, 66, 10),
+        placed_against: BlockPos::new(5, 65, 10),
+        new_state: BlockState::new(46, 0),
+        cancelled: false,
+    };
+    pm.events().fire(&mut place_tnt);
+    let mut tick = 0_u64;
+    tick_n(&pm, &mock, &mut tick, 60);
+
+    // 4. Normal kill (Bob's bed still alive) -> custom event "kill"!
+    let mut normal_kill = PlayerDamageEvent {
+        uuid: bob,
+        attacker: Some(alice),
+        damage: 40.0,
+        cause: DamageCause::Melee,
+        cancelled: false,
+    };
+    pm.events().fire(&mut normal_kill);
+
+    // Wait 5s for Bob to respawn + 2s spawn protection to expire
+    tick_n(&pm, &mock, &mut tick, 150);
+
+    // 5. Alice breaks Bob's bed -> bed block changes + custom event "bed_break"!
+    let bob_team = bw.player_team(bob).unwrap();
+    let bob_bed_foot = cfg
+        .teams
+        .iter()
+        .find(|t| t.color == bob_team)
+        .unwrap()
+        .bed_foot
+        .to_block_pos();
+    let mut break_bed = BlockBreakEvent {
+        uuid: alice,
+        pos: bob_bed_foot,
+        previous_state: BlockState::new(26, 0),
+        cancelled: false,
+    };
+    pm.events().fire(&mut break_bed);
+    assert!(!break_bed.is_cancelled());
+
+    // 6. Final kill Bob -> custom events "final_kill" & "team_eliminated", plus finish_recording!
+    let mut final_kill = PlayerDamageEvent {
+        uuid: bob,
+        attacker: Some(alice),
+        damage: 40.0,
+        cause: DamageCause::Melee,
+        cancelled: false,
+    };
+    pm.events().fire(&mut final_kill);
+
+    {
+        let blocks = replay.blocks.lock();
+        assert!(
+            blocks
+                .iter()
+                .any(|(w, p, o, n)| w == &cfg.world_name && *p == wool_pos && *o == BlockState::AIR && *n == wool_state),
+            "player block placement must call replay.record_block_change"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|(w, p, o, n)| w == &cfg.world_name && *p == wool_pos && *o == wool_state && *n == BlockState::AIR),
+            "player block break must call replay.record_block_change"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|(w, p, o, n)| w == &cfg.world_name && *p == blast_wool && *o == wool_state && *n == BlockState::AIR),
+            "TNT explosion block destruction must call replay.record_block_change"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|(w, p, _, n)| w == &cfg.world_name && *p == bob_bed_foot && *n == BlockState::AIR),
+            "bed break must record bed block removal"
+        );
+    }
+    {
+        let evs = replay.events.lock();
+        assert!(
+            evs.iter()
+                .any(|(w, k, a, t, _)| w == &cfg.world_name && k == "kill" && *a == Some(alice) && *t == Some(bob)),
+            "normal kill must record 'kill' custom event"
+        );
+        assert!(
+            evs.iter()
+                .any(|(w, k, a, _, _)| w == &cfg.world_name && k == "bed_break" && *a == Some(alice)),
+            "bed break must record 'bed_break' custom event"
+        );
+        assert!(
+            evs.iter()
+                .any(|(w, k, a, t, _)| w == &cfg.world_name && k == "final_kill" && *a == Some(alice) && *t == Some(bob)),
+            "final kill must record 'final_kill' custom event"
+        );
+        assert!(
+            evs.iter()
+                .any(|(w, k, _, _, _)| w == &cfg.world_name && k == "team_eliminated"),
+            "team elimination must record 'team_eliminated' custom event"
+        );
+    }
+    {
+        let fin = replay.finished.lock();
+        assert_eq!(fin.len(), 1, "victory must call replay.finish_recording once");
+        assert_eq!(fin[0].0, cfg.world_name);
+        assert!(
+            fin[0].1.contains("Alice"),
+            "winner summary should mention winning player/team, got: {}",
+            fin[0].1
+        );
+        assert!(replay.aborted.lock().is_empty());
+    }
+
+    // 7. Abnormal force_stop mid-match -> calls abort_recording (NOT finish_recording)!
+    let cfg_abort = test_arena_config("replay_abort");
+    seed_arena_world(&mock, &cfg_abort);
+    bw.register_arena(cfg_abort.clone()).unwrap();
+    bw.join_arena(alice, "replay_abort").unwrap();
+    bw.join_arena(bob, "replay_abort").unwrap();
+    bw.force_start("replay_abort").unwrap();
+    bw.force_stop("replay_abort").unwrap();
+
+    assert_eq!(
+        *replay.aborted.lock(),
+        vec![cfg_abort.world_name.clone()],
+        "force_stop mid-match must call replay.abort_recording"
+    );
+    assert_eq!(
+        replay.finished.lock().len(),
+        1,
+        "force_stop mid-match must NOT call replay.finish_recording"
+    );
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p0_2_shout_blocked_when_muted_without_consuming_cooldown() {
+    use a05777mc_plugin::{BanSnapshot, ModerationApi, MuteSnapshot};
+
+    struct MockModeration {
+        muted: parking_lot::RwLock<std::collections::HashMap<Uuid, MuteSnapshot>>,
+    }
+    impl ModerationApi for MockModeration {
+        fn active_mute(&self, uuid: Uuid) -> Option<MuteSnapshot> {
+            self.muted.read().get(&uuid).cloned()
+        }
+        fn active_tempban(&self, _: Option<Uuid>, _: Option<&str>) -> Option<BanSnapshot> {
+            None
+        }
+        fn remove_tempban_by_target(&self, _: &str) -> bool {
+            false
+        }
+        fn open_reports_count(&self) -> usize {
+            0
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, server, bw) = setup_plugin(dir.path());
+    mock.set_language(a05777mc_types::ServerLanguage::En);
+    let mod_api = Arc::new(MockModeration {
+        muted: parking_lot::RwLock::new(std::collections::HashMap::new()),
+    });
+    pm.services()
+        .register(Arc::clone(&mod_api) as Arc<dyn ModerationApi>);
+
+    let cfg = test_arena_config("harden_shout");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg).unwrap();
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    bw.join_arena(alice, "harden_shout").unwrap();
+    bw.join_arena(bob, "harden_shout").unwrap();
+    bw.force_start("harden_shout").unwrap();
+
+    mod_api.muted.write().insert(
+        alice,
+        MuteSnapshot {
+            uuid: alice,
+            reason: "Toxicity".to_string(),
+            expires_unix_secs: Some(2_000_000_000),
+            issued_by: "Staff".to_string(),
+        },
+    );
+
+    mock.clear_recorded();
+    let perms = Arc::clone(pm.permissions()) as Arc<dyn PermissionProvider>;
+    let bungee = a05777mc_plugin::BungeeApi::new(Arc::clone(&server));
+    let sender = CommandSender::Player {
+        uuid: alice,
+        name: "Alice".to_string(),
+    };
+    let res = pm.commands().dispatch_with_services(
+        sender.clone(),
+        "/bw shout bypass attempt",
+        Arc::clone(&server),
+        Arc::clone(&perms),
+        bungee.clone(),
+        Arc::clone(pm.services()),
+    );
+    assert!(
+        matches!(res, a05777mc_plugin::CommandDispatchResult::Error(ref msg) if msg.contains("muted") && msg.contains("Toxicity")),
+        "muted player /bw shout must be rejected with reason, got {res:?}"
+    );
+    assert!(
+        !mock
+            .sent_messages()
+            .iter()
+            .any(|(u, m)| *u == bob && m.to_plain_text().contains("bypass attempt")),
+        "muted shout must never broadcast to arena players"
+    );
+
+    // Unmute -> shout works immediately because the muted attempt did NOT consume cooldown!
+    mod_api.muted.write().remove(&alice);
+    mock.clear_recorded();
+    let res2 = pm.commands().dispatch_with_services(
+        sender,
+        "/bw shout gg everyone",
+        Arc::clone(&server),
+        perms,
+        bungee,
+        Arc::clone(pm.services()),
+    );
+    assert_eq!(res2, a05777mc_plugin::CommandDispatchResult::Executed);
+    assert!(
+        mock.sent_messages()
+            .iter()
+            .any(|(u, m)| *u == bob && m.to_plain_text().contains("gg everyone")),
+        "unmuted player must be able to shout immediately"
+    );
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p0_4_duels_and_replay_guards_block_solo_party_rejoin_and_spectate() {
+    use a05777mc_plugin::{DuelsApi, ServiceRegistry};
+
+    struct MockDuels {
+        busy: parking_lot::RwLock<std::collections::HashSet<Uuid>>,
+    }
+    impl DuelsApi for MockDuels {
+        fn is_in_duel_or_queue(&self, uuid: Uuid) -> bool {
+            self.busy.read().contains(&uuid)
+        }
+        fn is_in_active_duel(&self, uuid: Uuid) -> bool {
+            self.busy.read().contains(&uuid)
+        }
+        fn player_match_world(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn live_counts(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn mode_live_counts(&self, _: &str) -> (usize, usize) {
+            (0, 0)
+        }
+        fn open_mode_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_kit_editor(&self, _: &dyn ServerHandle, _: Uuid, _: Option<&str>) -> bool {
+            false
+        }
+        fn enqueue_mode_default(&self, _: &dyn ServerHandle, _: &ServiceRegistry, _: Uuid, _: &str) -> bool {
+            false
+        }
+        fn start_party_duel(
+            &self,
+            _: &dyn ServerHandle,
+            _: &ServiceRegistry,
+            _: Uuid,
+            _: Vec<Uuid>,
+            _: Vec<Uuid>,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn player_wins_and_streak(&self, _: Uuid) -> (u32, u32) {
+            (0, 0)
+        }
+    }
+
+    struct MockReplay {
+        watching: parking_lot::RwLock<std::collections::HashSet<Uuid>>,
+    }
+    impl ReplayApi for MockReplay {
+        fn start_recording(
+            &self,
+            _: ReplayMatchKind,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<ReplayParticipantSeed>,
+        ) -> Option<String> {
+            None
+        }
+        fn record_block_change(&self, _: &str, _: BlockPos, _: BlockState, _: BlockState) {}
+        fn record_custom_event(&self, _: &str, _: &str, _: Option<Uuid>, _: Option<Uuid>, _: &str) {}
+        fn finish_recording(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn abort_recording(&self, _: &str) {}
+        fn lock_replay(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn active_replay_for_player(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn latest_replay_for_player(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn is_watching_replay(&self, uuid: Uuid) -> bool {
+            self.watching.read().contains(&uuid)
+        }
+    }
+
+    struct MockParty {
+        leader: Uuid,
+        members: Vec<Uuid>,
+    }
+    impl SocialApi for MockParty {
+        fn are_friends(&self, _: Uuid, _: Uuid) -> bool {
+            false
+        }
+        fn friends_of(&self, _: Uuid) -> Vec<Uuid> {
+            Vec::new()
+        }
+        fn online_friends_count(&self, _: &dyn ServerHandle, _: Uuid) -> usize {
+            0
+        }
+        fn party_of(&self, uuid: Uuid) -> Option<PartySnapshot> {
+            self.members.contains(&uuid).then(|| PartySnapshot {
+                id: 77,
+                leader: self.leader,
+                members: self.members.clone(),
+            })
+        }
+        fn party_leader(&self, uuid: Uuid) -> Option<Uuid> {
+            self.members.contains(&uuid).then_some(self.leader)
+        }
+        fn party_members_or_self(&self, uuid: Uuid) -> Vec<Uuid> {
+            if self.members.contains(&uuid) {
+                self.members.clone()
+            } else {
+                vec![uuid]
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, server, bw) = setup_plugin(dir.path());
+    mock.set_language(a05777mc_types::ServerLanguage::En);
+    let duels = Arc::new(MockDuels {
+        busy: parking_lot::RwLock::new(std::collections::HashSet::new()),
+    });
+    let replay = Arc::new(MockReplay {
+        watching: parking_lot::RwLock::new(std::collections::HashSet::new()),
+    });
+    pm.services()
+        .register(Arc::clone(&duels) as Arc<dyn DuelsApi>);
+    pm.services()
+        .register(Arc::clone(&replay) as Arc<dyn ReplayApi>);
+
+    let cfg = test_arena_config("p04_arena");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg).unwrap();
+
+    let cfg_play = test_arena_config("p04_playing");
+    seed_arena_world(&mock, &cfg_play);
+    bw.register_arena(cfg_play).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let carol = add_test_player(&mock, 3, "Carol");
+    let dave = add_test_player(&mock, 4, "Dave");
+    let perms = Arc::clone(pm.permissions()) as Arc<dyn PermissionProvider>;
+    let bungee = a05777mc_plugin::BungeeApi::new(Arc::clone(&server));
+    let sender_alice = CommandSender::Player {
+        uuid: alice,
+        name: "Alice".to_string(),
+    };
+
+    // Put Carol & Dave into an active playing match (and disconnect Dave for rejoin test)
+    bw.join_arena(carol, "p04_playing").unwrap();
+    bw.join_arena(dave, "p04_playing").unwrap();
+    bw.force_start("p04_playing").unwrap();
+    let mut quit_dave = PlayerQuitEvent {
+        uuid: dave,
+        username: "Dave".to_string(),
+        quit_message: None,
+    };
+    pm.events().fire(&mut quit_dave);
+
+    // 1. Solo player in Duels -> all BedWars entry points rejected!
+    duels.busy.write().insert(alice);
+    assert!(bw.join_arena(alice, "p04_arena").is_err());
+    assert!(bw.join_mode(alice, BedwarsMode::Doubles).is_err());
+    assert!(bw.quick_join(alice).is_err());
+    assert!(bw.join_by_prefix(alice, "p04").is_err());
+    assert!(bw.spectate_arena(alice, "p04_playing").is_err());
+    assert!(matches!(
+        pm.commands().dispatch_with_services(
+            sender_alice.clone(),
+            "/bw spectate Carol",
+            Arc::clone(&server),
+            Arc::clone(&perms),
+            bungee.clone(),
+            Arc::clone(pm.services()),
+        ),
+        a05777mc_plugin::CommandDispatchResult::Error(_)
+    ));
+    duels.busy.write().remove(&alice);
+
+    // 2. Solo player watching Replay -> all BedWars entry points (including rejoin) rejected!
+    replay.watching.write().insert(dave);
+    assert!(bw.rejoin_arena(dave).is_err());
+    replay.watching.write().remove(&dave);
+    replay.watching.write().insert(alice);
+    assert!(bw.join_arena(alice, "p04_arena").is_err());
+    assert!(bw.join_mode(alice, BedwarsMode::Doubles).is_err());
+    assert!(bw.quick_join(alice).is_err());
+    assert!(bw.join_by_prefix(alice, "p04").is_err());
+    assert!(bw.spectate_arena(alice, "p04_playing").is_err());
+    assert!(matches!(
+        pm.commands().dispatch_with_services(
+            sender_alice,
+            "/bw spectate Carol",
+            Arc::clone(&server),
+            perms,
+            bungee,
+            Arc::clone(pm.services()),
+        ),
+        a05777mc_plugin::CommandDispatchResult::Error(_)
+    ));
+    replay.watching.write().remove(&alice);
+
+    // 3. Party warp: Leader Alice is free, member Bob is in Duels OR watching Replay -> party warp REJECTED!
+    pm.services().register(Arc::new(MockParty {
+        leader: alice,
+        members: vec![alice, bob],
+    }) as Arc<dyn SocialApi>);
+
+    duels.busy.write().insert(bob);
+    assert!(bw.join_arena(alice, "p04_arena").is_err());
+    assert!(bw.quick_join(alice).is_err());
+    assert_eq!(bw.player_arena(alice), None);
+    assert_eq!(bw.player_arena(bob), None);
+    duels.busy.write().remove(&bob);
+
+    replay.watching.write().insert(bob);
+    assert!(bw.join_arena(alice, "p04_arena").is_err());
+    assert!(bw.join_mode(alice, BedwarsMode::Doubles).is_err());
+    assert_eq!(bw.player_arena(alice), None);
+    assert_eq!(bw.player_arena(bob), None);
+    replay.watching.write().remove(&bob);
+
+    // Once Bob leaves Duels/Replay, party join succeeds atomically!
+    bw.join_arena(alice, "p04_arena").unwrap();
+    assert_eq!(bw.player_arena(alice).as_deref(), Some("p04_arena"));
+    assert_eq!(bw.player_arena(bob).as_deref(), Some("p04_arena"));
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p0_6_unmanaged_world_change_cleans_bedwars_state_before_high_lobby() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    mock.attach_event_bus(Arc::clone(pm.events()));
+    mock.load_world("bw_lobby", std::path::Path::new("maps/bw_lobby"), "flat")
+        .unwrap();
+    mock.load_world("external_world", std::path::Path::new("maps/external_world"), "flat")
+        .unwrap();
+
+    // Register a `High`-priority listener simulating `LobbyPlugin` equipping the lobby hotbar on
+    // arrival in `bw_lobby`, verifying BedWars's `Low` cleanup runs BEFORE it!
+    {
+        let m = Arc::clone(&mock);
+        pm.events().register::<PlayerWorldChangeEvent, _>(
+            "sim-lobby-high",
+            EventPriority::High,
+            move |ev| {
+                if ev.to_world == "bw_lobby" {
+                    m.set_player_slot(ev.uuid, 36, Some(ItemStack::new(345, 1, 0)));
+                    m.set_sidebar_scoreboard(ev.uuid, "MAIN HUB", &["online".to_string()]);
+                    let _ = m.set_gamemode(ev.uuid, GameMode::Adventure);
+                }
+            },
+        );
+    }
+
+    let cfg = test_arena_config("p06_tp");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg.clone()).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let spec = add_test_player(&mock, 3, "Spec");
+    bw.join_arena(alice, "p06_tp").unwrap();
+    bw.join_arena(bob, "p06_tp").unwrap();
+    bw.force_start("p06_tp").unwrap();
+    bw.spectate_arena(spec, "p06_tp").unwrap();
+    let spec_snap = mock.get_player(spec).unwrap();
+    assert_eq!(spec_snap.gamemode, GameMode::Adventure);
+    assert!(spec_snap.invisible);
+    assert_eq!(mock.player_flight(spec), (true, true));
+    assert!(mock.is_player_hidden(alice, spec));
+    assert!(mock.is_player_hidden(bob, spec));
+    assert_eq!(mock.get_player_slot(spec, 36).map(|s| s.item_id), Some(345));
+    assert_eq!(mock.get_player_slot(spec, 44).map(|s| s.item_id), Some(355));
+    mock.set_sidebar_scoreboard(spec, "BEDWARS", &["red".to_string()]);
+
+    // 1. External `/tp` of Spectator to `external_world` -> cleaned out of BedWars, NO re-transfer
+    //    back to `bw_lobby`, Spectator reset to Adventure, flight/invis/inv/scoreboard cleared!
+    mock.transfer_player_world(
+        spec,
+        "external_world",
+        Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+    );
+    assert_eq!(bw.player_arena(spec), None, "unmanaged /tp must remove spectator from BedWars");
+    assert_eq!(
+        mock.player_world(spec).as_deref(),
+        Some("external_world"),
+        "leave_arena_without_transfer must NOT yank player back to bw_lobby"
+    );
+    assert_eq!(mock.get_player(spec).unwrap().gamemode, GameMode::Adventure);
+    assert!(!mock.get_player(spec).unwrap().invisible);
+    assert_eq!(mock.player_flight(spec), (false, false));
+    assert!(mock.sidebar_scoreboard(spec).is_none());
+    assert!(mock.get_player_inventory(spec).into_iter().all(|s| s.is_none()));
+
+    // 2. External `/tp` of an active invisible fighter to `bw_lobby` -> BedWars cleans up at Low,
+    //    then High-priority Lobby equips Compass (345) & MAIN HUB scoreboard cleanly!
+    mock.set_invisible(bob, true);
+    mock.transfer_player_world(
+        bob,
+        "bw_lobby",
+        Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+    );
+    assert_eq!(bw.player_arena(bob), None);
+    assert_eq!(mock.player_world(bob).as_deref(), Some("bw_lobby"));
+    assert!(!mock.get_player(bob).unwrap().invisible);
+    assert_eq!(mock.get_player(bob).unwrap().gamemode, GameMode::Adventure);
+    assert_eq!(
+        mock.get_player_slot(bob, 36).map(|s| s.item_id),
+        Some(345),
+        "Lobby High-priority hotbar must not be wiped by BedWars Low cleanup"
+    );
+    assert_eq!(
+        mock.sidebar_scoreboard(bob).map(|(t, _)| t).as_deref(),
+        Some("MAIN HUB")
+    );
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p1_4_block_break_water_source_drains_all_unfed_flowing_water() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let cfg = test_arena_config("p14_water");
+    seed_arena_world(&mock, &cfg);
+    // Build a flat stone platform away from spawn/generator protection zones so water spreads 1..7!
+    for x in 5..=25 {
+        for z in 5..=25 {
+            mock.set_block_in(&cfg.world_name, BlockPos::new(x, 64, z), BlockState::new(1, 0));
+        }
+    }
+    bw.register_arena(cfg.clone()).unwrap();
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    bw.join_arena(alice, "p14_water").unwrap();
+    bw.join_arena(bob, "p14_water").unwrap();
+    bw.force_start("p14_water").unwrap();
+
+    // Place a water bucket at (15, 65, 15) by right-clicking top of (15, 64, 15)
+    mock.teleport_player(alice, Location::new(14.0, 65.0, 15.0, 0.0, 0.0, true))
+        .unwrap();
+    mock.set_player_slot(alice, 36, Some(ItemStack::new(326, 1, 0)));
+    mock.set_held_slot(alice, 0);
+    let mut place_water = PlayerInteractEvent {
+        uuid: alice,
+        item: Some(ItemStack::new(326, 1, 0)),
+        clicked_block: Some(BlockPos::new(15, 64, 15)),
+        face: Some(Direction::Up),
+        is_right_click: true,
+        cancelled: false,
+    };
+    pm.events().fire(&mut place_water);
+    assert!(place_water.cancelled);
+    let water_src = BlockPos::new(15, 65, 15);
+    assert_eq!(mock.get_block_in(&cfg.world_name, water_src).block_id(), 9);
+
+    // Tick enough for bounded 4 Hz water spread to reach distance 1..7!
+    let mut tick = 0_u64;
+    tick_n(&pm, &mock, &mut tick, 200);
+    for dist in 1..=7 {
+        let flow_pos = BlockPos::new(15 + dist, 65, 15);
+        assert!(
+            matches!(mock.get_block_in(&cfg.world_name, flow_pos).block_id(), 8 | 9),
+            "water must have spread to distance {dist} before break"
+        );
+    }
+
+    // Server-side empty-bucket air-scoop fires BlockBreakEvent on `water_src`!
+    let mut brk = BlockBreakEvent {
+        uuid: alice,
+        pos: water_src,
+        previous_state: BlockState::new(9, 0),
+        cancelled: false,
+    };
+    pm.events().fire(&mut brk);
+    assert!(!brk.is_cancelled(), "breaking player-placed water source must be allowed");
+    for dist in 1..=7 {
+        let flow_pos = BlockPos::new(15 + dist, 65, 15);
+        assert_eq!(
+            mock.get_block_in(&cfg.world_name, flow_pos),
+            BlockState::AIR,
+            "breaking water source via BlockBreakEvent must drain unfed flowing water at distance {dist}"
+        );
+    }
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p1_6_out_of_arena_quick_buy_enforces_auth_duels_and_replay_guards() {
+    use a05777mc_plugin::{AuthApi, DuelsApi, ServiceRegistry};
+
+    struct MockAuth(parking_lot::RwLock<std::collections::HashSet<Uuid>>);
+    impl AuthApi for MockAuth {
+        fn is_authenticated(&self, u: Uuid) -> bool {
+            !self.0.read().contains(&u)
+        }
+        fn is_locked(&self, u: Uuid) -> bool {
+            self.0.read().contains(&u)
+        }
+        fn is_registered(&self, _: &str) -> bool {
+            true
+        }
+    }
+    struct MockDuels(parking_lot::RwLock<std::collections::HashSet<Uuid>>);
+    impl DuelsApi for MockDuels {
+        fn is_in_duel_or_queue(&self, u: Uuid) -> bool {
+            self.0.read().contains(&u)
+        }
+        fn is_in_active_duel(&self, u: Uuid) -> bool {
+            self.0.read().contains(&u)
+        }
+        fn player_match_world(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn live_counts(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn mode_live_counts(&self, _: &str) -> (usize, usize) {
+            (0, 0)
+        }
+        fn open_mode_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_kit_editor(&self, _: &dyn ServerHandle, _: Uuid, _: Option<&str>) -> bool {
+            false
+        }
+        fn enqueue_mode_default(&self, _: &dyn ServerHandle, _: &ServiceRegistry, _: Uuid, _: &str) -> bool {
+            false
+        }
+        fn start_party_duel(&self, _: &dyn ServerHandle, _: &ServiceRegistry, _: Uuid, _: Vec<Uuid>, _: Vec<Uuid>, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn player_wins_and_streak(&self, _: Uuid) -> (u32, u32) {
+            (0, 0)
+        }
+    }
+    struct MockReplay(parking_lot::RwLock<std::collections::HashSet<Uuid>>);
+    impl ReplayApi for MockReplay {
+        fn start_recording(&self, _: ReplayMatchKind, _: &str, _: &str, _: &str, _: &str, _: Vec<ReplayParticipantSeed>) -> Option<String> {
+            None
+        }
+        fn record_block_change(&self, _: &str, _: BlockPos, _: BlockState, _: BlockState) {}
+        fn record_custom_event(&self, _: &str, _: &str, _: Option<Uuid>, _: Option<Uuid>, _: &str) {}
+        fn finish_recording(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn abort_recording(&self, _: &str) {}
+        fn lock_replay(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn active_replay_for_player(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn latest_replay_for_player(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn is_watching_replay(&self, u: Uuid) -> bool {
+            self.0.read().contains(&u)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let auth = Arc::new(MockAuth(parking_lot::RwLock::new(std::collections::HashSet::new())));
+    let duels = Arc::new(MockDuels(parking_lot::RwLock::new(std::collections::HashSet::new())));
+    let replay = Arc::new(MockReplay(parking_lot::RwLock::new(std::collections::HashSet::new())));
+    pm.services().register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+    pm.services().register(Arc::clone(&duels) as Arc<dyn DuelsApi>);
+    pm.services().register(Arc::clone(&replay) as Arc<dyn ReplayApi>);
+
+    let alice = add_test_player(&mock, 1, "Alice");
+
+    auth.0.write().insert(alice);
+    assert!(bw.open_quick_buy_editor(alice).is_err(), "auth-locked player must be rejected");
+    auth.0.write().remove(&alice);
+
+    duels.0.write().insert(alice);
+    assert!(bw.open_quick_buy_editor(alice).is_err(), "duels-busy player must be rejected");
+    duels.0.write().remove(&alice);
+
+    replay.0.write().insert(alice);
+    assert!(bw.open_quick_buy_editor(alice).is_err(), "replay-watching player must be rejected");
+    replay.0.write().remove(&alice);
+
+    // Clear of all guards -> succeeds!
+    bw.open_quick_buy_editor(alice).unwrap();
+    assert_eq!(mock.opened_guis().last().map(|g| g.window_id), Some(3));
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p1_7_spectators_can_click_external_social_report_replay_guis() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let cfg = test_arena_config("p17_gui");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let spec = add_test_player(&mock, 3, "Spec");
+    bw.join_arena(alice, "p17_gui").unwrap();
+    bw.join_arena(bob, "p17_gui").unwrap();
+    bw.force_start("p17_gui").unwrap();
+    bw.spectate_arena(spec, "p17_gui").unwrap();
+
+    // External plugin GUIs: Friends (70), Party (71), Report (80), Replay (85) MUST NOT be cancelled!
+    for wid in [70_u8, 71, 80, 85] {
+        let mut click = InventoryClickEvent {
+            uuid: spec,
+            window_id: wid,
+            slot: 10,
+            button: 0,
+            mode: 0,
+            clicked_item: None,
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            !click.is_cancelled(),
+            "BedWars spectator click on external GUI window_id={wid} must NOT be cancelled"
+        );
+    }
+
+    // World chest (50), Ender chest (51), and player inventory (0) MUST STILL be cancelled for spectators!
+    for wid in [0_u8, 50, 51] {
+        let mut click = InventoryClickEvent {
+            uuid: spec,
+            window_id: wid,
+            slot: 0,
+            button: 0,
+            mode: 0,
+            clicked_item: None,
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            click.is_cancelled(),
+            "BedWars spectator click on window_id={wid} MUST still be cancelled"
+        );
+    }
+
+    pm.disable_all();
+}
+
+#[test]
+fn harden_p2_6_bedwars_join_guards_block_duels_queued_and_spectators() {
+    use a05777mc_plugin::{DuelsApi, ServiceRegistry};
+
+    struct QueueOnlyDuels {
+        queued_or_spectating: parking_lot::RwLock<std::collections::HashSet<Uuid>>,
+    }
+    impl DuelsApi for QueueOnlyDuels {
+        fn is_in_duel_or_queue(&self, uuid: Uuid) -> bool {
+            self.queued_or_spectating.read().contains(&uuid)
+        }
+        fn is_in_active_duel(&self, _uuid: Uuid) -> bool {
+            false
+        }
+        fn player_match_world(&self, _: Uuid) -> Option<String> {
+            None
+        }
+        fn live_counts(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn mode_live_counts(&self, _: &str) -> (usize, usize) {
+            (0, 0)
+        }
+        fn open_mode_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_kit_editor(&self, _: &dyn ServerHandle, _: Uuid, _: Option<&str>) -> bool {
+            false
+        }
+        fn enqueue_mode_default(
+            &self,
+            _: &dyn ServerHandle,
+            _: &ServiceRegistry,
+            _: Uuid,
+            _: &str,
+        ) -> bool {
+            false
+        }
+        fn start_party_duel(
+            &self,
+            _: &dyn ServerHandle,
+            _: &ServiceRegistry,
+            _: Uuid,
+            _: Vec<Uuid>,
+            _: Vec<Uuid>,
+            _: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn player_wins_and_streak(&self, _: Uuid) -> (u32, u32) {
+            (0, 0)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let cfg = test_arena_config("p26_duel_q");
+    seed_arena_world(&mock, &cfg);
+    bw.register_arena(cfg).unwrap();
+
+    let duels = Arc::new(QueueOnlyDuels {
+        queued_or_spectating: parking_lot::RwLock::new(std::collections::HashSet::new()),
+    });
+    pm.services()
+        .register(Arc::clone(&duels) as Arc<dyn DuelsApi>);
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    duels.queued_or_spectating.write().insert(alice);
+
+    assert!(
+        bw.join_arena(alice, "p26_duel_q").is_err(),
+        "Duels queued/spectating player must be blocked from join_arena"
+    );
+    assert!(
+        bw.join_mode(alice, BedwarsMode::Solo).is_err(),
+        "Duels queued/spectating player must be blocked from join_mode"
+    );
+    assert!(
+        bw.quick_join(alice).is_err(),
+        "Duels queued/spectating player must be blocked from quick_join"
+    );
+    assert!(
+        bw.join_by_prefix(alice, "p26").is_err(),
+        "Duels queued/spectating player must be blocked from join_by_prefix"
+    );
+
+    duels.queued_or_spectating.write().remove(&alice);
+    bw.join_arena(alice, "p26_duel_q")
+        .expect("player must join BedWars once no longer in Duels queue/spectate");
 
     pm.disable_all();
 }

@@ -27,7 +27,7 @@ use a05777mc_protocol::{
 use a05777mc_server::{RunningServer, ServerBuilder};
 use a05777mc_types::{
     offline_uuid, AnticheatConfig, BlockPos, BlockState, EntityId, GameMode, ItemStack, Location,
-    ServerConfig,
+    PlayerAbilities, ServerConfig,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -233,6 +233,7 @@ struct Vanilla1214ClientTracker {
     player_gamemodes: HashMap<Uuid, GameMode>,
     gamemode_events: Vec<(Uuid, GameMode)>,
     self_gamemode: Option<GameMode>,
+    self_abilities: Option<PlayerAbilities>,
     respawn_gamemodes: Vec<GameMode>,
     block_changes: HashMap<BlockPos, BlockState>,
     teleport_packets: Vec<(f64, f64, f64)>,
@@ -420,6 +421,9 @@ impl Vanilla1214ClientTracker {
                     self.self_gamemode = Some(gm);
                 }
             }
+            PlayClientbound::PlayerAbilities(abilities) => {
+                self.self_abilities = Some(*abilities);
+            }
             PlayClientbound::BlockChange {
                 location,
                 block_state,
@@ -537,12 +541,20 @@ fn prepare_test_configs(countdown_secs: u64) -> anyhow::Result<TestConfigs> {
     let repo = repo_root();
 
     let maps_lobby = repo.join("maps/bw_lobby");
+    let maps_bw_lobby = repo.join("maps/bedwars_lobby");
+    let maps_duels_lobby = repo.join("maps/duels_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
     let maps_invasion = repo.join("maps/arenas/invasion");
 
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = maps_bw_lobby.display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = maps_duels_lobby.display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -1588,7 +1600,7 @@ async fn issue1_1_21_4_two_players_bedwars_lifecycle_vec_delta_codec_and_zero_fp
         }
     }
 
-    // Confirm Final Kill + Match End + Bob entered Spectator inside arena!
+    // Confirm Final Kill + Match End + Bob entered Hypixel-style permanent Adventure spectator inside arena!
     if !game_ended.load(Ordering::SeqCst) {
         recv_until_tracking(
             &mut alice,
@@ -1607,30 +1619,33 @@ async fn issue1_1_21_4_two_players_bedwars_lifecycle_vec_delta_codec_and_zero_fp
         .await?;
     }
     assert!(game_ended.load(Ordering::SeqCst), "Phase D: game must end on Final Kill");
-    assert_eq!(
-        handle.get_player(bob_uuid).map(|p| p.gamemode),
-        Some(GameMode::Spectator),
-        "Phase D: eliminated Bob must enter Spectator before returning to bw_lobby"
-    );
-    // Also mark Bob invisible (as if carrying an Invisibility Potion at match end) to verify
-    // BedWars clears invisibility BEFORE transferring Bob back into `bw_lobby`!
-    handle.set_invisible(bob_uuid, true);
-    assert_eq!(
-        handle.get_player(bob_uuid).map(|p| p.invisible),
-        Some(true),
-        "Phase D precondition: Bob marked invisible before match-end lobby transfer"
-    );
 
-    // Snapshot tracker indices BEFORE match Ending finishes and returns players to `bw_lobby`,
-    // so we can inspect EVERY Respawn & PlayerInfoUpdate gamemode emitted for the return transfer!
+    // Drain Bob's & Alice's packets so `bob_tr.self_abilities` captures the permanent Adventure
+    // spectator flight abilities BEFORE match Ending finishes and returns players to `bedwars_lobby`.
     let _ = tokio::try_join!(
         collect_for_tracking(&mut alice, &mut alice_tr, Duration::from_millis(120), true),
         collect_for_tracking(&mut bob, &mut bob_tr, Duration::from_millis(120), true),
     )?;
+    assert_eq!(
+        handle.get_player(bob_uuid).map(|p| p.gamemode),
+        Some(GameMode::Adventure),
+        "Phase D: final-killed Bob must enter Hypixel-style Adventure spectator before returning to bedwars_lobby"
+    );
+    assert_eq!(
+        handle.get_player(bob_uuid).map(|p| p.invisible),
+        Some(true),
+        "Phase D: final-killed Bob must be invisible while spectating"
+    );
+    assert_eq!(
+        bob_tr.self_abilities.map(|a| a.allow_flying),
+        Some(true),
+        "Phase D: final-killed Bob must have allow_flying == true while spectating (abilities={:?})",
+        bob_tr.self_abilities
+    );
     let bob_respawns_before_return = bob_tr.respawn_gamemodes.len();
     let alice_gm_events_before_return = alice_tr.gamemode_events.len();
 
-    // Wait for 5s Ending countdown -> arena reset -> both Alice and Bob transferred back to `bw_lobby`!
+    // Wait for 5s Ending countdown -> arena reset -> both Alice and Bob transferred back to `bedwars_lobby` (0.5, 65.0, 12.5)!
     let (a_ret_pos, b_ret_pos) = tokio::try_join!(
         recv_until_tracking(
             &mut alice,
@@ -1639,7 +1654,7 @@ async fn issue1_1_21_4_two_players_bedwars_lifecycle_vec_delta_codec_and_zero_fp
             true,
             |d| match d.packet {
                 PlayClientbound::PlayerPositionAndLook { x, y, z, .. }
-                    if (y - 65.0).abs() < 1.5 && x.abs() < 4.0 && z.abs() < 4.0 =>
+                    if (y - 65.0).abs() < 1.5 && x.abs() < 4.0 && (z - 12.5).abs() < 4.0 =>
                 {
                     Some((x, y, z))
                 }
@@ -1653,7 +1668,7 @@ async fn issue1_1_21_4_two_players_bedwars_lifecycle_vec_delta_codec_and_zero_fp
             true,
             |d| match d.packet {
                 PlayClientbound::PlayerPositionAndLook { x, y, z, .. }
-                    if (y - 65.0).abs() < 1.5 && x.abs() < 4.0 && z.abs() < 4.0 =>
+                    if (y - 65.0).abs() < 1.5 && x.abs() < 4.0 && (z - 12.5).abs() < 4.0 =>
                 {
                     Some((x, y, z))
                 }
@@ -1669,8 +1684,8 @@ async fn issue1_1_21_4_two_players_bedwars_lifecycle_vec_delta_codec_and_zero_fp
     )?;
 
     assert!(arena_reset.load(Ordering::SeqCst), "Phase D: arena must reset");
-    assert_eq!(handle.player_world(alice_uuid).as_deref(), Some("bw_lobby"));
-    assert_eq!(handle.player_world(bob_uuid).as_deref(), Some("bw_lobby"));
+    assert_eq!(handle.player_world(alice_uuid).as_deref(), Some("bedwars_lobby"));
+    assert_eq!(handle.player_world(bob_uuid).as_deref(), Some("bedwars_lobby"));
 
     // Verify Bob arrived in `bw_lobby` strictly in Adventure mode (NEVER Spectator!) and visible (`invisible == false`)!
     assert_eq!(
@@ -1686,7 +1701,13 @@ async fn issue1_1_21_4_two_players_bedwars_lifecycle_vec_delta_codec_and_zero_fp
     assert_eq!(
         handle.get_player(bob_uuid).map(|p| p.invisible),
         Some(false),
-        "Phase D: Bob must not be invisible in bw_lobby"
+        "Phase D: Bob must not be invisible in bedwars_lobby"
+    );
+    assert_eq!(
+        bob_tr.self_abilities.map(|a| (a.allow_flying, a.flying)),
+        Some((false, false)),
+        "Phase D: Bob must have allow_flying==false and flying==false in bedwars_lobby (abilities={:?})",
+        bob_tr.self_abilities
     );
     let bob_return_respawns = &bob_tr.respawn_gamemodes[bob_respawns_before_return..];
     assert!(

@@ -1,4 +1,4 @@
-# a05777MC Duels Configuration (Classic & NoDebuff, 1v1 / 2v2)
+# a05777MC Duels Configuration (7 authentic 1.8.9 PvP modes, 1v1 / 2v2)
 # Default English path: config/duels.en.toml
 
 enabled = true
@@ -9,17 +9,18 @@ countdown_secs = 5
 max_match_secs = 600
 ending_secs = 4
 
-# Mode-specific timings (seconds)
+# Mode-specific settings
 classic_fire_duration_secs = 8
 pearl_cooldown_secs = 16
 challenge_timeout_secs = 60
+boxing_hits_to_win = 100
 
 # Pooled concurrent arena worlds
 warm_instances_per_map = 1
 max_instances_per_map = 8
 idle_reap_secs = 120
 
-# ELO rating parameters
+# Internal hidden rating parameters (never displayed to players)
 elo_k_factor = 32.0
 elo_initial = 1000
 elo_floor = 100
@@ -46,7 +47,7 @@ pitch = 0.0
 skin_username = "IKEv2"
 look_at_players = true
 hologram_title = "§6§lDUELS"
-hologram_subtitle = "§7Classic / NoDebuff"
+hologram_subtitle = "§77 PvP Modes • 1v1 / 2v2"
 
 [[arenas]]
 slug = "colosseum"
@@ -70,7 +71,7 @@ pitch = 0.0
 
 [arenas.spectator_spawn]
 x = 0.5
-y = 72.0
+y = 78.0
 z = 0.5
 yaw = 0.0
 pitch = 45.0
@@ -80,7 +81,7 @@ min_x = -21
 min_y = 64
 min_z = -21
 max_x = 21
-max_y = 76
+max_y = 82
 max_z = 21
 fire_min_y = 65
 fire_max_y = 70
@@ -107,7 +108,7 @@ pitch = 0.0
 
 [arenas.spectator_spawn]
 x = 0.5
-y = 72.0
+y = 78.0
 z = 0.5
 yaw = 0.0
 pitch = 45.0
@@ -117,7 +118,7 @@ min_x = -21
 min_y = 64
 min_z = -21
 max_x = 21
-max_y = 76
+max_y = 82
 max_z = 21
 fire_min_y = 65
 fire_max_y = 70
@@ -144,7 +145,7 @@ pitch = 0.0
 
 [arenas.spectator_spawn]
 x = 0.5
-y = 72.0
+y = 78.0
 z = 0.5
 yaw = 0.0
 pitch = 45.0
@@ -154,7 +155,81 @@ min_x = -21
 min_y = 64
 min_z = -21
 max_x = 21
-max_y = 76
+max_y = 82
+max_z = 21
+fire_min_y = 65
+fire_max_y = 70
+
+[[arenas]]
+slug = "oasis"
+display_name = "Oasis"
+template_dir = "maps/duels/oasis"
+void_y = 50.0
+
+[arenas.spawn_a]
+x = 0.5
+y = 65.0
+z = -16.5
+yaw = 0.0
+pitch = 0.0
+
+[arenas.spawn_b]
+x = 0.5
+y = 65.0
+z = 17.5
+yaw = 180.0
+pitch = 0.0
+
+[arenas.spectator_spawn]
+x = 0.5
+y = 78.0
+z = 0.5
+yaw = 0.0
+pitch = 45.0
+
+[arenas.bounds]
+min_x = -21
+min_y = 64
+min_z = -21
+max_x = 21
+max_y = 82
+max_z = 21
+fire_min_y = 65
+fire_max_y = 70
+
+[[arenas]]
+slug = "glacier"
+display_name = "Glacier"
+template_dir = "maps/duels/glacier"
+void_y = 50.0
+
+[arenas.spawn_a]
+x = 0.5
+y = 65.0
+z = -16.5
+yaw = 0.0
+pitch = 0.0
+
+[arenas.spawn_b]
+x = 0.5
+y = 65.0
+z = 17.5
+yaw = 180.0
+pitch = 0.0
+
+[arenas.spectator_spawn]
+x = 0.5
+y = 78.0
+z = 0.5
+yaw = 0.0
+pitch = 45.0
+
+[arenas.bounds]
+min_x = -21
+min_y = 64
+min_z = -21
+max_x = 21
+max_y = 82
 max_z = 21
 fire_min_y = 65
 fire_max_y = 70

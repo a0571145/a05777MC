@@ -6,6 +6,16 @@ use crate::runtime::DuelsRuntime;
 use a05777mc_plugin::{CommandContext, CommandHandler, CommandSender, CommandSpec};
 use std::sync::Arc;
 
+const ALL_MODE_KEYS: [&str; 7] = [
+    "classic",
+    "nodebuff",
+    "builduhc",
+    "boxing",
+    "bow",
+    "op",
+    "combo",
+];
+
 /// Command handler for `/duel` (`aliases: ["duels", "1v1"]`).
 pub struct DuelCommand {
     pub runtime: Arc<DuelsRuntime>,
@@ -13,11 +23,17 @@ pub struct DuelCommand {
 
 impl CommandHandler for DuelCommand {
     fn spec(&self) -> CommandSpec {
+        let lang = self.runtime.language();
         CommandSpec {
             name: "duel".to_string(),
             aliases: vec!["duels".to_string(), "1v1".to_string()],
-            description: "Classic & NoDebuff 1v1/2v2 Duels".to_string(),
-            usage: "/duel [queue|leave|accept|decline|stats|top|spectate|help|<player>]"
+            description: lang
+                .tr(
+                    "7模式 1v1/2v2 PvP 决斗竞技场与装备布局编辑器",
+                    "7-Mode 1v1/2v2 PvP Duels & Kit Layout Editor",
+                )
+                .to_string(),
+            usage: "/duel [queue|kit|leave|cancel|accept|decline|stats|top|spectate|help|<player>]"
                 .to_string(),
             permission: None,
         }
@@ -48,6 +64,22 @@ impl CommandHandler for DuelCommand {
             "help" | "?" => {
                 ctx.reply(i18n::format_help_message(lang));
             }
+            "kit" | "kits" | "layout" => {
+                let CommandSender::Player { uuid, .. } = &ctx.sender else {
+                    ctx.reply(i18n::err_console_only_stats(lang));
+                    return Ok(());
+                };
+                if let Some(mode_arg) = ctx.args.get(1) {
+                    let Some(mode) = DuelMode::parse(mode_arg) else {
+                        ctx.reply(i18n::err_unknown_mode(lang));
+                        return Ok(());
+                    };
+                    self.runtime
+                        .open_kit_editor_gui(ctx.server.as_ref(), *uuid, mode);
+                } else {
+                    self.runtime.open_kit_picker_gui(ctx.server.as_ref(), *uuid);
+                }
+            }
             "queue" | "q" => {
                 let CommandSender::Player { uuid, .. } = &ctx.sender else {
                     ctx.reply(i18n::err_console_only_stats(lang));
@@ -56,17 +88,13 @@ impl CommandHandler for DuelCommand {
                 let Some(mode_arg) = ctx.args.get(1) else {
                     ctx.reply(i18n::msg(
                         lang,
-                        "§e用法：/duel queue <classic|nodebuff> [1v1|2v2]",
-                        "§eUsage: /duel queue <classic|nodebuff> [1v1|2v2]",
+                        "§e用法：/duel queue <classic|nodebuff|builduhc|boxing|bow|op|combo> [1v1|2v2]",
+                        "§eUsage: /duel queue <classic|nodebuff|builduhc|boxing|bow|op|combo> [1v1|2v2]",
                     ));
                     return Ok(());
                 };
                 let Some(mode) = DuelMode::parse(mode_arg) else {
-                    ctx.reply(i18n::msg(
-                        lang,
-                        "§c未知模式，请使用 classic 或 nodebuff。",
-                        "§cUnknown mode. Use classic or nodebuff.",
-                    ));
+                    ctx.reply(i18n::err_unknown_mode(lang));
                     return Ok(());
                 };
                 let size = match ctx.args.get(2) {
@@ -90,7 +118,7 @@ impl CommandHandler for DuelCommand {
                     QueueKey::new(mode, size),
                 );
             }
-            "leave" | "l" | "quit" => {
+            "leave" | "l" | "quit" | "cancel" | "exit" | "unqueue" => {
                 let CommandSender::Player { uuid, .. } = &ctx.sender else {
                     ctx.reply(i18n::err_console_only_stats(lang));
                     return Ok(());
@@ -158,11 +186,7 @@ impl CommandHandler for DuelCommand {
                     Some(raw) => match DuelMode::parse(raw) {
                         Some(m) => m,
                         None => {
-                            ctx.reply(i18n::msg(
-                                lang,
-                                "§c未知模式，请使用 classic 或 nodebuff。",
-                                "§cUnknown mode. Use classic or nodebuff.",
-                            ));
+                            ctx.reply(i18n::err_unknown_mode(lang));
                             return Ok(());
                         }
                     },
@@ -188,7 +212,7 @@ impl CommandHandler for DuelCommand {
                     .spectate_player(ctx.server.as_ref(), &ctx.services, *uuid, target);
             }
             _ => {
-                // `/duel <player> [classic|nodebuff]` -> 1v1 challenge
+                // `/duel <player> [mode]` -> 1v1 challenge
                 let CommandSender::Player { uuid, .. } = &ctx.sender else {
                     ctx.reply(i18n::err_console_only_stats(lang));
                     return Ok(());
@@ -198,11 +222,7 @@ impl CommandHandler for DuelCommand {
                     Some(raw) => match DuelMode::parse(raw) {
                         Some(m) => m,
                         None => {
-                            ctx.reply(i18n::msg(
-                                lang,
-                                "§c未知模式，请使用 classic 或 nodebuff。",
-                                "§cUnknown mode. Use classic or nodebuff.",
-                            ));
+                            ctx.reply(i18n::err_unknown_mode(lang));
                             return Ok(());
                         }
                     },
@@ -231,7 +251,8 @@ impl CommandHandler for DuelCommand {
                     .map(|s| s.to_ascii_lowercase())
                     .unwrap_or_default();
                 for sub in [
-                    "queue", "leave", "accept", "decline", "stats", "top", "spectate", "help",
+                    "queue", "kit", "leave", "cancel", "accept", "decline", "stats", "top",
+                    "spectate", "help",
                 ] {
                     if sub.starts_with(&prefix) {
                         out.push(sub.to_string());
@@ -247,8 +268,8 @@ impl CommandHandler for DuelCommand {
                 let sub = ctx.args[0].to_ascii_lowercase();
                 let prefix = ctx.args[1].to_ascii_lowercase();
                 match sub.as_str() {
-                    "queue" | "q" | "top" => {
-                        for m in ["classic", "nodebuff"] {
+                    "queue" | "q" | "top" | "kit" | "kits" | "layout" => {
+                        for m in ALL_MODE_KEYS {
                             if m.starts_with(&prefix) {
                                 out.push(m.to_string());
                             }
@@ -262,7 +283,7 @@ impl CommandHandler for DuelCommand {
                         }
                     }
                     _ => {
-                        for m in ["classic", "nodebuff"] {
+                        for m in ALL_MODE_KEYS {
                             if m.starts_with(&prefix) {
                                 out.push(m.to_string());
                             }

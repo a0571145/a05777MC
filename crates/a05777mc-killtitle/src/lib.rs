@@ -930,11 +930,10 @@ impl Plugin for KillTitlePlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "a05777mc-killtitle".to_string(),
-            name: "击杀称号".to_string(),
+            name: "KillTitle".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "根据玩家累计击杀自动晋升聊天与列表称号（新兵/悍将/精锐/战神）"
-                .to_string(),
+            description: "Automatic chat and tablist kill-milestone titles".to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
         }

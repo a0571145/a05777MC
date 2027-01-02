@@ -28,11 +28,12 @@ use a05777mc_plugin::{
 };
 use a05777mc_protocol::{
     block_state_needs_neighbor_state_1_13, encode_empty_void_chunk_packet,
-    encode_update_light_for_dimension, is_stateless_play_clientbound, preframe_stateless_broadcast,
-    preframe_stateless_packets_into, translate_chunk_data_with_block_entities,
-    try_preframe_packet, BlockChangeRecord, ChatPosition, EntityMetadata, PlayClientbound,
-    PlayerListAction, PlayerListAddEntry, ProtocolVersion, ScoreboardObjectiveMode, TeamMode,
-    TitleAction, UpdateScoreAction, VersionTranslator, WireBlockEntity, NO_PACKET_ID,
+    encode_update_light_for_dimension, entity_flags, is_stateless_play_clientbound,
+    preframe_stateless_broadcast, preframe_stateless_packets_into,
+    translate_chunk_data_with_block_entities, try_preframe_packet, BlockChangeRecord, ChatPosition,
+    EntityMetadata, PlayClientbound, PlayerListAction, PlayerListAddEntry, ProtocolVersion,
+    ScoreboardObjectiveMode, TeamMode, TitleAction, UpdateScoreAction, VersionTranslator,
+    WireBlockEntity, NO_PACKET_ID,
 };
 use a05777mc_types::{
     BlockPos, BlockState, ChatComponent, ChunkPos, Dimension, EntityId, GameMode, GameProfile,
@@ -55,6 +56,33 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+/// Returns `true` for true `Spectator` players, invulnerable players, or soft spectators
+/// (`GameMode::Adventure` + `allow_flying` + `invisible`, e.g. eliminated BedWars/Duels
+/// spectators and Replay viewers) that must not interfere with gameplay blocks, projectiles,
+/// splash potions, or fire/lava.
+///
+/// Regular invisible fighters (`GameMode::Survival`, `allow_flying == false`) return `false`
+/// so they remain 100% hittable in PvP.
+#[inline]
+pub(crate) fn is_soft_spectator(
+    gamemode: GameMode,
+    abilities: PlayerAbilities,
+    invisible: bool,
+) -> bool {
+    gamemode == GameMode::Spectator
+        || abilities.invulnerable
+        || (gamemode == GameMode::Adventure && abilities.allow_flying && invisible)
+}
+
+/// Per-viewer tracking metadata for a spawned fake-player NPC (including its optional Replay
+/// nametag ArmorStand entity ID so every despawn path cleans up both entities together).
+#[derive(Clone, Debug)]
+pub(crate) struct TrackedNpcInfo {
+    pub(crate) uuid: Uuid,
+    pub(crate) name: String,
+    pub(crate) nametag_entity_id: Option<EntityId>,
+}
 
 /// Outbound packet queue capacity per player connection.
 const PLAYER_OUTBOUND_CAPACITY: usize = 2048;
@@ -781,6 +809,9 @@ pub struct ConnectedPlayer {
     pub fall_start_y: Mutex<Option<f64>>,
     pub fall_distance: Mutex<f64>,
     pub hurt_state: Mutex<HurtFrameState>,
+    pub max_no_damage_ticks: AtomicI32,
+    pub zero_damage_melee: AtomicBool,
+    pub armor_durability_damage: AtomicBool,
     pub absorption: Mutex<f32>,
     pub fire_ticks: AtomicI32,
     pub food_exhaustion: Mutex<f32>,
@@ -807,7 +838,7 @@ pub struct ConnectedPlayer {
     /// Strict lock order: ALWAYS lock `viewer.tracked_players` BEFORE `target.tracked_by` (leaf lock).
     pub(crate) tracked_by: Mutex<HashMap<Uuid, Arc<ConnectedPlayer>>>,
     pub(crate) tracked_world_entities: Mutex<HashSet<EntityId>>,
-    pub(crate) tracked_npcs: Mutex<HashMap<EntityId, (Uuid, String)>>,
+    pub(crate) tracked_npcs: Mutex<HashMap<EntityId, TrackedNpcInfo>>,
     pub(crate) move_sync_counter: AtomicU32,
     pub(crate) movement_dirty: AtomicBool,
     pub(crate) last_synced_move: Mutex<SyncedMoveState>,
@@ -895,6 +926,9 @@ impl ConnectedPlayer {
             fall_start_y: Mutex::new(None),
             fall_distance: Mutex::new(0.0),
             hurt_state: Mutex::new(HurtFrameState::default()),
+            max_no_damage_ticks: AtomicI32::new(20),
+            zero_damage_melee: AtomicBool::new(false),
+            armor_durability_damage: AtomicBool::new(false),
             absorption: Mutex::new(0.0),
             fire_ticks: AtomicI32::new(0),
             food_exhaustion: Mutex::new(0.0),
@@ -1085,6 +1119,12 @@ impl ConnectedPlayer {
     /// Resets hurt invulnerability frame state (`hurt_resistant_ticks = 0`, `last_damage = 0.0`).
     pub fn reset_hurt_frames(&self) {
         self.hurt_state.lock().reset();
+    }
+
+    /// Returns this player's clamped maximum hurt-resistance ticks (`0..=200`, default `20`).
+    #[inline]
+    pub fn max_no_damage_ticks(&self) -> i32 {
+        self.max_no_damage_ticks.load(Ordering::Relaxed).clamp(0, 200)
     }
 
     /// Returns `true` if the player is currently blocking with a sword.
@@ -1554,6 +1594,7 @@ pub struct ServerInner {
     pub config_path: PathBuf,
     pub worlds: Arc<WorldManager>,
     pub default_world_name: String,
+    pub extra_lobby_worlds: DashSet<String>,
     pub persist_disk: bool,
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) ops_persist_lock: Mutex<()>,
@@ -3302,6 +3343,27 @@ impl ServerInner {
         Self::send_packet_to_viewers(recipients, packet, low_priority);
     }
 
+    /// Sends `packet` to every viewer in `world` currently tracking `tracked_entity_id`
+    /// (used for auxiliary companion entities such as Replay NPC nametag ArmorStands).
+    fn broadcast_world_to_entity_trackers(
+        &self,
+        world: &str,
+        tracked_entity_id: EntityId,
+        packet: PlayClientbound,
+    ) {
+        let viewers = self.players_in_world(world);
+        if viewers.is_empty() {
+            return;
+        }
+        let recipients: Vec<Arc<ConnectedPlayer>> = viewers
+            .into_iter()
+            .filter(|viewer| viewer.is_tracking_world_entity(tracked_entity_id))
+            .collect();
+        if !recipients.is_empty() {
+            Self::send_packet_to_viewers(&recipients, packet, false);
+        }
+    }
+
     /// Broadcasts a packet to every online player in `world`, respecting per-viewer entity
     /// tracking and `hidden_players` for entity-targeted packets.
     pub fn broadcast_world(&self, world: &str, packet: PlayClientbound) {
@@ -3690,19 +3752,24 @@ impl ServerInner {
                     tracked_entities.remove(eid);
                 }
             }
+            let mut destroy_ids = Vec::with_capacity(stale_npc_ids.len() * 2);
             let mut removed_npc_uuids = Vec::with_capacity(stale_npc_ids.len());
             let mut removed_npc_names = Vec::with_capacity(stale_npc_ids.len());
             {
                 let mut tracked_npcs = viewer.tracked_npcs.lock();
                 for &eid in &stale_npc_ids {
-                    if let Some((npc_uuid, npc_name)) = tracked_npcs.remove(&eid) {
-                        removed_npc_uuids.push(npc_uuid);
-                        removed_npc_names.push(npc_name);
+                    destroy_ids.push(eid);
+                    if let Some(info) = tracked_npcs.remove(&eid) {
+                        if let Some(nametag_eid) = info.nametag_entity_id {
+                            destroy_ids.push(nametag_eid);
+                        }
+                        removed_npc_uuids.push(info.uuid);
+                        removed_npc_names.push(info.name);
                     }
                 }
             }
             viewer.send(PlayClientbound::DestroyEntities {
-                entity_ids: stale_npc_ids,
+                entity_ids: destroy_ids,
             });
             if !removed_npc_uuids.is_empty() {
                 self.cancel_legacy_npc_tab_removals(viewer, &removed_npc_uuids);
@@ -3738,7 +3805,11 @@ impl ServerInner {
                 for npc in &new_npcs {
                     tracked_npcs.insert(
                         npc.entity_id,
-                        (npc.profile.uuid, npc.profile.name.clone()),
+                        TrackedNpcInfo {
+                            uuid: npc.profile.uuid,
+                            name: npc.profile.name.clone(),
+                            nametag_entity_id: npc.nametag_entity_id,
+                        },
                     );
                 }
             }
@@ -4043,19 +4114,25 @@ impl ServerInner {
         };
 
         if !stale_ids.is_empty() {
+            let mut destroy_ids = stale_ids;
+            let mut extra_destroy_ids = Vec::new();
             let mut removed_npc_uuids = Vec::new();
             let mut removed_npc_names = Vec::new();
             {
                 let mut tracked_npcs = viewer.tracked_npcs.lock();
-                for &eid in &stale_ids {
-                    if let Some((npc_uuid, npc_name)) = tracked_npcs.remove(&eid) {
-                        removed_npc_uuids.push(npc_uuid);
-                        removed_npc_names.push(npc_name);
+                for &eid in &destroy_ids {
+                    if let Some(info) = tracked_npcs.remove(&eid) {
+                        if let Some(nametag_eid) = info.nametag_entity_id {
+                            extra_destroy_ids.push(nametag_eid);
+                        }
+                        removed_npc_uuids.push(info.uuid);
+                        removed_npc_names.push(info.name);
                     }
                 }
             }
+            destroy_ids.extend(extra_destroy_ids);
             viewer.send(PlayClientbound::DestroyEntities {
-                entity_ids: stale_ids,
+                entity_ids: destroy_ids,
             });
             if !removed_npc_uuids.is_empty() {
                 self.cancel_legacy_npc_tab_removals(viewer, &removed_npc_uuids);
@@ -4085,7 +4162,11 @@ impl ServerInner {
                 for npc in &new_npcs {
                     tracked_npcs.insert(
                         npc.entity_id,
-                        (npc.profile.uuid, npc.profile.name.clone()),
+                        TrackedNpcInfo {
+                            uuid: npc.profile.uuid,
+                            name: npc.profile.name.clone(),
+                            nametag_entity_id: npc.nametag_entity_id,
+                        },
                     );
                 }
             }
@@ -4237,9 +4318,12 @@ impl ServerInner {
             }
             let mut tracked_npcs = viewer.tracked_npcs.lock();
             for eid in remove_eids {
-                if let Some((npc_uuid, npc_name)) = tracked_npcs.remove(&eid) {
-                    removed_npc_uuids.push(npc_uuid);
-                    removed_npc_names.push(npc_name);
+                if let Some(info) = tracked_npcs.remove(&eid) {
+                    if let Some(nametag_eid) = info.nametag_entity_id {
+                        despawn_ids.push(nametag_eid);
+                    }
+                    removed_npc_uuids.push(info.uuid);
+                    removed_npc_names.push(info.name);
                 }
             }
         }
@@ -4280,9 +4364,10 @@ impl ServerInner {
             }
         }
         let old_entities: Vec<EntityId> = viewer.tracked_world_entities.lock().drain().collect();
-        let old_npcs: Vec<(EntityId, (Uuid, String))> =
+        let old_npcs: Vec<(EntityId, TrackedNpcInfo)> =
             viewer.tracked_npcs.lock().drain().collect();
-        let mut despawn_ids = Vec::with_capacity(old_players.len() + old_entities.len());
+        let mut despawn_ids =
+            Vec::with_capacity(old_players.len() + old_entities.len() + old_npcs.len());
         let mut removed_npc_uuids = Vec::new();
         let mut removed_npc_names = Vec::new();
 
@@ -4292,9 +4377,12 @@ impl ServerInner {
         for eid in old_entities {
             despawn_ids.push(eid);
         }
-        for (_, (npc_uuid, npc_name)) in old_npcs {
-            removed_npc_uuids.push(npc_uuid);
-            removed_npc_names.push(npc_name);
+        for (_, info) in old_npcs {
+            if let Some(nametag_eid) = info.nametag_entity_id {
+                despawn_ids.push(nametag_eid);
+            }
+            removed_npc_uuids.push(info.uuid);
+            removed_npc_names.push(info.name);
         }
         // Also cancel/clean any old-world NPC tab entries that may still be pending.
         for npc in self.npcs.iter() {
@@ -5037,7 +5125,8 @@ impl ServerInner {
         }
     }
 
-    /// Returns `true` when `world_name` is a lobby world where hunger exhaustion must never apply.
+    /// Returns `true` when `world_name` is a lobby world where hunger exhaustion and PvP
+    /// combat movement boundaries must never apply.
     #[inline]
     pub(crate) fn is_lobby_world(&self, world_name: &str) -> bool {
         self.config
@@ -5045,7 +5134,8 @@ impl ServerInner {
             .lobby_world
             .as_deref()
             .is_some_and(|lw| lw == world_name)
-            || world_name == "bw_lobby"
+            || matches!(world_name, "bw_lobby" | "bedwars_lobby" | "duels_lobby")
+            || self.extra_lobby_worlds.contains(world_name)
     }
 
     /// Accumulates vanilla 1.8.9 hunger exhaustion for `player` when opt-in `hunger_drain_enabled`
@@ -6216,8 +6306,9 @@ impl ServerInner {
 
         // Read-only i-frame peek before firing PlayerDamageEvent so spam clicks during i-frames
         // never trigger plugin side-effects, and Differential hits report their effective HP delta.
+        let max_no_dmg = player.max_no_damage_ticks();
         let (event_damage, prior_window_damage) =
-            match combat::peek_hurt_frames(&player.hurt_state.lock(), reduced, cause) {
+            match combat::peek_hurt_frames_with_max(&player.hurt_state.lock(), reduced, cause, max_no_dmg) {
                 HurtFrameDecision::Rejected => return HurtFrameDecision::Rejected,
                 HurtFrameDecision::Full { applied_damage } => (applied_damage, 0.0),
                 HurtFrameDecision::Differential { applied_damage } => {
@@ -6238,15 +6329,24 @@ impl ServerInner {
         }
 
         let decision = {
+            let max_ticks = player.max_no_damage_ticks();
+            let half = (max_ticks / 2) as u8;
             let mut hurt = player.hurt_state.lock();
-            let eval_amount = if hurt.hurt_resistant_ticks > 10 {
+            let eval_amount = if hurt.hurt_resistant_ticks > half {
                 dmg_ev.damage + prior_window_damage
             } else {
                 dmg_ev.damage
             };
-            combat::evaluate_hurt_frames(&mut hurt, eval_amount, cause)
+            combat::evaluate_hurt_frames_with_max(&mut hurt, eval_amount, cause, max_ticks)
         };
-        let _ = self.apply_post_event_damage_with_decision(&player, decision, attacker, cause);
+        let raw_armor_damage = if bypass_base_armor { None } else { Some(amount) };
+        let _ = self.apply_post_event_damage_with_decision_ex(
+            &player,
+            decision,
+            attacker,
+            cause,
+            raw_armor_damage,
+        );
         decision
     }
 
@@ -6259,8 +6359,107 @@ impl ServerInner {
         attacker: Option<Uuid>,
         cause: DamageCause,
     ) -> bool {
-        let decision = combat::evaluate_hurt_frames(&mut player.hurt_state.lock(), amount, cause);
-        self.apply_post_event_damage_with_decision(player, decision, attacker, cause)
+        let max_ticks = player.max_no_damage_ticks();
+        let decision =
+            combat::evaluate_hurt_frames_with_max(&mut player.hurt_state.lock(), amount, cause, max_ticks);
+        self.apply_post_event_damage_with_decision_ex(player, decision, attacker, cause, Some(amount))
+    }
+
+    /// Applies opt-in vanilla 1.8.9 armor durability wear to slots `5..=8` when
+    /// `player.armor_durability_damage` is enabled and non-`Void`/non-`Fall` combat damage lands.
+    pub(crate) fn apply_armor_durability_wear(
+        &self,
+        player: &ConnectedPlayer,
+        raw_damage: f32,
+        cause: DamageCause,
+        world_name: &str,
+        loc: Location,
+    ) {
+        if !player.armor_durability_damage.load(Ordering::Relaxed)
+            || !raw_damage.is_finite()
+            || raw_damage <= 0.0
+            || !matches!(
+                cause,
+                DamageCause::Melee
+                    | DamageCause::Projectile
+                    | DamageCause::Fire
+                    | DamageCause::Explosion
+            )
+        {
+            return;
+        }
+        let wear = ((raw_damage / 4.0).floor() as i16).max(1);
+        let changed_slots: Vec<(usize, Slot, bool)> = {
+            let mut st = player.state.write();
+            if !matches!(st.gamemode, GameMode::Survival | GameMode::Adventure) {
+                return;
+            }
+            let mut rng = rand::thread_rng();
+            let mut updates = Vec::new();
+            for slot_idx in 5..=8 {
+                let Some(mut item) = st.inventory.get_slot(slot_idx).clone() else {
+                    continue;
+                };
+                if item.is_empty() {
+                    continue;
+                }
+                let Some(max_dur) = combat::armor_max_durability(item.item_id) else {
+                    continue;
+                };
+                if combat::parse_item_nbt(&item)
+                    .is_some_and(|c| c.get_byte("Unbreakable").unwrap_or(0) != 0)
+                {
+                    continue;
+                }
+                let unb_lvl = combat::enchant_level(Some(&item), 34);
+                let loss = combat::roll_armor_durability_loss(wear, unb_lvl, &mut rng);
+                if loss <= 0 {
+                    continue;
+                }
+                item.damage = item.damage.saturating_add(loss);
+                if item.damage >= max_dur {
+                    st.inventory.set_slot(slot_idx, None);
+                    updates.push((slot_idx, None, true));
+                } else {
+                    st.inventory.set_slot(slot_idx, Some(item.clone()));
+                    updates.push((slot_idx, Some(item), false));
+                }
+            }
+            updates
+        };
+        if changed_slots.is_empty() {
+            return;
+        }
+        let uuid = player.profile.uuid;
+        let is_invisible = player.invisible.load(Ordering::Relaxed);
+        for (slot_idx, new_slot, broke) in changed_slots {
+            player.send(PlayClientbound::SetSlot {
+                window_id: 0,
+                slot: slot_idx as i16,
+                item: new_slot,
+            });
+            if broke {
+                if !is_invisible {
+                    let eq_slot = match slot_idx {
+                        8 => 1i16,
+                        7 => 2i16,
+                        6 => 3i16,
+                        5 => 4i16,
+                        _ => continue,
+                    };
+                    self.broadcast_world_except(
+                        world_name,
+                        uuid,
+                        PlayClientbound::EntityEquipment {
+                            entity_id: player.entity_id,
+                            slot: eq_slot,
+                            item: None,
+                        },
+                    );
+                }
+                self.play_sound_world(world_name, "random.break", loc, 0.8, 1.0);
+            }
+        }
     }
 
     /// Applies an already-evaluated [`HurtFrameDecision`] (`Full` or `Differential`), deducting
@@ -6269,12 +6468,26 @@ impl ServerInner {
     ///
     /// Returns `true` if the hit was lethal (or the victim was already dead), so callers such as
     /// Fire Aspect know not to apply post-hit effects after synchronous respawn clears `is_dead`.
+    #[allow(dead_code)]
     pub(crate) fn apply_post_event_damage_with_decision(
         &self,
         player: &Arc<ConnectedPlayer>,
         decision: HurtFrameDecision,
         attacker: Option<Uuid>,
         cause: DamageCause,
+    ) -> bool {
+        self.apply_post_event_damage_with_decision_ex(player, decision, attacker, cause, None)
+    }
+
+    /// Extended variant of [`apply_post_event_damage_with_decision`] that also applies opt-in
+    /// armor durability wear using pre-reduction `raw_armor_damage` when provided.
+    pub(crate) fn apply_post_event_damage_with_decision_ex(
+        &self,
+        player: &Arc<ConnectedPlayer>,
+        decision: HurtFrameDecision,
+        attacker: Option<Uuid>,
+        cause: DamageCause,
+        raw_armor_damage: Option<f32>,
     ) -> bool {
         let (applied_damage, play_hurt_fx) = match decision {
             HurtFrameDecision::Rejected => return false,
@@ -6349,6 +6562,10 @@ impl ServerInner {
             self.play_sound_world(&world_name, hurt_sound, loc, 1.0, pitch);
         }
 
+        if let Some(raw_dmg) = raw_armor_damage {
+            self.apply_armor_durability_wear(player, raw_dmg, cause, &world_name, loc);
+        }
+
         if new_health <= 0.0 {
             // Atomically claim death so concurrent lethal hits can never double-fire PlayerDeathEvent.
             if player.is_dead.swap(true, Ordering::AcqRel) {
@@ -6383,6 +6600,9 @@ impl ServerInner {
             *player.last_vy.lock() = 0.0;
             *player.regen_ticks.lock() = 0;
             player.hunger_drain_enabled.store(false, Ordering::Relaxed);
+            player.max_no_damage_ticks.store(20, Ordering::Relaxed);
+            player.zero_damage_melee.store(false, Ordering::Relaxed);
+            player.armor_durability_damage.store(false, Ordering::Relaxed);
             *player.food_exhaustion.lock() = 0.0;
             self.set_fire_ticks(uuid, 0);
 
@@ -6608,6 +6828,9 @@ impl ServerInner {
         player.reset_fall();
         *player.last_vy.lock() = 0.0;
         player.hunger_drain_enabled.store(false, Ordering::Relaxed);
+        player.max_no_damage_ticks.store(20, Ordering::Relaxed);
+        player.zero_damage_melee.store(false, Ordering::Relaxed);
+        player.armor_durability_damage.store(false, Ordering::Relaxed);
         *player.food_exhaustion.lock() = 0.0;
         let had_fire = player.fire_ticks.swap(0, Ordering::AcqRel) > 0;
         let had_active_use = player.active_item_use.lock().take().is_some();
@@ -6781,6 +7004,14 @@ impl ServerInner {
             self.clear_viewer_tracking(&player, &current_old_world, !client_clears_world);
 
             if will_respawn {
+                {
+                    let mut st = player.state.write();
+                    st.sneaking = false;
+                    st.sprinting = false;
+                }
+                self.anticheat.set_player_sneaking(uuid, false);
+                self.anticheat.set_player_sprinting(uuid, false);
+
                 let target_difficulty = target_world.difficulty();
                 let target_level_type = target_world.level_type().to_string();
                 if legacy_cross_world_dim_bounce {
@@ -6948,9 +7179,13 @@ impl ServerInner {
                 );
             }
 
-            // Refresh teleport grace right before sending PlayerPositionAndLook.
-            self.anticheat
-                .on_player_teleport(uuid, world_name, location);
+            // Only re-arm if the teleport armed above was prematurely consumed or expired;
+            // calling `on_player_teleport` unconditionally here sees `world_changed == false`
+            // and `dist_sq == 0`, clobbering the `max(20)` grace floor down to 10 ticks.
+            if !self.anticheat.has_pending_teleport(uuid) {
+                self.anticheat
+                    .on_player_teleport(uuid, world_name, location);
+            }
             player.send(PlayClientbound::PlayerPositionAndLook {
                 x: location.x,
                 y: location.y,
@@ -7573,10 +7808,14 @@ impl ServerHandle for ServerInner {
         if player.teleport_seq.load(Ordering::Acquire) != tp_seq {
             return Ok(());
         }
-        // Refresh teleport grace right before sending PlayerPositionAndLook so chunk loading
-        // duration does not drain the grace window.
-        self.anticheat
-            .on_player_teleport(uuid, &world_name, location);
+        // Only re-arm if a concurrent movement packet prematurely consumed or expired the
+        // teleport armed above; calling `on_player_teleport` unconditionally here sees
+        // `dist_sq == 0` and would clobber the long-distance `dist_sq > 64 -> max(20)` grace
+        // floor down to 10 ticks.
+        if !self.anticheat.has_pending_teleport(uuid) {
+            self.anticheat
+                .on_player_teleport(uuid, &world_name, location);
+        }
         if let Some(passenger_uuid) = self.get_passenger(uuid) {
             if let Some(passenger) = self.player(passenger_uuid) {
                 passenger.reset_fall();
@@ -7950,6 +8189,12 @@ impl ServerHandle for ServerInner {
         true
     }
 
+    fn register_lobby_world(&self, world: &str) {
+        if !world.is_empty() {
+            self.extra_lobby_worlds.insert(world.to_string());
+        }
+    }
+
     fn transfer_player_world(&self, uuid: Uuid, world_name: &str, location: Location) -> bool {
         self.transfer_player_world_internal(uuid, world_name, location, false)
     }
@@ -7968,8 +8213,12 @@ impl ServerHandle for ServerInner {
         let Some(w) = self.worlds.get_world(world) else {
             return false;
         };
-        if !state.is_air() && !a05777mc_world::block::is_liquid(state.block_id()) {
-            self.anticheat.record_recent_block_places(world, &[pos]);
+        if !state.is_air() {
+            if a05777mc_world::block::is_liquid(state.block_id()) {
+                self.anticheat.record_recent_liquid_places(world, &[pos]);
+            } else {
+                self.anticheat.record_recent_block_places(world, &[pos]);
+            }
         }
         let prev = w.set_block(pos, state);
         if should_record_block_break(prev, state) {
@@ -7995,18 +8244,24 @@ impl ServerHandle for ServerInner {
         let Some(w) = self.worlds.get_world(world) else {
             return 0;
         };
-        let placed_positions: Vec<BlockPos> = blocks
-            .iter()
-            .filter_map(|&(pos, state)| {
-                ((0..256).contains(&pos.y)
-                    && !state.is_air()
-                    && !a05777mc_world::block::is_liquid(state.block_id()))
-                .then_some(pos)
-            })
-            .collect();
+        let mut placed_positions: Vec<BlockPos> = Vec::new();
+        let mut liquid_positions: Vec<BlockPos> = Vec::new();
+        for &(pos, state) in blocks {
+            if (0..256).contains(&pos.y) && !state.is_air() {
+                if a05777mc_world::block::is_liquid(state.block_id()) {
+                    liquid_positions.push(pos);
+                } else {
+                    placed_positions.push(pos);
+                }
+            }
+        }
         if !placed_positions.is_empty() {
             self.anticheat
                 .record_recent_block_places(world, &placed_positions);
+        }
+        if !liquid_positions.is_empty() {
+            self.anticheat
+                .record_recent_liquid_places(world, &liquid_positions);
         }
         let applied = w.set_blocks_batch_with_prev(blocks);
         let mut by_chunk: HashMap<ChunkPos, Vec<BlockChangeRecord>> = HashMap::new();
@@ -8848,6 +9103,51 @@ impl ServerHandle for ServerInner {
 
     fn damage_player(&self, uuid: Uuid, amount: f32, attacker: Option<Uuid>, cause: DamageCause) {
         let _ = self.damage_player_checked(uuid, amount, attacker, cause);
+    }
+
+    fn set_player_max_no_damage_ticks(&self, uuid: Uuid, ticks: i32) {
+        let Some(player) = self.player(uuid) else {
+            return;
+        };
+        let clamped = ticks.clamp(0, 200);
+        player
+            .max_no_damage_ticks
+            .store(clamped, Ordering::Relaxed);
+        let mut hurt = player.hurt_state.lock();
+        hurt.hurt_resistant_ticks = hurt.hurt_resistant_ticks.min(clamped as u8);
+    }
+
+    fn set_player_zero_damage_melee(&self, uuid: Uuid, enabled: bool) {
+        let Some(player) = self.player(uuid) else {
+            return;
+        };
+        player.zero_damage_melee.store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_player_armor_durability_damage(&self, uuid: Uuid, enabled: bool) {
+        let Some(player) = self.player(uuid) else {
+            return;
+        };
+        player
+            .armor_durability_damage
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_player_flight(&self, uuid: Uuid, allow_flight: bool, flying: bool) {
+        let Some(player) = self.player(uuid) else {
+            return;
+        };
+        let effective_flying = allow_flight && flying;
+        let abilities = {
+            let mut st = player.state.write();
+            st.abilities.allow_flying = allow_flight;
+            st.abilities.flying = effective_flying;
+            st.abilities
+        };
+        player.reset_fall();
+        self.anticheat
+            .set_player_flight(uuid, allow_flight, effective_flying);
+        player.send(PlayClientbound::PlayerAbilities(abilities));
     }
 
     fn apply_velocity(&self, uuid: Uuid, vx: f64, vy: f64, vz: f64) {
@@ -9889,7 +10189,9 @@ impl ServerHandle for ServerInner {
 
     fn spawn_npc(&self, spec: NpcSpec) -> EntityId {
         let entity_id = self.allocate_entity_id();
-        let entry = NpcEntry::new(entity_id, spec);
+        let nametag_entity_id =
+            NpcEntry::needs_replay_nametag(&spec).then(|| self.allocate_entity_id());
+        let entry = NpcEntry::with_nametag(entity_id, nametag_entity_id, spec);
         let world = entry.spec.world.clone();
         let entry_loc = entry.spec.location;
         let chunk = entry_loc.chunk_pos();
@@ -9912,10 +10214,14 @@ impl ServerHandle for ServerInner {
                 && npc_within_track_radius(viewer_loc, entry_loc, false)
                 && player.tracked_world_entities.lock().insert(entity_id)
             {
-                player
-                    .tracked_npcs
-                    .lock()
-                    .insert(entity_id, (npc_uuid, npc_name.clone()));
+                player.tracked_npcs.lock().insert(
+                    entity_id,
+                    TrackedNpcInfo {
+                        uuid: npc_uuid,
+                        name: npc_name.clone(),
+                        nametag_entity_id,
+                    },
+                );
                 for pkt in &packets {
                     player.send(pkt.clone());
                 }
@@ -9934,6 +10240,7 @@ impl ServerHandle for ServerInner {
         let Some((_, entry)) = self.npcs.remove(&entity_id) else {
             return;
         };
+        let destroy_ids = entry.entity_ids();
         let world = entry.spec.world;
         let uuid = entry.profile.uuid;
         let npc_name = entry.profile.name;
@@ -9944,7 +10251,7 @@ impl ServerHandle for ServerInner {
             self.cancel_legacy_npc_tab_removals(&player, &[uuid]);
             if was_tracked || had_npc {
                 player.send(PlayClientbound::DestroyEntities {
-                    entity_ids: vec![entity_id],
+                    entity_ids: destroy_ids.clone(),
                 });
                 player.send(PlayClientbound::PlayerListItem(
                     PlayerListAction::RemovePlayer(vec![uuid]),
@@ -9988,6 +10295,176 @@ impl ServerHandle for ServerInner {
                     head_yaw: yaw_b,
                 },
             );
+        }
+    }
+
+    fn move_npc(&self, entity_id: EntityId, location: Location) {
+        let (world, yaw_b, pitch_b, nametag_tp_pkt, npc_sync) = {
+            let Some(mut entry) = self.npcs.get_mut(&entity_id) else {
+                return;
+            };
+            let prev_chunk = entry.spec.location.chunk_pos();
+            entry.spec.location = location;
+            let yaw_b = location.yaw_byte();
+            let pitch_b = location.pitch_byte();
+            entry.last_yaw_byte = yaw_b;
+            entry.last_pitch_byte = pitch_b;
+            let nametag_tp_pkt = entry.nametag_teleport_packet();
+            let new_chunk = location.chunk_pos();
+            let sync_info = if prev_chunk != new_chunk {
+                Some((
+                    entry.profile.uuid,
+                    entry.profile.name.clone(),
+                    entry.nametag_entity_id,
+                    entry.entity_ids(),
+                    entry.spawn_packets(),
+                ))
+            } else {
+                None
+            };
+            (
+                entry.spec.world.clone(),
+                yaw_b,
+                pitch_b,
+                nametag_tp_pkt,
+                sync_info,
+            )
+        };
+        if let Some((npc_uuid, npc_name, nametag_entity_id, destroy_ids, spawn_pkts)) = npc_sync {
+            let new_chunk = location.chunk_pos();
+            let world_arc = self.worlds.get_world(&world);
+            for viewer in self.players_in_world(&world) {
+                let _track_guard = viewer.entity_track_lock.lock();
+                if *viewer.world.read() != world {
+                    continue;
+                }
+                let (has_chunk, viewer_loc) = {
+                    let st = viewer.state.read();
+                    (st.loaded_chunks.contains(&new_chunk), st.location)
+                };
+                if has_chunk && npc_within_track_radius(viewer_loc, location, false) {
+                    if viewer.tracked_world_entities.lock().insert(entity_id) {
+                        viewer.tracked_npcs.lock().insert(
+                            entity_id,
+                            TrackedNpcInfo {
+                                uuid: npc_uuid,
+                                name: npc_name.clone(),
+                                nametag_entity_id,
+                            },
+                        );
+                        for pkt in &spawn_pkts {
+                            viewer.send(pkt.clone());
+                        }
+                        self.send_npc_team_add(&viewer, vec![npc_name.clone()]);
+                        if viewer.protocol_version < 761 {
+                            let seen = is_npc_in_legacy_skin_view(
+                                viewer_loc,
+                                location,
+                                world_arc.as_deref(),
+                            );
+                            self.schedule_legacy_npc_tab_removals_checked(
+                                &viewer,
+                                &[(npc_uuid, seen)],
+                            );
+                        }
+                    }
+                } else if !has_chunk {
+                    let was_tracked = viewer.tracked_world_entities.lock().remove(&entity_id);
+                    let had_npc = viewer.tracked_npcs.lock().remove(&entity_id).is_some();
+                    self.cancel_legacy_npc_tab_removals(&viewer, &[npc_uuid]);
+                    if was_tracked || had_npc {
+                        viewer.send(PlayClientbound::DestroyEntities {
+                            entity_ids: destroy_ids.clone(),
+                        });
+                        viewer.send(PlayClientbound::PlayerListItem(
+                            PlayerListAction::RemovePlayer(vec![npc_uuid]),
+                        ));
+                        self.send_npc_team_remove(&viewer, &npc_name);
+                    }
+                }
+            }
+        }
+        let (fx, fy, fz) = location.fixed_point_xyz();
+        self.broadcast_world(
+            &world,
+            PlayClientbound::EntityTeleport {
+                entity_id,
+                x: fx,
+                y: fy,
+                z: fz,
+                yaw: yaw_b,
+                pitch: pitch_b,
+                on_ground: location.on_ground,
+            },
+        );
+        self.broadcast_world(
+            &world,
+            PlayClientbound::EntityHeadLook {
+                entity_id,
+                head_yaw: yaw_b,
+            },
+        );
+        if let Some(pkt) = nametag_tp_pkt {
+            self.broadcast_world_to_entity_trackers(&world, entity_id, pkt);
+        }
+    }
+
+    fn set_npc_equipment(&self, entity_id: EntityId, slot: i16, item: Slot) {
+        if !(0..=4).contains(&slot) {
+            return;
+        }
+        let item = item.filter(|s| !s.is_empty());
+        let world = {
+            let Some(mut entry) = self.npcs.get_mut(&entity_id) else {
+                return;
+            };
+            entry.equipment[slot as usize] = item.clone();
+            entry.spec.world.clone()
+        };
+        self.broadcast_world(
+            &world,
+            PlayClientbound::EntityEquipment {
+                entity_id,
+                slot,
+                item,
+            },
+        );
+    }
+
+    fn set_npc_flags(&self, entity_id: EntityId, flags: u8) {
+        let (world, nametag_meta_pkt, nametag_tp_pkt) = {
+            let Some(mut entry) = self.npcs.get_mut(&entity_id) else {
+                return;
+            };
+            let prev_flags = entry.entity_flags;
+            entry.entity_flags = flags;
+            let meta_pkt = entry.nametag_entity_id.map(|nametag_eid| {
+                PlayClientbound::EntityMetadata {
+                    entity_id: nametag_eid,
+                    metadata: entry.nametag_metadata(),
+                }
+            });
+            let crouch_changed = ((prev_flags ^ flags) & entity_flags::CROUCHED) != 0;
+            let tp_pkt = if crouch_changed {
+                entry.nametag_teleport_packet()
+            } else {
+                None
+            };
+            (entry.spec.world.clone(), meta_pkt, tp_pkt)
+        };
+        let metadata = EntityMetadata::new().with_entity_flags(flags);
+        self.broadcast_world(
+            &world,
+            PlayClientbound::EntityMetadata {
+                entity_id,
+                metadata,
+            },
+        );
+        if let Some(pkt) = nametag_meta_pkt {
+            self.broadcast_world_to_entity_trackers(&world, entity_id, pkt);
+        }
+        if let Some(pkt) = nametag_tp_pkt {
+            self.broadcast_world_to_entity_trackers(&world, entity_id, pkt);
         }
     }
 
@@ -10128,6 +10605,7 @@ impl ServerHandle for ServerInner {
 
     fn despawn_entity(&self, _world: &str, entity_id: EntityId) {
         if let Some((_, npc)) = self.npcs.remove(&entity_id) {
+            let destroy_ids = npc.entity_ids();
             for player in self.players_in_world(&npc.spec.world) {
                 let _track_guard = player.entity_track_lock.lock();
                 let was_tracked = player.tracked_world_entities.lock().remove(&entity_id);
@@ -10135,7 +10613,7 @@ impl ServerHandle for ServerInner {
                 self.cancel_legacy_npc_tab_removals(&player, &[npc.profile.uuid]);
                 if was_tracked || had_npc {
                     player.send(PlayClientbound::DestroyEntities {
-                        entity_ids: vec![entity_id],
+                        entity_ids: destroy_ids.clone(),
                     });
                     player.send(PlayClientbound::PlayerListItem(
                         PlayerListAction::RemovePlayer(vec![npc.profile.uuid]),
@@ -10454,6 +10932,16 @@ impl ServerHandle for ServerInner {
 
     fn send_entity_status(&self, world: &str, entity_id: EntityId, status: i8) {
         self.broadcast_world(world, PlayClientbound::EntityStatus { entity_id, status });
+    }
+
+    fn send_entity_animation(&self, world: &str, entity_id: EntityId, animation: u8) {
+        self.broadcast_world(
+            world,
+            PlayClientbound::Animation {
+                entity_id,
+                animation,
+            },
+        );
     }
 
     fn get_entity_location(&self, world: &str, entity_id: EntityId) -> Option<Location> {
@@ -10974,6 +11462,7 @@ impl ServerBuilder {
             config_path: self.config_path,
             worlds,
             default_world_name,
+            extra_lobby_worlds: DashSet::new(),
             persist_disk: self.persist_disk,
             data_dir,
             ops_persist_lock: Mutex::new(()),
@@ -11054,7 +11543,7 @@ impl ServerBuilder {
             stopped_rx,
         });
 
-        commands::register_builtin_commands(&inner);
+        commands::register_builtin_commands_pre_plugins(&inner);
 
         let mut pm_guard = inner.plugin_manager.lock();
         if let Some(pm) = pm_guard.as_mut() {
@@ -11065,6 +11554,8 @@ impl ServerBuilder {
             )?;
         }
         drop(pm_guard);
+
+        commands::register_builtin_tell_if_absent(&inner);
 
         Ok(Server { inner })
     }
@@ -11675,7 +12166,6 @@ fn flush_dirty_player_movements_with_snapshot(
     } else {
         (false, Vec::new())
     };
-    let lobby_world = server.config.world.lobby_world.as_deref();
     let cur_tick = server.current_tick();
     let has_hidden = !server.hidden_players.is_empty();
 
@@ -11747,7 +12237,7 @@ fn flush_dirty_player_movements_with_snapshot(
                 let st = player.state.read();
                 let allowed = ac_enabled
                     && pvp_enabled
-                    && lobby_world.is_none_or(|lw| lw != w.as_str())
+                    && !server.is_lobby_world(w.as_str())
                     && (disabled_worlds.is_empty()
                         || !disabled_worlds
                             .iter()
@@ -12214,10 +12704,11 @@ fn tick_player_vitals_with_snapshot(
                     if reduced.is_finite()
                         && reduced > 0.0
                         && !matches!(
-                            combat::peek_hurt_frames(
+                            combat::peek_hurt_frames_with_max(
                                 &player.hurt_state.lock(),
                                 reduced,
                                 DamageCause::Custom,
+                                player.max_no_damage_ticks(),
                             ),
                             HurtFrameDecision::Rejected
                         )
@@ -12235,10 +12726,11 @@ fn tick_player_vitals_with_snapshot(
                             && dmg_ev.damage > 0.0
                             && !player.is_dead.load(Ordering::Acquire)
                         {
-                            let decision = combat::evaluate_hurt_frames(
+                            let decision = combat::evaluate_hurt_frames_with_max(
                                 &mut player.hurt_state.lock(),
                                 dmg_ev.damage,
                                 DamageCause::Custom,
+                                player.max_no_damage_ticks(),
                             );
                             if let HurtFrameDecision::Full { applied_damage }
                             | HurtFrameDecision::Differential { applied_damage } = decision
@@ -12331,101 +12823,123 @@ fn tick_player_vitals_with_snapshot(
             continue;
         }
 
-        // 2b. Fire / Water / Burning tick (extinguish in water/Creative/Spectator, ignite in fire
-        //     blocks, burn damage every 20 ticks respecting Fire Resistance & Fire Protection EPF).
+        // 2b. Fire / Water / Lava / Burning tick (extinguish in water/Creative/Spectator, ignite in
+        //     fire or lava blocks, lava contact damage every 10 ticks, burn damage every 20 ticks
+        //     respecting Fire Resistance & Fire Protection EPF).
         {
             let world_name = player.world.read().clone();
-            let (gamemode, invulnerable, loc) = {
+            let invisible = player.invisible.load(Ordering::Relaxed);
+            let (gamemode, abilities, loc) = {
                 let st = player.state.read();
-                (st.gamemode, st.abilities.invulnerable, st.location)
+                (st.gamemode, st.abilities, st.location)
             };
-            let (in_water, in_fire) = server
-                .worlds
-                .get_world(&world_name)
-                .map(|w| {
-                    if !loc.x.is_finite() || !loc.y.is_finite() || !loc.z.is_finite() {
-                        return (false, false);
-                    }
-                    let min_bx = (loc.x - 0.29).floor() as i32;
-                    let max_bx = (loc.x + 0.29).floor() as i32;
-                    let min_bz = (loc.z - 0.29).floor() as i32;
-                    let max_bz = (loc.z + 0.29).floor() as i32;
-                    let feet_y = (loc.y + 0.05).floor() as i32;
-                    let body_y = (loc.y + 1.0).floor() as i32;
-                    let mut water = false;
-                    let mut fire = false;
-                    for bx in min_bx..=max_bx {
-                        for bz in min_bz..=max_bz {
-                            for by in [feet_y, body_y] {
-                                if !(0..256).contains(&by) {
-                                    continue;
-                                }
-                                let bid = w
-                                    .get_block_if_loaded_or_empty(BlockPos::new(bx, by, bz))
-                                    .map_or(a05777mc_world::block::AIR, |s| s.block_id());
-                                if matches!(
-                                    bid,
-                                    a05777mc_world::block::FLOWING_WATER
-                                        | a05777mc_world::block::WATER
-                                ) {
-                                    water = true;
-                                } else if bid == a05777mc_world::block::FIRE {
-                                    fire = true;
-                                }
-                                if water && fire {
-                                    return (true, true);
-                                }
-                            }
-                        }
-                    }
-                    (water, fire)
-                })
-                .unwrap_or((false, false));
-
-            if in_water
-                || matches!(gamemode, GameMode::Creative | GameMode::Spectator)
-                || invulnerable
-            {
+            if gamemode == GameMode::Creative || is_soft_spectator(gamemode, abilities, invisible) {
                 if player.fire_ticks.load(Ordering::Relaxed) > 0 {
                     server.set_fire_ticks(uuid, 0);
                 }
             } else {
-                if in_fire {
-                    if player.fire_ticks.load(Ordering::Relaxed) < 160 {
-                        server.set_fire_ticks(uuid, 160);
+                let (in_water, in_fire, in_lava) = server
+                    .worlds
+                    .get_world(&world_name)
+                    .map(|w| {
+                        if !loc.x.is_finite() || !loc.y.is_finite() || !loc.z.is_finite() {
+                            return (false, false, false);
+                        }
+                        let min_bx = (loc.x - 0.29).floor() as i32;
+                        let max_bx = (loc.x + 0.29).floor() as i32;
+                        let min_bz = (loc.z - 0.29).floor() as i32;
+                        let max_bz = (loc.z + 0.29).floor() as i32;
+                        let feet_y = (loc.y + 0.05).floor() as i32;
+                        let body_y = (loc.y + 1.0).floor() as i32;
+                        let mut water = false;
+                        let mut fire = false;
+                        let mut lava = false;
+                        for bx in min_bx..=max_bx {
+                            for bz in min_bz..=max_bz {
+                                for by in [feet_y, body_y] {
+                                    if !(0..256).contains(&by) {
+                                        continue;
+                                    }
+                                    let bid = w
+                                        .get_block_if_loaded_or_empty(BlockPos::new(bx, by, bz))
+                                        .map_or(a05777mc_world::block::AIR, |s| s.block_id());
+                                    if matches!(
+                                        bid,
+                                        a05777mc_world::block::FLOWING_WATER
+                                            | a05777mc_world::block::WATER
+                                    ) {
+                                        water = true;
+                                    } else if bid == a05777mc_world::block::FIRE {
+                                        fire = true;
+                                    } else if matches!(
+                                        bid,
+                                        a05777mc_world::block::FLOWING_LAVA
+                                            | a05777mc_world::block::LAVA
+                                    ) {
+                                        lava = true;
+                                    }
+                                    if water && fire && lava {
+                                        return (true, true, true);
+                                    }
+                                }
+                            }
+                        }
+                        (water, fire, lava)
+                    })
+                    .unwrap_or((false, false, false));
+
+                if in_lava {
+                    if player.fire_ticks.load(Ordering::Relaxed) < 300 {
+                        server.set_fire_ticks(uuid, 300);
                     }
                     if tick_count.is_multiple_of(10)
                         && player.effect_amplifier(12, tick_count).is_none()
                     {
-                        server.damage_player(uuid, 1.0, None, DamageCause::Fire);
+                        server.damage_player(uuid, 4.0, None, DamageCause::Fire);
                     }
                 }
-                if !player.is_dead.load(Ordering::Acquire) {
-                    let prev_fire = player.fire_ticks.load(Ordering::Relaxed);
-                    if prev_fire > 0 {
-                        let next_fire = prev_fire - 1;
-                        player.fire_ticks.store(next_fire, Ordering::Release);
-                        if next_fire == 0 {
-                            server.broadcast_world(
-                                &world_name,
-                                PlayClientbound::EntityMetadata {
-                                    entity_id: player.entity_id,
-                                    metadata: player.current_metadata(),
-                                },
-                            );
-                        } else if next_fire % 20 == 0
+                if in_water {
+                    if player.fire_ticks.load(Ordering::Relaxed) > 0 {
+                        server.set_fire_ticks(uuid, 0);
+                    }
+                } else {
+                    if in_fire && !player.is_dead.load(Ordering::Acquire) {
+                        if player.fire_ticks.load(Ordering::Relaxed) < 160 {
+                            server.set_fire_ticks(uuid, 160);
+                        }
+                        if tick_count.is_multiple_of(10)
                             && player.effect_amplifier(12, tick_count).is_none()
                         {
-                            // Authentic 1.8.9 `DamageSource.onFire`: bypasses base armor points
-                            // while still respecting Fire Resistance (12), Fire Prot / Prot EPF,
-                            // and Resistance (11).
-                            let _ = server.damage_player_internal(
-                                uuid,
-                                1.0,
-                                None,
-                                DamageCause::Fire,
-                                true,
-                            );
+                            server.damage_player(uuid, 1.0, None, DamageCause::Fire);
+                        }
+                    }
+                    if !player.is_dead.load(Ordering::Acquire) {
+                        let prev_fire = player.fire_ticks.load(Ordering::Relaxed);
+                        if prev_fire > 0 {
+                            let next_fire = prev_fire - 1;
+                            player.fire_ticks.store(next_fire, Ordering::Release);
+                            if next_fire == 0 {
+                                server.broadcast_world(
+                                    &world_name,
+                                    PlayClientbound::EntityMetadata {
+                                        entity_id: player.entity_id,
+                                        metadata: player.current_metadata(),
+                                    },
+                                );
+                            } else if next_fire % 20 == 0
+                                && player.effect_amplifier(12, tick_count).is_none()
+                            {
+                                // Authentic 1.8.9 `DamageSource.onFire`: bypasses base armor points
+                                // while still respecting Fire Resistance (12), Fire Prot / Prot EPF,
+                                // and Resistance (11).
+                                let _ = server.damage_player_internal(
+                                    uuid,
+                                    1.0,
+                                    None,
+                                    DamageCause::Fire,
+                                    true,
+                                );
+                            }
                         }
                     }
                 }
@@ -12711,6 +13225,7 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
     arrow_ids.sort_by_key(|e| e.0);
 
     let pvp_enabled = server.runtime_config.read().world.pvp;
+    let has_hidden = !server.hidden_players.is_empty();
     let mut targets: Vec<(&Arc<ConnectedPlayer>, String, Location)> = Vec::new();
     if pvp_enabled {
         targets.reserve(players.len());
@@ -12718,8 +13233,9 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
             if p.is_dead.load(Ordering::Acquire) {
                 continue;
             }
+            let invisible = p.invisible.load(Ordering::Relaxed);
             let st = p.state.read();
-            if st.gamemode == GameMode::Spectator || st.abilities.invulnerable {
+            if is_soft_spectator(st.gamemode, st.abilities, invisible) {
                 continue;
             }
             let loc = st.location;
@@ -12752,6 +13268,7 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
             is_crit: bool,
             power_level: u8,
             punch_level: u8,
+            flame: bool,
         },
         HitBlock {
             world_name: String,
@@ -12874,6 +13391,13 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
                                 if victim.is_dead.load(Ordering::Acquire) {
                                     continue;
                                 }
+                                if has_hidden
+                                    && server
+                                        .hidden_players
+                                        .contains(&(local_arrow.shooter_uuid, victim.profile.uuid))
+                                {
+                                    continue;
+                                }
                                 if cx >= vloc.x - 0.6
                                     && cx <= vloc.x + 0.6
                                     && cy >= vloc.y - 0.3
@@ -12895,6 +13419,7 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
                                         is_crit: local_arrow.is_crit,
                                         power_level: local_arrow.power_level,
                                         punch_level: local_arrow.punch_level,
+                                        flame: local_arrow.flame,
                                     });
                                     break 'substeps;
                                 }
@@ -12964,6 +13489,7 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
                 is_crit,
                 power_level,
                 punch_level,
+                flame,
             } => {
                 if server.arrows.remove(&eid).is_some() {
                     server.broadcast_despawn_world_entities(&world_name, &[eid]);
@@ -13004,6 +13530,14 @@ fn tick_arrows_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<Connected
                     }
                 }
                 if !matches!(decision, HurtFrameDecision::Rejected) {
+                    if flame
+                        && !victim.is_dead.load(Ordering::Acquire)
+                        && *victim.world.read() == world_name
+                        && victim.teleport_seq.load(Ordering::Acquire) == victim_tp_seq_before
+                    {
+                        let cur = server.get_fire_ticks(victim_uuid);
+                        server.set_fire_ticks(victim_uuid, cur.max(100));
+                    }
                     let hit_pitch =
                         1.2 / (rand::thread_rng().gen_range(0.0_f32..=1.0_f32) * 0.2 + 0.9);
                     server.play_sound_world(
@@ -13147,6 +13681,7 @@ fn tick_fishing_bobbers_with_snapshot(
     owner_uuids.sort();
 
     let pvp_enabled = server.runtime_config.read().world.pvp;
+    let has_hidden = !server.hidden_players.is_empty();
     let mut targets: Vec<(&Arc<ConnectedPlayer>, String, Location)> = Vec::new();
     if pvp_enabled {
         targets.reserve(players.len());
@@ -13154,8 +13689,9 @@ fn tick_fishing_bobbers_with_snapshot(
             if p.is_dead.load(Ordering::Acquire) {
                 continue;
             }
+            let invisible = p.invisible.load(Ordering::Relaxed);
             let st = p.state.read();
-            if st.gamemode == GameMode::Spectator {
+            if is_soft_spectator(st.gamemode, st.abilities, invisible) {
                 continue;
             }
             let loc = st.location;
@@ -13288,6 +13824,13 @@ fn tick_fishing_bobbers_with_snapshot(
                         if victim.is_dead.load(Ordering::Acquire) {
                             continue;
                         }
+                        if has_hidden
+                            && server
+                                .hidden_players
+                                .contains(&(owner_uuid, victim.profile.uuid))
+                        {
+                            continue;
+                        }
                         if cx >= vloc.x - 0.6
                             && cx <= vloc.x + 0.6
                             && cy >= vloc.y - 0.3
@@ -13396,9 +13939,12 @@ fn tick_fishing_bobbers_with_snapshot(
                     continue;
                 };
 
-                // Vanilla 10-tick i-frame gate (`hurt_resistant_ticks <= 10`).
-                if victim.hurt_state.lock().hurt_resistant_ticks > 10 {
-                    continue;
+                // Configurable i-frame gate (`hurt_resistant_ticks <= max_no_damage_ticks / 2`).
+                {
+                    let half = (victim.max_no_damage_ticks() / 2) as u8;
+                    if victim.hurt_state.lock().hurt_resistant_ticks > half {
+                        continue;
+                    }
                 }
 
                 let tp_before = victim.teleport_seq.load(Ordering::Acquire);
@@ -13427,11 +13973,13 @@ fn tick_fishing_bobbers_with_snapshot(
                 }
 
                 // Authentic 1.8.9 0-damage rod trick: bypass `evaluate_hurt_frames` (which rejects
-                // `damage <= 0.0`), set `hurt_resistant_ticks = 20, last_damage = 0.0`.
+                // `damage <= 0.0`), set `hurt_resistant_ticks = max_ticks, last_damage = 0.0`.
                 let accepted = {
+                    let max_ticks = victim.max_no_damage_ticks() as u8;
+                    let half = max_ticks / 2;
                     let mut hurt = victim.hurt_state.lock();
-                    if hurt.hurt_resistant_ticks <= 10 {
-                        hurt.hurt_resistant_ticks = 20;
+                    if hurt.hurt_resistant_ticks <= half {
+                        hurt.hurt_resistant_ticks = max_ticks;
                         hurt.last_damage = 0.0;
                         true
                     } else {
@@ -13597,13 +14145,15 @@ fn tick_splash_potions_with_snapshot(
     pot_ids.sort_by_key(|e| e.0);
 
     let pvp_enabled = server.runtime_config.read().world.pvp;
+    let has_hidden = !server.hidden_players.is_empty();
     let mut targets: Vec<(&Arc<ConnectedPlayer>, String, Location)> = Vec::with_capacity(players.len());
     for p in players {
         if p.is_dead.load(Ordering::Acquire) {
             continue;
         }
+        let invisible = p.invisible.load(Ordering::Relaxed);
         let st = p.state.read();
-        if st.gamemode == GameMode::Spectator {
+        if is_soft_spectator(st.gamemode, st.abilities, invisible) {
             continue;
         }
         let loc = st.location;
@@ -13726,6 +14276,14 @@ fn tick_splash_potions_with_snapshot(
                     if local.ticks_lived <= 2 && target.profile.uuid == local.thrower_uuid {
                         continue;
                     }
+                    if has_hidden
+                        && target.profile.uuid != local.thrower_uuid
+                        && server
+                            .hidden_players
+                            .contains(&(local.thrower_uuid, target.profile.uuid))
+                    {
+                        continue;
+                    }
                     if cx >= tloc.x - 0.55
                         && cx <= tloc.x + 0.55
                         && cy >= tloc.y - 0.25
@@ -13833,11 +14391,20 @@ fn tick_splash_potions_with_snapshot(
                         continue;
                     }
                     let target_uuid = target.profile.uuid;
-                    let (tloc, tgm) = {
+                    if has_hidden
+                        && target_uuid != thrower_uuid
+                        && server
+                            .hidden_players
+                            .contains(&(thrower_uuid, target_uuid))
+                    {
+                        continue;
+                    }
+                    let target_invisible = target.invisible.load(Ordering::Relaxed);
+                    let (tloc, tgm, tabilities) = {
                         let st = target.state.read();
-                        (st.location, st.gamemode)
+                        (st.location, st.gamemode, st.abilities)
                     };
-                    if tgm == GameMode::Spectator {
+                    if is_soft_spectator(tgm, tabilities, target_invisible) {
                         continue;
                     }
                     let dx = tloc.x - ix;
@@ -15325,7 +15892,7 @@ fn flush_pending_npc_tab_removals_with_snapshot(
                 .tracked_npcs
                 .lock()
                 .iter()
-                .map(|(&eid, &(uuid, _))| (eid, uuid))
+                .map(|(&eid, info)| (eid, info.uuid))
                 .collect();
             let mut tracked_npc_locs = HashMap::with_capacity(tracked_eids.len());
             for (eid, uuid) in tracked_eids {
@@ -18744,6 +19311,7 @@ mod tests {
                 is_crit: false,
                 power_level: 0,
                 punch_level: 0,
+                flame: false,
                 in_ground: false,
                 in_ground_block: None,
                 age_ticks: 0,
@@ -18764,6 +19332,7 @@ mod tests {
                 is_crit: false,
                 power_level: 0,
                 punch_level: 0,
+                flame: false,
                 in_ground: false,
                 in_ground_block: None,
                 age_ticks: 0,
@@ -20625,6 +21194,7 @@ mod tests {
                 is_crit: false,
                 power_level: 0,
                 punch_level: 0,
+                flame: false,
                 in_ground: false,
                 in_ground_block: None,
                 age_ticks: 10,
@@ -27002,6 +27572,1609 @@ mod tests {
         assert!(
             saw_revert,
             "missed status==0 instant-break due to stale !on_ground MUST send revert BlockChange"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage1_multi_lobby_flight_and_replay_npc_controls() {
+        use a05777mc_protocol::{entity_flags, MetadataValue};
+        use a05777mc_types::{ChunkPos, NpcSpec, PROTOCOL_VERSION_1_8_9};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = true;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+
+        // 1. Multi-lobby world awareness (`bw_lobby`, `bedwars_lobby`, `duels_lobby`, `register_lobby_world`).
+        assert!(inner.is_lobby_world("bw_lobby"));
+        assert!(inner.is_lobby_world("bedwars_lobby"));
+        assert!(inner.is_lobby_world("duels_lobby"));
+        assert!(!inner.is_lobby_world("custom_hub"));
+        handle.register_lobby_world("custom_hub");
+        assert!(inner.is_lobby_world("custom_hub"));
+        assert!(!inner.is_lobby_world("arena_01"));
+
+        // flush_dirty_player_movements skips 20 Hz combat TxBoundary in dynamically registered lobby worlds!
+        handle.register_lobby_world(&world_name);
+        let make_player = |name: &str, loc: Location| -> (Arc<ConnectedPlayer>, mpsc::Receiver<OutboundPacket>) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.allocate_entity_id();
+            let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut st = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+            st.loaded_chunks.insert(ChunkPos::new(0, 0));
+            st.loaded_chunks.insert(ChunkPos::new(1, 0));
+            let (p, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                PROTOCOL_VERSION_1_8_9,
+                MC_VERSION_1_8_9.to_string(),
+                world_name.clone(),
+                st,
+            );
+            let arc = Arc::new(p);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            (arc, rx)
+        };
+
+        let (viewer, mut viewer_raw_rx) =
+            make_player("LobbyViewer", Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true));
+        let (mover, mut mover_raw_rx) =
+            make_player("LobbyMover", Location::new(5.5, 4.0, 4.5, 0.0, 0.0, true));
+        inner.sync_viewer_tracking(&viewer);
+        inner.sync_viewer_tracking(&mover);
+        while viewer_raw_rx.try_recv().is_ok() {}
+        while mover_raw_rx.try_recv().is_ok() {}
+
+        mover.state.write().location.x = 6.0;
+        mover.movement_dirty.store(true, Ordering::Release);
+        flush_dirty_player_movements(&inner);
+        let mut saw_tx_boundary = false;
+        while let Ok(pkt) = viewer_raw_rx.try_recv() {
+            if matches!(pkt, OutboundPacket::TxBoundary(_)) {
+                saw_tx_boundary = true;
+            }
+        }
+        assert!(
+            !saw_tx_boundary,
+            "register_lobby_world must suppress 20 Hz combat movement TxBoundary"
+        );
+
+        // 2. set_player_flight updates abilities, anticheat, and emits PlayerAbilities packet.
+        let mut viewer_rx = TestPacketReceiver::new(viewer_raw_rx, PROTOCOL_VERSION_1_8_9, -1);
+        handle.set_player_flight(viewer.profile.uuid, true, true);
+        {
+            let st = viewer.state.read();
+            assert!(st.abilities.allow_flying && st.abilities.flying);
+        }
+        let mut saw_abilities_on = false;
+        while let Ok(pkt) = viewer_rx.try_recv() {
+            if let PlayClientbound::PlayerAbilities(ab) = pkt {
+                if ab.allow_flying && ab.flying {
+                    saw_abilities_on = true;
+                }
+            }
+        }
+        assert!(saw_abilities_on, "set_player_flight(true, true) must send PlayerAbilities");
+
+        handle.set_player_flight(viewer.profile.uuid, false, true);
+        {
+            let st = viewer.state.read();
+            assert!(!st.abilities.allow_flying && !st.abilities.flying);
+        }
+        let mut saw_abilities_off = false;
+        while let Ok(pkt) = viewer_rx.try_recv() {
+            if let PlayClientbound::PlayerAbilities(ab) = pkt {
+                if !ab.allow_flying && !ab.flying {
+                    saw_abilities_off = true;
+                }
+            }
+        }
+        assert!(
+            saw_abilities_off,
+            "set_player_flight(false, true) must force flying=false and send PlayerAbilities"
+        );
+
+        // 3. Replay NPC controls: move_npc, set_npc_equipment, set_npc_flags, send_entity_animation.
+        let npc_id = handle.spawn_npc(NpcSpec::new(
+            "replay_actor",
+            "Actor",
+            &world_name,
+            Location::new(6.5, 4.0, 6.5, 0.0, 0.0, true),
+        ));
+        while viewer_rx.try_recv().is_ok() {}
+
+        let new_loc = Location::new(10.5, 5.0, 8.5, 90.0, 15.0, false);
+        handle.move_npc(npc_id, new_loc);
+        assert_eq!(handle.get_entity_location(&world_name, npc_id), Some(new_loc));
+
+        let sword = ItemStack::new(276, 1, 0);
+        let helm = ItemStack::new(310, 1, 0);
+        handle.set_npc_equipment(npc_id, 0, Some(sword.clone()));
+        handle.set_npc_equipment(npc_id, 4, Some(helm.clone()));
+        handle.set_npc_equipment(npc_id, 99, Some(sword.clone())); // out-of-range ignored
+        let flags = entity_flags::CROUCHED | entity_flags::SPRINTING;
+        handle.set_npc_flags(npc_id, flags);
+        handle.send_entity_animation(&world_name, npc_id, 0);
+
+        let mut saw_tp = false;
+        let mut saw_head = false;
+        let mut saw_eq0 = false;
+        let mut saw_eq4 = false;
+        let mut saw_flags = false;
+        let mut saw_anim = false;
+        while let Ok(pkt) = viewer_rx.try_recv() {
+            match pkt {
+                PlayClientbound::EntityTeleport {
+                    entity_id,
+                    x,
+                    y,
+                    z,
+                    on_ground,
+                    ..
+                } if entity_id == npc_id => {
+                    let (ex, ey, ez) = new_loc.fixed_point_xyz();
+                    if x == ex && y == ey && z == ez && !on_ground {
+                        saw_tp = true;
+                    }
+                }
+                PlayClientbound::EntityHeadLook {
+                    entity_id,
+                    head_yaw,
+                } if entity_id == npc_id && head_yaw == new_loc.yaw_byte() => {
+                    saw_head = true;
+                }
+                PlayClientbound::EntityEquipment {
+                    entity_id,
+                    slot: 0,
+                    item: Some(it),
+                } if entity_id == npc_id && it.item_id == 276 => saw_eq0 = true,
+                PlayClientbound::EntityEquipment {
+                    entity_id,
+                    slot: 4,
+                    item: Some(it),
+                } if entity_id == npc_id && it.item_id == 310 => saw_eq4 = true,
+                PlayClientbound::EntityMetadata {
+                    entity_id,
+                    metadata,
+                } if entity_id == npc_id
+                    && metadata.get(0) == Some(&MetadataValue::Byte(flags as i8)) =>
+                {
+                    saw_flags = true;
+                }
+                PlayClientbound::Animation {
+                    entity_id,
+                    animation: 0,
+                } if entity_id == npc_id => saw_anim = true,
+                _ => {}
+            }
+        }
+        assert!(saw_tp, "move_npc must broadcast EntityTeleport");
+        assert!(saw_head, "move_npc must broadcast EntityHeadLook");
+        assert!(saw_eq0 && saw_eq4, "set_npc_equipment must broadcast EntityEquipment");
+        assert!(saw_flags, "set_npc_flags must broadcast EntityMetadata byte 0");
+        assert!(saw_anim, "send_entity_animation must broadcast Animation");
+
+        // Late viewer joining sees updated location, equipment, and flags in spawn_packets!
+        let (late_viewer, late_raw_rx) =
+            make_player("LateReplayViewer", Location::new(8.5, 4.0, 8.5, 0.0, 0.0, true));
+        let mut late_rx = TestPacketReceiver::new(late_raw_rx, PROTOCOL_VERSION_1_8_9, -1);
+        inner.sync_viewer_tracking(&late_viewer);
+        let mut late_saw_flags = false;
+        let mut late_saw_eq4 = false;
+        while let Ok(pkt) = late_rx.try_recv() {
+            match pkt {
+                PlayClientbound::SpawnPlayer {
+                    entity_id,
+                    metadata,
+                    ..
+                } if entity_id == npc_id
+                    && metadata.get(0) == Some(&MetadataValue::Byte(flags as i8)) =>
+                {
+                    late_saw_flags = true;
+                }
+                PlayClientbound::EntityEquipment {
+                    entity_id,
+                    slot: 4,
+                    item: Some(it),
+                } if entity_id == npc_id && it.item_id == 310 => {
+                    late_saw_eq4 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(late_saw_flags, "late viewer must see live NPC entity_flags");
+        assert!(late_saw_eq4, "late viewer must see live NPC equipment");
+    }
+
+    #[tokio::test]
+    async fn stage1_combo_iframes_boxing_zero_damage_and_armor_durability() {
+        use a05777mc_plugin::EventPriority;
+        use a05777mc_protocol::{ClientStatusAction, UseEntityAction};
+        use a05777mc_types::{ChunkPos, PROTOCOL_VERSION_1_8_9};
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+
+        let make_player = |name: &str, loc: Location| -> (Arc<ConnectedPlayer>, TestPacketReceiver) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.allocate_entity_id();
+            let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut st = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+            st.loaded_chunks.insert(ChunkPos::new(0, 0));
+            let (p, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                PROTOCOL_VERSION_1_8_9,
+                MC_VERSION_1_8_9.to_string(),
+                world_name.clone(),
+                st,
+            );
+            let arc = Arc::new(p);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            (arc, TestPacketReceiver::new(rx, PROTOCOL_VERSION_1_8_9, -1))
+        };
+
+        let (atk, _rx_atk) =
+            make_player("ComboAtk", Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true));
+        let (vic, mut rx_vic) =
+            make_player("ComboVic", Location::new(4.5, 4.0, 6.0, 180.0, 0.0, true));
+        let (obs, mut rx_obs) =
+            make_player("ComboObs", Location::new(4.5, 4.0, 8.0, 180.0, 0.0, true));
+        inner.sync_viewer_tracking(&atk);
+        inner.sync_viewer_tracking(&vic);
+        inner.sync_viewer_tracking(&obs);
+
+        // 1. Combo 2-tick i-frames (`set_player_max_no_damage_ticks(vic, 4)`).
+        handle.set_player_max_no_damage_ticks(vic.profile.uuid, 4);
+        assert_eq!(vic.max_no_damage_ticks(), 4);
+
+        let attack_pkt = || a05777mc_protocol::PlayServerbound::UseEntity {
+            target_entity_id: vic.entity_id,
+            action: UseEntityAction::Attack,
+        };
+        // Hit 1 at tick 0 -> lands (fist = 1.0 HP), sets hrt = 4.
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+        assert!((vic.state.read().health - 19.0).abs() < 1e-4);
+        assert_eq!(vic.hurt_state.lock().hurt_resistant_ticks, 4);
+
+        // Tick 1: hrt 4 -> 3 (> 2) -> rejected!
+        tick_player_vitals(&inner, 1);
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+        assert!((vic.state.read().health - 19.0).abs() < 1e-4);
+
+        // Tick 2: hrt 3 -> 2 (<= 2) -> Hit 2 lands cleanly (19.0 -> 18.0), resets hrt = 4!
+        tick_player_vitals(&inner, 2);
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+        assert!(
+            (vic.state.read().health - 18.0).abs() < 1e-4,
+            "Combo max_no_damage_ticks=4 must allow melee hits every 2 ticks"
+        );
+        assert_eq!(vic.hurt_state.lock().hurt_resistant_ticks, 4);
+
+        // Fishing bobber rod trick also respects custom max_no_damage_ticks = 4!
+        assert!(handle.set_player_slot(
+            atk.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(346, 1, 0))
+        ));
+        tick_player_vitals(&inner, 3); // hrt 4 -> 3 (> 2)
+        tick_player_vitals(&inner, 4); // hrt 3 -> 2 (<= 2)
+        let bob_eid = inner.allocate_entity_id();
+        inner.fishing_bobbers.insert(
+            atk.profile.uuid,
+            crate::entities::ActiveFishingBobber {
+                entity_id: bob_eid,
+                owner_uuid: atk.profile.uuid,
+                owner_eid: atk.entity_id,
+                world_name: world_name.clone(),
+                x: 4.5,
+                y: 5.0,
+                z: 5.8,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.5,
+                ticks_lived: 1,
+                stuck_in_ground: false,
+            },
+        );
+        inner.fishing_bobber_owners.insert(bob_eid, atk.profile.uuid);
+        tick_fishing_bobbers(&inner);
+        assert_eq!(
+            vic.hurt_state.lock().hurt_resistant_ticks,
+            4,
+            "Fishing bobber rod hit must reset hurt_resistant_ticks to max_no_damage_ticks (4)"
+        );
+        assert!(handle.set_player_slot(atk.profile.uuid, HOTBAR_START, None));
+
+        // 2. Boxing zero-damage melee (`set_player_zero_damage_melee(vic, true)`).
+        handle.set_health(vic.profile.uuid, 20.0, 20);
+        vic.reset_hurt_frames();
+        handle.set_player_max_no_damage_ticks(vic.profile.uuid, 20);
+        handle.set_player_zero_damage_melee(vic.profile.uuid, true);
+        let boxing_hits = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let boxing_hits_cb = Arc::clone(&boxing_hits);
+        let cancel_boxing = Arc::new(AtomicBool::new(false));
+        let cancel_boxing_cb = Arc::clone(&cancel_boxing);
+        inner.events.register::<PlayerDamageEvent, _>(
+            "boxing_test",
+            EventPriority::Normal,
+            move |ev| {
+                if cancel_boxing_cb.load(Ordering::Relaxed) {
+                    ev.cancelled = true;
+                } else {
+                    boxing_hits_cb.lock().push(ev.damage);
+                }
+            },
+        );
+        atk.state.write().sprinting = true;
+        while rx_vic.try_recv().is_ok() {}
+
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+        assert_eq!(vic.state.read().health, 20.0, "Boxing hit must deal 0 HP");
+        assert_eq!(vic.hurt_state.lock().hurt_resistant_ticks, 20);
+        assert!(!atk.state.read().sprinting, "Boxing hit must reset attacker sprint");
+        assert_eq!(*boxing_hits.lock(), vec![0.0]);
+        let mut saw_status2 = false;
+        let mut saw_hurt_sound = false;
+        let mut saw_vel = false;
+        while let Ok(pkt) = rx_vic.try_recv() {
+            match pkt {
+                PlayClientbound::EntityStatus {
+                    entity_id,
+                    status: 2,
+                } if entity_id == vic.entity_id => saw_status2 = true,
+                PlayClientbound::SoundEffect { sound_name, .. }
+                    if sound_name == "game.player.hurt" =>
+                {
+                    saw_hurt_sound = true;
+                }
+                PlayClientbound::EntityVelocity {
+                    entity_id,
+                    velocity_y,
+                    velocity_z,
+                    ..
+                } if entity_id == vic.entity_id && velocity_y > 0 && velocity_z > 0 => {
+                    saw_vel = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_status2, "Boxing hit must broadcast EntityStatus(2)");
+        assert!(saw_hurt_sound, "Boxing hit must play game.player.hurt");
+        assert!(saw_vel, "Boxing hit must apply full melee knockback");
+
+        // Cancelled PlayerDamageEvent blocks Boxing hit completely (no i-frames, no KB).
+        vic.reset_hurt_frames();
+        cancel_boxing.store(true, Ordering::Relaxed);
+        while rx_vic.try_recv().is_ok() {}
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+        assert_eq!(vic.hurt_state.lock().hurt_resistant_ticks, 0);
+        cancel_boxing.store(false, Ordering::Relaxed);
+        handle.set_player_zero_damage_melee(vic.profile.uuid, false);
+
+        // 3. Opt-in armor durability wear + break at max durability + Void/Fall exemption.
+        // Leather Helmet (298, max_dur = 55) at damage 53 (2 durability left), Diamond Chestplate (311) at 0.
+        assert!(handle.set_player_slot(vic.profile.uuid, 5, Some(ItemStack::new(298, 1, 53))));
+        assert!(handle.set_player_slot(vic.profile.uuid, 6, Some(ItemStack::new(311, 1, 0))));
+        assert!(handle.set_player_slot(atk.profile.uuid, HOTBAR_START, Some(ItemStack::new(276, 1, 0))));
+
+        // Default disabled: melee hit deals 0 durability wear.
+        vic.reset_hurt_frames();
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+        assert_eq!(handle.get_player_slot(vic.profile.uuid, 5).unwrap().damage, 53);
+        assert_eq!(handle.get_player_slot(vic.profile.uuid, 6).unwrap().damage, 0);
+
+        // Enabled: Diamond Sword raw_damage = 8.0 -> wear = floor(8.0 / 4.0).max(1) = 2!
+        // Leather helmet 53 + 2 = 55 >= 55 -> BREAKS (None + SetSlot + EntityEquipment + random.break)!
+        // Diamond chestplate 0 + 2 = 2 -> synced via SetSlot!
+        handle.set_player_armor_durability_damage(vic.profile.uuid, true);
+        handle.set_health(vic.profile.uuid, 20.0, 20);
+        vic.reset_hurt_frames();
+        while rx_vic.try_recv().is_ok() {}
+        while rx_obs.try_recv().is_ok() {}
+        crate::play::handler::handle_play_packet(&inner, &atk, attack_pkt());
+
+        assert!(
+            handle.get_player_slot(vic.profile.uuid, 5).is_none(),
+            "Leather helmet at 53+2=55 must break and clear slot 5"
+        );
+        assert_eq!(
+            handle.get_player_slot(vic.profile.uuid, 6).unwrap().damage,
+            2,
+            "Diamond chestplate must lose 2 durability on 8.0 raw damage"
+        );
+        let mut saw_helm_break_slot = false;
+        let mut saw_chest_update_slot = false;
+        let mut saw_break_sound = false;
+        while let Ok(pkt) = rx_vic.try_recv() {
+            match pkt {
+                PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 5,
+                    item: None,
+                } => saw_helm_break_slot = true,
+                PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 6,
+                    item: Some(it),
+                } if it.damage == 2 => saw_chest_update_slot = true,
+                PlayClientbound::SoundEffect { sound_name, .. }
+                    if sound_name == "random.break" =>
+                {
+                    saw_break_sound = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_helm_break_slot, "breaking helmet must sync SetSlot(5, None)");
+        assert!(saw_chest_update_slot, "worn chestplate must sync SetSlot(6, damage=2)");
+        assert!(saw_break_sound, "breaking armor must play random.break");
+
+        let mut obs_saw_eq_clear = false;
+        while let Ok(pkt) = rx_obs.try_recv() {
+            if matches!(
+                pkt,
+                PlayClientbound::EntityEquipment {
+                    entity_id,
+                    slot: 4,
+                    item: None,
+                } if entity_id == vic.entity_id
+            ) {
+                obs_saw_eq_clear = true;
+            }
+        }
+        assert!(
+            obs_saw_eq_clear,
+            "breaking helmet must broadcast EntityEquipment(slot=4, None) to viewers"
+        );
+
+        // Fall & Void damage must NOT wear armor!
+        vic.reset_hurt_frames();
+        handle.damage_player(vic.profile.uuid, 8.0, None, DamageCause::Fall);
+        vic.reset_hurt_frames();
+        handle.damage_player(vic.profile.uuid, 4.0, None, DamageCause::Void);
+        assert_eq!(
+            handle.get_player_slot(vic.profile.uuid, 6).unwrap().damage,
+            2,
+            "Fall and Void damage must NOT wear armor"
+        );
+
+        // 4. Flags reset cleanly on transfer_player_world, death, and PerformRespawn.
+        handle.set_player_max_no_damage_ticks(vic.profile.uuid, 4);
+        handle.set_player_zero_damage_melee(vic.profile.uuid, true);
+        handle.set_player_armor_durability_damage(vic.profile.uuid, true);
+        assert!(handle.transfer_player_world(
+            vic.profile.uuid,
+            &world_name,
+            Location::new(4.5, 4.0, 6.0, 0.0, 0.0, true),
+        ));
+        assert_eq!(vic.max_no_damage_ticks(), 20);
+        assert!(!vic.zero_damage_melee.load(Ordering::Relaxed));
+        assert!(!vic.armor_durability_damage.load(Ordering::Relaxed));
+
+        // PerformRespawn also resets all 3 flags.
+        handle.set_player_max_no_damage_ticks(vic.profile.uuid, 6);
+        handle.set_player_zero_damage_melee(vic.profile.uuid, true);
+        handle.set_player_armor_durability_damage(vic.profile.uuid, true);
+        handle.set_health(vic.profile.uuid, 0.0, 20);
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &vic,
+            a05777mc_protocol::PlayServerbound::ClientStatus {
+                action: ClientStatusAction::PerformRespawn,
+            },
+        );
+        assert_eq!(vic.max_no_damage_ticks(), 20);
+        assert!(!vic.zero_damage_melee.load(Ordering::Relaxed));
+        assert!(!vic.armor_durability_damage.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn stage1_buckets_liquid_reactions_lava_damage_and_flame_bow() {
+        use a05777mc_plugin::{BlockBreakEvent, BlockPlaceEvent, EventPriority};
+        use a05777mc_protocol::MetadataValue;
+        use a05777mc_types::{ChunkPos, PROTOCOL_VERSION_1_8_9};
+        use a05777mc_world::block;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+        let world = inner.default_world();
+
+        let make_player = |name: &str, loc: Location| -> (Arc<ConnectedPlayer>, TestPacketReceiver) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.allocate_entity_id();
+            let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut st = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+            st.loaded_chunks.insert(ChunkPos::new(0, 0));
+            let (p, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                PROTOCOL_VERSION_1_8_9,
+                MC_VERSION_1_8_9.to_string(),
+                world_name.clone(),
+                st,
+            );
+            let arc = Arc::new(p);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            (arc, TestPacketReceiver::new(rx, PROTOCOL_VERSION_1_8_9, -1))
+        };
+
+        let placed_events = Arc::new(Mutex::new(Vec::<(BlockPos, u16)>::new()));
+        let placed_cb = Arc::clone(&placed_events);
+        let cancel_place = Arc::new(AtomicBool::new(false));
+        let cancel_place_cb = Arc::clone(&cancel_place);
+        inner.events.register::<BlockPlaceEvent, _>(
+            "bucket_place_track",
+            EventPriority::Normal,
+            move |ev| {
+                if cancel_place_cb.load(Ordering::Relaxed) {
+                    ev.cancelled = true;
+                } else {
+                    placed_cb.lock().push((ev.pos, ev.new_state.block_id()));
+                }
+            },
+        );
+        let broken_events = Arc::new(Mutex::new(Vec::<(BlockPos, u16)>::new()));
+        let broken_cb = Arc::clone(&broken_events);
+        inner.events.register::<BlockBreakEvent, _>(
+            "bucket_break_track",
+            EventPriority::Normal,
+            move |ev| {
+                broken_cb.lock().push((ev.pos, ev.previous_state.block_id()));
+            },
+        );
+
+        let (player, mut rx_p) =
+            make_player("BucketTester", Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true));
+        let (target, _rx_t) =
+            make_player("FlameTarget", Location::new(4.5, 4.0, 9.5, 180.0, 0.0, true));
+        inner.sync_viewer_tracking(&player);
+        inner.sync_viewer_tracking(&target);
+
+        // Prepare stone floor at y = 3, air at y = 4.
+        for x in 0..=12 {
+            for z in 0..=12 {
+                world.set_block(BlockPos::new(x, 3, z), BlockState::new(block::STONE, 0));
+                world.set_block(BlockPos::new(x, 4, z), BlockState::AIR);
+            }
+        }
+
+        // 1. Cancelled Water Bucket placement reverts & preserves held 326.
+        assert!(handle.set_player_slot(
+            player.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(326, 1, 0))
+        ));
+        cancel_place.store(true, Ordering::Relaxed);
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(5, 4, 5)), BlockState::AIR);
+        assert_eq!(handle.get_player_slot(player.profile.uuid, HOTBAR_START).unwrap().item_id, 326);
+        cancel_place.store(false, Ordering::Relaxed);
+
+        // 2. Allowed Water Bucket placement on solid floor: places WATER(9,0), spreads 1 cardinal
+        //    ring of FLOWING_WATER(8,1) (all firing BlockPlaceEvent), converts 326 -> 325, splash sound!
+        placed_events.lock().clear();
+        while rx_p.try_recv().is_ok() {}
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(5, 4, 5)), BlockState::new(block::WATER, 0));
+        for adj in [
+            BlockPos::new(4, 4, 5),
+            BlockPos::new(6, 4, 5),
+            BlockPos::new(5, 4, 4),
+            BlockPos::new(5, 4, 6),
+        ] {
+            assert_eq!(
+                world.get_block(adj),
+                BlockState::new(block::FLOWING_WATER, 1),
+                "water on solid floor must spread 1 cardinal ring to {adj:?}"
+            );
+        }
+        assert_eq!(
+            handle.get_player_slot(player.profile.uuid, HOTBAR_START).unwrap().item_id,
+            325,
+            "Survival Water Bucket placement must convert held item to Empty Bucket (325)"
+        );
+        assert!(placed_events.lock().len() == 5);
+        let mut saw_splash = false;
+        while let Ok(pkt) = rx_p.try_recv() {
+            if matches!(
+                pkt,
+                PlayClientbound::SoundEffect { ref sound_name, .. }
+                    if sound_name == "game.neutral.swim.splash"
+            ) {
+                saw_splash = true;
+            }
+        }
+        assert!(saw_splash, "Water bucket placement must play game.neutral.swim.splash");
+
+        // 3. Empty Bucket (325) scooping via block click clears source + flowing ring & gives 326!
+        broken_events.lock().clear();
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1, // adj = (5, 4, 5) is WATER source
+                held_item: Some(ItemStack::new(325, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(5, 4, 5)), BlockState::AIR);
+        assert_eq!(world.get_block(BlockPos::new(6, 4, 5)), BlockState::AIR);
+        assert_eq!(
+            handle.get_player_slot(player.profile.uuid, HOTBAR_START).unwrap().item_id,
+            326,
+            "Scooping water source with single Empty Bucket must convert in-place to Water Bucket (326)"
+        );
+        assert_eq!(broken_events.lock().len(), 5);
+
+        // 4. Stacked Empty Buckets (count=3) air-raycast scoop (face=-1) decrements 325 to 2 and gives 327!
+        world.set_block(BlockPos::new(4, 5, 6), BlockState::new(block::LAVA, 0));
+        assert!(handle.set_player_slot(
+            player.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(325, 3, 0))
+        ));
+        player.state.write().location = Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true); // looking +Z at (4,5,6)
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(ItemStack::new(325, 3, 0)),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(4, 5, 6)), BlockState::AIR);
+        let held_after = handle.get_player_slot(player.profile.uuid, HOTBAR_START).unwrap();
+        assert_eq!(held_after.item_id, 325);
+        assert_eq!(held_after.count, 2);
+        assert!(
+            handle
+                .get_player_inventory(player.profile.uuid)
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|it| it.item_id == 327 && it.count == 1)),
+            "Stacked Empty Bucket scoop must decrement 325 and give Lava Bucket (327)"
+        );
+
+        // 5. Water <-> Lava Obsidian & Cobblestone reactions (both directions!).
+        // 5a: Water placed adjacent to Lava source (11) -> OBSIDIAN (49); adjacent to Flowing Lava (10:1) -> COBBLESTONE (4).
+        world.set_block(BlockPos::new(6, 4, 5), BlockState::new(block::LAVA, 0));
+        world.set_block(BlockPos::new(4, 4, 5), BlockState::new(block::FLOWING_LAVA, 1));
+        assert!(handle.set_player_slot(
+            player.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(326, 1, 0))
+        ));
+        placed_events.lock().clear();
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(6, 4, 5)).block_id(),
+            block::OBSIDIAN,
+            "Water next to Lava source must create OBSIDIAN (49)"
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(4, 4, 5)).block_id(),
+            block::COBBLESTONE,
+            "Water next to Flowing Lava must create COBBLESTONE (4)"
+        );
+        assert!(placed_events.lock().iter().any(|&(p, id)| p == BlockPos::new(6, 4, 5) && id == block::OBSIDIAN));
+        assert!(placed_events.lock().iter().any(|&(p, id)| p == BlockPos::new(4, 4, 5) && id == block::COBBLESTONE));
+
+        // 5b: Lava placed adjacent to Water (9) -> Obsidian (49)!
+        world.set_block(BlockPos::new(8, 4, 5), BlockState::new(block::WATER, 0));
+        world.set_block(BlockPos::new(9, 4, 5), BlockState::AIR);
+        assert!(handle.set_player_slot(
+            player.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(327, 1, 0))
+        ));
+        while rx_p.try_recv().is_ok() {}
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(9, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(327, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(9, 4, 5)).block_id(),
+            block::OBSIDIAN,
+            "Lava placed adjacent to Water must solidify into OBSIDIAN (49)"
+        );
+        let mut saw_lavapop = false;
+        while let Ok(pkt) = rx_p.try_recv() {
+            if matches!(
+                pkt,
+                PlayClientbound::SoundEffect { ref sound_name, .. }
+                    if sound_name == "liquid.lavapop"
+            ) {
+                saw_lavapop = true;
+            }
+        }
+        assert!(saw_lavapop, "Lava bucket placement must play liquid.lavapop");
+
+        // 5c: Bounded downward cascade (up to 6 blocks when y-1 is AIR) on Water Bucket placement!
+        for y in 4..=12 {
+            world.set_block(BlockPos::new(2, y, 5), BlockState::AIR);
+        }
+        world.set_block(BlockPos::new(1, 12, 5), BlockState::new(block::STONE, 0));
+        player.state.write().location = Location::new(2.5, 11.0, 5.5, 0.0, 0.0, true);
+        assert!(handle.set_player_slot(
+            player.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(326, 1, 0))
+        ));
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(1, 12, 5),
+                face: 5, // East -> target (2, 12, 5) with AIR below down to y=4
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 16,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(2, 12, 5)), BlockState::new(block::WATER, 0));
+        for depth in 1..=6 {
+            assert_eq!(
+                world.get_block(BlockPos::new(2, 12 - depth, 5)),
+                BlockState::new(block::FLOWING_WATER, 8),
+                "falling column depth {depth} must be FLOWING_WATER(8, meta=8)"
+            );
+        }
+        assert_eq!(
+            world.get_block(BlockPos::new(2, 5, 5)),
+            BlockState::AIR,
+            "falling water must stop after 6 blocks (bounded)"
+        );
+        // Scooping the top source at (2, 12, 5) clears the 6-block falling column too!
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(1, 12, 5),
+                face: 5,
+                held_item: Some(ItemStack::new(325, 1, 0)),
+                cursor_x: 16,
+                cursor_y: 8,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(world.get_block(BlockPos::new(2, 12, 5)), BlockState::AIR);
+        assert_eq!(world.get_block(BlockPos::new(2, 6, 5)), BlockState::AIR);
+        player.state.write().location = Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true);
+
+        // 6. Lava contact damage (4.0 HP every 10 ticks, reduced by armor, blocked by Fire Resistance 12) + 300 fire_ticks!
+        for slot in 5..=8 {
+            let armor_id = 310 + (slot - 5) as i16; // full diamond armor (80% reduction -> 4.0 * 0.2 = 0.8 HP)
+            assert!(handle.set_player_slot(target.profile.uuid, slot, Some(ItemStack::new(armor_id, 1, 0))));
+        }
+        world.set_block(BlockPos::new(4, 4, 9), BlockState::new(block::LAVA, 0));
+        handle.set_health(target.profile.uuid, 20.0, 20);
+        target.reset_hurt_frames();
+        handle.set_fire_ticks(target.profile.uuid, 0);
+        inner.tick_count.store(10, Ordering::Relaxed);
+        tick_player_vitals(&inner, 10);
+        assert!(
+            handle.get_fire_ticks(target.profile.uuid) >= 299,
+            "Lava contact must ignite player to 300 ticks (got {})",
+            handle.get_fire_ticks(target.profile.uuid)
+        );
+        assert!(
+            (target.state.read().health - 19.2).abs() < 1e-4,
+            "Lava contact must deal 4.0 raw Fire damage reduced by full diamond armor -> 19.2 HP (got {})",
+            target.state.read().health
+        );
+
+        // Fire Resistance (effect 12) grants complete lava contact immunity!
+        handle.add_potion_effect(target.profile.uuid, 12, 0, 200);
+        handle.set_health(target.profile.uuid, 20.0, 20);
+        target.reset_hurt_frames();
+        inner.tick_count.store(20, Ordering::Relaxed);
+        tick_player_vitals(&inner, 20);
+        assert_eq!(
+            target.state.read().health,
+            20.0,
+            "Fire Resistance (12) must block all lava contact damage"
+        );
+        handle.remove_potion_effect(target.profile.uuid, 12);
+        world.set_block(BlockPos::new(4, 4, 9), BlockState::AIR);
+        handle.set_fire_ticks(target.profile.uuid, 0);
+
+        // 7. Bow Flame (50): spawns burning ArrowEntry with ON_FIRE metadata & ignites victim to 100 ticks on hit!
+        let flame_bow = ItemStack::new(261, 1, 0).with_enchants(&[(50, 1)]);
+        assert!(handle.set_player_slot(player.profile.uuid, HOTBAR_START, Some(flame_bow.clone())));
+        assert!(handle.set_player_slot(
+            player.profile.uuid,
+            HOTBAR_START + 1,
+            Some(ItemStack::new(262, 4, 0))
+        ));
+        player.state.write().location = Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true);
+        target.state.write().location = Location::new(4.5, 4.0, 9.5, 180.0, 0.0, true);
+        handle.set_health(target.profile.uuid, 20.0, 20);
+        target.reset_hurt_frames();
+        inner.tick_count.store(100, Ordering::Relaxed);
+        // Start drawing bow (face=-1)
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(flame_bow),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        inner.tick_count.store(120, Ordering::Relaxed);
+        while rx_p.try_recv().is_ok() {}
+        // Release bow (PlayerDigging status=5)
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &player,
+            a05777mc_protocol::PlayServerbound::PlayerDigging {
+                status: 5,
+                location: BlockPos::new(0, 0, 0),
+                face: 0,
+            },
+        );
+        let spawned_arrow = inner
+            .arrows
+            .iter()
+            .find(|a| a.shooter_uuid == player.profile.uuid)
+            .map(|a| a.value().clone())
+            .expect("Flame bow release must spawn ArrowEntry");
+        assert!(spawned_arrow.flame, "ArrowEntry must record flame=true from enchant 50");
+        let mut saw_on_fire_arrow = false;
+        while let Ok(pkt) = rx_p.try_recv() {
+            if let PlayClientbound::EntityMetadata {
+                entity_id,
+                metadata,
+            } = pkt
+            {
+                if entity_id == spawned_arrow.entity_id
+                    && metadata.get(0)
+                        == Some(&MetadataValue::Byte(
+                            a05777mc_protocol::entity_flags::ON_FIRE as i8,
+                        ))
+                {
+                    saw_on_fire_arrow = true;
+                }
+            }
+        }
+        assert!(saw_on_fire_arrow, "Flame arrow spawn must emit ON_FIRE metadata");
+
+        for _ in 0..10 {
+            tick_arrows(&inner);
+            if handle.get_fire_ticks(target.profile.uuid) > 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            handle.get_fire_ticks(target.profile.uuid),
+            100,
+            "Flame arrow non-lethal hit must ignite target for 100 ticks"
+        );
+    }
+
+    #[test]
+    fn is_soft_spectator_distinguishes_soft_spectators_from_invisible_survival_fighters() {
+        let normal = PlayerAbilities::default();
+        assert!(!is_soft_spectator(GameMode::Survival, normal, false));
+        // Invisible BedWars/Duels fighter in Survival (cannot fly) MUST remain hittable!
+        assert!(!is_soft_spectator(GameMode::Survival, normal, true));
+        // Visible flying Adventure player (not invisible) is NOT a soft spectator.
+        let fly = PlayerAbilities {
+            allow_flying: true,
+            ..Default::default()
+        };
+        assert!(!is_soft_spectator(GameMode::Adventure, fly, false));
+        // Invisible flying Adventure spectator (eliminated BedWars/Duels or Replay viewer) IS a soft spectator.
+        assert!(is_soft_spectator(GameMode::Adventure, fly, true));
+        // True Spectator and invulnerable players are soft spectators.
+        assert!(is_soft_spectator(GameMode::Spectator, normal, false));
+        let invuln = PlayerAbilities {
+            invulnerable: true,
+            ..Default::default()
+        };
+        assert!(is_soft_spectator(GameMode::Survival, invuln, false));
+    }
+
+    #[tokio::test]
+    async fn replay_npc_nametag_armor_stand_lifecycle_spawn_move_flags_and_despawn() {
+        use a05777mc_protocol::MetadataValue;
+        use a05777mc_types::PROTOCOL_VERSION_1_8_9;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+
+        let profile = GameProfile::offline("ReplayViewer");
+        let eid = inner.allocate_entity_id();
+        let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+        let mut st = PlayerState::new(
+            eid,
+            profile.clone(),
+            Location::new(0.0, 64.0, 0.0, 0.0, 0.0, true),
+            GameMode::Adventure,
+            addr,
+        );
+        st.loaded_chunks.insert(ChunkPos::new(0, 0));
+        let (viewer, rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            PROTOCOL_VERSION_1_8_9,
+            MC_VERSION_1_8_9.to_string(),
+            world_name.clone(),
+            st,
+        );
+        let viewer = Arc::new(viewer);
+        inner.register_online_player(Arc::clone(&viewer), profile.name.to_ascii_lowercase());
+        let mut rx_v = TestPacketReceiver::new(rx, PROTOCOL_VERSION_1_8_9, -1);
+
+        let npc_id = handle.spawn_npc(NpcSpec::new(
+            "replay_42_p_0",
+            "ChampionAlex",
+            &world_name,
+            Location::new(2.5, 64.0, 2.5, 0.0, 0.0, true),
+        ));
+        let nametag_eid = inner
+            .npcs
+            .get(&npc_id)
+            .expect("npc registered")
+            .nametag_entity_id
+            .expect("replay NPC must allocate nametag ArmorStand entity ID");
+        assert_ne!(nametag_eid, npc_id);
+
+        let mut saw_nametag_spawn = false;
+        while let Ok(pkt) = rx_v.try_recv() {
+            if let PlayClientbound::SpawnMob {
+                entity_id,
+                mob_type: 30,
+                metadata,
+                ..
+            } = pkt
+            {
+                if entity_id == nametag_eid
+                    && metadata.get(2)
+                        == Some(&MetadataValue::String("ChampionAlex".to_string()))
+                    && metadata.get(3) == Some(&MetadataValue::Byte(1))
+                {
+                    saw_nametag_spawn = true;
+                }
+            }
+        }
+        assert!(saw_nametag_spawn, "spawn_npc must spawn replay nametag ArmorStand");
+
+        // move_npc teleports both the NPC and its nametag ArmorStand.
+        handle.move_npc(npc_id, Location::new(4.5, 65.0, 6.5, 90.0, 0.0, true));
+        let mut saw_nametag_tp = false;
+        let expected_stand_y =
+            Location::new(4.5, 65.0 + 1.95, 6.5, 0.0, 0.0, false).fixed_point_xyz().1;
+        while let Ok(pkt) = rx_v.try_recv() {
+            if let PlayClientbound::EntityTeleport { entity_id, y, .. } = pkt {
+                if entity_id == nametag_eid && y == expected_stand_y {
+                    saw_nametag_tp = true;
+                }
+            }
+        }
+        assert!(saw_nametag_tp, "move_npc must teleport replay nametag ArmorStand");
+
+        // set_npc_flags toggles visibility (INVISIBLE hides nametag) and height (CROUCHED lowers to +1.65).
+        handle.set_npc_flags(npc_id, entity_flags::CROUCHED | entity_flags::INVISIBLE);
+        let mut saw_hidden_meta = false;
+        let mut saw_crouch_tp = false;
+        let expected_crouch_y =
+            Location::new(4.5, 65.0 + 1.65, 6.5, 0.0, 0.0, false).fixed_point_xyz().1;
+        while let Ok(pkt) = rx_v.try_recv() {
+            match pkt {
+                PlayClientbound::EntityMetadata {
+                    entity_id,
+                    metadata,
+                } if entity_id == nametag_eid => {
+                    if metadata.get(3) == Some(&MetadataValue::Byte(0)) {
+                        saw_hidden_meta = true;
+                    }
+                }
+                PlayClientbound::EntityTeleport { entity_id, y, .. }
+                    if entity_id == nametag_eid && y == expected_crouch_y =>
+                {
+                    saw_crouch_tp = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_hidden_meta, "set_npc_flags(INVISIBLE) must hide nametag custom_name_visible");
+        assert!(saw_crouch_tp, "set_npc_flags(CROUCHED) must lower nametag to y + 1.65");
+
+        // despawn_npc destroys BOTH entity_id and nametag_entity_id (zero orphan ArmorStands).
+        handle.despawn_npc(npc_id);
+        let mut destroyed = Vec::new();
+        while let Ok(pkt) = rx_v.try_recv() {
+            if let PlayClientbound::DestroyEntities { entity_ids } = pkt {
+                destroyed.extend(entity_ids);
+            }
+        }
+        assert!(destroyed.contains(&npc_id));
+        assert!(
+            destroyed.contains(&nametag_eid),
+            "despawn_npc must destroy nametag ArmorStand alongside NPC"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_core_fixes_spectator_immunity_obsidian_overlap_respawn_and_fall_exempt() {
+        use a05777mc_plugin::EventPriority;
+        use a05777mc_protocol::{ClientStatusAction, MetadataValue};
+        use a05777mc_types::PROTOCOL_VERSION_1_8_9;
+        use a05777mc_world::block;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+        let world = inner.default_world();
+
+        let make_player = |name: &str, loc: Location| -> (Arc<ConnectedPlayer>, TestPacketReceiver) {
+            let profile = GameProfile::offline(name);
+            let eid = inner.allocate_entity_id();
+            let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut st = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+            st.loaded_chunks.insert(ChunkPos::new(0, 0));
+            let (p, rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                PROTOCOL_VERSION_1_8_9,
+                MC_VERSION_1_8_9.to_string(),
+                world_name.clone(),
+                st,
+            );
+            let arc = Arc::new(p);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            (arc, TestPacketReceiver::new(rx, PROTOCOL_VERSION_1_8_9, -1))
+        };
+
+        for x in 0..=10 {
+            for z in 0..=10 {
+                world.set_block(BlockPos::new(x, 3, z), BlockState::new(block::STONE, 0));
+                world.set_block(BlockPos::new(x, 4, z), BlockState::AIR);
+            }
+        }
+
+        let (actor, _rx_a) = make_player("Actor", Location::new(2.5, 4.0, 2.5, 0.0, 0.0, true));
+        let (soft_spec, _rx_s) =
+            make_player("SoftSpec", Location::new(5.5, 4.0, 5.5, 0.0, 0.0, true));
+        {
+            let mut st = soft_spec.state.write();
+            st.gamemode = GameMode::Adventure;
+            st.abilities.allow_flying = true;
+            st.abilities.flying = true;
+        }
+        soft_spec.invisible.store(true, Ordering::Relaxed);
+
+        // 1. Soft spectator does NOT block actor's block placement at (5, 4, 5).
+        assert!(handle.set_player_slot(
+            actor.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(block::STONE as i16, 16, 0))
+        ));
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &actor,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(5, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(block::STONE as i16, 16, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(5, 4, 5)),
+            BlockState::new(block::STONE, 0),
+            "invisible flying Adventure soft spectator must not block block placement"
+        );
+        world.set_block(BlockPos::new(5, 4, 5), BlockState::AIR);
+
+        // 2. Soft spectator standing in lava does NOT catch fire on tick.
+        world.set_block(BlockPos::new(5, 4, 5), BlockState::new(block::LAVA, 0));
+        tick_player_vitals(&inner, 10);
+        assert_eq!(
+            handle.get_fire_ticks(soft_spec.profile.uuid),
+            0,
+            "soft spectator must not ignite in lava"
+        );
+
+        // 3. BuildUHC obsidian reaction skips cells overlapping a live Survival player.
+        let (victim, _rx_v) = make_player("Victim", Location::new(5.5, 4.0, 5.5, 0.0, 0.0, true));
+        assert!(handle.set_player_slot(
+            actor.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(326, 1, 0))
+        ));
+        actor.state.write().location = Location::new(3.5, 4.0, 5.5, 0.0, 0.0, true);
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &actor,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(4, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(5, 4, 5)),
+            BlockState::new(block::LAVA, 0),
+            "lava overlapping live player AABB must not solidify into instant obsidian"
+        );
+        // Move victim away and confirm lava DOES solidify when unoccupied.
+        victim.state.write().location = Location::new(9.5, 4.0, 9.5, 0.0, 0.0, true);
+        world.set_block(BlockPos::new(4, 4, 5), BlockState::AIR);
+        assert!(handle.set_player_slot(
+            actor.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(326, 1, 0))
+        ));
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &actor,
+            a05777mc_protocol::PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(4, 3, 5),
+                face: 1,
+                held_item: Some(ItemStack::new(326, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            world.get_block(BlockPos::new(5, 4, 5)),
+            BlockState::new(block::OBSIDIAN, 0),
+            "unoccupied lava adjacent to placed water must still solidify into obsidian"
+        );
+
+        // 4. update_fall_damage exempts allow_flying even when flying == false.
+        {
+            let mut st = victim.state.write();
+            st.abilities.allow_flying = true;
+            st.abilities.flying = false;
+            st.health = 20.0;
+        }
+        *victim.fall_distance.lock() = 12.0;
+        crate::play::handler::update_fall_damage(
+            &inner,
+            &victim,
+            &world_name,
+            Location::new(9.5, 16.0, 9.5, 0.0, 0.0, false),
+            Location::new(9.5, 4.0, 9.5, 0.0, 0.0, true),
+        );
+        assert_eq!(victim.state.read().health, 20.0);
+        assert_eq!(*victim.fall_distance.lock(), 0.0);
+
+        // 5. transfer_player_world_internal with will_respawn=true resets sneaking & sprinting.
+        {
+            let mut st = actor.state.write();
+            st.sneaking = true;
+            st.sprinting = true;
+        }
+        inner.anticheat.set_player_sneaking(actor.profile.uuid, true);
+        inner.anticheat.set_player_sprinting(actor.profile.uuid, true);
+        assert!(inner.transfer_player_world_internal(
+            actor.profile.uuid,
+            &world_name,
+            Location::new(1.5, 4.0, 1.5, 0.0, 0.0, true),
+            true,
+        ));
+        {
+            let st = actor.state.read();
+            assert!(!st.sneaking, "Respawn world transfer must reset sneaking");
+            assert!(!st.sprinting, "Respawn world transfer must reset sprinting");
+        }
+
+        // 6. Same-world PerformRespawn re-sends self EntityMetadata (preserving INVISIBLE flag set in PlayerRespawnEvent).
+        let (dead_p, mut rx_d) =
+            make_player("RespawnInvis", Location::new(2.5, 4.0, 2.5, 0.0, 0.0, true));
+        let dead_uuid = dead_p.profile.uuid;
+        let inner_cb = Arc::clone(&inner);
+        inner.events.register::<PlayerRespawnEvent, _>(
+            "respawn_make_invis",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == dead_uuid {
+                    inner_cb.set_invisible(dead_uuid, true);
+                }
+            },
+        );
+        dead_p.is_dead.store(true, Ordering::Release);
+        dead_p.awaiting_client_respawn.store(true, Ordering::Release);
+        while rx_d.try_recv().is_ok() {}
+        crate::play::handler::handle_play_packet(
+            &inner,
+            &dead_p,
+            a05777mc_protocol::PlayServerbound::ClientStatus {
+                action: ClientStatusAction::PerformRespawn,
+            },
+        );
+        let mut saw_respawn = false;
+        let mut saw_invis_meta_after_respawn = false;
+        while let Ok(pkt) = rx_d.try_recv() {
+            match pkt {
+                PlayClientbound::Respawn { .. } => saw_respawn = true,
+                PlayClientbound::EntityMetadata {
+                    entity_id,
+                    metadata,
+                } if saw_respawn && entity_id == dead_p.entity_id => {
+                    if let Some(&MetadataValue::Byte(flags)) = metadata.get(0) {
+                        if (flags as u8 & entity_flags::INVISIBLE) != 0 {
+                            saw_invis_meta_after_respawn = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_invis_meta_after_respawn,
+            "same-world PerformRespawn must re-send self EntityMetadata with INVISIBLE after Respawn"
+        );
+    }
+
+    #[tokio::test]
+    async fn projectiles_and_potions_ignore_soft_spectators_and_hidden_players_but_hit_invisible_fighters() {
+        use a05777mc_plugin::EventPriority;
+        use a05777mc_types::PROTOCOL_VERSION_1_8_9;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+
+        let make_player = |name: &str, loc: Location| -> Arc<ConnectedPlayer> {
+            let profile = GameProfile::offline(name);
+            let eid = inner.allocate_entity_id();
+            let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+            let mut st = PlayerState::new(eid, profile.clone(), loc, GameMode::Survival, addr);
+            st.loaded_chunks.insert(ChunkPos::new(0, 0));
+            let (p, _rx) = ConnectedPlayer::new(
+                eid,
+                profile.clone(),
+                PROTOCOL_VERSION_1_8_9,
+                MC_VERSION_1_8_9.to_string(),
+                world_name.clone(),
+                st,
+            );
+            let arc = Arc::new(p);
+            inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+            arc
+        };
+
+        let shooter = make_player("Shooter", Location::new(1.5, 4.0, 4.5, 0.0, 0.0, true));
+        // Soft spectator directly in projectile flight path at x = 3.5.
+        let soft_spec = make_player("SoftSpec", Location::new(3.5, 4.0, 4.5, 0.0, 0.0, true));
+        {
+            let mut st = soft_spec.state.write();
+            st.gamemode = GameMode::Adventure;
+            st.abilities.allow_flying = true;
+            st.abilities.flying = true;
+        }
+        soft_spec.invisible.store(true, Ordering::Relaxed);
+
+        // Hidden Survival player at x = 4.5 (hidden from shooter).
+        let hidden_p = make_player("HiddenP", Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true));
+        inner
+            .hidden_players
+            .insert((shooter.profile.uuid, hidden_p.profile.uuid));
+
+        // Regular invisible Survival fighter at x = 6.5 (MUST remain hittable!).
+        let fighter = make_player("InvisFighter", Location::new(6.5, 4.0, 4.5, 0.0, 0.0, true));
+        fighter.invisible.store(true, Ordering::Relaxed);
+
+        // 1. Arrow flies straight through soft_spec & hidden_p and hits fighter!
+        let arrow_eid = inner.allocate_entity_id();
+        inner.arrows.insert(
+            arrow_eid,
+            ArrowEntry {
+                entity_id: arrow_eid,
+                world: world_name.clone(),
+                shooter_uuid: shooter.profile.uuid,
+                shooter_entity_id: shooter.entity_id,
+                location: Location::new(2.0, 5.0, 4.5, 0.0, 0.0, false),
+                vx: 1.5,
+                vy: 0.0,
+                vz: 0.0,
+                is_crit: false,
+                power_level: 0,
+                punch_level: 0,
+                flame: false,
+                in_ground: false,
+                in_ground_block: None,
+                age_ticks: 6,
+                in_ground_ticks: 0,
+            },
+        );
+        for _ in 0..10 {
+            tick_arrows(&inner);
+            if !inner.arrows.contains_key(&arrow_eid) {
+                break;
+            }
+        }
+        assert_eq!(soft_spec.state.read().health, 20.0, "arrow must skip soft spectator");
+        assert_eq!(hidden_p.state.read().health, 20.0, "arrow must skip hidden player");
+        assert!(
+            fighter.state.read().health < 20.0,
+            "arrow must still hit regular invisible Survival fighter"
+        );
+        handle.set_health(fighter.profile.uuid, 20.0, 20);
+        fighter.reset_hurt_frames();
+
+        // 2. Fishing bobber flies through soft_spec & hidden_p and hits fighter!
+        assert!(handle.set_player_slot(
+            shooter.profile.uuid,
+            HOTBAR_START,
+            Some(ItemStack::new(346, 1, 0))
+        ));
+        let bobber_eid = inner.allocate_entity_id();
+        inner.fishing_bobber_owners.insert(bobber_eid, shooter.profile.uuid);
+        inner.fishing_bobbers.insert(
+            shooter.profile.uuid,
+            ActiveFishingBobber {
+                entity_id: bobber_eid,
+                owner_uuid: shooter.profile.uuid,
+                owner_eid: shooter.entity_id,
+                world_name: world_name.clone(),
+                x: 2.0,
+                y: 5.0,
+                z: 4.5,
+                vx: 1.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+                stuck_in_ground: false,
+            },
+        );
+        let fighter_uuid = fighter.profile.uuid;
+        let hit_flag = Arc::new(AtomicBool::new(false));
+        let hit_flag_cb = Arc::clone(&hit_flag);
+        inner.events.register::<PlayerDamageEvent, _>(
+            "bobber_hit_track",
+            EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == fighter_uuid {
+                    hit_flag_cb.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        for _ in 0..10 {
+            tick_fishing_bobbers(&inner);
+            if !inner.fishing_bobbers.contains_key(&shooter.profile.uuid) {
+                break;
+            }
+        }
+        let bobber_hit_fighter = hit_flag.load(Ordering::Relaxed);
+        assert!(
+            bobber_hit_fighter,
+            "fishing bobber must pass through soft spectator & hidden player and hit invisible Survival fighter"
+        );
+        assert_eq!(soft_spec.state.read().health, 20.0);
+        assert_eq!(hidden_p.state.read().health, 20.0);
+
+        // 3. Splash potion (Speed II) flies past soft_spec & hidden_p, detonates on fighter,
+        //    and applies Speed ONLY to fighter (never to soft_spec or hidden_p even within 4 blocks!).
+        fighter.state.write().location = Location::new(6.0, 4.0, 4.5, 0.0, 0.0, true);
+        let pot_eid = inner.allocate_entity_id();
+        inner.splash_potions.insert(
+            pot_eid,
+            ActiveSplashPotion {
+                entity_id: pot_eid,
+                thrower_uuid: shooter.profile.uuid,
+                world_name: world_name.clone(),
+                potion_damage: 16418, // Splash Speed II
+                custom_effects: vec![(1, 1, 600)],
+                x: 2.0,
+                y: 5.0,
+                z: 4.5,
+                vx: 1.2,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 3,
+            },
+        );
+        for _ in 0..10 {
+            tick_splash_potions(&inner);
+            if !inner.splash_potions.contains_key(&pot_eid) {
+                break;
+            }
+        }
+        assert!(
+            !inner.splash_potions.contains_key(&pot_eid),
+            "splash potion must detonate on invisible Survival fighter"
+        );
+        assert!(
+            fighter.active_effects.lock().contains(&1),
+            "invisible Survival fighter must receive splash Speed effect"
+        );
+        assert!(
+            !soft_spec.active_effects.lock().contains(&1),
+            "soft spectator within splash radius must NOT receive splash effects"
+        );
+        assert!(
+            !hidden_p.active_effects.lock().contains(&1),
+            "hidden player within splash radius must NOT receive splash effects"
+        );
+    }
+
+    #[tokio::test]
+    async fn teleport_player_long_distance_preserves_20_tick_anticheat_grace_floor() {
+        use a05777mc_types::PROTOCOL_VERSION_1_8_9;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.anticheat.enabled = true;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+
+        let profile = GameProfile::offline("LongTpPlayer");
+        let eid = inner.allocate_entity_id();
+        let addr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 25565);
+        let start = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let mut st = PlayerState::new(eid, profile.clone(), start, GameMode::Survival, addr);
+        st.loaded_chunks.insert(ChunkPos::new(0, 0));
+        let (player, _rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            PROTOCOL_VERSION_1_8_9,
+            MC_VERSION_1_8_9.to_string(),
+            world_name.clone(),
+            st,
+        );
+        let player = Arc::new(player);
+        inner.register_online_player(Arc::clone(&player), profile.name.to_ascii_lowercase());
+        inner.anticheat.on_player_join(
+            profile.uuid,
+            profile.name.clone(),
+            &world_name,
+            start,
+            GameMode::Survival,
+        );
+        inner
+            .anticheat
+            .set_player_protocol(profile.uuid, PROTOCOL_VERSION_1_8_9);
+
+        // Teleport 50 blocks away (`dist_sq = 2500 > 64.0`) -> anticheat grants >= 20 ticks grace.
+        let dest = Location::new(50.5, 4.0, 0.5, 0.0, 0.0, true);
+        handle.teleport_player(profile.uuid, dest).unwrap();
+
+        // Advance 12 ticks (> 10-tick short-range default, < 20-tick long-distance floor).
+        for t in 1..=12 {
+            inner.anticheat.tick_decay(t);
+        }
+        inner.anticheat.flush_player_decay(profile.uuid);
+        assert!(
+            inner.anticheat.has_pending_teleport(profile.uuid),
+            "long-distance teleport_player must NOT clobber 20-tick pending_teleport grace down to 10 ticks"
         );
     }
 }

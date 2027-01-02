@@ -250,10 +250,11 @@ impl Plugin for OwnerAnnouncerPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "a05777mc-owner-announcer".to_string(),
-            name: "服主进服播报".to_string(),
+            name: "OwnerAnnouncer".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "为服主与特邀玩家提供可配置的进服专属全服公告播报".to_string(),
+            description: "Configurable server-wide join announcements for server owners and VIPs"
+                .to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
         }

@@ -8,8 +8,8 @@ use crate::session::{canonical_ip, AuthState, FailureOutcome};
 use crate::storage::{unix_now_secs, RegisterError};
 use a05777mc_bedwars_api::BedwarsApi;
 use a05777mc_plugin::{
-    CommandContext, CommandHandler, CommandSender, CommandSpec, PluginContext, ServerHandle,
-    ServiceRegistry,
+    CommandContext, CommandHandler, CommandSender, CommandSpec, DuelsApi, LobbyApi, LobbyKind,
+    PluginContext, ReplayApi, ServerHandle, ServiceRegistry,
 };
 use a05777mc_types::{ChatComponent, EntityId, ServerLanguage};
 use std::collections::BTreeSet;
@@ -93,10 +93,35 @@ fn is_in_bedwars_arena(services: &ServiceRegistry, uuid: Uuid) -> bool {
         .is_some_and(|bw| bw.player_arena(uuid).is_some())
 }
 
+fn is_in_duels_or_queue(services: &ServiceRegistry, uuid: Uuid) -> bool {
+    services
+        .get::<Arc<dyn DuelsApi>>()
+        .is_some_and(|duels| duels.is_in_duel_or_queue(uuid))
+}
+
+fn is_watching_replay(services: &ServiceRegistry, uuid: Uuid) -> bool {
+    services
+        .get::<Arc<dyn ReplayApi>>()
+        .is_some_and(|replay| replay.is_watching_replay(uuid))
+}
+
 fn leave_bedwars_arena_if_in_match(services: &ServiceRegistry, uuid: Uuid) {
     if let Some(bw) = services.get::<Arc<dyn BedwarsApi>>() {
         if bw.player_arena(uuid).is_some() {
             let _ = bw.leave_arena(uuid);
+        }
+    }
+}
+
+fn evict_from_active_activities(
+    server: &dyn ServerHandle,
+    services: &ServiceRegistry,
+    uuid: Uuid,
+) {
+    leave_bedwars_arena_if_in_match(services, uuid);
+    if is_in_duels_or_queue(services, uuid) || is_watching_replay(services, uuid) {
+        if let Some(lobby) = services.get::<Arc<dyn LobbyApi>>() {
+            let _ = lobby.send_to_lobby(server, uuid, LobbyKind::Main);
         }
     }
 }
@@ -209,70 +234,87 @@ impl CommandHandler for RegisterCommand {
         if self
             .state
             .submit_crypto_job(move || {
-                let _ip_guard = ip_guard;
-                let _crypto_guard = crypto_guard;
+                enum RegisterOutcome {
+                    Reply(ChatComponent),
+                    Unlock(String),
+                    Abort,
+                }
 
-                // Compute PBKDF2 hash OUTSIDE any storage lock on the dedicated crypto pool.
-                let hash = match crypto::hash_password_with_iterations(
-                    &owned_password,
-                    cfg.pbkdf2_iterations,
-                ) {
-                    Ok(h) => {
-                        owned_password.zeroize();
-                        h
+                // Release both `crypto_guard` and `ip_guard` before sending any packets to the
+                // client so an immediate follow-up command cannot race against guard drop.
+                let outcome = 'work: {
+                    let _ip_guard = ip_guard;
+                    let _crypto_guard = crypto_guard;
+
+                    // Compute PBKDF2 hash OUTSIDE any storage lock on the dedicated crypto pool.
+                    let hash = match crypto::hash_password_with_iterations(
+                        &owned_password,
+                        cfg.pbkdf2_iterations,
+                    ) {
+                        Ok(h) => {
+                            owned_password.zeroize();
+                            h
+                        }
+                        Err(err) => {
+                            owned_password.zeroize();
+                            tracing::error!(error = %err, "Failed to hash password during account registration");
+                            break 'work RegisterOutcome::Reply(messages::internal_error(lang));
+                        }
+                    };
+
+                    if state.is_kicking(uuid)
+                        || !server
+                            .get_player(uuid)
+                            .is_some_and(|p| p.entity_id == entity_id)
+                    {
+                        break 'work RegisterOutcome::Abort;
                     }
-                    Err(err) => {
-                        owned_password.zeroize();
-                        tracing::error!(error = %err, "Failed to hash password during account registration");
-                        let _ = server.send_message(uuid, messages::internal_error(lang));
-                        return;
+
+                    match state.storage.register_account(
+                        &username,
+                        hash,
+                        &ip,
+                        cfg.max_accounts_per_ip,
+                        cfg.effective_session_ttl_secs(),
+                        unix_now_secs(),
+                    ) {
+                        Ok(account) => {
+                            state.failures.clear_pair(&account.username, &ip);
+                            RegisterOutcome::Unlock(account.username)
+                        }
+                        Err(RegisterError::InvalidUsername) => {
+                            RegisterOutcome::Reply(messages::invalid_username(lang))
+                        }
+                        Err(RegisterError::AlreadyExists { .. }) => {
+                            RegisterOutcome::Reply(messages::already_registered(lang))
+                        }
+                        Err(RegisterError::IpLimitReached { limit }) => {
+                            RegisterOutcome::Reply(messages::ip_registration_limit(lang, limit))
+                        }
+                        Err(RegisterError::CapacityReached { .. }) => {
+                            RegisterOutcome::Reply(messages::storage_capacity_reached(lang))
+                        }
+                        Err(RegisterError::StorageLocked) => {
+                            RegisterOutcome::Reply(messages::storage_locked(lang))
+                        }
                     }
                 };
 
-                if state.is_kicking(uuid)
-                    || !server
-                        .get_player(uuid)
-                        .is_some_and(|p| p.entity_id == entity_id)
-                {
-                    return;
-                }
-
-                match state.storage.register_account(
-                    &username,
-                    hash,
-                    &ip,
-                    cfg.max_accounts_per_ip,
-                    cfg.effective_session_ttl_secs(),
-                    unix_now_secs(),
-                ) {
-                    Ok(account) => {
-                        state.failures.clear_pair(&account.username, &ip);
+                match outcome {
+                    RegisterOutcome::Unlock(account_username) => {
                         if state.unlock_player(
                             uuid,
                             Some(entity_id),
-                            account.username,
+                            account_username,
                             &*server,
                         ) {
                             let _ = server.send_message(uuid, messages::register_success(lang));
                         }
                     }
-                    Err(RegisterError::InvalidUsername) => {
-                        let _ = server.send_message(uuid, messages::invalid_username(lang));
+                    RegisterOutcome::Reply(msg) => {
+                        let _ = server.send_message(uuid, msg);
                     }
-                    Err(RegisterError::AlreadyExists { .. }) => {
-                        let _ = server.send_message(uuid, messages::already_registered(lang));
-                    }
-                    Err(RegisterError::IpLimitReached { limit }) => {
-                        let _ =
-                            server.send_message(uuid, messages::ip_registration_limit(lang, limit));
-                    }
-                    Err(RegisterError::CapacityReached { .. }) => {
-                        let _ =
-                            server.send_message(uuid, messages::storage_capacity_reached(lang));
-                    }
-                    Err(RegisterError::StorageLocked) => {
-                        let _ = server.send_message(uuid, messages::storage_locked(lang));
-                    }
+                    RegisterOutcome::Abort => {}
                 }
             })
             .is_err()
@@ -383,94 +425,113 @@ impl CommandHandler for LoginCommand {
         if self
             .state
             .submit_crypto_job(move || {
-                let _crypto_guard = crypto_guard;
-
-                // Verify password OUTSIDE any storage lock on the dedicated crypto pool.
-                if !crypto::verify_password(&owned_password, &account.password_hash) {
-                    owned_password.zeroize();
-                    match state.failures.record_failure(
-                        &username,
-                        &ip,
-                        cfg.max_failed_attempts,
-                        cfg.lockout_seconds,
-                    ) {
-                        FailureOutcome::Remaining { remaining } => {
-                            let _ = server.send_message(
-                                uuid,
-                                messages::wrong_password_attempts(lang, remaining),
-                            );
-                        }
-                        FailureOutcome::LockedOut { remaining_secs } => {
-                            state.kick_locked_player(
-                                uuid,
-                                entity_id,
-                                messages::kick_locked_out(lang, remaining_secs),
-                                &*server,
-                            );
-                        }
-                    }
-                    return;
+                enum LoginOutcome {
+                    Reply(ChatComponent),
+                    Kick(ChatComponent),
+                    Unlock(String),
+                    Abort,
                 }
 
-                // Transparently upgrade low-iteration hashes OUTSIDE any storage lock.
-                let upgraded_hash =
-                    if crypto::needs_rehash(&account.password_hash, cfg.pbkdf2_iterations) {
-                        match crypto::hash_password_with_iterations(
-                            &owned_password,
-                            cfg.pbkdf2_iterations,
+                // Release `crypto_guard` before sending any packets or kicking so an immediate
+                // follow-up command from the player cannot race against guard drop.
+                let outcome = 'work: {
+                    let _crypto_guard = crypto_guard;
+
+                    // Verify password OUTSIDE any storage lock on the dedicated crypto pool.
+                    if !crypto::verify_password(&owned_password, &account.password_hash) {
+                        owned_password.zeroize();
+                        break 'work match state.failures.record_failure(
+                            &username,
+                            &ip,
+                            cfg.max_failed_attempts,
+                            cfg.lockout_seconds,
                         ) {
-                            Ok(h) => Some(h),
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "Failed to upgrade PBKDF2 hash iterations on login; keeping existing hash"
-                                );
-                                None
+                            FailureOutcome::Remaining { remaining } => {
+                                LoginOutcome::Reply(messages::wrong_password_attempts(
+                                    lang, remaining,
+                                ))
                             }
-                        }
-                    } else {
-                        None
-                    };
-                owned_password.zeroize();
-
-                // Ensure the player has not timed out, been kicked, or disconnected during PBKDF2
-                // before persisting a fresh auto-resume session.
-                if state.is_kicking(uuid)
-                    || !server
-                        .get_player(uuid)
-                        .is_some_and(|p| p.entity_id == entity_id)
-                {
-                    return;
-                }
-
-                let Some(logged_account) = state.storage.record_login(
-                    &account.username,
-                    &ip,
-                    Some(&account.password_hash),
-                    upgraded_hash,
-                    cfg.effective_session_ttl_secs(),
-                    unix_now_secs(),
-                ) else {
-                    if state.storage.is_load_failed() {
-                        let _ = server.send_message(uuid, messages::storage_locked(lang));
-                    } else if !state.storage.is_registered(&account.username) {
-                        let _ = server.send_message(uuid, messages::not_registered(lang));
-                    } else {
-                        let _ = server.send_message(uuid, messages::wrong_password(lang));
+                            FailureOutcome::LockedOut { remaining_secs } => {
+                                LoginOutcome::Kick(messages::kick_locked_out(
+                                    lang,
+                                    remaining_secs,
+                                ))
+                            }
+                        };
                     }
-                    return;
+
+                    // Transparently upgrade low-iteration hashes OUTSIDE any storage lock.
+                    let upgraded_hash =
+                        if crypto::needs_rehash(&account.password_hash, cfg.pbkdf2_iterations) {
+                            match crypto::hash_password_with_iterations(
+                                &owned_password,
+                                cfg.pbkdf2_iterations,
+                            ) {
+                                Ok(h) => Some(h),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "Failed to upgrade PBKDF2 hash iterations on login; keeping existing hash"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                    owned_password.zeroize();
+
+                    // Ensure the player has not timed out, been kicked, or disconnected during PBKDF2
+                    // before persisting a fresh auto-resume session.
+                    if state.is_kicking(uuid)
+                        || !server
+                            .get_player(uuid)
+                            .is_some_and(|p| p.entity_id == entity_id)
+                    {
+                        break 'work LoginOutcome::Abort;
+                    }
+
+                    let Some(logged_account) = state.storage.record_login(
+                        &account.username,
+                        &ip,
+                        Some(&account.password_hash),
+                        upgraded_hash,
+                        cfg.effective_session_ttl_secs(),
+                        unix_now_secs(),
+                    ) else {
+                        break 'work if state.storage.is_load_failed() {
+                            LoginOutcome::Reply(messages::storage_locked(lang))
+                        } else if !state.storage.is_registered(&account.username) {
+                            LoginOutcome::Reply(messages::not_registered(lang))
+                        } else {
+                            LoginOutcome::Reply(messages::wrong_password(lang))
+                        };
+                    };
+
+                    state.failures.clear_pair(&logged_account.username, &ip);
+                    LoginOutcome::Unlock(logged_account.username)
                 };
 
-                state.failures.clear_pair(&logged_account.username, &ip);
-                if state.unlock_player(
-                    uuid,
-                    Some(entity_id),
-                    logged_account.username.clone(),
-                    &*server,
-                ) {
-                    let _ = server.send_message(uuid, messages::login_success(lang));
-                } else if state.is_kicking(uuid) {
-                    let _ = state.storage.clear_session(&logged_account.username);
+                match outcome {
+                    LoginOutcome::Unlock(logged_username) => {
+                        if state.unlock_player(
+                            uuid,
+                            Some(entity_id),
+                            logged_username.clone(),
+                            &*server,
+                        ) {
+                            let _ = server.send_message(uuid, messages::login_success(lang));
+                        } else if state.is_kicking(uuid) {
+                            let _ = state.storage.clear_session(&logged_username);
+                        }
+                    }
+                    LoginOutcome::Reply(msg) => {
+                        let _ = server.send_message(uuid, msg);
+                    }
+                    LoginOutcome::Kick(reason) => {
+                        state.kick_locked_player(uuid, entity_id, reason, &*server);
+                    }
+                    LoginOutcome::Abort => {}
                 }
             })
             .is_err()
@@ -588,70 +649,84 @@ impl CommandHandler for ChangePasswordCommand {
         if self
             .state
             .submit_crypto_job(move || {
-                let _crypto_guard = crypto_guard;
-
-                // Verify old password OUTSIDE any storage lock on the dedicated crypto pool.
-                let old_matches = crypto::verify_password(&owned_old_pw, &account.password_hash);
-                owned_old_pw.zeroize();
-                if !old_matches {
-                    owned_new_pw.zeroize();
-                    match state.failures.record_failure(
-                        &username,
-                        &ip,
-                        cfg.max_failed_attempts,
-                        cfg.lockout_seconds,
-                    ) {
-                        FailureOutcome::Remaining { remaining } => {
-                            let _ = server.send_message(
-                                uuid,
-                                messages::wrong_password_attempts(lang, remaining),
-                            );
-                        }
-                        FailureOutcome::LockedOut { remaining_secs } => {
-                            let _ = state.storage.clear_session(&account.username);
-                            state.kick_locked_player(
-                                uuid,
-                                entity_id,
-                                messages::kick_locked_out(lang, remaining_secs),
-                                &*server,
-                            );
-                        }
-                    }
-                    return;
+                enum ChangePasswordOutcome {
+                    Reply(ChatComponent),
+                    Kick(ChatComponent),
                 }
 
-                // Compute new PBKDF2 hash OUTSIDE any storage lock.
-                let new_hash = match crypto::hash_password_with_iterations(
-                    &owned_new_pw,
-                    cfg.pbkdf2_iterations,
-                ) {
-                    Ok(h) => {
+                let outcome = 'work: {
+                    let _crypto_guard = crypto_guard;
+
+                    // Verify old password OUTSIDE any storage lock on the dedicated crypto pool.
+                    let old_matches =
+                        crypto::verify_password(&owned_old_pw, &account.password_hash);
+                    owned_old_pw.zeroize();
+                    if !old_matches {
                         owned_new_pw.zeroize();
-                        h
+                        break 'work match state.failures.record_failure(
+                            &username,
+                            &ip,
+                            cfg.max_failed_attempts,
+                            cfg.lockout_seconds,
+                        ) {
+                            FailureOutcome::Remaining { remaining } => {
+                                ChangePasswordOutcome::Reply(messages::wrong_password_attempts(
+                                    lang, remaining,
+                                ))
+                            }
+                            FailureOutcome::LockedOut { remaining_secs } => {
+                                let _ = state.storage.clear_session(&account.username);
+                                ChangePasswordOutcome::Kick(messages::kick_locked_out(
+                                    lang,
+                                    remaining_secs,
+                                ))
+                            }
+                        };
                     }
-                    Err(err) => {
-                        owned_new_pw.zeroize();
-                        tracing::error!(error = %err, "Failed to hash password during /changepassword");
-                        let _ = server.send_message(uuid, messages::internal_error(lang));
-                        return;
+
+                    // Compute new PBKDF2 hash OUTSIDE any storage lock.
+                    let new_hash = match crypto::hash_password_with_iterations(
+                        &owned_new_pw,
+                        cfg.pbkdf2_iterations,
+                    ) {
+                        Ok(h) => {
+                            owned_new_pw.zeroize();
+                            h
+                        }
+                        Err(err) => {
+                            owned_new_pw.zeroize();
+                            tracing::error!(error = %err, "Failed to hash password during /changepassword");
+                            break 'work ChangePasswordOutcome::Reply(messages::internal_error(
+                                lang,
+                            ));
+                        }
+                    };
+
+                    // Invalidate saved auto-resume session while keeping the current online session active.
+                    if state.storage.update_password_if_hash_matches(
+                        &account.username,
+                        &account.password_hash,
+                        new_hash,
+                        true,
+                    ) {
+                        state.failures.clear_pair(&account.username, &ip);
+                        ChangePasswordOutcome::Reply(messages::password_changed(lang))
+                    } else if state.storage.is_load_failed() {
+                        ChangePasswordOutcome::Reply(messages::storage_locked(lang))
+                    } else if !state.storage.is_registered(&account.username) {
+                        ChangePasswordOutcome::Reply(messages::not_registered(lang))
+                    } else {
+                        ChangePasswordOutcome::Reply(messages::wrong_password(lang))
                     }
                 };
 
-                // Invalidate saved auto-resume session while keeping the current online session active.
-                if state.storage.update_password_if_hash_matches(
-                    &account.username,
-                    &account.password_hash,
-                    new_hash,
-                    true,
-                ) {
-                    state.failures.clear_pair(&account.username, &ip);
-                    let _ = server.send_message(uuid, messages::password_changed(lang));
-                } else if state.storage.is_load_failed() {
-                    let _ = server.send_message(uuid, messages::storage_locked(lang));
-                } else if !state.storage.is_registered(&account.username) {
-                    let _ = server.send_message(uuid, messages::not_registered(lang));
-                } else {
-                    let _ = server.send_message(uuid, messages::wrong_password(lang));
+                match outcome {
+                    ChangePasswordOutcome::Reply(msg) => {
+                        let _ = server.send_message(uuid, msg);
+                    }
+                    ChangePasswordOutcome::Kick(reason) => {
+                        state.kick_locked_player(uuid, entity_id, reason, &*server);
+                    }
                 }
             })
             .is_err()
@@ -711,7 +786,12 @@ impl CommandHandler for LogoutCommand {
             return Ok(());
         }
 
-        if is_in_bedwars_arena(&ctx.services, uuid) {
+        if is_watching_replay(&ctx.services, uuid) {
+            ctx.reply(messages::cannot_logout_in_replay(lang));
+            return Ok(());
+        }
+
+        if is_in_bedwars_arena(&ctx.services, uuid) || is_in_duels_or_queue(&ctx.services, uuid) {
             ctx.reply(messages::cannot_logout_in_match(lang));
             return Ok(());
         }
@@ -775,7 +855,12 @@ impl CommandHandler for UnregisterCommand {
             return Ok(());
         }
 
-        if is_in_bedwars_arena(&ctx.services, uuid) {
+        if is_watching_replay(&ctx.services, uuid) {
+            ctx.reply(messages::cannot_unregister_in_replay(lang));
+            return Ok(());
+        }
+
+        if is_in_bedwars_arena(&ctx.services, uuid) || is_in_duels_or_queue(&ctx.services, uuid) {
             ctx.reply(messages::cannot_unregister_in_match(lang));
             return Ok(());
         }
@@ -821,58 +906,82 @@ impl CommandHandler for UnregisterCommand {
         if self
             .state
             .submit_crypto_job(move || {
-                let _crypto_guard = crypto_guard;
+                enum UnregisterOutcome {
+                    Reply(ChatComponent),
+                    Kick(ChatComponent),
+                    LockdownAndReply(ChatComponent),
+                }
 
-                // Verify password OUTSIDE any storage lock on the dedicated crypto pool.
-                let matches = crypto::verify_password(&owned_password, &account.password_hash);
-                owned_password.zeroize();
-                if !matches {
-                    match state.failures.record_failure(
-                        &username,
-                        &ip,
-                        cfg.max_failed_attempts,
-                        cfg.lockout_seconds,
-                    ) {
-                        FailureOutcome::Remaining { remaining } => {
-                            let _ = server.send_message(
-                                uuid,
-                                messages::wrong_password_attempts(lang, remaining),
-                            );
-                        }
-                        FailureOutcome::LockedOut { remaining_secs } => {
-                            let _ = state.storage.clear_session(&account.username);
-                            state.kick_locked_player(
-                                uuid,
-                                entity_id,
-                                messages::kick_locked_out(lang, remaining_secs),
-                                &*server,
-                            );
-                        }
+                let outcome = 'work: {
+                    let _crypto_guard = crypto_guard;
+
+                    // Verify password OUTSIDE any storage lock on the dedicated crypto pool.
+                    let matches = crypto::verify_password(&owned_password, &account.password_hash);
+                    owned_password.zeroize();
+                    if !matches {
+                        break 'work match state.failures.record_failure(
+                            &username,
+                            &ip,
+                            cfg.max_failed_attempts,
+                            cfg.lockout_seconds,
+                        ) {
+                            FailureOutcome::Remaining { remaining } => {
+                                UnregisterOutcome::Reply(messages::wrong_password_attempts(
+                                    lang, remaining,
+                                ))
+                            }
+                            FailureOutcome::LockedOut { remaining_secs } => {
+                                let _ = state.storage.clear_session(&account.username);
+                                UnregisterOutcome::Kick(messages::kick_locked_out(
+                                    lang,
+                                    remaining_secs,
+                                ))
+                            }
+                        };
                     }
-                    return;
-                }
 
-                // Re-check arena membership after PBKDF2 in case the player joined a match while
-                // verification was in flight.
-                if is_in_bedwars_arena(&services, uuid) {
-                    let _ = server.send_message(uuid, messages::cannot_unregister_in_match(lang));
-                    return;
-                }
+                    // Re-check arena/duel/replay membership after PBKDF2 in case the player
+                    // joined a match, queue, or replay while verification was in flight.
+                    if is_watching_replay(&services, uuid) {
+                        break 'work UnregisterOutcome::Reply(
+                            messages::cannot_unregister_in_replay(lang),
+                        );
+                    }
+                    if is_in_bedwars_arena(&services, uuid)
+                        || is_in_duels_or_queue(&services, uuid)
+                    {
+                        break 'work UnregisterOutcome::Reply(
+                            messages::cannot_unregister_in_match(lang),
+                        );
+                    }
 
-                if state
-                    .storage
-                    .unregister_account_if_hash_matches(&account.username, &account.password_hash)
-                    .is_some()
-                {
-                    state.failures.clear_all_pairs_for_user(&account.username);
-                    state.enter_lockdown(uuid, username, ip, &*server);
-                    let _ = server.send_message(uuid, messages::unregister_success(lang));
-                } else if state.storage.is_load_failed() {
-                    let _ = server.send_message(uuid, messages::storage_locked(lang));
-                } else if !state.storage.is_registered(&account.username) {
-                    let _ = server.send_message(uuid, messages::not_registered(lang));
-                } else {
-                    let _ = server.send_message(uuid, messages::wrong_password(lang));
+                    if state
+                        .storage
+                        .unregister_account_if_hash_matches(&account.username, &account.password_hash)
+                        .is_some()
+                    {
+                        state.failures.clear_all_pairs_for_user(&account.username);
+                        UnregisterOutcome::LockdownAndReply(messages::unregister_success(lang))
+                    } else if state.storage.is_load_failed() {
+                        UnregisterOutcome::Reply(messages::storage_locked(lang))
+                    } else if !state.storage.is_registered(&account.username) {
+                        UnregisterOutcome::Reply(messages::not_registered(lang))
+                    } else {
+                        UnregisterOutcome::Reply(messages::wrong_password(lang))
+                    }
+                };
+
+                match outcome {
+                    UnregisterOutcome::LockdownAndReply(msg) => {
+                        state.enter_lockdown(uuid, username, ip, &*server);
+                        let _ = server.send_message(uuid, msg);
+                    }
+                    UnregisterOutcome::Reply(msg) => {
+                        let _ = server.send_message(uuid, msg);
+                    }
+                    UnregisterOutcome::Kick(reason) => {
+                        state.kick_locked_player(uuid, entity_id, reason, &*server);
+                    }
                 }
             })
             .is_err()
@@ -960,69 +1069,52 @@ impl AuthAdminCommand {
         let mut owned_password = password.clone();
 
         let task = move || {
-            let _crypto_guard = crypto_guard;
+            let reply = 'work: {
+                let _crypto_guard = crypto_guard;
 
-            let hash = match crypto::hash_password_with_iterations(
-                &owned_password,
-                cfg.pbkdf2_iterations,
-            ) {
-                Ok(h) => {
-                    owned_password.zeroize();
-                    h
-                }
-                Err(err) => {
-                    owned_password.zeroize();
-                    tracing::error!(error = %err, "Failed to hash password during admin /auth register");
-                    send_reply(&*server, sender_uuid, messages::internal_error(lang));
-                    return;
+                let hash = match crypto::hash_password_with_iterations(
+                    &owned_password,
+                    cfg.pbkdf2_iterations,
+                ) {
+                    Ok(h) => {
+                        owned_password.zeroize();
+                        h
+                    }
+                    Err(err) => {
+                        owned_password.zeroize();
+                        tracing::error!(error = %err, "Failed to hash password during admin /auth register");
+                        break 'work messages::internal_error(lang);
+                    }
+                };
+
+                // Admins bypass per-IP registration caps (`max_per_ip = 0`) and do not pre-create an
+                // auto-login session (`session_ttl_secs = 0`) so the player must still log in.
+                match state
+                    .storage
+                    .register_account(&owned_target, hash, reg_ip, 0, 0, unix_now_secs())
+                {
+                    Ok(account) => {
+                        state.failures.clear_all_pairs_for_user(&account.username);
+                        if let Some(online) = server.get_player_by_name(&account.username) {
+                            state.update_locked_registered(online.uuid, true, &*server);
+                        }
+                        messages::admin_register_success(lang, &account.username)
+                    }
+                    Err(RegisterError::InvalidUsername) => messages::invalid_username(lang),
+                    Err(RegisterError::AlreadyExists { existing_username }) => {
+                        messages::admin_register_already_exists(lang, &existing_username)
+                    }
+                    Err(RegisterError::IpLimitReached { limit }) => {
+                        messages::ip_registration_limit(lang, limit)
+                    }
+                    Err(RegisterError::CapacityReached { .. }) => {
+                        messages::storage_capacity_reached(lang)
+                    }
+                    Err(RegisterError::StorageLocked) => messages::storage_locked(lang),
                 }
             };
 
-            // Admins bypass per-IP registration caps (`max_per_ip = 0`) and do not pre-create an
-            // auto-login session (`session_ttl_secs = 0`) so the player must still log in.
-            match state
-                .storage
-                .register_account(&owned_target, hash, reg_ip, 0, 0, unix_now_secs())
-            {
-                Ok(account) => {
-                    state.failures.clear_all_pairs_for_user(&account.username);
-                    if let Some(online) = server.get_player_by_name(&account.username) {
-                        state.update_locked_registered(online.uuid, true, &*server);
-                    }
-                    send_reply(
-                        &*server,
-                        sender_uuid,
-                        messages::admin_register_success(lang, &account.username),
-                    );
-                }
-                Err(RegisterError::InvalidUsername) => {
-                    send_reply(&*server, sender_uuid, messages::invalid_username(lang));
-                }
-                Err(RegisterError::AlreadyExists { existing_username }) => {
-                    send_reply(
-                        &*server,
-                        sender_uuid,
-                        messages::admin_register_already_exists(lang, &existing_username),
-                    );
-                }
-                Err(RegisterError::IpLimitReached { limit }) => {
-                    send_reply(
-                        &*server,
-                        sender_uuid,
-                        messages::ip_registration_limit(lang, limit),
-                    );
-                }
-                Err(RegisterError::CapacityReached { .. }) => {
-                    send_reply(
-                        &*server,
-                        sender_uuid,
-                        messages::storage_capacity_reached(lang),
-                    );
-                }
-                Err(RegisterError::StorageLocked) => {
-                    send_reply(&*server, sender_uuid, messages::storage_locked(lang));
-                }
-            }
+            send_reply(&*server, sender_uuid, reply);
         };
 
         // Run Console invocations synchronously on the dedicated console thread; offload in-game
@@ -1072,59 +1164,61 @@ impl AuthAdminCommand {
         let mut owned_new_pw = new_pw.clone();
 
         let task = move || {
-            let _crypto_guard = crypto_guard;
+            let (updated, reply) = 'work: {
+                let _crypto_guard = crypto_guard;
 
-            let new_hash = match crypto::hash_password_with_iterations(
-                &owned_new_pw,
-                cfg.pbkdf2_iterations,
-            ) {
-                Ok(h) => {
-                    owned_new_pw.zeroize();
-                    h
-                }
-                Err(err) => {
-                    owned_new_pw.zeroize();
-                    tracing::error!(error = %err, "Failed to hash password during admin /auth changepassword");
-                    send_reply(&*server, sender_uuid, messages::internal_error(lang));
-                    return;
+                let new_hash = match crypto::hash_password_with_iterations(
+                    &owned_new_pw,
+                    cfg.pbkdf2_iterations,
+                ) {
+                    Ok(h) => {
+                        owned_new_pw.zeroize();
+                        h
+                    }
+                    Err(err) => {
+                        owned_new_pw.zeroize();
+                        tracing::error!(error = %err, "Failed to hash password during admin /auth changepassword");
+                        break 'work (false, messages::internal_error(lang));
+                    }
+                };
+
+                if state.storage.update_password(&account.username, new_hash, true) {
+                    state.failures.clear_all_pairs_for_user(&account.username);
+                    (
+                        true,
+                        messages::admin_changepassword_success(lang, &account.username),
+                    )
+                } else if state.storage.is_load_failed() {
+                    (false, messages::storage_locked(lang))
+                } else {
+                    (
+                        false,
+                        messages::admin_player_not_found(lang, &owned_target),
+                    )
                 }
             };
 
-            if state.storage.update_password(&account.username, new_hash, true) {
-                state.failures.clear_all_pairs_for_user(&account.username);
-                if state.is_active(&*server) {
-                    if let Some(online) = server.get_player_by_name(&account.username) {
-                        // Evict from any active BedWars arena BEFORE locking so the player's
-                        // Lobby state (not arena gear / Spectator mode) is snapshotted.
-                        leave_bedwars_arena_if_in_match(&services, online.uuid);
-                        // Lock unconditionally under `lock_transition` (idempotent if already
-                        // locked, removing any race window with concurrent `/auth forcelogin`).
-                        state.enter_lockdown(
-                            online.uuid,
-                            online.username.clone(),
-                            canonical_ip(online.remote_addr.ip()),
-                            &*server,
-                        );
-                        let _ = server.send_message(
-                            online.uuid,
-                            messages::admin_password_changed_target_notice(lang),
-                        );
-                    }
+            if updated && state.is_active(&*server) {
+                if let Some(online) = server.get_player_by_name(&account.username) {
+                    // Evict from any active BedWars arena, Duels match/queue, or Replay session
+                    // BEFORE locking so the player's Lobby state (not arena gear / Spectator /
+                    // replay hotbar) is snapshotted.
+                    evict_from_active_activities(&*server, &services, online.uuid);
+                    // Lock unconditionally under `lock_transition` (idempotent if already
+                    // locked, removing any race window with concurrent `/auth forcelogin`).
+                    state.enter_lockdown(
+                        online.uuid,
+                        online.username.clone(),
+                        canonical_ip(online.remote_addr.ip()),
+                        &*server,
+                    );
+                    let _ = server.send_message(
+                        online.uuid,
+                        messages::admin_password_changed_target_notice(lang),
+                    );
                 }
-                send_reply(
-                    &*server,
-                    sender_uuid,
-                    messages::admin_changepassword_success(lang, &account.username),
-                );
-            } else if state.storage.is_load_failed() {
-                send_reply(&*server, sender_uuid, messages::storage_locked(lang));
-            } else {
-                send_reply(
-                    &*server,
-                    sender_uuid,
-                    messages::admin_player_not_found(lang, &owned_target),
-                );
             }
+            send_reply(&*server, sender_uuid, reply);
         };
 
         if sender_uuid.is_none() {
@@ -1154,7 +1248,7 @@ impl AuthAdminCommand {
                     .clear_all_pairs_for_user(&removed.username);
                 if self.state.is_active(&*ctx.server) {
                     if let Some(online) = ctx.server.get_player_by_name(&removed.username) {
-                        leave_bedwars_arena_if_in_match(&ctx.services, online.uuid);
+                        evict_from_active_activities(&*ctx.server, &ctx.services, online.uuid);
                         let ip = canonical_ip(online.remote_addr.ip());
                         self.state.enter_lockdown(
                             online.uuid,

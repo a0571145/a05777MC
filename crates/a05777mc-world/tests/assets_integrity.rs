@@ -57,6 +57,17 @@ struct LobbyNpcCfg {
 }
 
 #[derive(Debug, Deserialize)]
+struct SubLobbyConfig {
+    enabled: bool,
+    world_name: String,
+    world_dir: String,
+    void_y: f64,
+    scoreboard_title: String,
+    spawn: SpawnPoint,
+    npcs: Vec<LobbyNpcCfg>,
+}
+
+#[derive(Debug, Deserialize)]
 struct LobbyConfig {
     world_name: String,
     world_dir: String,
@@ -66,6 +77,8 @@ struct LobbyConfig {
     scoreboard_title: String,
     spawn: SpawnPoint,
     npcs: Vec<LobbyNpcCfg>,
+    bedwars_lobby: Option<SubLobbyConfig>,
+    duels_lobby: Option<SubLobbyConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,46 +151,28 @@ fn assert_standable(world: &World, label: &str, x: f64, y: f64, z: f64) {
     );
 }
 
+fn assert_no_forbidden_player_text(context: &str, text: &str) {
+    let lower = text.to_ascii_lowercase();
+    for term in ["elo", "mmr", "ranked", "matchmaking"] {
+        assert!(
+            !lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == term),
+            "{context} must never expose forbidden term '{term}': {text:?}"
+        );
+    }
+    assert!(
+        !text.contains("匹配机制"),
+        "{context} must never expose forbidden term '匹配机制': {text:?}"
+    );
+}
+
 #[test]
 fn verify_bw_lobby_world_and_config() {
     let root = repo_root();
-    let cfg_str = fs::read_to_string(root.join("config/lobby.toml")).unwrap();
-    let cfg: LobbyConfig = toml::from_str(&cfg_str).unwrap();
 
-    assert_eq!(cfg.world_name, "bw_lobby");
-    assert_eq!(cfg.scoreboard_title, "§e§l起床战争大厅");
-    assert!(cfg.protect_blocks);
-    assert!(cfg.disable_pvp);
-    assert!(cfg.void_y < cfg.spawn.y);
-    assert_eq!(cfg.npcs.len(), 7);
-
-    let world_path = root.join(&cfg.world_dir);
-    let (chunk_count, unique_ids) = inspect_world_stats(&world_path).unwrap();
-    assert!(
-        chunk_count >= 16,
-        "bw_lobby should have >=16 chunks, got {chunk_count}"
-    );
-    assert!(
-        unique_ids.len() >= 15,
-        "bw_lobby should have rich block variety (>=15 IDs), got {}",
-        unique_ids.len()
-    );
-
-    let manager = WorldManager::new();
-    let world = manager
-        .load_anvil_world(
-            &cfg.world_name,
-            &world_path,
-            Arc::new(EmptyGenerator::new()),
-            Difficulty::Peaceful,
-            Dimension::Overworld,
-        )
-        .unwrap();
-    world.prewarm_existing_chunks().unwrap();
-
-    assert_standable(&world, "lobby spawn", cfg.spawn.x, cfg.spawn.y, cfg.spawn.z);
-
-    let expected_ids: HashSet<&str> = [
+    let expected_main_ids: HashSet<&str> = ["goto_bedwars", "goto_duels"].into_iter().collect();
+    let expected_bw_ids: HashSet<&str> = [
         "bw_solo",
         "bw_doubles",
         "bw_quads",
@@ -185,19 +180,218 @@ fn verify_bw_lobby_world_and_config() {
         "bw_stats",
         "bw_shop",
         "bw_rush",
+        "goto_main",
     ]
     .into_iter()
     .collect();
-    let mut seen_ids = HashSet::new();
+    let expected_duels_ids: HashSet<&str> = [
+        "duels_classic",
+        "duels_nodebuff",
+        "duels_builduhc",
+        "duels_boxing",
+        "duels_bow",
+        "duels_op",
+        "duels_combo",
+        "duels_kit_editor",
+        "duels_replays",
+        "goto_main",
+    ]
+    .into_iter()
+    .collect();
 
-    for npc in &cfg.npcs {
-        assert!(!npc.name.is_empty());
-        assert!(!npc.hologram_lines.is_empty());
-        assert!(!npc.action.is_empty());
-        seen_ids.insert(npc.id.as_str());
-        assert_standable(&world, &format!("NPC {}", npc.id), npc.x, npc.y, npc.z);
+    // Load all 3 real on-disk lobby .mca maps once and verify chunk/block richness.
+    let mut loaded_worlds: HashMap<&str, Arc<World>> = HashMap::new();
+    for (world_name, rel_dir) in [
+        ("bw_lobby", "maps/bw_lobby"),
+        ("bedwars_lobby", "maps/bedwars_lobby"),
+        ("duels_lobby", "maps/duels_lobby"),
+    ] {
+        let world_path = root.join(rel_dir);
+        let (chunk_count, unique_ids) = inspect_world_stats(&world_path)
+            .unwrap_or_else(|e| panic!("inspect_world_stats failed for {rel_dir}: {e}"));
+        assert!(
+            chunk_count >= 16,
+            "{world_name} should have >=16 chunks, got {chunk_count}"
+        );
+        assert!(
+            unique_ids.len() >= 15,
+            "{world_name} should have rich block variety (>=15 IDs), got {}",
+            unique_ids.len()
+        );
+
+        let manager = WorldManager::new();
+        let world = manager
+            .load_anvil_world(
+                world_name,
+                &world_path,
+                Arc::new(EmptyGenerator::new()),
+                Difficulty::Peaceful,
+                Dimension::Overworld,
+            )
+            .unwrap_or_else(|e| panic!("load_anvil_world failed for {world_name}: {e}"));
+        world.prewarm_existing_chunks().unwrap();
+        loaded_worlds.insert(world_name, world);
     }
-    assert_eq!(seen_ids, expected_ids);
+
+    for (rel_path, exp_main_title, exp_bw_title, exp_duels_title) in [
+        (
+            "config/lobby.toml",
+            "§6§l主大厅",
+            "§e§l起床战争大厅",
+            "§c§l决斗竞技大厅",
+        ),
+        (
+            "config/lobby.en.toml",
+            "§6§lMain Lobby",
+            "§e§lBedWars Lobby",
+            "§c§lDuels Lobby",
+        ),
+    ] {
+        let cfg_str = fs::read_to_string(root.join(rel_path)).unwrap();
+        let cfg: LobbyConfig = toml::from_str(&cfg_str)
+            .unwrap_or_else(|e| panic!("failed to parse {rel_path}: {e}"));
+
+        // 1. Main Lobby (`bw_lobby`, 2 Gateway NPCs)
+        assert_eq!(cfg.world_name, "bw_lobby", "{rel_path} main world_name");
+        assert_eq!(cfg.world_dir, "maps/bw_lobby", "{rel_path} main world_dir");
+        assert_eq!(
+            cfg.scoreboard_title, exp_main_title,
+            "{rel_path} main scoreboard_title"
+        );
+        assert_no_forbidden_player_text(&format!("{rel_path} main title"), &cfg.scoreboard_title);
+        assert!(cfg.protect_blocks);
+        assert!(cfg.disable_pvp);
+        assert!(cfg.void_y < cfg.spawn.y);
+        assert_eq!(
+            cfg.npcs.len(),
+            2,
+            "{rel_path} Main Lobby must define exactly 2 gateway NPCs"
+        );
+
+        let main_world = loaded_worlds.get("bw_lobby").unwrap();
+        assert_standable(
+            main_world,
+            &format!("{rel_path} bw_lobby spawn"),
+            cfg.spawn.x,
+            cfg.spawn.y,
+            cfg.spawn.z,
+        );
+        let mut seen_main = HashSet::new();
+        for npc in &cfg.npcs {
+            assert!(!npc.name.is_empty());
+            assert!(!npc.hologram_lines.is_empty());
+            assert!(!npc.action.is_empty());
+            assert_no_forbidden_player_text(&format!("{rel_path} {}", npc.id), &npc.name);
+            for line in &npc.hologram_lines {
+                assert_no_forbidden_player_text(&format!("{rel_path} {} holo", npc.id), line);
+            }
+            seen_main.insert(npc.id.as_str());
+            assert_standable(
+                main_world,
+                &format!("{rel_path} bw_lobby NPC {}", npc.id),
+                npc.x,
+                npc.y,
+                npc.z,
+            );
+        }
+        assert_eq!(seen_main, expected_main_ids, "{rel_path} Main NPC IDs");
+
+        // 2. BedWars Exclusive Lobby (`bedwars_lobby`, 8 NPCs)
+        let bw = cfg
+            .bedwars_lobby
+            .as_ref()
+            .unwrap_or_else(|| panic!("{rel_path} missing [bedwars_lobby] section"));
+        assert!(bw.enabled, "{rel_path} bedwars_lobby must be enabled");
+        assert_eq!(bw.world_name, "bedwars_lobby");
+        assert_eq!(bw.world_dir, "maps/bedwars_lobby");
+        assert_eq!(bw.scoreboard_title, exp_bw_title);
+        assert_no_forbidden_player_text(&format!("{rel_path} bw title"), &bw.scoreboard_title);
+        assert!(bw.void_y < bw.spawn.y);
+        assert_eq!(
+            bw.npcs.len(),
+            8,
+            "{rel_path} BedWars Lobby must define exactly 8 NPCs"
+        );
+
+        let bw_world = loaded_worlds.get("bedwars_lobby").unwrap();
+        assert_standable(
+            bw_world,
+            &format!("{rel_path} bedwars_lobby spawn"),
+            bw.spawn.x,
+            bw.spawn.y,
+            bw.spawn.z,
+        );
+        let mut seen_bw = HashSet::new();
+        for npc in &bw.npcs {
+            assert!(!npc.name.is_empty());
+            assert!(!npc.hologram_lines.is_empty());
+            assert!(!npc.action.is_empty());
+            assert_no_forbidden_player_text(&format!("{rel_path} bw {}", npc.id), &npc.name);
+            for line in &npc.hologram_lines {
+                assert_no_forbidden_player_text(&format!("{rel_path} bw {} holo", npc.id), line);
+            }
+            seen_bw.insert(npc.id.as_str());
+            assert_standable(
+                bw_world,
+                &format!("{rel_path} bedwars_lobby NPC {}", npc.id),
+                npc.x,
+                npc.y,
+                npc.z,
+            );
+        }
+        assert_eq!(seen_bw, expected_bw_ids, "{rel_path} BedWars NPC IDs");
+
+        // 3. Duels Exclusive Lobby (`duels_lobby`, 10 NPCs)
+        let duels = cfg
+            .duels_lobby
+            .as_ref()
+            .unwrap_or_else(|| panic!("{rel_path} missing [duels_lobby] section"));
+        assert!(duels.enabled, "{rel_path} duels_lobby must be enabled");
+        assert_eq!(duels.world_name, "duels_lobby");
+        assert_eq!(duels.world_dir, "maps/duels_lobby");
+        assert_eq!(duels.scoreboard_title, exp_duels_title);
+        assert_no_forbidden_player_text(
+            &format!("{rel_path} duels title"),
+            &duels.scoreboard_title,
+        );
+        assert!(duels.void_y < duels.spawn.y);
+        assert_eq!(
+            duels.npcs.len(),
+            10,
+            "{rel_path} Duels Lobby must define exactly 10 NPCs"
+        );
+
+        let duels_world = loaded_worlds.get("duels_lobby").unwrap();
+        assert_standable(
+            duels_world,
+            &format!("{rel_path} duels_lobby spawn"),
+            duels.spawn.x,
+            duels.spawn.y,
+            duels.spawn.z,
+        );
+        let mut seen_duels = HashSet::new();
+        for npc in &duels.npcs {
+            assert!(!npc.name.is_empty());
+            assert!(!npc.hologram_lines.is_empty());
+            assert!(!npc.action.is_empty());
+            assert_no_forbidden_player_text(&format!("{rel_path} duels {}", npc.id), &npc.name);
+            for line in &npc.hologram_lines {
+                assert_no_forbidden_player_text(
+                    &format!("{rel_path} duels {} holo", npc.id),
+                    line,
+                );
+            }
+            seen_duels.insert(npc.id.as_str());
+            assert_standable(
+                duels_world,
+                &format!("{rel_path} duels_lobby NPC {}", npc.id),
+                npc.x,
+                npc.y,
+                npc.z,
+            );
+        }
+        assert_eq!(seen_duels, expected_duels_ids, "{rel_path} Duels NPC IDs");
+    }
 }
 
 #[test]

@@ -1753,7 +1753,7 @@ async fn all_6_dynamic_cdylib_plugins_and_lobby_hub_quickbuy_e2e() -> anyhow::Re
         .map(|m| m.id)
         .collect();
     for expected in [
-        "example-plugin",
+        "a05777mc-example-plugin",
         "a05777mc-bedwars",
         "a05777mc-lobby",
         "a05777mc-bwaddons",
@@ -1792,7 +1792,7 @@ async fn all_6_dynamic_cdylib_plugins_and_lobby_hub_quickbuy_e2e() -> anyhow::Re
     owner
         .recv_until(PACKET_WAIT, true, |pkt| match pkt {
             PlayClientbound::ChatMessage { message, .. }
-                if message.to_plain_text().contains("已传送至起床战争主大厅") =>
+                if message.to_plain_text().contains("已传送至主大厅") =>
             {
                 Some(())
             }

@@ -1,16 +1,20 @@
 //! Deterministic CLI tool to generate and verify a05777MC's 100% original `.mca` world assets
-//! (`maps/bw_lobby`, all 18 original themed BedWars arenas, and all 3 PvP Duels arenas) plus
-//! all 36 BedWars arena TOML configs under `config/bedwars/arenas/`.
+//! (`maps/bw_lobby`, `maps/bedwars_lobby`, `maps/duels_lobby`, all 18 original themed BedWars
+//! arenas, and all 3 PvP Duels arenas) plus all 36 BedWars arena TOML configs under
+//! `config/bedwars/arenas/`.
 
 use a05777mc_world::duels_maps::build_all_duels_maps;
 use a05777mc_world::map_builder::{
-    build_all_maps_with_configs, build_bw_lobby, inspect_world_stats,
+    build_all_maps_with_configs, build_bedwars_lobby, build_bw_lobby, build_duels_lobby,
+    inspect_world_stats,
 };
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let lobby_only = args.iter().any(|a| a == "--lobby-only");
+    let sub_lobbies_only = args.iter().any(|a| a == "--sub-lobbies-only");
+    let bedwars_lobby_only = args.iter().any(|a| a == "--bedwars-lobby-only");
     let duels_only = args.iter().any(|a| a == "--duels-only");
     let no_configs = args.iter().any(|a| a == "--no-configs");
     let maps_root = args
@@ -39,14 +43,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if lobby_only {
-        build_bw_lobby(maps_root.join("bw_lobby"))?;
-        let dir = maps_root.join("bw_lobby");
-        let (chunks, blocks) = inspect_world_stats(&dir)?;
+    if bedwars_lobby_only {
+        let bw_sub_dir = maps_root.join("bedwars_lobby");
+        build_bedwars_lobby(&bw_sub_dir)?;
+        let (bw_chunks, bw_blocks) = inspect_world_stats(&bw_sub_dir)?;
         println!(
-            "Generated bw_lobby: {chunks} chunks, {} unique non-air block IDs",
-            blocks.len()
+            "Generated bedwars_lobby: {bw_chunks} chunks, {} unique non-air block IDs",
+            bw_blocks.len()
         );
+        return Ok(());
+    }
+
+    if sub_lobbies_only {
+        let bw_sub_dir = maps_root.join("bedwars_lobby");
+        build_bedwars_lobby(&bw_sub_dir)?;
+        let (bw_chunks, bw_blocks) = inspect_world_stats(&bw_sub_dir)?;
+        println!(
+            "Generated bedwars_lobby: {bw_chunks} chunks, {} unique non-air block IDs",
+            bw_blocks.len()
+        );
+
+        let duels_sub_dir = maps_root.join("duels_lobby");
+        build_duels_lobby(&duels_sub_dir)?;
+        let (duels_chunks, duels_blocks) = inspect_world_stats(&duels_sub_dir)?;
+        println!(
+            "Generated duels_lobby: {duels_chunks} chunks, {} unique non-air block IDs",
+            duels_blocks.len()
+        );
+        return Ok(());
+    }
+
+    if lobby_only {
+        for (name, dir, res) in [
+            (
+                "bw_lobby",
+                maps_root.join("bw_lobby"),
+                build_bw_lobby(maps_root.join("bw_lobby")),
+            ),
+            (
+                "bedwars_lobby",
+                maps_root.join("bedwars_lobby"),
+                build_bedwars_lobby(maps_root.join("bedwars_lobby")),
+            ),
+            (
+                "duels_lobby",
+                maps_root.join("duels_lobby"),
+                build_duels_lobby(maps_root.join("duels_lobby")),
+            ),
+        ] {
+            res?;
+            let (chunks, blocks) = inspect_world_stats(&dir)?;
+            println!(
+                "Generated {name}: {chunks} chunks, {} unique non-air block IDs",
+                blocks.len()
+            );
+        }
         return Ok(());
     }
 
@@ -58,12 +109,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reports = build_all_maps_with_configs(&maps_root, configs_dir.as_deref())?;
 
-    let lobby_dir = maps_root.join("bw_lobby");
-    let (lobby_chunks, lobby_blocks) = inspect_world_stats(&lobby_dir)?;
-    println!(
-        "Generated bw_lobby: {lobby_chunks} chunks, {} unique non-air block IDs",
-        lobby_blocks.len()
-    );
+    for name in ["bw_lobby", "bedwars_lobby", "duels_lobby"] {
+        let lobby_dir = maps_root.join(name);
+        let (lobby_chunks, lobby_blocks) = inspect_world_stats(&lobby_dir)?;
+        println!(
+            "Generated {name}: {lobby_chunks} chunks, {} unique non-air block IDs",
+            lobby_blocks.len()
+        );
+    }
 
     let mut total_configs = 0usize;
     for r in &reports {

@@ -14,7 +14,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | :--- | :--- | :--- | :--- |
 | `language` | `ServerLanguage` | `"zh"` | 界面、指令、插件消息、反作弊警报与日志语言，支持 `"zh"` / `"en"` 及 `zh-CN`/`en-US` 等常见别名，可用 `--lang` 覆盖。 |
 
-切换到英文模式后，若 `motd` 仍为默认中文标语会自动改为 `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"`，且未指定 `--lobby-config` 时自动加载 [config/lobby.en.toml](../../config/lobby.en.toml)。
+切换到英文模式后，若 `motd` 仍为默认中文标语会自动改为 `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"`，且未指定自定义配置路径时自动选用对应的 `.en.toml` 英文配置：[config/lobby.en.toml](../../config/lobby.en.toml)、[config/duels.en.toml](../../config/duels.en.toml)、[config/moderation.en.toml](../../config/moderation.en.toml)、[config/social.en.toml](../../config/social.en.toml) 与 [config/replay.en.toml](../../config/replay.en.toml)。
 
 ### 1.1 `[network]` 网络与认证设置
 
@@ -122,7 +122,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 
 ### 2.1 `config/lobby.toml` 与 `config/lobby.en.toml`
 
-中文默认读取 [config/lobby.toml](../../config/lobby.toml)，英文模式下未指定 `--lobby-config` 时自动切换至 [config/lobby.en.toml](../../config/lobby.en.toml)，两者坐标与 NPC 动作完全一致：
+中文默认读取 [config/lobby.toml](../../config/lobby.toml)，英文模式下未指定 `--lobby-config` 时自动切换至 [config/lobby.en.toml](../../config/lobby.en.toml)，统一配置三层大厅架构（主大厅 `maps/bw_lobby`、起床战争专属大厅 `maps/bedwars_lobby` 与决斗竞技专属大厅 `maps/duels_lobby`）：
 
 | 字段 | 默认值 / 示例 | 说明 |
 | :--- | :--- | :--- |
@@ -131,10 +131,12 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | `void_y` | `40.0` | 跌破该高度时自动传回出生点。 |
 | `protect_blocks` | `true` | 禁止无 `a05777mc.lobby.build` 权限的玩家破坏或放置方块。 |
 | `disable_pvp` | `true` | 禁用大厅内玩家伤害。 |
-| `scoreboard_title` | `"§e§l起床战争大厅"` | 侧边栏计分板标题，英文版为 `"§e§lBED WARS LOBBY"`。 |
+| `scoreboard_title` | `"§6§l主大厅"` | 主大厅侧边栏计分板标题，英文版为 `"§6§lMain Lobby"`。 |
 | `scoreboard_footer` | `"§etest.rustmc.dev"` | 侧边栏与 Tab 页脚地址文本。 |
-| `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | 大厅出生点与朝向，执行 `/setlobby` 会直接写回当前加载的大厅配置。 |
-| `[[npcs]]` | 7 个预设 NPC | 含 `id`、`name`、`x`/`y`/`z`/`yaw`/`pitch`、`action`、`look_at_players`、`hologram_lines` 及可选皮肤签名字段。 |
+| `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | 主大厅出生点与朝向，执行 `/setlobby [main\|bw\|duels]` 可写回对应大厅出生点。 |
+| `[[npcs]]` | 2 个主大厅入口 NPC | `goto_bedwars` 与 `goto_duels` 入口 NPC（含 `id`、`name`、`x`/`y`/`z`/`yaw`/`pitch`、`action`、`look_at_players`、`skin_name`、`hologram_lines`）。 |
+| `[bedwars_lobby]` | `world_name = "bedwars_lobby"`，`world_dir = "maps/bedwars_lobby"` | 起床战争专属大厅段（`enabled`、`spawn`、`scoreboard_title` 及 8 个 `[[bedwars_lobby.npcs]]`：单人、双人、四人、快速加入、战绩、快捷购买、极速起床、返回主大厅）。 |
+| `[duels_lobby]` | `world_name = "duels_lobby"`，`world_dir = "maps/duels_lobby"` | 决斗竞技专属大厅段（`enabled`、`spawn`、`scoreboard_title` 及 10 个 `[[duels_lobby.npcs]]`：7 大决斗模式、装备布局编辑器、对局录像回放、返回主大厅）。 |
 
 ### 2.2 `config/bedwars/bedwars.toml`
 
@@ -178,7 +180,7 @@ participation_xp = 25
 
 ### 2.3 `config/bedwars/arenas/*.toml`
 
-[config/bedwars/arenas/](../../config/bedwars/arenas/) 下预置全部 139 份房间配置，地图来源与分类统计见 [LOBBY_AND_MAPS.md](./LOBBY_AND_MAPS.md#1-地图来源与资产清单)。每份 `ArenaConfig` 结构一致：
+[config/bedwars/arenas/](../../config/bedwars/arenas/) 下预置全部 36 份原创房间配置（覆盖 18 张程序化原创起床世界），资产清单见 [maps/SOURCES.md](../../maps/SOURCES.md) 与 [LOBBY_AND_MAPS.md](./LOBBY_AND_MAPS.md)。每份 `ArenaConfig` 结构一致：
 
 - 基础字段：`id`、`display_name`、`mode`、`min_players`、`max_players`、`team_size`、`world_name`、`world_dir`、`void_y`、`enabled`。
 - 公共区域：`[waiting_lobby]`、`[spectator_spawn]`、`[bounds_min]`、`[bounds_max]`。
@@ -191,7 +193,7 @@ participation_xp = 25
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `quick_deposit_enabled` | `bool` | `true` | 是否启用局内左键箱子/末影箱快速存币。 |
-| `rush` | `Vec<String>` | `["rush_speedway", "rush_lighthouse"]` | 开启极速起床的竞技场 ID 列表。 |
+| `rush` | `Vec<String>` | `["rush_sunspire", "rush_clockwork", "rush_amber", "rush_oasis_4v4"]` | 开启极速起床的竞技场 ID 列表。 |
 | `fast_bridge_max_blocks` | `usize` | `5` | 极速搭桥单次放置自动延伸的最大格数，`0` 表示关闭。 |
 | `fast_bridge_period_ticks` | `u64` | `2` | 极速搭桥每次延伸的间隔 Tick 数。 |
 
@@ -242,11 +244,64 @@ participation_xp = 25
 
 ### 2.7 `config/duels.toml` 与 `config/duels.en.toml`（`a05777mc-duels`）
 
-对应 `DuelsConfig`（中文默认 [config/duels.toml](../../config/duels.toml)，`language = "en"` 且 `--duels-config` 保持默认值时自动切换为 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜与排行榜数据保存在 `data/duels.json`。可配置对局时间（`countdown_secs`、`max_match_secs`、`ending_secs`）、模式参数（`classic_fire_duration_secs`、`pearl_cooldown_secs`、`challenge_timeout_secs`）、并发竞技场实例池（`warm_instances_per_map`、`max_instances_per_map`、`idle_reap_secs`）、`bw_lobby` 中的 `[lobby_npc]` 以及 `[[arenas]]` 竞技场模板（`colosseum`、`courtyard`、`temple`）。
+对应 `DuelsConfig`（中文默认 [config/duels.toml](../../config/duels.toml)，`language = "en"` 且 `--duels-config` 保持默认值时自动切换为 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜、装备布局与排行榜数据保存在 `data/duels.json`。可配置对局时间（`countdown_secs`、`max_match_secs`、`ending_secs`）、模式参数（`classic_fire_duration_secs`、`pearl_cooldown_secs`、`challenge_timeout_secs`、`boxing_hits_to_win`）、并发竞技场实例池（`warm_instances_per_map`、`max_instances_per_map`、`idle_reap_secs`）、`[lobby_npc]` 以及 5 张 `[[arenas]]` 竞技场模板（`colosseum`、`courtyard`、`temple`、`oasis`、`glacier`），支持全部 7 种决斗模式（`Classic`、`NoDebuff`、`BuildUHC`、`Boxing`、`Bow`、`OP`、`Combo`）。
+
+### 2.8 `config/social.toml` 与 `config/social.en.toml`（`a05777mc-social`）
+
+中文默认 [config/social.toml](../../config/social.toml)，英文模式自动切换为 [config/social.en.toml](../../config/social.en.toml)，好友列表保存在 `data/social.json`：
+
+| 配置键 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | 好友、私聊与组队功能总开关。 |
+| `max_friends` | `usize` | `100` | 单玩家互加好友上限。 |
+| `friend_request_expiry_secs` | `u64` | `60` | 好友申请超时秒数。 |
+| `friend_join_quit_notify` | `bool` | `true` | 好友上下线时是否向在线好友推送提醒。 |
+| `friends_list_page_size` | `usize` | `8` | `/f list` 每页展示条数。 |
+| `private_message_enabled` | `bool` | `true` | 是否启用 `/msg` 与 `/r` 私聊。 |
+| `private_message_max_len` | `usize` | `256` | 单条私聊最大字符长度。 |
+| `max_party_size` | `usize` | `8` | 单队伍最大人数（含队长）。 |
+| `party_invite_expiry_secs` | `u64` | `60` | 组队邀请超时秒数。 |
+| `party_offline_grace_secs` | `u64` | `60` | 队员掉线保留宽限秒数（`0` 表示立即离队）。 |
+| `party_auto_follow_lobby` | `bool` | `true` | 队长切换大厅时，大厅中空闲队员是否自动跟随传送。 |
+| `default_party_duel_mode` | `String` | `"classic"` | `/p duel` 未指定模式时的默认决斗模式。 |
+| `party_chat_max_len` | `usize` | `256` | 单条 `/pc` 队内聊天最大字符长度。 |
+
+### 2.9 `config/replay.toml` 与 `config/replay.en.toml`（`a05777mc-replay`）
+
+中文默认 [config/replay.toml](../../config/replay.toml)，英文模式自动切换为 [config/replay.en.toml](../../config/replay.en.toml)，20 Hz 增量 `.rplay.gz` 录像保存在 `data/replays/`：
+
+| 配置键 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | 对局录制与实时 NPC 回放总开关。 |
+| `record_duels` / `record_bedwars` | `bool` | `true` / `true` | 是否自动录制决斗与起床战争对局。 |
+| `max_record_ticks` | `u32` | `24000` | 单场最大录制 Tick 数（`24000` = 20 分钟）。 |
+| `max_unlocked_replays` | `usize` | `100` | 未锁定录像最大保留份数（已锁定录像永久保留）。 |
+| `max_age_days` | `u64` | `7` | 自动清理超过该天数的未锁定录像。 |
+| `position_epsilon` / `rotation_epsilon` | `f64` / `f32` | `0.002` / `0.5` | 位置与视角增量压缩阈值。 |
+| `default_playback_speed` | `f32` | `1.0` | 默认播放倍速（控制栏支持 `0.25x`–`4x` 切换）。 |
+| `scrub_ticks` | `u32` | `200` | `-10s` 倒带与 `+10s` 快进单次步进 Tick 数。 |
+| `max_concurrent_playbacks` | `usize` | `32` | 最大并发回放会话数。 |
+| `actionbar_update_interval_ticks` | `u32` | `5` | 回放进度条 ActionBar 刷新间隔（Tick）。 |
+| `scoreboard_footer` / `fallback_lobby_world` | `String` | `"§etest.rustmc.dev"` / `"bw_lobby"` | 回放侧边栏页脚与退出回放时的兜底返回大厅。 |
+
+### 2.10 `config/moderation.toml` 与 `config/moderation.en.toml`（`a05777mc-moderation`）
+
+中文默认 [config/moderation.toml](../../config/moderation.toml)，英文模式自动切换为 [config/moderation.en.toml](../../config/moderation.en.toml)，禁言、临封、处罚历史与玩家举报保存在 `data/moderation.json`：
+
+| 配置键 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | 风纪管理与玩家举报总开关。 |
+| `default_mute_duration` | `String` | `""` | `/mute <玩家> [原因]` 省略时长时的默认禁言时长（留空或 `"perm"` 表示永久）。 |
+| `default_mute_reason` / `default_tempban_reason` | `String` | 本地化默认值 | 管理员未填写原因时的默认处罚说明。 |
+| `report_cooldown_secs` | `u64` | `60` | 玩家 `/report` 防刷冷却秒数（`0` 关闭）。 |
+| `recent_player_window_secs` | `u64` | `600` | 离线不久玩家仍可被 `/report` 举报的窗口秒数。 |
+| `notify_console_on_report` | `bool` | `true` | 是否向控制台同步推送玩家举报提醒。 |
+| `auto_lock_replay_on_report` | `bool` | `true` | 收到举报时是否通过 `ReplayApi` 自动锁定被举报玩家当前或最近一场对局录像。 |
+| `max_history_entries` / `max_closed_reports` | `usize` | `2000` / `1000` | `data/moderation.json` 中处罚历史与已结案举报的保留上限。 |
 
 ## 3. CLI 启动参数完整列表
 
-以下 30 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
+以下 39 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -266,7 +321,7 @@ participation_xp = 25
 | `--no-lobby` | `false` | 禁用内置兜底 `LobbyPlugin`。 |
 | `--bedwars-config <PATH>` | `config/bedwars/bedwars.toml` | 指定起床战争全局配置路径，同时定位 `config/bedwars/` 目录。 |
 | `--bwaddons-config <PATH>` | `config/bwaddons.toml` | 指定 `BwAddonsPlugin` 配置文件路径。 |
-| `--lobby-config <PATH>` | `config/lobby.toml` | 指定大厅配置路径；`language = "en"` 且保持默认值时自动切换为 `config/lobby.en.toml`。 |
+| `--lobby-config <PATH>` | `config/lobby.toml` | 指定三层大厅配置路径；`language = "en"` 且保持默认值时自动切换为 `config/lobby.en.toml`。 |
 | `--no-killtitle` | `false` | 禁用内置兜底 `KillTitlePlugin`。 |
 | `--no-owner-announcer` | `false` | 禁用内置兜底 `OwnerAnnouncerPlugin`。 |
 | `--killtitle-data <PATH>` | `data/kill_titles.json` | 指定 `KillTitlePlugin` 持久化击杀数据路径。 |
@@ -279,7 +334,16 @@ participation_xp = 25
 | `--auth-data <PATH>` | `data/auth.json` | 指定 `AuthPlugin` 账号数据 JSON 持久化路径。 |
 | `--no-duels` | `false` | 禁用内置兜底 `DuelsPlugin`。 |
 | `--duels-config <PATH>` | `config/duels.toml` | 指定 `DuelsPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/duels.en.toml`。 |
-| `--duels-data <PATH>` | `data/duels.json` | 指定 `DuelsPlugin` 战绩与排行榜 JSON 持久化路径。 |
+| `--duels-data <PATH>` | `data/duels.json` | 指定 `DuelsPlugin` 战绩、装备布局与排行榜 JSON 持久化路径。 |
+| `--no-moderation` | `false` | 禁用内置兜底 `ModerationPlugin`。 |
+| `--moderation-config <PATH>` | `config/moderation.toml` | 指定 `ModerationPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/moderation.en.toml`。 |
+| `--moderation-data <PATH>` | `data/moderation.json` | 指定 `ModerationPlugin` 处罚与举报 JSON 持久化路径。 |
+| `--no-social` | `false` | 禁用内置兜底 `SocialPlugin`。 |
+| `--social-config <PATH>` | `config/social.toml` | 指定 `SocialPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/social.en.toml`。 |
+| `--social-data <PATH>` | `data/social.json` | 指定 `SocialPlugin` 好友数据 JSON 持久化路径。 |
+| `--no-replay` | `false` | 禁用内置兜底 `ReplayPlugin`。 |
+| `--replay-config <PATH>` | `config/replay.toml` | 指定 `ReplayPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/replay.en.toml`。 |
+| `--replay-data <PATH>` | `data/replays` | 指定 `ReplayPlugin` `.rplay.gz` 录像与索引存储目录。 |
 
 ## 4. 从原版 `server.properties` 迁移
 

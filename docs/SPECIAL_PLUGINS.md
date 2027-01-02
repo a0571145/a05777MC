@@ -2,14 +2,17 @@
 
 **English** | [简体中文](zh-CN/SPECIAL_PLUGINS.md)
 
-Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs), the workspace includes six standalone plugins. `a05777mc-server` registers them as built-in fallbacks by default, and all six declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
+Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) (`Lobby`) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs) (`BedWars`), the workspace includes nine standalone default-enabled plugins (plus opt-in [`a05777mc-example-plugin`](../crates/a05777mc-example-plugin/src/lib.rs) `ExamplePlugin`, for 12 built-in plugins total). `a05777mc-server` registers them as built-in fallbacks by default, and all declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
 
-1. [`a05777mc-bwaddons`](../crates/a05777mc-bwaddons/src/lib.rs) (`id = "a05777mc-bwaddons"`) — Quick Deposit and Rush BedWars mode.
-2. [`a05777mc-killtitle`](../crates/a05777mc-killtitle/src/lib.rs) (`id = "a05777mc-killtitle"`) — Persistent 4-tier kill titles, chat prefixes, Tablist sorting, and rank-up broadcasts.
-3. [`a05777mc-owner-announcer`](../crates/a05777mc-owner-announcer/src/lib.rs) (`id = "a05777mc-owner-announcer"`) — Config-driven join banners for server owners and featured players.
-4. [`a05777mc-skins`](../crates/a05777mc-skins/src/lib.rs) (`id = "a05777mc-skins"`) — SkinsRestorer-style offline skin restoration and live `/skin` switching using pure-Rust TLS.
-5. [`a05777mc-auth`](../crates/a05777mc-auth/src/lib.rs) (`id = "a05777mc-auth"`) — AuthMe-style offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown.
-6. [`a05777mc-duels`](../crates/a05777mc-duels/src/lib.rs) (`id = "a05777mc-duels"`) — Classic & NoDebuff `1v1`/`2v2` Duels with `/duel` selector menu, queues, challenges, spectating, lobby NPC, stats/leaderboards, and 3 flat `48×48` arenas.
+1. [`a05777mc-bwaddons`](../crates/a05777mc-bwaddons/src/lib.rs) (`id = "a05777mc-bwaddons"`, `BedWarsAddons`) — Quick Deposit and Rush BedWars mode.
+2. [`a05777mc-killtitle`](../crates/a05777mc-killtitle/src/lib.rs) (`id = "a05777mc-killtitle"`, `KillTitle`) — Persistent 4-tier kill titles, chat prefixes, Tablist sorting, and promotion broadcasts.
+3. [`a05777mc-owner-announcer`](../crates/a05777mc-owner-announcer/src/lib.rs) (`id = "a05777mc-owner-announcer"`, `OwnerAnnouncer`) — Config-driven join banners for server owners and featured players.
+4. [`a05777mc-skins`](../crates/a05777mc-skins/src/lib.rs) (`id = "a05777mc-skins"`, `Skins`) — SkinsRestorer-style offline skin restoration and live `/skin` switching using pure-Rust TLS.
+5. [`a05777mc-auth`](../crates/a05777mc-auth/src/lib.rs) (`id = "a05777mc-auth"`, `Auth`) — AuthMe-style offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown.
+6. [`a05777mc-duels`](../crates/a05777mc-duels/src/lib.rs) (`id = "a05777mc-duels"`, `Duels`) — 7-mode `1v1`/`2v2` Duels (`Classic`, `NoDebuff`, `BuildUHC`, `Boxing`, `Bow`, `OP`, `Combo`) with Kit Layout Editor, queues, challenges, spectator teleporter, stats/leaderboards, and 5 scenic `48×48` arenas.
+7. [`a05777mc-social`](../crates/a05777mc-social/src/lib.rs) (`id = "a05777mc-social"`, `Social`) — Friends, private messaging, and Party system (`/f`, `/p`, `/pc`, `/msg`, `/r`, `/p warp`, `/p duel`, lobby auto-follow, BedWars party grouping, GUIs).
+8. [`a05777mc-replay`](../crates/a05777mc-replay/src/lib.rs) (`id = "a05777mc-replay"`, `Replay`) — 20 Hz delta `.rplay.gz` match recording and live read-only NPC playback for Duels & BedWars with rewind/speed hotbar, browser GUI, and report auto-locking.
+9. [`a05777mc-moderation`](../crates/a05777mc-moderation/src/lib.rs) (`id = "a05777mc-moderation"`, `Moderation`) — Staff moderation and player reports (`/mute`, `/tempban`, `/history`, unified `/unban` sync, `/report` GUI with auto replay lock, `/reports`).
 
 > **Why `a05777mc-bwaddons` omits QQ bot notifications**: Unlike traditional Java `bwaddons` ports, this crate keeps only in-match mechanics and intentionally drops QQ group webhooks. Keeping external IM protocols and blocking HTTP callbacks out of the game server avoids stall risks; run an external log consumer if you want group notifications.
 
@@ -25,7 +28,7 @@ On success, the plugin clears the held slot, sends a confirmation message with `
 
 ### 1.2 Rush Mode
 
-Implemented in [rush.rs](../crates/a05777mc-bwaddons/src/rush.rs) for every arena ID listed under `rush` in `bwaddons.toml` (`rush_speedway` and `rush_lighthouse` by default; both reuse `maps/arenas/speedway` and `maps/arenas/lighthouse` without duplicating map data).
+Implemented in [rush.rs](../crates/a05777mc-bwaddons/src/rush.rs) for every arena ID listed under `rush` in `bwaddons.toml` (`rush_sunspire`, `rush_clockwork`, `rush_amber`, `rush_oasis_4v4` by default; reusing the corresponding original BedWars worlds without duplicating map data). Players can also toggle Fast Bridge via `/fb [on|off|status]`.
 
 **Auto 3-layer bed protection.** On `BedwarsGameStartEvent`, the plugin reads every active team's bed coordinates via `BedwarsApi::arena_team_beds` and runs a 3-ring 6-neighbor BFS over air blocks from `min_y = foot.y.min(head.y)` upward, wrapping each bed in Oak Wood Planks (`5:0`), Team Wool (`35:<team>`), and Team Stained Glass (`95:<team>`). Every placed block is registered with `BedwarsApi::register_placed_block` so players can break through it and post-match rollback restores the island.
 
@@ -44,7 +47,7 @@ Implemented in [crates/a05777mc-killtitle/src/lib.rs](../crates/a05777mc-killtit
 | `Warrior` | `100..499` | `§a[Fighter]` | `§a[悍将]` | `"kt_03_warrior"` | `10` (Green) |
 | `Newbie` | `0..99` | `§7[Recruit]` | `§7[新兵]` | `"kt_04_newbie"` | `7` (Gray) |
 
-Because vanilla Minecraft sorts the Tablist lexicographically by Scoreboard team name, naming the teams `"kt_01_god"` through `"kt_04_newbie"` keeps higher-ranked players at the top automatically.
+Because vanilla Minecraft sorts the Tablist lexicographically by Scoreboard team name, naming the teams `"kt_01_god"` through `"kt_04_newbie"` keeps higher-tier players at the top automatically.
 
 The plugin tracks kills primarily via `BedwarsPlayerKillEvent` (ignoring self-kills) and falls back to `PlayerDeathEvent` outside BedWars; when `BedwarsApi` is registered and either player is inside a BedWars arena, the vanilla death listener skips so kills are never double-counted. Crossing a tier threshold updates Tablist teams globally, broadcasts a promotion announcement, and plays `"random.levelup"` to the promoted player. On `PlayerChatEvent` (`High`), the plugin checks whether `ev.formatted` already carries a tier tag before prepending the prefix.
 
@@ -139,24 +142,75 @@ Implemented in [crates/a05777mc-auth/src/lib.rs](../crates/a05777mc-auth/src/lib
 | `/unregister <currentPassword>` | — | none | Verify current password and delete the caller's account. |
 | `/auth <register\|changepassword\|unregister\|forcelogin\|info\|reload>` | — | `a05777mc.auth.admin` | Administer accounts, force-login an online player, inspect registration/session info, or hot-reload `config/auth.toml`. |
 
-## 6. Classic & NoDebuff Duels (`a05777mc-duels`)
+## 6. 7-Mode PvP Duels (`a05777mc-duels`)
 
-Implemented in [crates/a05777mc-duels/src/lib.rs](../crates/a05777mc-duels/src/lib.rs). Reads [config/duels.toml](../config/duels.toml) (or [config/duels.en.toml](../config/duels.en.toml) in English mode) and persists wins, losses, streaks, and leaderboards to `data/duels.json`.
+Implemented in [crates/a05777mc-duels/src/lib.rs](../crates/a05777mc-duels/src/lib.rs). Reads [config/duels.toml](../config/duels.toml) (or [config/duels.en.toml](../config/duels.en.toml) in English mode) and persists wins, losses, streaks, custom kit layouts, and leaderboards to `data/duels.json`.
 
-- **Modes & Arenas**: Supports `Classic` (iron armor/sword, bow, fishing rod, Flint and Steel) and `NoDebuff` (diamond armor/sword, Splash Healing II potions, Swiftness II & Fire Resistance drinkable potions returning empty glass bottles, cooked beef, and Ender Pearls with 16s cooldown & hunger drain) in both `1v1` and `2v2`, running on 3 procedurally generated flat `48×48` arenas (`colosseum`, `courtyard`, `temple`) with pooled concurrent instances and automatic idle cleanup.
-- **Lobby NPC & Isolation**: Spawns a clickable Duels NPC in `bw_lobby` and coordinates with `AuthApi` and `BedwarsApi` so unauthenticated players and active BedWars players stay cleanly isolated.
-- **`/duel` Command** (aliases `/duels`, `/1v1`): Run `/duel` with no arguments to open the selector menu, or use `queue <classic|nodebuff> [1v1|2v2]`, `leave`, `<player> [classic|nodebuff]`, `accept [player]`, `decline [player]`, `spectate <player>`, `stats [player]`, `top [classic|nodebuff]`, and `help`.
+- **7 PvP Modes (`1v1` & `2v2`)**:
+  - **Classic**: Iron armor/sword, bow, fishing rod, Flint and Steel.
+  - **NoDebuff**: Diamond armor/sword, Splash Healing II potions, Swiftness II & Fire Resistance drinkable potions returning empty glass bottles, cooked beef, and Ender Pearls with 16s cooldown & hunger drain.
+  - **BuildUHC**: Golden Heads, water and lava buckets, building blocks, and instant post-match arena rollback.
+  - **Boxing**: First player/team to land 100 hits wins (`boxing_hits_to_win`).
+  - **Bow**: Flame bow ranged combat with melee damage disabled.
+  - **OP**: Enchanted Diamond gear, Enchanted Golden Apples, and armor durability tracking.
+  - **Combo**: Rapid hit invulnerability frames (i-frames), Enchanted Golden Apples, and armor durability tracking.
+- **5 Scenic Arenas & Pool**: Runs across 5 procedurally generated `48×48` arenas (`colosseum`, `courtyard`, `temple`, `oasis`, `glacier`) with pooled concurrent instances, instant block rollback, and automatic idle cleanup.
+- **Kit Layout Editor, Queue UX & Spectator Teleporter**: Customize per-mode hotbar layouts via `/duel kit` (or the `duels_kit_editor` NPC in `duels_lobby`). Queued players receive a slot-8 Red Bed cancel item, clickable chat cancel button, live ActionBar queue timer, NPC/GUI toggle-cancel, and `/duel cancel|exit|unqueue` (plus `/duel leave`). Spectators get an interactive spectator teleporter.
+- **Cross-Plugin Integration**: Registers `DuelsApi`, integrates with `duels_lobby` (7 mode NPCs + Kit Editor + Replays), supports party duels via `/p duel <mode>`, records matches via `ReplayApi`, and isolates unauthenticated or active BedWars players via `AuthApi` and `BedwarsApi`.
+- **`/duel` Command** (aliases `/duels`, `/1v1`): Run `/duel` with no arguments to open the selector menu, or use `queue <classic|nodebuff|builduhc|boxing|bow|op|combo> [1v1|2v2]`, `kit [mode]`, `leave` / `cancel` / `exit` / `unqueue`, `<player> [mode]`, `accept [player]`, `decline [player]`, `spectate <player>`, `stats [player]`, `top [mode]`, and `help`.
 
-## 7. CLI Flags and Standalone Dynamic Libraries
+## 7. Friends & Party (`a05777mc-social`)
 
-All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`, `--no-duels`) and config/data path flags (`--auth-config`, `--auth-data`, `--duels-config`, `--duels-data`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+Implemented in [crates/a05777mc-social/src/lib.rs](../crates/a05777mc-social/src/lib.rs). Reads [config/social.toml](../config/social.toml) (or [config/social.en.toml](../config/social.en.toml) in English mode) and persists mutual friends lists to `data/social.json`. Exposes `SocialApi` in `ServiceRegistry`.
 
-To build these six plugins as standalone shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
+- **Friends & Direct Messaging**: Mutual friend requests with expiry timers, online/offline join/quit notifications, paginated list, interactive Friends GUI (`/f` / `/f gui`), and mute-aware `/msg` (`/tell`, `/w`, `/whisper`) + `/r` (`/reply`) private messaging.
+- **Parties & Cross-Plugin Grouping**: Party invitations, leader promotion, `/pc` party chat, interactive Party GUI (`/p` / `/p gui`), `/p warp`, `/p duel <mode>` private party duels, automatic lobby follow (`party_auto_follow_lobby`) when the leader switches lobbies, and BedWars party warp & same-team grouping.
+
+| Command | Aliases | Permission | Description |
+| :--- | :--- | :--- | :--- |
+| `/friend [gui\|add\|accept\|decline\|remove\|list\|requests\|help]` | `f`, `friends` | none | Open the Friends GUI or manage friends and requests. |
+| `/party [gui\|invite\|accept\|decline\|leave\|kick\|promote\|disband\|list\|warp\|chat\|duel <mode>\|<player>]` | `p`, `parties` | none | Open the Party GUI, manage party members, warp, or start a party duel. |
+| `/pc <message>` | `pchat` | none | Send a message to party chat. |
+| `/msg <player> <message>` | `tell`, `w`, `whisper` | none | Send a private message (enforces `ModerationApi` mutes). |
+| `/r <message>` | `reply` | none | Reply to the last private message sender/recipient. |
+
+## 8. Match Replay (`a05777mc-replay`)
+
+Implemented in [crates/a05777mc-replay/src/lib.rs](../crates/a05777mc-replay/src/lib.rs). Reads [config/replay.toml](../config/replay.toml) (or [config/replay.en.toml](../config/replay.en.toml) in English mode) and stores compressed 20 Hz delta recordings (`.rplay.gz`) and index metadata under `data/replays/`. Exposes `ReplayApi` in `ServiceRegistry`.
+
+- **Automatic Recording**: Records Duels and BedWars matches at 20 Hz with position/rotation delta compression, combat/equipment updates, and block edits, pruning unlocked replays by count (`max_unlocked_replays`) and age (`max_age_days`) while preserving locked replays permanently.
+- **Live Read-Only NPC Playback**: Reconstructs matches in an isolated read-only world with animated player NPCs and floating nametags. Viewers control playback via an interactive hotbar: Teleport compass (slot `36`), `-10s` Rewind with block rollback (slot `38`), Slower speed (slot `39`), Pause/Resume (slot `40`), Faster speed (slot `41`, `0.25x`–`4x`), `+10s` Fast-Forward (slot `42`), and Exit bed (slot `44`), paired with a live ActionBar progress bar.
+- **Browser GUI & Report Auto-Lock**: Browse recent replays via `/replay` (aliases `/replays`, `/rp`) or the `duels_replays` NPC. When a player files a `/report`, `a05777mc-moderation` calls `ReplayApi::lock_replay` so staff can review the match via `/reports watch <id>` or `/replay watch <id>` (`a05777mc.replay.staff` / `a05777mc.replay.admin`).
+
+## 9. Staff Moderation & Player Reports (`a05777mc-moderation`)
+
+Implemented in [crates/a05777mc-moderation/src/lib.rs](../crates/a05777mc-moderation/src/lib.rs). Reads [config/moderation.toml](../config/moderation.toml) (or [config/moderation.en.toml](../config/moderation.en.toml) in English mode) and persists mutes, tempbans, punishment history, and reports to `data/moderation.json`. Exposes `ModerationApi` in `ServiceRegistry`.
+
+- **All-Channel Mutes & Tempbans**: Mutes block public chat, `/msg`/`/tell`, `/r`, `/pc`, and BedWars `/bw shout` with case-insensitive offline lookup. Tempbans enforce timed disconnects on `PlayerPreLoginEvent` and synchronize with the core `/unban` command so running `/unban <player>` lifts both permanent and temporary bans and logs history.
+- **Interactive `/report` GUI & Replay Lock**: Players run `/report <player> [reason...]` to submit reports (with anti-spam cooldown and recent-player window). When `auto_lock_replay_on_report = true`, the target's active or latest match replay is automatically locked for staff review.
+
+| Command | Aliases | Permission | Description |
+| :--- | :--- | :--- | :--- |
+| `/mute <player> [duration] [reason...]` | — | `a05777mc.moderation.mute` | Mute an online or offline player across all chat channels. |
+| `/unmute <player>` | — | `a05777mc.moderation.mute` | Remove an active mute. |
+| `/mutelist` | — | `a05777mc.moderation.mute` | List currently active mutes. |
+| `/tempban <player> <duration> [reason...]` | — | `a05777mc.moderation.tempban` | Temporarily ban a player (e.g. `30m`, `12h`, `7d`). |
+| `/untempban <player>` | `pardon-temp` | `a05777mc.moderation.tempban` | Lift an active temporary ban. |
+| `/tempbanlist` | — | `a05777mc.moderation.tempban` | List currently active temporary bans. |
+| `/history <player>` | `checkpunish`, `punishments` | `a05777mc.moderation.history` | View a player's punishment history. |
+| `/report <player> [reason...]` | — | none | Open the Report GUI or submit a report directly (auto-locks match replay). |
+| `/reports [open\|all\|claim <id>\|close <id> [note]\|watch <id>]` | — | `a05777mc.moderation.staff` | Inspect, claim, close, or watch replays attached to player reports. |
+
+## 10. CLI Flags and Standalone Dynamic Libraries
+
+All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`, `--no-duels`, `--no-social`, `--no-replay`, `--no-moderation`) and config/data path flags (`--auth-config`, `--duels-config`, `--social-config`, `--replay-config`, `--moderation-config`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+
+To build these nine standalone plugins as shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels -p a05777mc-social -p a05777mc-replay -p a05777mc-moderation
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels,social,replay,moderation}.so plugins/
 ```
 
-Shared libraries use the same default relative paths (`config/bwaddons.toml`, `data/kill_titles.json`, `config/owner_announcer.toml`, `config/skins.toml`, `data/skins_cache.json`, `config/auth.toml`, `data/auth.json`, `config/duels.toml`, `data/duels.json`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).
+Shared libraries use the same default relative paths (`config/*.toml`, `data/*.json`, `data/replays`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).

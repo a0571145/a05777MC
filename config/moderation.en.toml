@@ -1,0 +1,28 @@
+# a05777MC Moderation Plugin Configuration (Mute, TempBan, History, Player Reports & Replay Auto-Lock)
+# Default English path: config/moderation.en.toml
+
+# Enable or disable the moderation plugin
+enabled = true
+
+# Default mute duration when `/mute <player> [reason]` omits a duration (empty or "perm" = permanent, e.g. "1h", "1d")
+default_mute_duration = ""
+
+# Default punishment reasons when omitted by staff
+default_mute_reason = "Violating chat rules"
+default_tempban_reason = "Violating server rules"
+
+# Anti-spam cooldown in seconds between player `/report` submissions (0 disables cooldown)
+report_cooldown_secs = 60
+
+# Window in seconds during which a recently disconnected player remains eligible as a `/report` target
+recent_player_window_secs = 600
+
+# Mirror incoming player report alerts to the server console
+notify_console_on_report = true
+
+# Automatically lock the reported player's active or latest match replay via ReplayApi
+auto_lock_replay_on_report = true
+
+# Retention caps for punishment history and closed reports stored in data/moderation.json
+max_history_entries = 2000
+max_closed_reports = 1000

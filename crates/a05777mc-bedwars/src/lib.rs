@@ -9,6 +9,8 @@ pub mod special_items;
 pub mod stats;
 pub mod upgrades;
 
+pub use crate::shop::BEDWARS_SPECTATOR_TP_WINDOW_ID;
+
 use crate::commands::BedwarsCommand;
 use crate::manager::BedwarsManager;
 use crate::stats::FileStatsStorage;
@@ -18,8 +20,8 @@ use a05777mc_plugin::{
     declare_plugin, BlockBreakEvent, BlockPlaceEvent, Cancellable, EventPriority,
     InventoryClickEvent, InventoryCloseEvent, PlayerChatEvent, PlayerDamageEvent, PlayerDeathEvent,
     PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerItemConsumeEvent,
-    PlayerMoveEvent, PlayerPickupItemEvent, PlayerQuitEvent, PlayerRespawnEvent, Plugin,
-    PluginContext, PluginMetadata, PLUGIN_API_VERSION,
+    PlayerMoveEvent, PlayerPickupItemEvent, PlayerQuitEvent, PlayerRespawnEvent,
+    PlayerWorldChangeEvent, Plugin, PluginContext, PluginMetadata, PLUGIN_API_VERSION,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,10 +57,10 @@ impl Plugin for BedwarsPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             id: "a05777mc-bedwars".to_string(),
-            name: "a05777MC 起床战争引擎".to_string(),
+            name: "BedWars".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "商用级多地图起床战争引擎，支持八类商店、团队升级、队列陷阱、特殊道具、快速回滚与战绩统计"
+            description: "Multi-arena BedWars engine with item shops, team upgrades, traps, special items, arena rollback, and stats"
                 .to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
@@ -110,6 +112,14 @@ impl Plugin for BedwarsPlugin {
         let mgr_quit = Arc::clone(&manager);
         ctx.register_listener::<PlayerQuitEvent, _>(EventPriority::Normal, move |ev| {
             mgr_quit.on_player_quit(ev.uuid);
+        });
+
+        // Clean up unmanaged departures (e.g. external `/tp` out of a BedWars arena world) at
+        // `EventPriority::Low` BEFORE `LobbyPlugin`'s `EventPriority::High` listener equips
+        // the lobby hotbar/scoreboard/Adventure state.
+        let mgr_world = Arc::clone(&manager);
+        ctx.register_listener::<PlayerWorldChangeEvent, _>(EventPriority::Low, move |ev| {
+            mgr_world.on_player_world_change(ev.uuid, &ev.from_world, &ev.to_world);
         });
 
         let mgr_move = Arc::clone(&manager);

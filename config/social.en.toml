@@ -1,0 +1,34 @@
+# a05777MC Social Plugin Configuration (Friends, Private Messages, Parties, Lobby Follow)
+# Default English path: config/social.en.toml
+
+enabled = true
+
+# ---- Friends Settings ----
+# Maximum mutual friends per player
+max_friends = 100
+# Pending friend request expiration time (seconds)
+friend_request_expiry_secs = 60
+# Notify online friends when a friend joins or leaves the server
+friend_join_quit_notify = true
+# Number of friends displayed per page in /f list
+friends_list_page_size = 8
+
+# ---- Private Messaging Settings ----
+# Enable /msg and /r direct messaging
+private_message_enabled = true
+# Maximum character length of a private message
+private_message_max_len = 256
+
+# ---- Party Settings ----
+# Maximum members allowed in a single party (including the leader)
+max_party_size = 8
+# Pending party invite expiration time (seconds)
+party_invite_expiry_secs = 60
+# Offline grace window before removing disconnected party members (seconds; 0 = immediate leave)
+party_offline_grace_secs = 60
+# Automatically warp idle lobby party members when the leader switches between lobby worlds
+party_auto_follow_lobby = true
+# Default Duels mode used by /p duel when no mode is specified
+default_party_duel_mode = "classic"
+# Maximum character length of a party chat message
+party_chat_max_len = 256

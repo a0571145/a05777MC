@@ -987,7 +987,7 @@ async fn plugin_system_and_dynamic_cdylib_e2e() {
 
     let loaded = dyn_server.server_handle().loaded_plugins();
     assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].id, "example-plugin");
+    assert_eq!(loaded[0].id, "a05777mc-example-plugin");
     assert_eq!(loaded[0].api_version, PLUGIN_API_VERSION);
 
     let dyn_addr = dyn_server.local_addr();

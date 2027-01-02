@@ -14,8 +14,10 @@ use a05777mc_integration_tests::{DecodedClientbound, MockMcClient};
 use a05777mc_lobby::{
     lobby_hotbar_game_selector, lobby_hotbar_quick_play, lobby_hotbar_stats,
     lobby_hotbar_visibility, LobbyConfig, LobbyPlugin, GAME_SELECTOR_WINDOW_ID, ITEM_BED,
-    ITEM_COMPASS, ITEM_DYE, ITEM_EMERALD, ITEM_EYE_OF_ENDER, ITEM_FEATHER, ITEM_NETHER_STAR,
-    SLOT_GAME_SELECTOR, SLOT_QUICK_PLAY, SLOT_STATS, SLOT_VISIBILITY,
+    ITEM_BOOK, ITEM_CLOCK, ITEM_COMPASS, ITEM_DYE, ITEM_EMERALD, ITEM_EYE_OF_ENDER, ITEM_FEATHER,
+    ITEM_NETHER_STAR, ITEM_PAPER, SLOT_GAME_SELECTOR, SLOT_LOBBY_SWITCHER, SLOT_MAIN_FRIENDS,
+    SLOT_MAIN_PARTY, SLOT_MAIN_SWITCHER, SLOT_QUICK_PLAY, SLOT_REPLAYS, SLOT_STATS,
+    SLOT_VISIBILITY,
 };
 use a05777mc_protocol::multiversion::items::translate_item_id;
 use a05777mc_protocol::multiversion::{ProtocolVersion, VersionTranslator};
@@ -76,6 +78,12 @@ fn prepare_resource_env() -> anyhow::Result<ResourceTestEnv> {
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = repo.join("maps/bw_lobby").display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -358,21 +366,38 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
     clients.extend(others);
 
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 7, "expected 7 Lobby NPCs");
+    assert_eq!(active_npcs.len(), 20, "expected 20 total 3-tier Lobby NPCs");
+    let bw_lobby_npcs: Vec<_> = active_npcs
+        .iter()
+        .filter(|n| n.world == "bw_lobby")
+        .collect();
+    assert_eq!(bw_lobby_npcs.len(), 2, "expected 2 MainHub NPCs in bw_lobby");
+    assert_eq!(
+        active_npcs.iter().filter(|n| n.world == "bedwars_lobby").count(),
+        8,
+        "expected 8 BedWars Lobby NPCs in bedwars_lobby"
+    );
+    assert_eq!(
+        active_npcs.iter().filter(|n| n.world == "duels_lobby").count(),
+        10,
+        "expected 10 Duels Lobby NPCs in duels_lobby"
+    );
 
-    // 1. Verify ALL 7 clients received all 4 Lobby hotbar items with Chinese display_name, lore, hide_flags,
-    //    AND `_a05777mc_npcs` team with nameTagVisibility == "never", AND NPC `listed == false` on >= 761.
+    // 1. Verify ALL 7 clients received all 5 MainHub (`bw_lobby`) hotbar items with Chinese display_name,
+    //    lore, hide_flags, AND `_a05777mc_npcs` team with nameTagVisibility == "never", AND NPC `listed == false`
+    //    for NPCs in the client's current world (`bw_lobby`) on >= 761.
     for (ver, name, _client, pkts) in &clients {
         let inv = reconstruct_player_inventory(pkts);
         let expected_slots = [
-            (SLOT_GAME_SELECTOR, ITEM_COMPASS, 0i16, "游戏选择"),
-            (SLOT_QUICK_PLAY, ITEM_NETHER_STAR, 0i16, "快速加入"),
-            (SLOT_STATS, ITEM_EMERALD, 0i16, "个人战绩"),
+            (SLOT_MAIN_SWITCHER, ITEM_COMPASS, 0i16, "大厅与游戏选择"),
+            (SLOT_MAIN_FRIENDS, ITEM_BOOK, 0i16, "好友列表"),
+            (SLOT_MAIN_PARTY, ITEM_PAPER, 0i16, "组队管理"),
+            (SLOT_REPLAYS, ITEM_CLOCK, 0i16, "对局录像回放"),
             (SLOT_VISIBILITY, ITEM_DYE, 10i16, "已显示"),
         ];
         for (slot_idx, expected_id, expected_dmg, expected_substr) in expected_slots {
             let stack = inv.get(&slot_idx).unwrap_or_else(|| {
-                panic!("{name} ({ver}): missing Lobby hotbar slot {slot_idx}")
+                panic!("{name} ({ver}): missing MainHub hotbar slot {slot_idx}")
             });
             assert_eq!(
                 (stack.item_id, stack.damage),
@@ -398,14 +423,14 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
             );
         }
 
-        // Verify `_a05777mc_npcs` team with nameTagVisibility == "never" covers all 7 NPCs
+        // Verify `_a05777mc_npcs` team with nameTagVisibility == "never" covers all bw_lobby NPCs
         let (team_vis, team_members) = collect_npc_team_members(pkts);
         assert_eq!(
             team_vis.as_deref(),
             Some("never"),
             "{name} ({ver}): expected _a05777mc_npcs team with name_tag_visibility=='never'"
         );
-        for npc in &active_npcs {
+        for npc in &bw_lobby_npcs {
             let npc_profile = format!("NPC_{}", npc.entity_id.0);
             assert!(
                 team_members.contains(&npc_profile),
@@ -413,10 +438,10 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
             );
         }
 
-        // Verify PlayerInfoUpdate `listed == false` for NPCs and `listed == true` for real players on >= 761
+        // Verify PlayerInfoUpdate `listed == false` for bw_lobby NPCs and `listed == true` for real players on >= 761
         if ver.uses_player_info_update() {
             let listed_map = collect_player_list_listed(pkts);
-            for npc in &active_npcs {
+            for npc in &bw_lobby_npcs {
                 let npc_profile = format!("NPC_{}", npc.entity_id.0);
                 assert_eq!(
                     listed_map.get(&npc_profile).copied(),
@@ -528,7 +553,71 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
         client.send_held_item_change(0).await?;
     }
 
-    // 4. Open Game Selector GUI (window_id = 40) on 1.8.9, 1.11.2, 1.12.2, 1.21.4, 1.21.5, 26.4
+    // 4. Transition all clients to `bedwars_lobby` (`/bwlobby`), verify BedWars Lobby hotbar
+    //    (Compass, Nether Star Quick Play, Eye of Ender Lobby Switcher, Emerald Stats, Visibility Dye),
+    //    then open Game Selector GUI (window_id = 40) on 1.8.9, 1.11.2, 1.12.2, 1.21.4, 1.21.5, 26.4
+    for (ver, name, client, _pkts) in &mut clients {
+        client.send_command("bwlobby").await?;
+        let (_, mut bw_pkts) = client
+            .recv_until_with_meta(Duration::from_secs(4), true, |d| {
+                matches!(
+                    d.packet,
+                    PlayClientbound::PlayerPositionAndLook { y, z, .. }
+                        if (y - 65.0).abs() < 1.5 && (z - 12.5).abs() < 2.0
+                )
+                .then_some(())
+            })
+            .await
+            .with_context(|| format!("{name} ({ver}): waiting for /bwlobby transfer"))?;
+        bw_pkts.extend(
+            client
+                .collect_for_with_meta(Duration::from_millis(250), true)
+                .await?,
+        );
+        let u = client.uuid().expect("client uuid");
+        assert_eq!(
+            handle.player_world(u).as_deref(),
+            Some("bedwars_lobby"),
+            "{name} ({ver}) not in bedwars_lobby after /bwlobby"
+        );
+
+        let bw_inv = reconstruct_player_inventory(&bw_pkts);
+        let expected_bw_slots = [
+            (SLOT_GAME_SELECTOR, ITEM_COMPASS, 0i16, "游戏选择"),
+            (SLOT_QUICK_PLAY, ITEM_NETHER_STAR, 0i16, "快速加入"),
+            (SLOT_LOBBY_SWITCHER, ITEM_EYE_OF_ENDER, 0i16, "切换大厅"),
+            (SLOT_STATS, ITEM_EMERALD, 0i16, "个人战绩"),
+            (SLOT_VISIBILITY, ITEM_DYE, 10i16, "已显示"),
+        ];
+        for (slot_idx, expected_id, expected_dmg, expected_substr) in expected_bw_slots {
+            let stack = bw_inv.get(&slot_idx).unwrap_or_else(|| {
+                panic!("{name} ({ver}): missing BedWars Lobby hotbar slot {slot_idx}")
+            });
+            assert_eq!(
+                (stack.item_id, stack.damage),
+                (expected_id, expected_dmg),
+                "{name} ({ver}): bedwars_lobby hotbar slot {slot_idx} item/damage mismatch"
+            );
+            let disp = stack.display_name().unwrap_or_else(|| {
+                panic!("{name} ({ver}): bedwars_lobby hotbar slot {slot_idx} missing display.Name")
+            });
+            assert!(
+                contains_chinese(&disp) && disp.contains(expected_substr),
+                "{name} ({ver}): bedwars_lobby hotbar slot {slot_idx} unexpected display.Name: {disp}"
+            );
+            let lore = stack.lore();
+            assert!(
+                !lore.is_empty() && lore.iter().all(|l| contains_chinese(l)),
+                "{name} ({ver}): bedwars_lobby hotbar slot {slot_idx} missing Chinese lore: {lore:?}"
+            );
+            assert!(
+                stack.hide_flags().unwrap_or(0) & hide_flags::ATTRIBUTES != 0,
+                "{name} ({ver}): bedwars_lobby hotbar slot {slot_idx} missing hide_flags: {:?}",
+                stack.hide_flags()
+            );
+        }
+    }
+
     let selector_indices = [0usize, 1, 2, 4, 5, 6];
     for idx in selector_indices {
         let (ver, name, client, _) = &mut clients[idx];

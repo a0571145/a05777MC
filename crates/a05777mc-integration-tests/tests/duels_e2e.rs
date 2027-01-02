@@ -22,15 +22,21 @@ use anyhow::{bail, Context};
 use a05777mc_auth::{AuthApi, AuthConfig, AuthPlugin};
 use a05777mc_bedwars::BedwarsPlugin;
 use a05777mc_bedwars_api::BedwarsApi;
+use a05777mc_duels::kit::{ITEM_BARRIER, ITEM_BED};
 use a05777mc_duels::stats::DuelsStatsFile;
 use a05777mc_duels::{
-    DuelMode, DuelsConfig, DuelsPlugin, DuelsRuntime, QueueKey, TeamSize, BLOCK_FIRE,
-    CLASSIC_FLINT_AND_STEEL_DAMAGE, DUELS_SELECTOR_WINDOW_ID, HOTBAR_START, POTION_FIRE_RESISTANCE,
-    POTION_SPLASH_HEALING_II, POTION_SWIFTNESS_II, SLOT_BOOTS, SLOT_CHESTPLATE, SLOT_CLASSIC_1V1,
-    SLOT_HELMET, SLOT_LEGGINGS,
+    is_queue_leave_item, DuelMode, DuelsConfig, DuelsPlugin, DuelsRuntime, QueueKey, TeamSize,
+    BLOCK_FIRE, CLASSIC_FLINT_AND_STEEL_DAMAGE, DUELS_SELECTOR_WINDOW_ID, HOTBAR_START,
+    POTION_FIRE_RESISTANCE, POTION_SPLASH_HEALING_II, POTION_SWIFTNESS_II,
+    QUEUE_LEAVE_HOTBAR_SLOT, QUEUE_LEAVE_WINDOW_SLOT, SLOT_BOOTS, SLOT_BOTTOM_CENTER,
+    SLOT_CHESTPLATE, SLOT_CLASSIC_1V1, SLOT_HELMET, SLOT_LEGGINGS,
 };
 use a05777mc_integration_tests::{DecodedClientbound, MockMcClient};
-use a05777mc_lobby::{LobbyConfig, LobbyPlugin};
+use a05777mc_lobby::{
+    LobbyConfig, LobbyPlugin, ITEM_BOOK, ITEM_CLOCK, ITEM_COMPASS, ITEM_DYE, ITEM_PAPER,
+    NPC_CLICK_COOLDOWN, SLOT_MAIN_FRIENDS, SLOT_MAIN_PARTY, SLOT_MAIN_SWITCHER, SLOT_REPLAYS,
+    SLOT_VISIBILITY,
+};
 use a05777mc_plugin::testing::MockServerHandle;
 use a05777mc_plugin::{
     AnticheatPunishEvent, AnticheatViolationEvent, EventPriority, PluginManager, ServerHandle,
@@ -38,12 +44,13 @@ use a05777mc_plugin::{
 };
 use a05777mc_protocol::multiversion::{generated, ProtocolVersion};
 use a05777mc_protocol::{
-    ClientStatusAction, MetadataValue, PlayClientbound, PlayerListAction, TeamMode, TitleAction,
-    UseEntityAction,
+    ChatPosition, ClientStatusAction, MetadataValue, PlayClientbound, PlayerListAction, TeamMode,
+    TitleAction, UseEntityAction,
 };
 use a05777mc_server::{RunningServer, ServerBuilder};
+use a05777mc_social::{SocialConfig, SocialPlugin};
 use a05777mc_types::{
-    AnticheatConfig, BlockPos, EntityId, ItemStack, ServerConfig,
+    AnticheatConfig, BlockPos, ChatComponent, ClickEvent, EntityId, ItemStack, ServerConfig,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -132,10 +139,16 @@ fn prepare_duels_test_env(countdown_secs: u32, ending_secs: u32) -> anyhow::Resu
         assert!(dir.is_dir(), "missing duels map at {}", dir.display());
     }
 
-    // 1. Rewritten lobby.toml pointing at real on-disk maps/bw_lobby
+    // 1. Rewritten 3-tier lobby.toml pointing at real on-disk maps/bw_lobby, maps/bedwars_lobby, maps/duels_lobby
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -938,34 +951,33 @@ async fn classic_1v1_cross_version_1_8_9_vs_26_4_1_full_pvp_and_zero_ac_fp() -> 
     assert_eq!(handle.player_world(player_a.uuid).as_deref(), Some("bw_lobby"));
     assert_eq!(handle.player_world(player_b.uuid).as_deref(), Some("bw_lobby"));
 
-    // 2. Verify BOTH 1.8.9 and 26.4.1 clients observed `duels_npc` spawn near (6.5, 65.0, -5.5)
-    let expected_npc_eid = duels_rt
-        .lobby_npc
-        .read()
-        .as_ref()
-        .expect("duels_npc must be spawned in bw_lobby")
-        .entity_id;
-    let npc_eid_a = player_a
-        .find_npc_near(6.5, 65.0, -5.5, 1.0)
-        .expect("1.8.9 PlayerA must observe duels_npc near (6.5, 65.0, -5.5)");
-    let npc_eid_b = player_b
-        .find_npc_near(6.5, 65.0, -5.5, 1.0)
-        .expect("26.4.1 PlayerB must observe duels_npc near (6.5, 65.0, -5.5)");
-    assert_eq!(npc_eid_a, expected_npc_eid);
-    assert_eq!(npc_eid_b, expected_npc_eid);
+    // 2. In 3-tier lobby mode, legacy `duels_npc` is skipped in `bw_lobby` while BOTH 1.8.9 and
+    //    26.4.1 clients observe the `goto_duels` gateway NPC near (2.5, 66.0, -13.5).
+    assert!(
+        duels_rt.lobby_npc.read().is_none(),
+        "legacy standalone duels_npc must be skipped in bw_lobby when 3-tier duels_lobby is enabled"
+    );
+    let goto_duels_a = player_a
+        .find_npc_near(2.5, 66.0, -13.5, 1.0)
+        .expect("1.8.9 PlayerA must observe goto_duels gateway NPC near (2.5, 66.0, -13.5)");
+    let goto_duels_b = player_b
+        .find_npc_near(2.5, 66.0, -13.5, 1.0)
+        .expect("26.4.1 PlayerB must observe goto_duels gateway NPC near (2.5, 66.0, -13.5)");
+    assert_eq!(goto_duels_a, goto_duels_b);
 
-    // 3. PlayerA walks legitimately toward duels_npc (within 6.5 block reach), right-clicks it ->
+    // 3. PlayerA walks legitimately toward `goto_duels` (within 6.5 block reach), clicks it to
+    //    enter `duels_lobby`, then right-clicks the Duels Mode Selector hotbar sword (slot 0) ->
     //    receives OpenWindow(window_id = 60) -> clicks slot 10 (Classic 1v1) -> queued.
     walk_pair_to(
         &mut player_a,
-        (4.5, -3.5),
+        (2.5, -8.5),
         &mut player_b,
         (0.5, 0.5),
         0.6,
-        80,
+        90,
     )
     .await?;
-    let (npc_yaw, npc_pitch) = yaw_pitch_to((player_a.x, player_a.y, player_a.z), (6.5, 65.0, -5.5));
+    let (npc_yaw, npc_pitch) = yaw_pitch_to((player_a.x, player_a.y, player_a.z), (2.5, 66.0, -13.5));
     step_pair(
         &mut player_a,
         &mut player_b,
@@ -976,10 +988,24 @@ async fn classic_1v1_cross_version_1_8_9_vs_26_4_1_full_pvp_and_zero_ac_fp() -> 
     )
     .await?;
 
-    player_a.clear_history();
     player_a
         .inner
-        .send_use_entity(npc_eid_a, UseEntityAction::Interact)
+        .send_use_entity(goto_duels_a, UseEntityAction::Interact)
+        .await?;
+    wait_for_world_pair(
+        &handle,
+        &mut player_a,
+        &mut player_b,
+        |wa, wb| wa == Some("duels_lobby") && wb == Some("bw_lobby"),
+        40,
+    )
+    .await?;
+
+    player_a.clear_history();
+    player_a.select_hotbar(0).await?;
+    step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    player_a
+        .use_held_item(Some(ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)))
         .await?;
     let mut opened_selector = false;
     for _ in 0..10 {
@@ -999,7 +1025,7 @@ async fn classic_1v1_cross_version_1_8_9_vs_26_4_1_full_pvp_and_zero_ac_fp() -> 
     }
     assert!(
         opened_selector,
-        "right-clicking duels_npc must send OpenWindow(window_id = 60)"
+        "right-clicking Duels Mode Selector sword in duels_lobby must send OpenWindow(window_id = 60)"
     );
 
     // Click slot 10 (Classic 1v1) in window 60
@@ -1508,28 +1534,28 @@ async fn classic_1v1_cross_version_1_8_9_vs_26_4_1_full_pvp_and_zero_ac_fp() -> 
             .await?;
     }
 
-    // Wait for Ending phase (1s) to finalize and return both players to bw_lobby!
+    // Wait for Ending phase (1s) to finalize and return both players to duels_lobby!
     wait_for_world_pair(
         &handle,
         &mut player_a,
         &mut player_b,
-        |wa, wb| wa == Some("bw_lobby") && wb == Some("bw_lobby"),
+        |wa, wb| wa == Some("duels_lobby") && wb == Some("duels_lobby"),
         80,
     )
     .await?;
 
-    // Verify both returned cleanly to bw_lobby (health=20.0, fire_ticks=0)
+    // Verify both returned cleanly to duels_lobby (health=20.0, fire_ticks=0)
     for (label, uuid) in [("PlayerA", player_a.uuid), ("PlayerB", player_b.uuid)] {
         let snap = handle.get_player(uuid).expect("player online");
         assert!(
             (snap.health - 20.0).abs() < 1e-4,
-            "{label} must have health=20.0 in bw_lobby, got {}",
+            "{label} must have health=20.0 in duels_lobby, got {}",
             snap.health
         );
         assert_eq!(
             handle.get_fire_ticks(uuid),
             0,
-            "{label} must have fire_ticks=0 in bw_lobby"
+            "{label} must have fire_ticks=0 in duels_lobby"
         );
     }
 
@@ -1742,12 +1768,22 @@ async fn nodebuff_1v1_cross_version_1_21_4_vs_1_8_9_potions_fire_pearls_and_zero
     player_b
         .use_held_item(Some(ItemStack::new(ITEM_POTION, 1, POTION_SWIFTNESS_II)))
         .await?;
-    for _ in 0..38 {
+    for _ in 0..45 {
         step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
-        if handle
+        let has_bottle = handle
             .get_player_slot(player_b.uuid, HOTBAR_START + 2)
-            .is_some_and(|s| s.item_id == ITEM_GLASS_BOTTLE)
-        {
+            .is_some_and(|s| s.item_id == ITEM_GLASS_BOTTLE);
+        let has_effect = player_b.history.iter().any(|d| {
+            matches!(
+                d.packet,
+                PlayClientbound::EntityEffect {
+                    effect_id: 1,
+                    amplifier: 1,
+                    ..
+                }
+            )
+        });
+        if has_bottle && has_effect {
             break;
         }
     }
@@ -1775,12 +1811,22 @@ async fn nodebuff_1v1_cross_version_1_21_4_vs_1_8_9_potions_fire_pearls_and_zero
     player_b
         .use_held_item(Some(ItemStack::new(ITEM_POTION, 1, POTION_FIRE_RESISTANCE)))
         .await?;
-    for _ in 0..38 {
+    for _ in 0..45 {
         step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
-        if handle
+        let has_bottle = handle
             .get_player_slot(player_b.uuid, HOTBAR_START + 3)
-            .is_some_and(|s| s.item_id == ITEM_GLASS_BOTTLE)
-        {
+            .is_some_and(|s| s.item_id == ITEM_GLASS_BOTTLE);
+        let has_effect = player_b.history.iter().any(|d| {
+            matches!(
+                d.packet,
+                PlayClientbound::EntityEffect {
+                    effect_id: 12,
+                    amplifier: 0,
+                    ..
+                }
+            )
+        });
+        if has_bottle && has_effect {
             break;
         }
     }
@@ -2162,13 +2208,13 @@ async fn nodebuff_1v1_cross_version_1_21_4_vs_1_8_9_potions_fire_pearls_and_zero
     ac_audit.assert_zero_fp("nodebuff steak eating");
 
     // 9. Conclude NoDebuff match (PlayerB forfeits cleanly via `/duel leave`) -> verify NoDebuff
-    //    ELO updates independently from Classic ELO and both return to bw_lobby with 0 AC FP!
+    //    ELO updates independently from Classic ELO and both return to duels_lobby with 0 AC FP!
     player_b.inner.send_command("duel leave").await?;
     wait_for_world_pair(
         &handle,
         &mut player_a,
         &mut player_b,
-        |wa, wb| wa == Some("bw_lobby") && wb == Some("bw_lobby"),
+        |wa, wb| wa == Some("duels_lobby") && wb == Some("duels_lobby"),
         80,
     )
     .await?;
@@ -2266,18 +2312,15 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         assert!(auth_api.is_locked(user_a.uuid));
         assert!(auth_api.is_locked(user_b.uuid));
 
-        // 1. Unauthenticated user_a is blocked from `/duel` and `duels_npc`
+        // 1. Unauthenticated user_a is blocked from `/duel` and `goto_duels` gateway NPC
         user_a.clear_history();
         user_a.inner.send_command("duel queue classic 1v1").await?;
-        let npc_eid = duels_rt
-            .lobby_npc
-            .read()
-            .as_ref()
-            .expect("duels_npc spawned")
-            .entity_id;
+        let goto_duels_eid = user_a
+            .find_npc_near(2.5, 66.0, -13.5, 1.0)
+            .expect("goto_duels gateway NPC spawned in bw_lobby");
         user_a
             .inner
-            .send_use_entity(npc_eid, UseEntityAction::Interact)
+            .send_use_entity(goto_duels_eid, UseEntityAction::Interact)
             .await?;
         for _ in 0..5 {
             step_pair(&mut user_a, &mut user_b, false, None, false, None).await?;
@@ -2287,6 +2330,11 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
             None,
             "unauthenticated player must not be allowed to queue for Duels"
         );
+        assert_eq!(
+            handle.player_world(user_a.uuid).as_deref(),
+            Some("bw_lobby"),
+            "unauthenticated player must remain locked in bw_lobby"
+        );
         assert!(
             !user_a.history.iter().any(|d| matches!(
                 d.packet,
@@ -2295,7 +2343,7 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
                     ..
                 }
             )),
-            "unauthenticated player must not open Duels Selector GUI via duels_npc"
+            "unauthenticated player must not open Duels Selector GUI"
         );
 
         // 2. Register + login both users (test explicit `/logout` + `/login` too!)
@@ -2364,14 +2412,14 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         assert!(duels_rt.is_in_active_or_countdown_duel(user_a.uuid));
 
         // 5. Disconnect Forfeit: user_b disconnects mid-duel -> user_a immediately wins,
-        //    ELO updates in duels.json, arena resets cleanly, and user_a returns to bw_lobby!
+        //    ELO updates in duels.json, arena resets cleanly, and user_a returns to duels_lobby!
         let user_b_uuid = user_b.uuid;
         user_b.disconnect().await?;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             user_a.step_tick(false, None, None).await?;
-            if handle.player_world(user_a.uuid).as_deref() == Some("bw_lobby")
+            if handle.player_world(user_a.uuid).as_deref() == Some("duels_lobby")
                 && !duels_rt.is_in_any_duel(user_a.uuid)
             {
                 break;
@@ -2379,8 +2427,8 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         }
         assert_eq!(
             handle.player_world(user_a.uuid).as_deref(),
-            Some("bw_lobby"),
-            "winner must return to bw_lobby after opponent disconnect forfeit"
+            Some("duels_lobby"),
+            "winner must return to duels_lobby after opponent disconnect forfeit"
         );
         assert!(!duels_rt.is_in_any_duel(user_a.uuid));
 
@@ -2438,7 +2486,8 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
             step_pair(&mut p1, &mut p2, false, None, false, None).await?;
         }
 
-        // 1. Queue in Duels, then join BedWars -> auto-dequeues from Duels cleanly & joins BedWars!
+        // 1. Queue in Duels -> joining BedWars is blocked while queued (preserving Duels queue);
+        //    leaving Duels queue first then allows `/bw join solo` cleanly!
         p1.inner.send_command("duel queue classic 1v1").await?;
         for _ in 0..4 {
             step_pair(&mut p1, &mut p2, false, None, false, None).await?;
@@ -2449,6 +2498,26 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         );
 
         p1.inner.send_command("bw join solo").await?;
+        for _ in 0..6 {
+            step_pair(&mut p1, &mut p2, false, None, false, None).await?;
+        }
+        assert!(
+            bw_api.player_arena(p1.uuid).is_none(),
+            "player queued in Duels must be blocked from joining BedWars directly"
+        );
+        assert_eq!(
+            duels_rt.player_queue(p1.uuid),
+            Some(QueueKey::new(DuelMode::Classic, TeamSize::OneVOne)),
+            "blocked /bw join must preserve player's Duels queue"
+        );
+
+        p1.inner.send_command("duel leave").await?;
+        for _ in 0..4 {
+            step_pair(&mut p1, &mut p2, false, None, false, None).await?;
+        }
+        assert_eq!(duels_rt.player_queue(p1.uuid), None);
+
+        p1.inner.send_command("bw join solo").await?;
         for _ in 0..10 {
             step_pair(&mut p1, &mut p2, false, None, false, None).await?;
             if bw_api.player_arena(p1.uuid).is_some() {
@@ -2457,12 +2526,7 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         }
         assert!(
             bw_api.player_arena(p1.uuid).is_some(),
-            "p1 must join BedWars arena"
-        );
-        assert_eq!(
-            duels_rt.player_queue(p1.uuid),
-            None,
-            "joining BedWars must auto-dequeue player from Duels queue"
+            "p1 must join BedWars arena after leaving Duels queue"
         );
 
         // 2. While inside BedWars, queueing `/duel` MUST be blocked!
@@ -2476,13 +2540,13 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
             "player inside BedWars must be blocked from queueing Duels"
         );
 
-        // 3. Leave BedWars, start an active 1v1 Duel -> joining BedWars during active Duel is cancelled!
+        // 3. Leave BedWars (returns to `bedwars_lobby`), start an active 1v1 Duel -> joining BedWars during active Duel is cancelled!
         p1.inner.send_command("bw leave").await?;
         wait_for_world_pair(
             &handle,
             &mut p1,
             &mut p2,
-            |wa, wb| wa == Some("bw_lobby") && wb == Some("bw_lobby"),
+            |wa, wb| wa == Some("bedwars_lobby") && wb == Some("bw_lobby"),
             40,
         )
         .await?;
@@ -2572,5 +2636,674 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         pm.disable_all();
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// TEST 4: Queue Exit UX Real-TCP E2E (1.8.9 & 26.4.1)
+//   - Join queue via `duels_classic` NPC: Red Bed (slot 43 / item 355),
+//     clickable `[取消排队]` (`/duel leave`), ActionBar (`position = 2`),
+//     zero forbidden ELO/匹配/matchmaking/MMR text
+//   - Lobby switch (`/hub` -> `bw_lobby`) while queued: MainHub hotbar
+//     (`36/37/38/40/44`) intact + Monitor re-equips Red Bed in slot 43
+//   - Right-click Red Bed in hotbar slot 7 -> clears queue & slot 43
+//   - NPC toggle-cancel after `NPC_CLICK_COOLDOWN` (> 350ms)
+//   - Mode Selector GUI (`window_id = 60`) slot 10 glint NBT + toggle-cancel
+//   - `/duel cancel` after `/duel queue nodebuff 1v1`
+//   - 0 Anticheat violations across the entire flow
+// ============================================================================
+
+fn chat_component_has_click_event(comp: &ChatComponent, expected: &ClickEvent) -> bool {
+    if comp.click_event.as_ref() == Some(expected) {
+        return true;
+    }
+    comp.extra
+        .iter()
+        .any(|child| chat_component_has_click_event(child, expected))
+}
+
+fn latest_selector_slot_item(client: &DuelClient, target_slot: usize) -> Option<ItemStack> {
+    for d in client.history.iter().rev() {
+        match &d.packet {
+            PlayClientbound::SetSlot {
+                window_id,
+                slot,
+                item,
+            } if *window_id == DUELS_SELECTOR_WINDOW_ID as i8 && *slot == target_slot as i16 => {
+                return item.clone();
+            }
+            PlayClientbound::WindowItems { window_id, slots }
+                if *window_id == DUELS_SELECTOR_WINDOW_ID =>
+            {
+                return slots.get(target_slot).cloned().flatten();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn assert_red_bed_equipped(
+    handle: &Arc<dyn ServerHandle>,
+    client: &mut DuelClient,
+    label: &str,
+) {
+    let srv_item = handle
+        .get_player_slot(client.uuid, QUEUE_LEAVE_WINDOW_SLOT)
+        .unwrap_or_else(|| {
+            panic!(
+                "[{label}] server slot {QUEUE_LEAVE_WINDOW_SLOT} must contain Leave-Queue Red Bed"
+            )
+        });
+    assert_eq!(
+        srv_item.item_id, ITEM_BED,
+        "[{label}] server slot {QUEUE_LEAVE_WINDOW_SLOT} must be Red Bed (355)"
+    );
+    assert!(
+        is_queue_leave_item(&srv_item),
+        "[{label}] server slot {QUEUE_LEAVE_WINDOW_SLOT} must satisfy is_queue_leave_item: {srv_item:?}"
+    );
+
+    let wire_item = client
+        .slots
+        .get(&(QUEUE_LEAVE_WINDOW_SLOT as i16))
+        .and_then(|o| o.as_ref())
+        .unwrap_or_else(|| {
+            panic!(
+                "[{label}] wire slot {QUEUE_LEAVE_WINDOW_SLOT} must contain Leave-Queue Red Bed"
+            )
+        })
+        .clone();
+    assert_eq!(
+        wire_item.item_id, ITEM_BED,
+        "[{label}] wire slot {QUEUE_LEAVE_WINDOW_SLOT} must decode as Red Bed (355)"
+    );
+    assert!(
+        is_queue_leave_item(&wire_item),
+        "[{label}] wire slot {QUEUE_LEAVE_WINDOW_SLOT} must decode Leave-Queue Red Bed NBT: {wire_item:?}"
+    );
+    if let Some(name) = wire_item.display_name() {
+        client.visible_texts.push(name);
+    }
+    client.visible_texts.extend(wire_item.lore());
+}
+
+fn assert_red_bed_cleared(
+    handle: &Arc<dyn ServerHandle>,
+    client: &DuelClient,
+    label: &str,
+) {
+    assert!(
+        handle
+            .get_player_slot(client.uuid, QUEUE_LEAVE_WINDOW_SLOT)
+            .is_none(),
+        "[{label}] server slot {QUEUE_LEAVE_WINDOW_SLOT} must be cleared to None"
+    );
+    assert!(
+        client
+            .slots
+            .get(&(QUEUE_LEAVE_WINDOW_SLOT as i16))
+            .and_then(|o| o.as_ref())
+            .is_none(),
+        "[{label}] wire slot {QUEUE_LEAVE_WINDOW_SLOT} must be cleared to None"
+    );
+}
+
+fn assert_main_hub_hotbar_intact(
+    handle: &Arc<dyn ServerHandle>,
+    client: &DuelClient,
+    label: &str,
+) {
+    for (slot, expected_id, desc) in [
+        (SLOT_MAIN_SWITCHER, ITEM_COMPASS, "MainHub Switcher Compass"),
+        (SLOT_MAIN_FRIENDS, ITEM_BOOK, "MainHub Friends Book"),
+        (SLOT_MAIN_PARTY, ITEM_PAPER, "MainHub Party Paper"),
+        (SLOT_REPLAYS, ITEM_CLOCK, "MainHub Replays Clock"),
+        (SLOT_VISIBILITY, ITEM_DYE, "MainHub Visibility Dye"),
+    ] {
+        assert_eq!(
+            handle.get_player_slot(client.uuid, slot).map(|i| i.item_id),
+            Some(expected_id),
+            "[{label}] server MainHub slot {slot} ({desc}) must remain untouched"
+        );
+        assert_eq!(
+            client
+                .slots
+                .get(&(slot as i16))
+                .and_then(|o| o.as_ref())
+                .map(|i| i.item_id),
+            Some(expected_id),
+            "[{label}] wire MainHub slot {slot} ({desc}) must remain untouched"
+        );
+    }
+}
+
+fn assert_queue_join_chat_and_action_bar(client: &DuelClient, label: &str) {
+    let expected_click = ClickEvent::run_command("/duel leave");
+    let saw_clickable_cancel = client.history.iter().any(|d| {
+        matches!(
+            &d.packet,
+            PlayClientbound::ChatMessage { message, position }
+                if *position != ChatPosition::ActionBar
+                    && message.to_plain_text().contains("[取消排队]")
+                    && chat_component_has_click_event(message, &expected_click)
+        )
+    });
+    assert!(
+        saw_clickable_cancel,
+        "[{label}] queue join chat must include `[取消排队]` with ClickEvent::run_command(\"/duel leave\")"
+    );
+
+    let saw_queue_action_bar = client.history.iter().any(|d| {
+        matches!(
+            &d.packet,
+            PlayClientbound::ChatMessage { message, position }
+                if position.as_u8() == 2
+                    && *position == ChatPosition::ActionBar
+                    && message.to_plain_text().contains("正在排队")
+                    && message.to_plain_text().contains("Classic")
+        )
+    });
+    assert!(
+        saw_queue_action_bar,
+        "[{label}] queue join must send ActionBar (position=2) showing live queue status"
+    );
+}
+
+fn assert_queue_exit_confirmed(client: &DuelClient, label: &str) {
+    let saw_exit_chat = client.history.iter().any(|d| {
+        matches!(
+            &d.packet,
+            PlayClientbound::ChatMessage { message, position }
+                if *position != ChatPosition::ActionBar
+                    && message.to_plain_text().contains("已退出")
+                    && message.to_plain_text().contains("排队")
+        )
+    });
+    assert!(
+        saw_exit_chat,
+        "[{label}] queue exit must send confirmation chat message"
+    );
+    let saw_cleared_action_bar = client.history.iter().any(|d| {
+        matches!(
+            &d.packet,
+            PlayClientbound::ChatMessage { message, position }
+                if *position == ChatPosition::ActionBar && message.to_plain_text().is_empty()
+        )
+    });
+    assert!(
+        saw_cleared_action_bar,
+        "[{label}] queue exit must clear ActionBar (position=2, empty text)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duels_queue_exit_red_bed_npc_gui_toggle_lobby_switch_and_cancel_e2e() -> anyhow::Result<()>
+{
+    let env = prepare_duels_test_env(1, 1)?;
+    let srv_cfg = server_config_with_default_ac(&env.plugins_dir);
+
+    let lobby_plugin = LobbyPlugin::with_config_path(env.lobby_toml.clone());
+    let duels_plugin = DuelsPlugin::with_paths(env.duels_toml.clone(), env.duels_data.clone());
+    let duels_rt = duels_plugin.runtime();
+    let social_plugin = SocialPlugin::with_config(
+        SocialConfig::default(),
+        env.root.join("data/social.json"),
+    );
+
+    let server = ServerBuilder::new(srv_cfg)
+        .without_disk_persistence()
+        .without_dynamic_plugins()
+        .with_plugin(Box::new(lobby_plugin))
+        .with_plugin(Box::new(duels_plugin))
+        .with_plugin(Box::new(social_plugin))
+        .build()?
+        .start()?;
+    let ac_audit = AcAudit::attach(&server);
+    let addr = server.local_addr();
+    let handle = server.server_handle();
+
+    let mut player_a = DuelClient::connect(addr, ProtocolVersion::V1_8_9, "QueueExit189").await?;
+    let mut player_b = DuelClient::connect(addr, ProtocolVersion::V26_4_1, "QueueExit264").await?;
+    for _ in 0..3 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(handle.player_world(player_a.uuid).as_deref(), Some("bw_lobby"));
+    assert_eq!(handle.player_world(player_b.uuid).as_deref(), Some("bw_lobby"));
+
+    // Move both 1.8.9 & 26.4.1 clients into `duels_lobby` and walk legitimately around the west
+    // side of the sunken sparring ring (`x ∈ [-6..=6], z ∈ [-4..=6]`) to stand within reach of the
+    // `duels_classic` NPC at `(-12.5, 66.0, -6.5)`.
+    player_a.spawned_players.clear();
+    player_b.spawned_players.clear();
+    player_a.inner.send_command("duellobby").await?;
+    player_b.inner.send_command("duellobby").await?;
+    wait_for_world_pair(
+        &handle,
+        &mut player_a,
+        &mut player_b,
+        |wa, wb| wa == Some("duels_lobby") && wb == Some("duels_lobby"),
+        40,
+    )
+    .await?;
+
+    let classic_npc_a = player_a
+        .find_npc_near(-12.5, 66.0, -6.5, 1.0)
+        .expect("1.8.9 PlayerA must observe duels_classic NPC near (-12.5, 66.0, -6.5)");
+    let classic_npc_b = player_b
+        .find_npc_near(-12.5, 66.0, -6.5, 1.0)
+        .expect("26.4.1 PlayerB must observe duels_classic NPC near (-12.5, 66.0, -6.5)");
+    assert_eq!(classic_npc_a, classic_npc_b);
+
+    walk_pair_to(
+        &mut player_a,
+        (-8.5, 10.5),
+        &mut player_b,
+        (-7.5, 10.5),
+        0.6,
+        90,
+    )
+    .await?;
+    walk_pair_to(
+        &mut player_a,
+        (-9.5, -3.5),
+        &mut player_b,
+        (-8.5, -3.5),
+        0.6,
+        120,
+    )
+    .await?;
+    ac_audit.assert_zero_fp("walk to duels_classic NPC in duels_lobby");
+
+    let classic_key = QueueKey::new(DuelMode::Classic, TeamSize::OneVOne);
+    let nodebuff_key = QueueKey::new(DuelMode::NoDebuff, TeamSize::OneVOne);
+    let npc_cooldown_wait = NPC_CLICK_COOLDOWN.max(Duration::from_millis(350))
+        + Duration::from_millis(30);
+
+    // ------------------------------------------------------------------------
+    // 1. 1.8.9 PlayerA joins queue via `duels_classic` NPC:
+    //    - Red Bed (355) in slot 43
+    //    - Clickable `[取消排队]` with ClickEvent::run_command("/duel leave")
+    //    - ActionBar (position = 2) showing live queue status
+    // ------------------------------------------------------------------------
+    let (yaw_a, pitch_a) = yaw_pitch_to((player_a.x, player_a.y, player_a.z), (-12.5, 66.0, -6.5));
+    step_pair(
+        &mut player_a,
+        &mut player_b,
+        false,
+        Some((yaw_a, pitch_a)),
+        false,
+        None,
+    )
+    .await?;
+    player_a.clear_history();
+    player_a
+        .inner
+        .send_use_entity(classic_npc_a, UseEntityAction::Interact)
+        .await?;
+    for _ in 0..4 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(duels_rt.player_queue(player_a.uuid), Some(classic_key));
+    assert_red_bed_equipped(&handle, &mut player_a, "1.8.9 join via duels_classic NPC");
+    assert_queue_join_chat_and_action_bar(&player_a, "1.8.9 join via duels_classic NPC");
+    ac_audit.assert_zero_fp("1.8.9 join queue via duels_classic NPC");
+
+    // ------------------------------------------------------------------------
+    // 2. Switch lobby (`/hub` -> `bw_lobby`) while queued (1.8.9 PlayerA):
+    //    - LobbyPlugin equips MainHub hotbar (`36/37/38/40/44`)
+    //    - DuelsPlugin (`EventPriority::Monitor`) immediately re-equips Red Bed in slot 43
+    //      without touching MainHub slots (`36/37/38/40/44`)!
+    // ------------------------------------------------------------------------
+    player_a.clear_history();
+    player_a.inner.send_command("hub").await?;
+    wait_for_world_pair(
+        &handle,
+        &mut player_a,
+        &mut player_b,
+        |wa, wb| wa == Some("bw_lobby") && wb == Some("duels_lobby"),
+        40,
+    )
+    .await?;
+    assert_eq!(
+        duels_rt.player_queue(player_a.uuid),
+        Some(classic_key),
+        "switching to bw_lobby via /hub must keep player queued"
+    );
+    assert_main_hub_hotbar_intact(&handle, &player_a, "1.8.9 /hub while queued");
+    assert_red_bed_equipped(&handle, &mut player_a, "1.8.9 /hub Monitor re-equip");
+    assert!(
+        player_a.history.iter().any(|d| matches!(
+            &d.packet,
+            PlayClientbound::ChatMessage { message, position }
+                if *position == ChatPosition::ActionBar
+                    && message.to_plain_text().contains("正在排队")
+        )),
+        "1.8.9 /hub world change while queued must refresh queue ActionBar"
+    );
+    ac_audit.assert_zero_fp("1.8.9 /hub lobby switch while queued");
+
+    // ------------------------------------------------------------------------
+    // 3. Right-click Red Bed in hotbar slot 7 (`QUEUE_LEAVE_HOTBAR_SLOT`) on 1.8.9:
+    //    - Queue immediately clears (`None`), slot 43 clears to `None`, chat confirms exit,
+    //      MainHub slots (`36/37/38/40/44`) remain untouched!
+    // ------------------------------------------------------------------------
+    player_a.clear_history();
+    player_a
+        .select_hotbar(i16::from(QUEUE_LEAVE_HOTBAR_SLOT))
+        .await?;
+    step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    let held_bed_a = handle.get_player_slot(player_a.uuid, QUEUE_LEAVE_WINDOW_SLOT);
+    player_a.use_held_item(held_bed_a).await?;
+    for _ in 0..4 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(
+        duels_rt.player_queue(player_a.uuid),
+        None,
+        "right-clicking Red Bed in slot 7 must immediately clear queue"
+    );
+    assert_red_bed_cleared(&handle, &player_a, "1.8.9 right-click Red Bed cancel");
+    assert_main_hub_hotbar_intact(&handle, &player_a, "1.8.9 after Red Bed cancel");
+    assert_queue_exit_confirmed(&player_a, "1.8.9 right-click Red Bed cancel");
+    ac_audit.assert_zero_fp("1.8.9 right-click Red Bed cancel");
+
+    // ------------------------------------------------------------------------
+    // 4. 26.4.1 PlayerB joins queue via `duels_classic` NPC + NPC toggle-cancel
+    //    after `NPC_CLICK_COOLDOWN` (> 350ms), then re-queues, switches via `/hub`,
+    //    and cancels by right-clicking Red Bed in slot 7!
+    // ------------------------------------------------------------------------
+    let (yaw_b, pitch_b) = yaw_pitch_to((player_b.x, player_b.y, player_b.z), (-12.5, 66.0, -6.5));
+    step_pair(
+        &mut player_a,
+        &mut player_b,
+        false,
+        None,
+        false,
+        Some((yaw_b, pitch_b)),
+    )
+    .await?;
+    player_b.clear_history();
+    let first_npc_click = Instant::now();
+    player_b
+        .inner
+        .send_use_entity(classic_npc_b, UseEntityAction::Interact)
+        .await?;
+    for _ in 0..4 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(duels_rt.player_queue(player_b.uuid), Some(classic_key));
+    assert_red_bed_equipped(&handle, &mut player_b, "26.4.1 join via duels_classic NPC");
+    assert_queue_join_chat_and_action_bar(&player_b, "26.4.1 join via duels_classic NPC");
+
+    // Wait past NPC_CLICK_COOLDOWN (> 350ms) with authentic paced ticks -> click same NPC -> cancels!
+    while Instant::now().duration_since(first_npc_click) < npc_cooldown_wait {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    player_b.clear_history();
+    let second_npc_click = Instant::now();
+    player_b
+        .inner
+        .send_use_entity(classic_npc_b, UseEntityAction::Interact)
+        .await?;
+    for _ in 0..4 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(
+        duels_rt.player_queue(player_b.uuid),
+        None,
+        "clicking the same duels_classic NPC again past cooldown must toggle-cancel queue"
+    );
+    assert_red_bed_cleared(&handle, &player_b, "26.4.1 NPC toggle-cancel");
+    assert_queue_exit_confirmed(&player_b, "26.4.1 NPC toggle-cancel");
+    ac_audit.assert_zero_fp("26.4.1 duels_classic NPC toggle-cancel");
+
+    // Re-queue 26.4.1 PlayerB via `duels_classic` NPC past cooldown -> `/hub` -> Red Bed cancel
+    while Instant::now().duration_since(second_npc_click) < npc_cooldown_wait {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    player_b.clear_history();
+    player_b
+        .inner
+        .send_use_entity(classic_npc_b, UseEntityAction::Interact)
+        .await?;
+    for _ in 0..4 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(duels_rt.player_queue(player_b.uuid), Some(classic_key));
+
+    player_b.clear_history();
+    player_b.inner.send_command("hub").await?;
+    wait_for_world_pair(
+        &handle,
+        &mut player_a,
+        &mut player_b,
+        |wa, wb| wa == Some("bw_lobby") && wb == Some("bw_lobby"),
+        40,
+    )
+    .await?;
+    assert_eq!(duels_rt.player_queue(player_b.uuid), Some(classic_key));
+    assert_main_hub_hotbar_intact(&handle, &player_b, "26.4.1 /hub while queued");
+    assert_red_bed_equipped(&handle, &mut player_b, "26.4.1 /hub Monitor re-equip");
+
+    player_b.clear_history();
+    player_b
+        .select_hotbar(i16::from(QUEUE_LEAVE_HOTBAR_SLOT))
+        .await?;
+    step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    let held_bed_b = handle.get_player_slot(player_b.uuid, QUEUE_LEAVE_WINDOW_SLOT);
+    player_b.use_held_item(held_bed_b).await?;
+    for _ in 0..4 {
+        step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+    }
+    assert_eq!(duels_rt.player_queue(player_b.uuid), None);
+    assert_red_bed_cleared(&handle, &player_b, "26.4.1 right-click Red Bed cancel");
+    assert_main_hub_hotbar_intact(&handle, &player_b, "26.4.1 after Red Bed cancel");
+    assert_queue_exit_confirmed(&player_b, "26.4.1 right-click Red Bed cancel");
+    ac_audit.assert_zero_fp("26.4.1 /hub switch and right-click Red Bed cancel");
+
+    // ------------------------------------------------------------------------
+    // 5. Mode Selector GUI (`window_id = 60`) Glint + Toggle-Cancel (1.8.9 & 26.4.1):
+    //    - Queue for Classic 1v1, open `/duel` GUI 60
+    //    - Verify slot 10 (Classic 1v1) has enchanted NBT (`nbt_bytes.is_some()` & glint enchants)
+    //      and slot 40 shows Leave Queue Barrier (`166`)
+    //    - Click slot 10 -> queue immediately cancels!
+    // ------------------------------------------------------------------------
+    for is_a in [true, false] {
+        let label = if is_a {
+            "1.8.9 GUI 60 glint & toggle-cancel"
+        } else {
+            "26.4.1 GUI 60 glint & toggle-cancel"
+        };
+        let target_uuid = if is_a { player_a.uuid } else { player_b.uuid };
+
+        if is_a {
+            player_a.clear_history();
+            player_a.inner.send_command("duel queue classic 1v1").await?;
+        } else {
+            player_b.clear_history();
+            player_b.inner.send_command("duel queue classic 1v1").await?;
+        }
+        for _ in 0..4 {
+            step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+        }
+        assert_eq!(
+            duels_rt.player_queue(target_uuid),
+            Some(classic_key),
+            "[{label}] must be queued in Classic 1v1 before opening /duel GUI"
+        );
+
+        if is_a {
+            player_a.clear_history();
+            player_a.inner.send_command("duel").await?;
+        } else {
+            player_b.clear_history();
+            player_b.inner.send_command("duel").await?;
+        }
+
+        let mut opened_gui = false;
+        for _ in 0..10 {
+            step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+            let client = if is_a { &player_a } else { &player_b };
+            let has_open = client.history.iter().any(|d| {
+                matches!(
+                    d.packet,
+                    PlayClientbound::OpenWindow {
+                        window_id: DUELS_SELECTOR_WINDOW_ID,
+                        ..
+                    }
+                )
+            });
+            if has_open && latest_selector_slot_item(client, SLOT_CLASSIC_1V1).is_some() {
+                opened_gui = true;
+                break;
+            }
+        }
+        assert!(opened_gui, "[{label}] /duel must open window 60 with populated slots");
+
+        {
+            let client = if is_a { &player_a } else { &player_b };
+            let slot_10 = latest_selector_slot_item(client, SLOT_CLASSIC_1V1)
+                .expect("slot 10 (Classic 1v1) must be populated in window 60");
+            assert!(
+                slot_10.nbt_bytes.is_some(),
+                "[{label}] queued slot 10 must carry enchanted NBT bytes: {slot_10:?}"
+            );
+            assert!(
+                !slot_10.enchants().is_empty(),
+                "[{label}] queued slot 10 must decode glint enchantments on wire: {slot_10:?}"
+            );
+            assert!(
+                slot_10
+                    .display_name()
+                    .is_some_and(|n| n.contains('✔')),
+                "[{label}] queued slot 10 display name must include ✔ marker: {:?}",
+                slot_10.display_name()
+            );
+            assert!(
+                slot_10.lore().iter().any(|l| l.contains("点击取消排队")),
+                "[{label}] queued slot 10 lore must prompt toggle-cancel: {:?}",
+                slot_10.lore()
+            );
+            let slot_40 = latest_selector_slot_item(client, SLOT_BOTTOM_CENTER)
+                .expect("slot 40 (Bottom Center) must be populated in window 60");
+            assert_eq!(
+                slot_40.item_id, ITEM_BARRIER,
+                "[{label}] slot 40 must switch to Leave Queue Barrier (166) while queued"
+            );
+        }
+
+        if is_a {
+            player_a.clear_history();
+            player_a
+                .inner
+                .send_click_window(
+                    DUELS_SELECTOR_WINDOW_ID,
+                    SLOT_CLASSIC_1V1 as i16,
+                    0,
+                    1,
+                    0,
+                    None,
+                )
+                .await?;
+        } else {
+            player_b.clear_history();
+            player_b
+                .inner
+                .send_click_window(
+                    DUELS_SELECTOR_WINDOW_ID,
+                    SLOT_CLASSIC_1V1 as i16,
+                    0,
+                    1,
+                    0,
+                    None,
+                )
+                .await?;
+        }
+        for _ in 0..4 {
+            step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+        }
+        assert_eq!(
+            duels_rt.player_queue(target_uuid),
+            None,
+            "[{label}] clicking glinted slot 10 must immediately cancel queue"
+        );
+        if is_a {
+            assert_red_bed_cleared(&handle, &player_a, label);
+            assert_queue_exit_confirmed(&player_a, label);
+        } else {
+            assert_red_bed_cleared(&handle, &player_b, label);
+            assert_queue_exit_confirmed(&player_b, label);
+        }
+    }
+    ac_audit.assert_zero_fp("GUI window 60 glint & toggle-cancel on 1.8.9 & 26.4.1");
+
+    // ------------------------------------------------------------------------
+    // 6. `/duel cancel` after `/duel queue nodebuff 1v1` (1.8.9 & 26.4.1)
+    // ------------------------------------------------------------------------
+    for is_a in [true, false] {
+        let label = if is_a {
+            "1.8.9 /duel cancel"
+        } else {
+            "26.4.1 /duel cancel"
+        };
+        let target_uuid = if is_a { player_a.uuid } else { player_b.uuid };
+
+        if is_a {
+            player_a.clear_history();
+            player_a
+                .inner
+                .send_command("duel queue nodebuff 1v1")
+                .await?;
+        } else {
+            player_b.clear_history();
+            player_b
+                .inner
+                .send_command("duel queue nodebuff 1v1")
+                .await?;
+        }
+        for _ in 0..4 {
+            step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+        }
+        assert_eq!(
+            duels_rt.player_queue(target_uuid),
+            Some(nodebuff_key),
+            "[{label}] must be queued in NoDebuff 1v1"
+        );
+        if is_a {
+            assert_red_bed_equipped(&handle, &mut player_a, label);
+            player_a.clear_history();
+            player_a.inner.send_command("duel cancel").await?;
+        } else {
+            assert_red_bed_equipped(&handle, &mut player_b, label);
+            player_b.clear_history();
+            player_b.inner.send_command("duel cancel").await?;
+        }
+        for _ in 0..4 {
+            step_pair(&mut player_a, &mut player_b, false, None, false, None).await?;
+        }
+        assert_eq!(
+            duels_rt.player_queue(target_uuid),
+            None,
+            "[{label}] /duel cancel must clear queue cleanly"
+        );
+        if is_a {
+            assert_red_bed_cleared(&handle, &player_a, label);
+            assert_queue_exit_confirmed(&player_a, label);
+        } else {
+            assert_red_bed_cleared(&handle, &player_b, label);
+            assert_queue_exit_confirmed(&player_b, label);
+        }
+    }
+
+    // Global wire-text sanitization audit (0 forbidden ELO/匹配/matchmaking/MMR terms) + 0 AC FP!
+    player_a.assert_no_elo_or_matchmaking_text("queue-exit 1.8.9 player_a wire chat/ActionBar/GUI/bed");
+    player_b.assert_no_elo_or_matchmaking_text("queue-exit 26.4.1 player_b wire chat/ActionBar/GUI/bed");
+    ac_audit.assert_zero_fp("duels queue exit full E2E (1.8.9 & 26.4.1)");
+
+    player_a.disconnect().await?;
+    player_b.disconnect().await?;
+    server.shutdown();
+    server.wait_stopped().await;
     Ok(())
 }

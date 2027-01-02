@@ -1,6 +1,6 @@
-//! Full `/bw` command suite (`/bw join`, `/bw leave`, `/bw rejoin`, `/bw spectate`, `/bw stats`,
-//! `/bw quickbuy`, `/bw shop`, `/bw upgrades`, `/bw shout`, `/bw list`, `/bw forcestart`,
-//! `/bw forcestop`, `/bw admin`).
+//! Full `/bw` command suite (`/bw join`, `/bw leave`, `/bw rejoin`, `/bw spectate`, `/bw tp`,
+//! `/bw stats`, `/bw quickbuy`, `/bw shop`, `/bw upgrades`, `/bw shout`, `/bw list`,
+//! `/bw forcestart`, `/bw forcestop`, `/bw admin`).
 
 use crate::arena::ArenaNpcRole;
 use crate::manager::BedwarsManager;
@@ -52,7 +52,7 @@ impl CommandHandler for BedwarsCommand {
                     "BedWars matchmaking, stats, shop, shout, and admin commands",
                 )
                 .to_string(),
-            usage: "/bw <join|leave|rejoin|spectate|stats|quickbuy|shop|upgrades|shout|list|forcestart|forcestop|admin>".to_string(),
+            usage: "/bw <join|leave|rejoin|spectate|tp|stats|quickbuy|shop|upgrades|shout|list|forcestart|forcestop|admin>".to_string(),
             permission: None,
         }
     }
@@ -173,8 +173,8 @@ impl CommandHandler for BedwarsCommand {
                 let Some(target) = ctx.args.get(1) else {
                     ctx.reply(
                         ChatComponent::text(lang.tr(
-                            "用法：/bw spectate <地图ID>",
-                            "Usage: /bw spectate <arena_id>",
+                            "用法：/bw spectate <地图ID|玩家名>",
+                            "Usage: /bw spectate <arena_id|player>",
                         ))
                         .color(ChatColor::Red),
                     );
@@ -193,8 +193,53 @@ impl CommandHandler for BedwarsCommand {
                     } else {
                         format!("§a已进入地图 §e{disp} §7（{}） §a观战模式！", exact.id)
                     }));
+                } else if let Some(target_player) = ctx.server.get_player_by_name(target) {
+                    let arena_id = self.manager.spectate_player(uuid, target_player.uuid)?;
+                    let disp = self
+                        .manager
+                        .get_arena(&arena_id)
+                        .map(|a| a.localized_display_name(lang).to_string())
+                        .unwrap_or_else(|| arena_id.clone());
+                    ctx.reply(ChatComponent::from_legacy_str(&if lang.is_en() {
+                        format!(
+                            "§aNow spectating §e{} §ain §e{disp} §7({arena_id})§a!",
+                            target_player.username
+                        )
+                    } else {
+                        format!(
+                            "§a已进入地图 §e{disp} §7（{arena_id}） §a观战玩家 §e{}§a！",
+                            target_player.username
+                        )
+                    }));
                 } else {
                     self.manager.spectate_arena(uuid, target)?;
+                }
+            }
+            "tp" => {
+                let Some(uuid) = ctx.sender.uuid() else {
+                    ctx.reply(
+                        ChatComponent::text(lang.tr(
+                            "只有玩家才能使用观战传送。",
+                            "Only players can use spectator teleport.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                    return Ok(());
+                };
+                if !self.manager.is_player_spectator(uuid) {
+                    ctx.reply(
+                        ChatComponent::text(lang.tr(
+                            "只有观战者才能使用 /bw tp。",
+                            "Only spectators can use /bw tp.",
+                        ))
+                        .color(ChatColor::Red),
+                    );
+                    return Ok(());
+                }
+                if let Some(target_name) = ctx.args.get(1) {
+                    self.manager.spectator_teleport_to_name(uuid, target_name)?;
+                } else {
+                    self.manager.open_spectator_teleporter(uuid)?;
                 }
             }
             "stats" => {
@@ -535,8 +580,8 @@ impl CommandHandler for BedwarsCommand {
             _ => {
                 ctx.reply(
                     ChatComponent::text(lang.tr(
-                        "起床战争指令：/bw join [模式|地图ID], /bw leave, /bw rejoin, /bw spectate <地图ID>, /bw stats, /bw quickbuy, /bw shop, /bw upgrades, /bw shout <消息>, /bw list [页码|模式]",
-                        "BedWars commands: /bw join [mode|arena], /bw leave, /bw rejoin, /bw spectate <arena>, /bw stats, /bw quickbuy, /bw shop, /bw upgrades, /bw shout <msg>, /bw list [page|mode]",
+                        "起床战争指令：/bw join [模式|地图ID], /bw leave, /bw rejoin, /bw spectate <地图ID|玩家名>, /bw tp [玩家名], /bw stats, /bw quickbuy, /bw shop, /bw upgrades, /bw shout <消息>, /bw list [页码|模式]",
+                        "BedWars commands: /bw join [mode|arena], /bw leave, /bw rejoin, /bw spectate <arena|player>, /bw tp [player], /bw stats, /bw quickbuy, /bw shop, /bw upgrades, /bw shout <msg>, /bw list [page|mode]",
                     ))
                     .color(ChatColor::Gold),
                 );
@@ -557,6 +602,7 @@ impl CommandHandler for BedwarsCommand {
                 "leave",
                 "rejoin",
                 "spectate",
+                "tp",
                 "stats",
                 "quickbuy",
                 "shop",
@@ -587,11 +633,21 @@ impl CommandHandler for BedwarsCommand {
                         ["solo", "doubles", "trios", "quads", "4v4", "rush"]
                             .map(str::to_owned),
                     );
+                } else if sub == "spectate" {
+                    opts.extend(self.manager.playing_player_names());
                 }
                 opts.into_iter()
                     .filter(|o| o.to_ascii_lowercase().starts_with(&arg))
                     .collect()
             }
+            "tp" => ctx
+                .sender
+                .uuid()
+                .map(|u| self.manager.alive_players_in_spectator_arena(u))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|o| o.to_ascii_lowercase().starts_with(&arg))
+                .collect(),
             "list" => [
                 "solo", "doubles", "trios", "quads", "4v4", "rush", "1", "2",
             ]

@@ -75,13 +75,24 @@ fn prepare_test_env(include_bedwars: bool) -> anyhow::Result<NpcSkinTestEnv> {
     let plugins_dir = root.join("plugins");
     std::fs::create_dir_all(&plugins_dir)?;
 
-    // Preserve the exact real `config/lobby.toml`, rewriting only `world_dir` to the absolute map path.
+    // Preserve the exact real `config/lobby.toml`, rewriting all 3 lobby `world_dir`s to absolute paths.
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let abs_lobby_world = repo.join("maps/bw_lobby").display().to_string();
-    let rewritten_lobby = lobby_raw.replace(
-        "world_dir = \"maps/bw_lobby\"",
-        &format!("world_dir = \"{abs_lobby_world}\""),
-    );
+    let abs_bw_lobby_world = repo.join("maps/bedwars_lobby").display().to_string();
+    let abs_duels_lobby_world = repo.join("maps/duels_lobby").display().to_string();
+    let rewritten_lobby = lobby_raw
+        .replace(
+            "world_dir = \"maps/bw_lobby\"",
+            &format!("world_dir = \"{abs_lobby_world}\""),
+        )
+        .replace(
+            "world_dir = \"maps/bedwars_lobby\"",
+            &format!("world_dir = \"{abs_bw_lobby_world}\""),
+        )
+        .replace(
+            "world_dir = \"maps/duels_lobby\"",
+            &format!("world_dir = \"{abs_duels_lobby_world}\""),
+        );
     if !rewritten_lobby.contains(&abs_lobby_world) {
         bail!("failed to rewrite world_dir in config/lobby.toml");
     }
@@ -625,30 +636,67 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
     let handle = server.server_handle();
 
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 7, "expected 7 Lobby NPCs from config/lobby.toml");
+    assert_eq!(
+        active_npcs.len(),
+        20,
+        "expected 20 Lobby NPCs across 3-tier config/lobby.toml (2 Main + 8 BedWars + 10 Duels)"
+    );
 
-    const EXPECTED_LOBBY_SKINS: [(&str, &ExpectedSkin); 7] = [
-        ("bw_rush", &SKIN_A05777),
+    const EXPECTED_MAIN_SKINS: [(&str, &ExpectedSkin); 2] = [
+        ("goto_bedwars", &SKIN_A05777),
+        ("goto_duels", &SKIN_IKEV2),
+    ];
+    const EXPECTED_BW_LOBBY_SKINS: [(&str, &ExpectedSkin); 8] = [
         ("bw_solo", &SKIN_IKEV2),
         ("bw_doubles", &SKIN_KULOMI),
         ("bw_quads", &SKIN_A057),
         ("bw_quick_join", &SKIN_IKEV2),
         ("bw_stats", &SKIN_KULOMI),
         ("bw_shop", &SKIN_A057),
+        ("bw_rush", &SKIN_A05777),
+        ("goto_main", &SKIN_A05777),
+    ];
+    const EXPECTED_DUELS_LOBBY_SKINS: [(&str, &ExpectedSkin); 10] = [
+        ("duels_classic", &SKIN_IKEV2),
+        ("duels_nodebuff", &SKIN_A05777),
+        ("duels_builduhc", &SKIN_A057),
+        ("duels_boxing", &SKIN_KULOMI),
+        ("duels_bow", &SKIN_IKEV2),
+        ("duels_op", &SKIN_A05777),
+        ("duels_combo", &SKIN_A057),
+        ("duels_kit_editor", &SKIN_KULOMI),
+        ("duels_replays", &SKIN_A057),
+        ("goto_main", &SKIN_A05777),
     ];
 
-    let npc_eid_by_id: HashMap<String, EntityId> = active_npcs
+    let npc_eid_by_world_and_id: HashMap<(String, String), EntityId> = active_npcs
         .iter()
-        .map(|n| (n.id.clone(), n.entity_id))
+        .map(|n| ((n.world.clone(), n.id.clone()), n.entity_id))
         .collect();
-    for (npc_id, _) in EXPECTED_LOBBY_SKINS {
-        assert!(
-            npc_eid_by_id.contains_key(npc_id),
-            "missing expected Lobby NPC '{npc_id}' in active_npcs: {:?}",
-            npc_eid_by_id.keys().collect::<Vec<_>>()
-        );
+    for (world, list) in [
+        ("bw_lobby", EXPECTED_MAIN_SKINS.as_slice()),
+        ("bedwars_lobby", EXPECTED_BW_LOBBY_SKINS.as_slice()),
+        ("duels_lobby", EXPECTED_DUELS_LOBBY_SKINS.as_slice()),
+    ] {
+        for (npc_id, _) in list {
+            assert!(
+                npc_eid_by_world_and_id.contains_key(&(world.to_string(), (*npc_id).to_string())),
+                "missing expected Lobby NPC '{world}:{npc_id}'"
+            );
+        }
     }
-    let expected_eids: HashSet<EntityId> = npc_eid_by_id.values().copied().collect();
+    let main_eids: HashSet<EntityId> = EXPECTED_MAIN_SKINS
+        .iter()
+        .map(|(id, _)| npc_eid_by_world_and_id[&("bw_lobby".to_string(), (*id).to_string())])
+        .collect();
+    let bw_eids: HashSet<EntityId> = EXPECTED_BW_LOBBY_SKINS
+        .iter()
+        .map(|(id, _)| npc_eid_by_world_and_id[&("bedwars_lobby".to_string(), (*id).to_string())])
+        .collect();
+    let duels_eids: HashSet<EntityId> = EXPECTED_DUELS_LOBBY_SKINS
+        .iter()
+        .map(|(id, _)| npc_eid_by_world_and_id[&("duels_lobby".to_string(), (*id).to_string())])
+        .collect();
 
     let test_versions = [
         (ProtocolVersion::V1_8_9, 47, "NpcLob189"),
@@ -662,7 +710,7 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
             ver.protocol, expected_proto,
             "unexpected protocol constant for {ver}"
         );
-        let (client, pkts) = login_wait_lobby_npcs(addr, ver, name, &expected_eids).await?;
+        let (mut client, pkts) = login_wait_lobby_npcs(addr, ver, name, &main_eids).await?;
         let uuid = client.uuid().expect("client uuid");
         assert_eq!(
             handle.player_world(uuid).as_deref(),
@@ -670,44 +718,96 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
             "{name} ({ver}) did not enter bw_lobby"
         );
 
-        let add_players = collect_add_players(&pkts);
-        let spawns_by_eid: HashMap<EntityId, ObservedSpawnPlayer> = collect_spawn_players(&pkts)
-            .into_iter()
-            .map(|s| (s.entity_id, s))
-            .collect();
+        let verify_tier = |world: &str,
+                           expected_list: &[(&str, &ExpectedSkin)],
+                           tier_pkts: &[DecodedClientbound],
+                           check_self_listed: bool| {
+            let add_players = collect_add_players(tier_pkts);
+            let spawns_by_eid: HashMap<EntityId, ObservedSpawnPlayer> =
+                collect_spawn_players(tier_pkts)
+                    .into_iter()
+                    .map(|s| (s.entity_id, s))
+                    .collect();
 
-        // Sanity check: on >= 1.19.3, real player itself is listed == true while NPCs are listed == false.
-        if ver.uses_player_info_update() {
-            let self_entry = add_players.get(&uuid).unwrap_or_else(|| {
-                panic!("{name} ({ver}): missing AddPlayer entry for real player {name}")
-            });
-            assert_eq!(
-                self_entry.listed,
-                Some(true),
-                "{name} ({ver}): expected real player {name} to have listed == true"
-            );
-        }
+            if check_self_listed && ver.uses_player_info_update() {
+                let self_entry = add_players.get(&uuid).unwrap_or_else(|| {
+                    panic!("{name} ({ver}): missing AddPlayer entry for real player {name}")
+                });
+                assert_eq!(
+                    self_entry.listed,
+                    Some(true),
+                    "{name} ({ver}): expected real player {name} to have listed == true"
+                );
+            }
 
-        for (npc_id, expected_skin) in EXPECTED_LOBBY_SKINS {
-            let eid = npc_eid_by_id[npc_id];
-            let spawn = spawns_by_eid.get(&eid).unwrap_or_else(|| {
-                panic!("{name} ({ver}): missing SpawnPlayer for Lobby NPC '{npc_id}' (eid={})", eid.0)
-            });
-            let observed = add_players.get(&spawn.uuid).unwrap_or_else(|| {
-                panic!(
-                    "{name} ({ver}): missing AddPlayer for Lobby NPC '{npc_id}' (eid={}, uuid={})",
-                    eid.0, spawn.uuid
-                )
-            });
-            assert_npc_signed_skin(
-                &format!("Lobby NPC '{npc_id}'"),
-                ver,
-                eid,
-                spawn.uuid,
-                observed,
-                expected_skin,
-            );
-        }
+            for (npc_id, expected_skin) in expected_list {
+                let eid = npc_eid_by_world_and_id[&(world.to_string(), (*npc_id).to_string())];
+                let spawn = spawns_by_eid.get(&eid).unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({ver}): missing SpawnPlayer for Lobby NPC '{world}:{npc_id}' (eid={})",
+                        eid.0
+                    )
+                });
+                let observed = add_players.get(&spawn.uuid).unwrap_or_else(|| {
+                    panic!(
+                        "{name} ({ver}): missing AddPlayer for Lobby NPC '{world}:{npc_id}' (eid={}, uuid={})",
+                        eid.0, spawn.uuid
+                    )
+                });
+                assert_npc_signed_skin(
+                    &format!("Lobby NPC '{world}:{npc_id}'"),
+                    ver,
+                    eid,
+                    spawn.uuid,
+                    observed,
+                    expected_skin,
+                );
+            }
+        };
+
+        verify_tier("bw_lobby", &EXPECTED_MAIN_SKINS, &pkts, true);
+
+        // Switch to `bedwars_lobby` -> verify all 8 BedWars Lobby NPCs carry exact signed skins
+        client.send_command("bwlobby").await?;
+        let mut seen_bw: HashSet<EntityId> = HashSet::new();
+        let (trigger, mut bw_pkts) = client
+            .recv_until_with_meta(Duration::from_secs(5), true, |d| {
+                if let PlayClientbound::SpawnPlayer { entity_id, .. } = &d.packet {
+                    if bw_eids.contains(entity_id) {
+                        seen_bw.insert(*entity_id);
+                    }
+                }
+                (seen_bw.len() == bw_eids.len()).then(|| d.clone())
+            })
+            .await?;
+        bw_pkts.push(trigger);
+        bw_pkts.extend(
+            client
+                .collect_for_with_meta(Duration::from_millis(120), true)
+                .await?,
+        );
+        verify_tier("bedwars_lobby", &EXPECTED_BW_LOBBY_SKINS, &bw_pkts, false);
+
+        // Switch to `duels_lobby` -> verify all 10 Duels Lobby NPCs carry exact signed skins
+        client.send_command("duellobby").await?;
+        let mut seen_duels: HashSet<EntityId> = HashSet::new();
+        let (trigger, mut duels_pkts) = client
+            .recv_until_with_meta(Duration::from_secs(5), true, |d| {
+                if let PlayClientbound::SpawnPlayer { entity_id, .. } = &d.packet {
+                    if duels_eids.contains(entity_id) {
+                        seen_duels.insert(*entity_id);
+                    }
+                }
+                (seen_duels.len() == duels_eids.len()).then(|| d.clone())
+            })
+            .await?;
+        duels_pkts.push(trigger);
+        duels_pkts.extend(
+            client
+                .collect_for_with_meta(Duration::from_millis(120), true)
+                .await?,
+        );
+        verify_tier("duels_lobby", &EXPECTED_DUELS_LOBBY_SKINS, &duels_pkts, false);
 
         client.disconnect().await?;
     }

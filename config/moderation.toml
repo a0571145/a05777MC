@@ -1,0 +1,28 @@
+# a05777MC 风纪管理插件配置（禁言、临时封禁、历史查询、玩家举报与回放自动锁定）
+# 默认路径：config/moderation.toml
+
+# 是否启用风纪管理插件
+enabled = true
+
+# 执行 /mute <玩家> [原因] 未指定时长时的默认禁言时长（留空或填写 "perm" 表示永久禁言，例如 "1h"、"1d"）
+default_mute_duration = ""
+
+# 默认禁言原因与临时封禁原因
+default_mute_reason = "违反聊天规范"
+default_tempban_reason = "违反服务器规定"
+
+# 玩家 /report 举报防刷屏冷却时间（单位：秒，0 表示关闭冷却）
+report_cooldown_secs = 60
+
+# 玩家离线后仍可被举报的最近在线窗口（单位：秒）
+recent_player_window_secs = 600
+
+# 收到玩家举报时是否同步向服务器控制台输出告警
+notify_console_on_report = true
+
+# 收到玩家举报时是否自动调用 ReplayApi 锁定被举报玩家当前/最近的对局录像
+auto_lock_replay_on_report = true
+
+# data/moderation.json 中保留的最大处罚历史记录条数与最大已关闭举报条数
+max_history_entries = 2000
+max_closed_reports = 1000

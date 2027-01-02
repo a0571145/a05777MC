@@ -84,6 +84,9 @@ fn prepare_resource_env() -> anyhow::Result<ResourceTestEnv> {
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
     }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -366,12 +369,12 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
     clients.extend(others);
 
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 20, "expected 20 total 3-tier Lobby NPCs");
+    assert_eq!(active_npcs.len(), 27, "expected 27 total 4-tier Lobby NPCs");
     let bw_lobby_npcs: Vec<_> = active_npcs
         .iter()
         .filter(|n| n.world == "bw_lobby")
         .collect();
-    assert_eq!(bw_lobby_npcs.len(), 2, "expected 2 MainHub NPCs in bw_lobby");
+    assert_eq!(bw_lobby_npcs.len(), 3, "expected 3 MainHub NPCs in bw_lobby");
     assert_eq!(
         active_npcs.iter().filter(|n| n.world == "bedwars_lobby").count(),
         8,
@@ -381,6 +384,11 @@ async fn lobby_hotbar_selector_npcs_and_held_equipment_multiversion_e2e() -> any
         active_npcs.iter().filter(|n| n.world == "duels_lobby").count(),
         10,
         "expected 10 Duels Lobby NPCs in duels_lobby"
+    );
+    assert_eq!(
+        active_npcs.iter().filter(|n| n.world == "skywars_lobby").count(),
+        6,
+        "expected 6 SkyWars Lobby NPCs in skywars_lobby"
     );
 
     // 1. Verify ALL 7 clients received all 5 MainHub (`bw_lobby`) hotbar items with Chinese display_name,

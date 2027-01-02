@@ -29,7 +29,7 @@ use a05777mc_bedwars_api::{
 };
 use a05777mc_plugin::{
     AuthApi, Cancellable, DamageCause, DuelsApi, EventBus, LobbyApi, LobbyKind, ModerationApi,
-    ReplayApi, ReplayMatchKind, ServerHandle, ServiceRegistry, SocialApi,
+    ReplayApi, ReplayMatchKind, ServerHandle, ServiceRegistry, SkywarsApi, SocialApi,
 };
 use a05777mc_types::{
     BlockPos, BlockState, ChatComponent, Direction, EntityId, GameMode, ItemStack, Location,
@@ -196,6 +196,13 @@ impl BedwarsManager {
             .and_then(|s| s.get::<Arc<dyn DuelsApi>>())
     }
 
+    fn skywars_api(&self) -> Option<Arc<dyn SkywarsApi>> {
+        self.services
+            .read()
+            .as_ref()
+            .and_then(|s| s.get::<Arc<dyn SkywarsApi>>())
+    }
+
     fn moderation_api(&self) -> Option<Arc<dyn ModerationApi>> {
         self.services
             .read()
@@ -210,14 +217,20 @@ impl BedwarsManager {
         {
             return true;
         }
+        if self
+            .skywars_api()
+            .is_some_and(|sw| sw.is_in_skywars(player_uuid))
+        {
+            return true;
+        }
         self.replay_api()
             .is_some_and(|replay| replay.is_watching_replay(player_uuid))
     }
 
     fn err_in_duels_or_replay(&self) -> anyhow::Error {
         anyhow::anyhow!(self.language().tr(
-            "你当前正在决斗（或排队）或观看回放中，请先退出后再操作起床战争！",
-            "You are currently in Duels (or queued) or watching a Replay. Leave first before using BedWars.",
+            "你当前正在决斗（或排队）、空岛战争或观看回放中，请先退出后再操作起床战争！",
+            "You are currently in Duels (or queued), SkyWars, or watching a Replay. Leave first before using BedWars.",
         ))
     }
 
@@ -1285,21 +1298,33 @@ impl BedwarsManager {
         // - Compass (`345`, Hotbar 0 / slot 36): opens Spectator Teleporter GUI (`window_id = 4`)
         // - Red Bed (`355`, Hotbar 8 / slot 44): leaves spectating back to bedwars_lobby / bw_lobby
         // - Any other right-click by an Adventure-mode permanent spectator is cancelled.
-        if arena_arc.lock().is_spectator(uuid) {
-            if let Some(stack) = item {
-                if stack.item_id == 345 {
-                    let _ = self.open_spectator_teleporter(uuid);
-                    return true;
-                }
-                if stack.item_id == 355 {
-                    let _ = self.leave_arena(uuid);
-                    return true;
-                }
+        {
+            let arena = arena_arc.lock();
+            if !arena.contains_player(uuid) {
+                return false;
             }
+            if arena.is_spectator(uuid) {
+                drop(arena);
+                if let Some(stack) = item {
+                    if stack.item_id == 345 {
+                        let _ = self.open_spectator_teleporter(uuid);
+                        return true;
+                    }
+                    if stack.item_id == 355 {
+                        let _ = self.leave_arena(uuid);
+                        return true;
+                    }
+                }
+                return true;
+            }
+        }
+        // Block hotbar right-click armor equip/swap (`298..=317`) inside BedWars arenas so
+        // `handle_hotbar_armor_equip` can never overwrite locked permanent BedWars team armor.
+        if item.is_some_and(|s| !s.is_empty() && (298..=317).contains(&s.item_id)) {
             return true;
         }
         if let Some(pos) = clicked_block {
-            let (cancel_container, is_container) = {
+            let (cancel_container, is_container, is_crafting_table, is_enchanting_table, is_anvil) = {
                 let arena = arena_arc.lock();
                 (
                     arena.should_cancel_container_interact_with_item(
@@ -1309,9 +1334,20 @@ impl BedwarsManager {
                         self.server.as_ref(),
                     ),
                     arena.is_container_block(pos, self.server.as_ref()),
+                    arena.is_crafting_table_block(pos, self.server.as_ref()),
+                    arena.is_enchanting_table_block(pos, self.server.as_ref()),
+                    arena.is_anvil_block(pos, self.server.as_ref()),
                 )
             };
             if cancel_container {
+                return true;
+            }
+            // Block non-sneaking right-clicks on 3×3 Crafting Tables (`58`), Enchanting Tables
+            // (`116`), and Anvils (`145`) inside BedWars arenas (Sharpness/Protection come strictly
+            // from Team Upgrades).
+            if (is_crafting_table || is_enchanting_table || is_anvil)
+                && !self.server.is_player_sneaking(uuid)
+            {
                 return true;
             }
             // Opening an allowed chest / ender chest while not sneaking must NOT fire a held special item,
@@ -2497,10 +2533,10 @@ impl BedwarsManager {
                 let mname = self.resolve_player_name(m);
                 if lang.is_en() {
                     bail!(
-                        "Party member {mname} is currently in Duels or watching a Replay and cannot join BedWars."
+                        "Party member {mname} is currently in Duels, SkyWars, or watching a Replay and cannot join BedWars."
                     );
                 }
-                bail!("队伍成员 {mname} 当前正在决斗或观看回放中，无法带领全队加入起床战争。");
+                bail!("队伍成员 {mname} 当前正在决斗、空岛战争或观看回放中，无法带领全队加入起床战争。");
             }
             if let Some(other_arena) = self.player_arena(m) {
                 if target_arena_id != Some(other_arena.as_str()) {
@@ -2598,10 +2634,10 @@ impl BedwarsManager {
             if uid != leader_uuid && self.is_in_duels_queue_or_replay(uid) {
                 if lang.is_en() {
                     bail!(
-                        "Party member {name} is currently in Duels or watching a Replay and cannot join BedWars."
+                        "Party member {name} is currently in Duels, SkyWars, or watching a Replay and cannot join BedWars."
                     );
                 }
-                bail!("队伍成员 {name} 当前正在决斗或观看回放中，无法带领全队加入起床战争。");
+                bail!("队伍成员 {name} 当前正在决斗、空岛战争或观看回放中，无法带领全队加入起床战争。");
             }
         }
 
@@ -2686,11 +2722,11 @@ impl BedwarsManager {
                     if self.is_in_duels_queue_or_replay(uid) {
                         abort_err = Some(if lang.is_en() {
                             anyhow::anyhow!(
-                                "Party member {name} is currently in Duels or watching a Replay and cannot join BedWars."
+                                "Party member {name} is currently in Duels, SkyWars, or watching a Replay and cannot join BedWars."
                             )
                         } else {
                             anyhow::anyhow!(
-                                "队伍成员 {name} 当前正在决斗或观看回放中，无法带领全队加入起床战争。"
+                                "队伍成员 {name} 当前正在决斗、空岛战争或观看回放中，无法带领全队加入起床战争。"
                             )
                         });
                         break;

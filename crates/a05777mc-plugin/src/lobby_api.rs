@@ -11,6 +11,7 @@ pub enum LobbyKind {
     Main,
     BedWars,
     Duels,
+    SkyWars,
 }
 
 /// Public lobby routing and query API registered in [`crate::ServiceRegistry`] as
@@ -24,6 +25,11 @@ pub trait LobbyApi: Send + Sync {
 
     /// Returns the world name of the Duels lobby, if enabled/configured.
     fn duels_lobby_world(&self) -> Option<String>;
+
+    /// Returns the SkyWars sub-lobby world name, if configured and active.
+    fn skywars_lobby_world(&self) -> Option<String> {
+        None
+    }
 
     /// Returns `true` if `world` is any configured lobby world.
     fn is_lobby_world(&self, world: &str) -> bool;
@@ -80,6 +86,10 @@ mod tests {
             Some("duels_lobby".to_string())
         }
 
+        fn skywars_lobby_world(&self) -> Option<String> {
+            Some("skywars_lobby".to_string())
+        }
+
         fn is_lobby_world(&self, world: &str) -> bool {
             self.lobby_kind_of(world).is_some()
         }
@@ -89,12 +99,41 @@ mod tests {
                 "lobby" => Some(LobbyKind::Main),
                 "bedwars_lobby" => Some(LobbyKind::BedWars),
                 "duels_lobby" => Some(LobbyKind::Duels),
+                "skywars_lobby" => Some(LobbyKind::SkyWars),
                 _ => None,
             }
         }
 
         fn send_to_lobby(&self, _server: &dyn ServerHandle, uuid: Uuid, kind: LobbyKind) -> bool {
             self.sent.lock().push((uuid, kind));
+            true
+        }
+    }
+
+    struct MinimalLobby;
+
+    impl LobbyApi for MinimalLobby {
+        fn main_lobby_world(&self) -> String {
+            "lobby".to_string()
+        }
+
+        fn bedwars_lobby_world(&self) -> Option<String> {
+            None
+        }
+
+        fn duels_lobby_world(&self) -> Option<String> {
+            None
+        }
+
+        fn is_lobby_world(&self, world: &str) -> bool {
+            world == "lobby"
+        }
+
+        fn lobby_kind_of(&self, world: &str) -> Option<LobbyKind> {
+            (world == "lobby").then_some(LobbyKind::Main)
+        }
+
+        fn send_to_lobby(&self, _server: &dyn ServerHandle, _uuid: Uuid, _kind: LobbyKind) -> bool {
             true
         }
     }
@@ -111,6 +150,9 @@ mod tests {
             <Arc<dyn LobbyApi> as CrossDsoService>::SCHEMA_ID,
             LOBBY_API_SCHEMA_ID
         );
+
+        let minimal = MinimalLobby;
+        assert_eq!(minimal.skywars_lobby_world(), None);
 
         let dummy = Arc::new(DummyLobby {
             sent: Mutex::new(Vec::new()),
@@ -131,9 +173,14 @@ mod tests {
             Some("bedwars_lobby")
         );
         assert_eq!(fetched.duels_lobby_world().as_deref(), Some("duels_lobby"));
+        assert_eq!(
+            fetched.skywars_lobby_world().as_deref(),
+            Some("skywars_lobby")
+        );
         assert!(fetched.is_lobby_world("lobby"));
         assert!(fetched.is_lobby_world("bedwars_lobby"));
         assert!(fetched.is_lobby_world("duels_lobby"));
+        assert!(fetched.is_lobby_world("skywars_lobby"));
         assert!(!fetched.is_lobby_world("arena_1"));
         assert_eq!(fetched.lobby_kind_of("lobby"), Some(LobbyKind::Main));
         assert_eq!(
@@ -141,13 +188,22 @@ mod tests {
             Some(LobbyKind::BedWars)
         );
         assert_eq!(fetched.lobby_kind_of("duels_lobby"), Some(LobbyKind::Duels));
+        assert_eq!(
+            fetched.lobby_kind_of("skywars_lobby"),
+            Some(LobbyKind::SkyWars)
+        );
         assert_eq!(fetched.lobby_kind_of("arena_1"), None);
 
         assert!(fetched.send_to_lobby(&mock, player, LobbyKind::Duels));
+        assert!(fetched.send_to_lobby(&mock, player, LobbyKind::SkyWars));
         assert!(fetched.send_to_lobby_world(&mock, player));
         assert_eq!(
             *dummy.sent.lock(),
-            vec![(player, LobbyKind::Duels), (player, LobbyKind::Main)]
+            vec![
+                (player, LobbyKind::Duels),
+                (player, LobbyKind::SkyWars),
+                (player, LobbyKind::Main),
+            ]
         );
 
         assert!(services.remove::<Arc<dyn LobbyApi>>());

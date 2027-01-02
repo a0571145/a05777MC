@@ -51,6 +51,22 @@ pub fn err_target_in_bedwars(lang: ServerLanguage, name: &str) -> ChatComponent 
     )
 }
 
+pub fn err_in_skywars(lang: ServerLanguage) -> ChatComponent {
+    msg(
+        lang,
+        "§c你当前正在空岛战争对局中，请先离开后再使用决斗。",
+        "§cYou are currently in a SkyWars match. Leave it before joining Duels.",
+    )
+}
+
+pub fn err_target_in_skywars(lang: ServerLanguage, name: &str) -> ChatComponent {
+    msg(
+        lang,
+        format!("§c玩家 {name} 正在空岛战争对局中。"),
+        format!("§c{name} is currently in a SkyWars match."),
+    )
+}
+
 pub fn err_watching_replay(lang: ServerLanguage) -> ChatComponent {
     msg(
         lang,

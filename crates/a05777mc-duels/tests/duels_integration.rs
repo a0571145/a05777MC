@@ -2816,6 +2816,9 @@ impl a05777mc_plugin::LobbyApi for MockLobbyService {
     fn duels_lobby_world(&self) -> Option<String> {
         self.duels_lobby.read().clone()
     }
+    fn skywars_lobby_world(&self) -> Option<String> {
+        Some("skywars_lobby".to_string())
+    }
     fn is_lobby_world(&self, world: &str) -> bool {
         self.lobby_kind_of(world).is_some()
     }
@@ -2826,6 +2829,8 @@ impl a05777mc_plugin::LobbyApi for MockLobbyService {
             Some(a05777mc_plugin::LobbyKind::BedWars)
         } else if self.duels_lobby.read().as_deref() == Some(world) {
             Some(a05777mc_plugin::LobbyKind::Duels)
+        } else if world == "skywars_lobby" {
+            Some(a05777mc_plugin::LobbyKind::SkyWars)
         } else {
             None
         }
@@ -5398,4 +5403,129 @@ fn queue_exit_ux_g_bilingual_zero_banned_terms_and_zero_cjk_in_en() {
             }
         }
     }
+}
+
+#[test]
+fn skywars_api_mutual_exclusion_blocks_duels_queue_challenge_spectate_and_guis() {
+    use a05777mc_plugin::{DuelsApi, ServiceRegistry, SkywarsApi};
+    use std::collections::HashSet;
+
+    #[derive(Default)]
+    struct MockSkywars {
+        in_skywars: parking_lot::RwLock<HashSet<Uuid>>,
+    }
+    impl SkywarsApi for MockSkywars {
+        fn is_in_skywars(&self, uuid: Uuid) -> bool {
+            self.in_skywars.read().contains(&uuid)
+        }
+        fn is_in_active_skywars(&self, uuid: Uuid) -> bool {
+            self.in_skywars.read().contains(&uuid)
+        }
+        fn player_match_world(&self, uuid: Uuid) -> Option<String> {
+            self.is_in_skywars(uuid)
+                .then(|| "skywars_arena_1".to_string())
+        }
+        fn live_counts(&self) -> (usize, usize) {
+            (self.in_skywars.read().len(), 0)
+        }
+        fn mode_live_counts(&self, _: &str) -> usize {
+            self.in_skywars.read().len()
+        }
+        fn join_mode(&self, _: &dyn ServerHandle, _: &ServiceRegistry, _: Uuid, _: &str) -> bool {
+            false
+        }
+        fn open_mode_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_kit_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_perk_manager(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn player_wins_and_kills(&self, _: Uuid) -> (u32, u32) {
+            (0, 0)
+        }
+    }
+
+    let mut h = TestHarness::new(ServerLanguage::En);
+    let skywars = Arc::new(MockSkywars::default());
+    h.manager
+        .services()
+        .register(Arc::clone(&skywars) as Arc<dyn SkywarsApi>);
+
+    let alice = h.add_player("Alice", Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true));
+    let bob = h.add_player("Bob", Location::new(1.5, 65.0, 0.5, 0.0, 0.0, true));
+    let carol = h.add_player("Carol", Location::new(2.5, 65.0, 0.5, 0.0, 0.0, true));
+    let dave = h.add_player("Dave", Location::new(3.5, 65.0, 0.5, 0.0, 0.0, true));
+
+    // Put Carol and Dave into a live duel for spectate testing.
+    h.run_cmd(carol, "Carol", "/duel queue classic");
+    h.run_cmd(dave, "Dave", "/duel queue classic");
+    assert!(h.runtime.is_in_any_duel(carol));
+
+    // Mark Alice as inside SkyWars -> queue, challenge, spectate, selector GUI, kit GUIs, and
+    // party duel MUST all be blocked!
+    skywars.in_skywars.write().insert(alice);
+    assert!(a05777mc_duels::DuelsRuntime::is_in_skywars(
+        h.manager.services(),
+        alice
+    ));
+
+    assert!(!h.runtime.enqueue_player(
+        h.server.as_ref(),
+        h.manager.services(),
+        alice,
+        QueueKey::new(DuelMode::Classic, TeamSize::OneVOne),
+    ));
+    assert_eq!(h.runtime.player_queue(alice), None);
+
+    h.server.clear_recorded();
+    assert!(!h.runtime.open_selector_gui(h.server.as_ref(), alice));
+    assert!(!h.runtime.open_kit_picker_gui(h.server.as_ref(), alice));
+    assert!(!h
+        .runtime
+        .open_kit_editor_gui(h.server.as_ref(), alice, DuelMode::Classic));
+    assert!(h.server.opened_guis().is_empty());
+
+    // Challenge FROM Alice blocked, and challenge TO Alice blocked.
+    h.run_cmd(alice, "Alice", "/duel Bob classic");
+    h.run_cmd(bob, "Bob", "/duel Alice classic");
+    assert!(!h.runtime.is_in_any_duel(alice));
+
+    // Spectate blocked while in SkyWars.
+    h.run_cmd(alice, "Alice", "/duel spectate Carol");
+    assert!(!h.runtime.is_duel_spectator(alice));
+
+    // Party duel blocked while participant is in SkyWars.
+    let duels_api = h.manager.services().get::<Arc<dyn DuelsApi>>().unwrap();
+    assert!(duels_api
+        .start_party_duel(
+            h.server.as_ref(),
+            h.manager.services(),
+            bob,
+            vec![bob],
+            vec![alice],
+            "classic",
+        )
+        .is_err());
+
+    // Accept challenge blocked if accepter enters SkyWars after receiving challenge.
+    skywars.in_skywars.write().remove(&alice);
+    h.run_cmd(bob, "Bob", "/duel Alice classic");
+    skywars.in_skywars.write().insert(alice);
+    h.run_cmd(alice, "Alice", "/duel accept Bob");
+    assert!(!h.runtime.is_in_any_duel(alice));
+    assert!(!h.runtime.is_in_any_duel(bob));
+
+    // Once Alice leaves SkyWars, selector GUI and queue succeed cleanly!
+    skywars.in_skywars.write().remove(&alice);
+    assert!(h.runtime.open_selector_gui(h.server.as_ref(), alice));
+    assert!(h.runtime.enqueue_player(
+        h.server.as_ref(),
+        h.manager.services(),
+        alice,
+        QueueKey::new(DuelMode::Classic, TeamSize::OneVOne),
+    ));
+    assert!(h.runtime.player_queue(alice).is_some());
 }

@@ -1,5 +1,5 @@
-//! Commercial 3-Tier Hub Lobby (`bw_lobby` Main Hub + `bedwars_lobby` + `duels_lobby`)
-//! & Lobby NPC Plugin (`a05777mc-lobby`).
+//! Commercial 4-Tier Hub Lobby (`bw_lobby` Main Hub + `bedwars_lobby` + `duels_lobby` +
+//! `skywars_lobby`) & Lobby NPC Plugin (`a05777mc-lobby`).
 //!
 //! Works as both a statically linked Rust crate (`rlib`) and a dynamically loaded
 //! `cdylib` (`.so`/`.dylib`/`.dll`) plugin via `declare_plugin!(LobbyPlugin)`.
@@ -11,26 +11,32 @@ pub mod state;
 
 pub use commands::{
     BwLobbyCommand, DuelLobbyCommand, LobbyCommand, LobbyHubCommand, NpcCommand, SetLobbyCommand,
+    SwLobbyCommand,
 };
-pub use config::{LobbyConfig, LobbyNpcConfig, LobbySpawnConfig, SubLobbyConfig};
+pub use config::{
+    LobbyConfig, LobbyNpcConfig, LobbySpawnConfig, SubLobbyConfig, DEFAULT_SKYWARS_LOBBY_VOID_Y,
+};
 pub use state::{
     duels_mode_for_action, lobby_hotbar_duels_kit_editor_localized,
     lobby_hotbar_duels_selector_localized, lobby_hotbar_friends_localized,
     lobby_hotbar_game_selector, lobby_hotbar_game_selector_localized,
     lobby_hotbar_lobby_switcher_localized, lobby_hotbar_main_switcher_localized,
     lobby_hotbar_party_localized, lobby_hotbar_quick_play, lobby_hotbar_quick_play_localized,
-    lobby_hotbar_replays_localized, lobby_hotbar_stats, lobby_hotbar_stats_localized,
+    lobby_hotbar_replays_localized, lobby_hotbar_skywars_kits_localized,
+    lobby_hotbar_skywars_selector_localized, lobby_hotbar_stats, lobby_hotbar_stats_localized,
     lobby_hotbar_visibility, lobby_hotbar_visibility_localized, lobby_switcher_action_for_slot,
     mode_for_join_action, mode_for_join_action_localized, selector_action_for_slot,
-    LobbyApiService, LobbyProfile, LobbyRuntime, SpawnedLobbyNpc, GAME_SELECTOR_ROWS,
-    GAME_SELECTOR_WINDOW_ID, HOTBAR_SLOT_GAME_SELECTOR, HOTBAR_SLOT_LOBBY_SWITCHER,
-    HOTBAR_SLOT_QUICK_PLAY, HOTBAR_SLOT_STATS, HOTBAR_SLOT_VISIBILITY, ITEM_ANVIL, ITEM_BED,
-    ITEM_BOOK, ITEM_CLOCK, ITEM_COMPASS, ITEM_DIAMOND_SWORD, ITEM_DYE, ITEM_EMERALD,
-    ITEM_EYE_OF_ENDER, ITEM_FEATHER, ITEM_NETHER_STAR, ITEM_PAPER, LOBBY_NPC_MAX_REACH,
-    LOBBY_SWITCHER_ROWS, LOBBY_SWITCHER_WINDOW_ID, NPC_CLICK_COOLDOWN, SLOT_DUELS_KIT_EDITOR,
-    SLOT_DUELS_SELECTOR, SLOT_GAME_SELECTOR, SLOT_LOBBY_SWITCHER, SLOT_MAIN_FRIENDS,
-    SLOT_MAIN_PARTY, SLOT_MAIN_SWITCHER, SLOT_QUICK_PLAY, SLOT_REPLAYS, SLOT_STATS,
-    SLOT_VISIBILITY, VISIBILITY_TOGGLE_COOLDOWN, WINDOW_ID_CHEST, WINDOW_ID_ENDER_CHEST,
+    skywars_mode_for_action, LobbyApiService, LobbyProfile, LobbyRuntime, SpawnedLobbyNpc,
+    GAME_SELECTOR_ROWS, GAME_SELECTOR_WINDOW_ID, HOTBAR_SLOT_GAME_SELECTOR,
+    HOTBAR_SLOT_LOBBY_SWITCHER, HOTBAR_SLOT_QUICK_PLAY, HOTBAR_SLOT_STATS, HOTBAR_SLOT_VISIBILITY,
+    ITEM_ANVIL, ITEM_BED, ITEM_BOOK, ITEM_BOW, ITEM_CLOCK, ITEM_COMPASS, ITEM_DIAMOND_SWORD,
+    ITEM_DYE, ITEM_EMERALD, ITEM_EYE_OF_ENDER, ITEM_FEATHER, ITEM_NETHER_STAR, ITEM_PAPER,
+    LOBBY_NPC_MAX_REACH, LOBBY_SWITCHER_ROWS, LOBBY_SWITCHER_WINDOW_ID, NPC_CLICK_COOLDOWN,
+    SLOT_DUELS_KIT_EDITOR, SLOT_DUELS_SELECTOR, SLOT_GAME_SELECTOR, SLOT_LOBBY_SWITCHER,
+    SLOT_MAIN_FRIENDS, SLOT_MAIN_PARTY, SLOT_MAIN_SWITCHER, SLOT_QUICK_PLAY, SLOT_REPLAYS,
+    SLOT_SKYWARS_KITS, SLOT_SKYWARS_SELECTOR, SLOT_STATS, SLOT_VISIBILITY,
+    VISIBILITY_TOGGLE_COOLDOWN, WINDOW_ID_ANVIL, WINDOW_ID_CHEST, WINDOW_ID_CRAFTING_TABLE,
+    WINDOW_ID_ENCHANTING_TABLE, WINDOW_ID_ENDER_CHEST,
 };
 
 use a05777mc_plugin::{
@@ -75,11 +81,12 @@ fn matches_lobby_hotbar_item(
 /// Default relative path to the Main Hub & Sub-Lobbies configuration file.
 pub const DEFAULT_LOBBY_CONFIG_PATH: &str = "config/lobby.toml";
 
-/// 3-Tier Lobby plugin implementing Main Hub (`bw_lobby`), BedWars Exclusive Lobby
-/// (`bedwars_lobby`), Duels Exclusive Lobby (`duels_lobby`), cross-DSO `LobbyApi`,
-/// per-lobby tailored hotbars/scoreboards/NPCs/holograms, Game Selector (`window_id = 40`),
-/// Lobby Switcher (`window_id = 41`), multi-lobby protection, void rescue, and
-/// `/lobby`, `/hub`, `/bwlobby`, `/duellobby`, `/npc`, `/setlobby` commands.
+/// 4-Tier Lobby plugin implementing Main Hub (`bw_lobby`), BedWars Exclusive Lobby
+/// (`bedwars_lobby`), Duels Exclusive Lobby (`duels_lobby`), SkyWars Exclusive Lobby
+/// (`skywars_lobby`), cross-DSO `LobbyApi`, per-lobby tailored hotbars/scoreboards/NPCs/holograms,
+/// Game Selector (`window_id = 40`), Lobby Switcher (`window_id = 41`), multi-lobby protection,
+/// void rescue, and `/lobby`, `/hub`, `/bwlobby`, `/duellobby`, `/swlobby`, `/npc`, `/setlobby`
+/// commands.
 pub struct LobbyPlugin {
     runtime: Arc<LobbyRuntime>,
     load_from_disk_on_enable: bool,
@@ -127,7 +134,7 @@ impl Plugin for LobbyPlugin {
             name: "Lobby".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
-            description: "Three-tier hub and game lobbies (Main, BedWars, Duels) with interactive NPCs, holograms, switcher GUI, and protection"
+            description: "Four-tier hub and game lobbies (Main, BedWars, Duels, SkyWars) with interactive NPCs, holograms, switcher GUI, and protection"
                 .to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
@@ -588,6 +595,70 @@ impl Plugin for LobbyPlugin {
                                 return;
                             }
                         }
+                        LobbyProfile::SkyWars => {
+                            if slot == HOTBAR_SLOT_GAME_SELECTOR
+                                && matches_lobby_hotbar_item(
+                                    item,
+                                    &lobby_hotbar_skywars_selector_localized(lang),
+                                    can_build,
+                                )
+                            {
+                                ev.cancelled = true;
+                                rt.execute_action(
+                                    server.as_ref(),
+                                    &services,
+                                    &bungee,
+                                    ev.uuid,
+                                    "skywars_selector",
+                                );
+                                return;
+                            }
+                            if slot == HOTBAR_SLOT_QUICK_PLAY
+                                && matches_lobby_hotbar_item(
+                                    item,
+                                    &lobby_hotbar_skywars_kits_localized(lang),
+                                    can_build,
+                                )
+                            {
+                                ev.cancelled = true;
+                                rt.execute_action(
+                                    server.as_ref(),
+                                    &services,
+                                    &bungee,
+                                    ev.uuid,
+                                    "skywars_kits",
+                                );
+                                return;
+                            }
+                            if slot == HOTBAR_SLOT_LOBBY_SWITCHER
+                                && matches_lobby_hotbar_item(
+                                    item,
+                                    &lobby_hotbar_lobby_switcher_localized(lang),
+                                    can_build,
+                                )
+                            {
+                                ev.cancelled = true;
+                                rt.open_lobby_switcher(server.as_ref(), &services, ev.uuid);
+                                return;
+                            }
+                            if slot == HOTBAR_SLOT_STATS
+                                && matches_lobby_hotbar_item(
+                                    item,
+                                    &lobby_hotbar_replays_localized(lang),
+                                    can_build,
+                                )
+                            {
+                                ev.cancelled = true;
+                                rt.execute_action(
+                                    server.as_ref(),
+                                    &services,
+                                    &bungee,
+                                    ev.uuid,
+                                    "open_replays",
+                                );
+                                return;
+                            }
+                        }
                         LobbyProfile::LegacySingleBedWars => {
                             if slot == HOTBAR_SLOT_GAME_SELECTOR
                                 && matches_lobby_hotbar_item(
@@ -659,7 +730,7 @@ impl Plugin for LobbyPlugin {
                 if !can_build {
                     if let Some(pos) = ev.clicked_block {
                         let block_id = server.get_block_in(&world, pos).block_id();
-                        let is_container = matches!(block_id, 54 | 130 | 146);
+                        let is_container = matches!(block_id, 54 | 58 | 116 | 130 | 145 | 146);
                         let is_mutable_lobby_block = matches!(
                             block_id,
                             25 | 64 | 69 | 77 | 96 | 107 | 143 | 183..=187 | 193..=197
@@ -714,7 +785,14 @@ impl Plugin for LobbyPlugin {
                     }
                     return;
                 }
-                if ev.window_id == WINDOW_ID_CHEST || ev.window_id == WINDOW_ID_ENDER_CHEST {
+                if matches!(
+                    ev.window_id,
+                    WINDOW_ID_CHEST
+                        | WINDOW_ID_ENDER_CHEST
+                        | WINDOW_ID_CRAFTING_TABLE
+                        | WINDOW_ID_ENCHANTING_TABLE
+                        | WINDOW_ID_ANVIL
+                ) {
                     if !has_lobby_build_permission(server.as_ref(), perms.as_ref(), ev.uuid) {
                         ev.cancelled = true;
                     }
@@ -780,6 +858,9 @@ impl Plugin for LobbyPlugin {
             runtime: Arc::clone(&self.runtime),
         }));
         ctx.register_command(Arc::new(DuelLobbyCommand {
+            runtime: Arc::clone(&self.runtime),
+        }));
+        ctx.register_command(Arc::new(SwLobbyCommand {
             runtime: Arc::clone(&self.runtime),
         }));
         ctx.register_command(Arc::new(NpcCommand {
@@ -848,7 +929,8 @@ mod tests {
     use a05777mc_plugin::{
         write_utf, BungeeApi, CommandDispatchResult, DuelsApi, LobbyApi, LobbyKind, PartySnapshot,
         PermissionProvider, PlayerSnapshot, PluginManager, ReplayApi, ReplayMatchKind,
-        ReplayParticipantSeed, ServerHandle, ServiceRegistry, SocialApi, BUNGEECORD_CHANNEL,
+        ReplayParticipantSeed, ServerHandle, ServiceRegistry, SkywarsApi, SocialApi,
+        BUNGEECORD_CHANNEL,
     };
     use a05777mc_types::{
         BlockPos, BlockState, Direction, EntityId, GameMode, ItemStack, Location, ServerLanguage,
@@ -964,6 +1046,93 @@ mod tests {
         }
         fn player_wins_and_streak(&self, uuid: uuid::Uuid) -> (u32, u32) {
             self.wins_streak
+                .lock()
+                .get(&uuid)
+                .copied()
+                .unwrap_or((0, 0))
+        }
+    }
+
+    struct MockSkywarsService {
+        calls: Mutex<Vec<String>>,
+        in_skywars: Mutex<std::collections::HashSet<uuid::Uuid>>,
+        match_world: Mutex<std::collections::HashMap<uuid::Uuid, String>>,
+        playing: std::sync::atomic::AtomicUsize,
+        waiting: std::sync::atomic::AtomicUsize,
+        mode_counts: Mutex<std::collections::HashMap<String, usize>>,
+        wins_kills: Mutex<std::collections::HashMap<uuid::Uuid, (u32, u32)>>,
+    }
+
+    impl MockSkywarsService {
+        fn new() -> Self {
+            use std::sync::atomic::AtomicUsize;
+            let mut mode_counts = std::collections::HashMap::new();
+            mode_counts.insert("normal".to_string(), 9);
+            mode_counts.insert("insane".to_string(), 5);
+            Self {
+                calls: Mutex::new(Vec::new()),
+                in_skywars: Mutex::new(std::collections::HashSet::new()),
+                match_world: Mutex::new(std::collections::HashMap::new()),
+                playing: AtomicUsize::new(10),
+                waiting: AtomicUsize::new(4),
+                mode_counts: Mutex::new(mode_counts),
+                wins_kills: Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+    }
+
+    impl SkywarsApi for MockSkywarsService {
+        fn is_in_skywars(&self, uuid: uuid::Uuid) -> bool {
+            self.in_skywars.lock().contains(&uuid)
+        }
+        fn is_in_active_skywars(&self, uuid: uuid::Uuid) -> bool {
+            self.in_skywars.lock().contains(&uuid)
+        }
+        fn player_match_world(&self, uuid: uuid::Uuid) -> Option<String> {
+            self.match_world.lock().get(&uuid).cloned()
+        }
+        fn live_counts(&self) -> (usize, usize) {
+            use std::sync::atomic::Ordering;
+            (
+                self.playing.load(Ordering::Relaxed),
+                self.waiting.load(Ordering::Relaxed),
+            )
+        }
+        fn mode_live_counts(&self, mode_key: &str) -> usize {
+            self.mode_counts.lock().get(mode_key).copied().unwrap_or(0)
+        }
+        fn join_mode(
+            &self,
+            _server: &dyn ServerHandle,
+            _services: &ServiceRegistry,
+            uuid: uuid::Uuid,
+            mode_key: &str,
+        ) -> bool {
+            self.calls
+                .lock()
+                .push(format!("sw_join_mode:{uuid}:{mode_key}"));
+            true
+        }
+        fn open_mode_selector(&self, _server: &dyn ServerHandle, uuid: uuid::Uuid) -> bool {
+            self.calls
+                .lock()
+                .push(format!("sw_open_mode_selector:{uuid}"));
+            true
+        }
+        fn open_kit_selector(&self, _server: &dyn ServerHandle, uuid: uuid::Uuid) -> bool {
+            self.calls
+                .lock()
+                .push(format!("sw_open_kit_selector:{uuid}"));
+            true
+        }
+        fn open_perk_manager(&self, _server: &dyn ServerHandle, uuid: uuid::Uuid) -> bool {
+            self.calls
+                .lock()
+                .push(format!("sw_open_perk_manager:{uuid}"));
+            true
+        }
+        fn player_wins_and_kills(&self, uuid: uuid::Uuid) -> (u32, u32) {
+            self.wins_kills
                 .lock()
                 .get(&uuid)
                 .copied()
@@ -1236,19 +1405,21 @@ mod tests {
         server: &Arc<MockServerHandle>,
         bw_service: &Arc<MockBedwarsService>,
     ) {
-        // 1. All 20 NPCs & 74 hologram lines spawned across the 3 lobbies on enable:
-        //    Main Hub: 2 gateway NPCs (8 lines)
+        // 1. All 27 NPCs & 98 hologram lines spawned across the 4 lobbies on enable:
+        //    Main Hub: 3 gateway NPCs (12 lines)
         //    BedWars Lobby: 8 NPCs (5 join * 4 + 3 utility * 3 = 29 lines)
         //    Duels Lobby: 10 NPCs (7 mode * 4 + 3 utility * 3 = 37 lines)
+        //    SkyWars Lobby: 6 NPCs (2 mode * 4 + 4 utility * 3 = 20 lines)
         let active_npcs = server.active_npcs();
-        assert_eq!(active_npcs.len(), 20);
-        assert_eq!(server.active_holograms().len(), 74);
+        assert_eq!(active_npcs.len(), 27);
+        assert_eq!(server.active_holograms().len(), 98);
         assert_eq!(
             server.registered_lobby_worlds(),
             vec![
                 "bedwars_lobby".to_string(),
                 "bw_lobby".to_string(),
-                "duels_lobby".to_string()
+                "duels_lobby".to_string(),
+                "skywars_lobby".to_string()
             ]
         );
         let lobby_api = manager
@@ -1261,6 +1432,10 @@ mod tests {
             Some("bedwars_lobby")
         );
         assert_eq!(lobby_api.duels_lobby_world().as_deref(), Some("duels_lobby"));
+        assert_eq!(
+            lobby_api.skywars_lobby_world().as_deref(),
+            Some("skywars_lobby")
+        );
 
         let alice = uuid::Uuid::new_v4();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
@@ -1791,7 +1966,7 @@ mod tests {
         manager
             .enable_all(data_dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
             .unwrap();
-        assert_eq!(server.active_holograms().len(), 74);
+        assert_eq!(server.active_holograms().len(), 98);
 
         run_lobby_assertions(&mut manager, &server, &bw_service);
 
@@ -1942,7 +2117,7 @@ mod tests {
             .unwrap();
         std::env::set_current_dir(prev_cwd).unwrap();
 
-        assert_eq!(server.active_holograms().len(), 74);
+        assert_eq!(server.active_holograms().len(), 98);
         run_lobby_assertions(&mut manager, &server, &bw_service);
 
         manager.disable_all();
@@ -2360,6 +2535,7 @@ mod tests {
         let single_cfg = LobbyConfig {
             bedwars_lobby: None,
             duels_lobby: None,
+            skywars_lobby: None,
             ..Default::default()
         };
         manager
@@ -2767,15 +2943,15 @@ mod tests {
         let tracked = rt.active_npcs();
         let server_npcs = server.active_npcs();
         let server_holos = server.active_holograms();
-        assert_eq!(tracked.len(), 20);
+        assert_eq!(tracked.len(), 27);
         assert_eq!(
             server_npcs.len(),
-            20,
+            27,
             "concurrent spawn_all_npcs leaked ghost NPCs: {server_npcs:?}"
         );
         assert_eq!(
             server_holos.len(),
-            74,
+            98,
             "concurrent spawn_all_npcs leaked ArmorStand holograms: count={}",
             server_holos.len()
         );
@@ -2832,9 +3008,9 @@ mod tests {
         for handle in reload_handles {
             handle.join().unwrap();
         }
-        assert_eq!(server.active_npcs().len(), 20);
-        assert_eq!(server.active_holograms().len(), 74);
-        assert_eq!(rt.active_npcs().len(), 20);
+        assert_eq!(server.active_npcs().len(), 27);
+        assert_eq!(server.active_holograms().len(), 98);
+        assert_eq!(rt.active_npcs().len(), 27);
     }
 
     #[test]
@@ -2947,7 +3123,7 @@ mod tests {
             server
                 .active_npcs()
                 .values()
-                .filter(|n| matches!(n.id.as_str(), "goto_bedwars" | "goto_duels"))
+                .filter(|n| matches!(n.id.as_str(), "goto_bedwars" | "goto_duels" | "goto_skywars"))
                 .all(|n| n.world == "bw_lobby"),
             "Main lobby NPCs must remain in original world after failed /setlobby"
         );
@@ -3010,14 +3186,14 @@ mod tests {
                 .any(|(u, m)| *u == admin && m.to_plain_text().contains("world_dir")),
             "admin must be warned about world_dir mismatch when switching lobby world"
         );
-        assert_eq!(server.active_npcs().len(), 20);
+        assert_eq!(server.active_npcs().len(), 27);
         assert_eq!(
             server
                 .active_npcs()
                 .values()
                 .filter(|n| n.world == "custom_hub")
                 .count(),
-            2
+            3
         );
         assert_eq!(
             server
@@ -3034,6 +3210,14 @@ mod tests {
                 .filter(|n| n.world == "duels_lobby")
                 .count(),
             10
+        );
+        assert_eq!(
+            server
+                .active_npcs()
+                .values()
+                .filter(|n| n.world == "skywars_lobby")
+                .count(),
+            6
         );
 
         manager.disable_all();
@@ -3530,7 +3714,7 @@ mod tests {
             s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
         }
 
-        // 1. Validate real workspace `config/lobby.en.toml` against `config/lobby.toml` across all 3 lobbies
+        // 1. Validate real workspace `config/lobby.en.toml` against `config/lobby.toml` across all 4 lobbies
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -3543,7 +3727,7 @@ mod tests {
         assert_eq!(en_cfg.world_name, zh_cfg.world_name);
         assert_eq!(en_cfg.world_dir, zh_cfg.world_dir);
         assert_eq!(en_cfg.spawn, zh_cfg.spawn);
-        assert_eq!(en_cfg.npcs.len(), 2, "Main Lobby must define 2 gateway NPCs");
+        assert_eq!(en_cfg.npcs.len(), 3, "Main Lobby must define 3 gateway NPCs");
         assert_eq!(en_cfg.npcs.len(), zh_cfg.npcs.len());
         assert_eq!(en_cfg.scoreboard_title, "§6§lMain Lobby");
         assert_eq!(en_cfg.scoreboard_footer, "§etest.rustmc.dev");
@@ -3584,6 +3768,20 @@ mod tests {
         assert_eq!(en_duels.npcs.len(), 10);
         check_npc_pairs("duels", &en_duels.npcs, &zh_duels.npcs);
 
+        let en_sw = en_cfg.active_skywars_lobby().expect("en skywars_lobby");
+        let zh_sw = zh_cfg.active_skywars_lobby().expect("zh skywars_lobby");
+        assert_eq!(en_sw.scoreboard_title, "§b§lSkyWars Lobby");
+        assert!(!has_cjk(&en_sw.scoreboard_title));
+        assert!((en_sw.void_y - DEFAULT_SKYWARS_LOBBY_VOID_Y).abs() < 1e-6);
+        assert!((zh_sw.void_y - DEFAULT_SKYWARS_LOBBY_VOID_Y).abs() < 1e-6);
+        assert_eq!(en_sw.npcs.len(), 6);
+        check_npc_pairs("skywars", &en_sw.npcs, &zh_sw.npcs);
+
+        // Verify raw config/lobby.en.toml itself contains ZERO CJK characters and zero forbidden terms.
+        let en_raw = std::fs::read_to_string(repo_root.join("config/lobby.en.toml")).unwrap();
+        assert!(!has_cjk(&en_raw), "config/lobby.en.toml must contain ZERO CJK characters");
+        assert_no_forbidden_player_text("config/lobby.en.toml", &en_raw);
+
         // 2. Enable LobbyPlugin on an English MockServerHandle
         let dir = tempfile::tempdir().unwrap();
         let server = Arc::new(MockServerHandle::with_language(ServerLanguage::En));
@@ -3608,14 +3806,14 @@ mod tests {
         snap.world = "bw_lobby".to_string();
         server.add_player(snap);
 
-        // 3. Verify English TabList, Scoreboard, Hotbar across ALL 3 lobbies (zero CJK & zero forbidden terms)
+        // 3. Verify English TabList, Scoreboard, Hotbar across ALL 4 lobbies (zero CJK & zero forbidden terms)
         for (kind, expected_world, expected_tab, expected_title, expected_labels, hotbar_slots) in [
             (
                 LobbyKind::Main,
                 "bw_lobby",
                 "Main Lobby",
                 "Main Lobby",
-                vec!["Online Players:", "Online Friends:", "BedWars:", "Duels:"],
+                vec!["Online Players:", "Online Friends:", "BedWars:", "Duels:", "SkyWars:"],
                 vec![
                     SLOT_MAIN_SWITCHER,
                     SLOT_MAIN_FRIENDS,
@@ -3655,6 +3853,20 @@ mod tests {
                 vec![
                     SLOT_DUELS_SELECTOR,
                     SLOT_DUELS_KIT_EDITOR,
+                    SLOT_LOBBY_SWITCHER,
+                    SLOT_REPLAYS,
+                    SLOT_VISIBILITY,
+                ],
+            ),
+            (
+                LobbyKind::SkyWars,
+                "skywars_lobby",
+                "SkyWars Lobby",
+                "SkyWars Lobby",
+                vec!["Lobby: §bSkyWars Lobby", "Wins:", "Kills:", "Playing:", "Waiting:", "Online:"],
+                vec![
+                    SLOT_SKYWARS_SELECTOR,
+                    SLOT_SKYWARS_KITS,
                     SLOT_LOBBY_SWITCHER,
                     SLOT_REPLAYS,
                     SLOT_VISIBILITY,
@@ -3726,7 +3938,8 @@ mod tests {
             }
         }
 
-        // Verify all 74 English hologram lines have zero CJK & zero forbidden terms
+        // Verify all 98 English hologram lines have zero CJK & zero forbidden terms
+        assert_eq!(server.active_holograms().len(), 98);
         for line in server.active_holograms().values() {
             assert!(!has_cjk(line), "English hologram has CJK: {line}");
             assert_no_forbidden_player_text("en hologram", line);
@@ -3823,9 +4036,10 @@ mod tests {
             .unwrap()
             .to_path_buf();
 
-        let expected_main: [(&str, &str); 2] = [
+        let expected_main: [(&str, &str); 3] = [
             ("goto_bedwars", "a05777"),
             ("goto_duels", "IKEv2"),
+            ("goto_skywars", "Kulomi_"),
         ];
         let expected_bw: [(&str, &str); 8] = [
             ("bw_solo", "IKEv2"),
@@ -3849,9 +4063,19 @@ mod tests {
             ("duels_replays", "a057"),
             ("goto_main", "a05777"),
         ];
+        let expected_skywars: [(&str, &str); 6] = [
+            ("sw_normal", "IKEv2"),
+            ("sw_insane", "a05777"),
+            ("sw_kits", "a057"),
+            ("sw_perks", "Kulomi_"),
+            ("sw_replays", "IKEv2"),
+            ("goto_main", "a05777"),
+        ];
 
-        // Verify zero adjacent duplicates along both showcase arcs and Main gateway pair.
+        // Verify zero duplicates among Main gateway trio and zero adjacent duplicates along all arcs.
         assert_ne!(expected_main[0].1, expected_main[1].1);
+        assert_ne!(expected_main[0].1, expected_main[2].1);
+        assert_ne!(expected_main[1].1, expected_main[2].1);
         for pair in expected_bw[..6].windows(2) {
             assert_ne!(
                 pair[0].1, pair[1].1,
@@ -3863,6 +4087,13 @@ mod tests {
             assert_ne!(
                 pair[0].1, pair[1].1,
                 "adjacent Duels arc NPCs '{}' and '{}' must not share skin '{}'",
+                pair[0].0, pair[1].0, pair[0].1
+            );
+        }
+        for pair in expected_skywars.windows(2) {
+            assert_ne!(
+                pair[0].1, pair[1].1,
+                "adjacent SkyWars NPCs '{}' and '{}' must not share skin '{}'",
                 pair[0].0, pair[1].0, pair[0].1
             );
         }
@@ -3891,7 +4122,7 @@ mod tests {
         ];
 
         for (label, cfg, lang) in configs {
-            assert_eq!(cfg.npcs.len(), 2, "{label} Main Lobby must define 2 NPCs");
+            assert_eq!(cfg.npcs.len(), 3, "{label} Main Lobby must define 3 NPCs");
             for (npc, (exp_id, exp_skin)) in cfg.npcs.iter().zip(expected_main.iter()) {
                 assert_eq!(npc.id, *exp_id, "{label} Main NPC id order mismatch");
                 assert_eq!(npc.skin_name.as_deref(), Some(*exp_skin));
@@ -3906,6 +4137,12 @@ mod tests {
             assert_eq!(duels_sub.npcs.len(), 10, "{label} Duels Lobby must define 10 NPCs");
             for (npc, (exp_id, exp_skin)) in duels_sub.npcs.iter().zip(expected_duels.iter()) {
                 assert_eq!(npc.id, *exp_id, "{label} Duels NPC id order mismatch");
+                assert_eq!(npc.skin_name.as_deref(), Some(*exp_skin));
+            }
+            let sw_sub = cfg.active_skywars_lobby().expect("skywars_lobby active");
+            assert_eq!(sw_sub.npcs.len(), 6, "{label} SkyWars Lobby must define 6 NPCs");
+            for (npc, (exp_id, exp_skin)) in sw_sub.npcs.iter().zip(expected_skywars.iter()) {
+                assert_eq!(npc.id, *exp_id, "{label} SkyWars NPC id order mismatch");
                 assert_eq!(npc.skin_name.as_deref(), Some(*exp_skin));
             }
 
@@ -3925,11 +4162,12 @@ mod tests {
                 .unwrap();
 
             let active = server.active_npcs();
-            assert_eq!(active.len(), 20, "{label} must spawn 20 NPCs across 3 lobbies");
+            assert_eq!(active.len(), 27, "{label} must spawn 27 NPCs across 4 lobbies");
             for (world, list) in [
                 ("bw_lobby", expected_main.as_slice()),
                 ("bedwars_lobby", expected_bw.as_slice()),
                 ("duels_lobby", expected_duels.as_slice()),
+                ("skywars_lobby", expected_skywars.as_slice()),
             ] {
                 for &(exp_id, exp_skin) in list {
                     let (exp_val, exp_sig) = npc_skins::lookup_builtin_npc_skin(exp_skin)
@@ -3950,7 +4188,7 @@ mod tests {
 
     #[test]
     fn legacy_lobby_npc_config_resolves_default_skin_and_opt_out_or_override_works() {
-        // 1. Legacy TOML without `skin_name` still spawns all 20 NPCs with default Mojang-signed skins
+        // 1. Legacy TOML without `skin_name` still spawns all 27 NPCs with default Mojang-signed skins
         let mut legacy_cfg = LobbyConfig::default();
         for npc in &mut legacy_cfg.npcs {
             npc.skin_name = None;
@@ -3965,6 +4203,13 @@ mod tests {
             }
         }
         if let Some(sub) = legacy_cfg.duels_lobby.as_mut() {
+            for npc in &mut sub.npcs {
+                npc.skin_name = None;
+                npc.skin_value = None;
+                npc.skin_signature = None;
+            }
+        }
+        if let Some(sub) = legacy_cfg.skywars_lobby.as_mut() {
             for npc in &mut sub.npcs {
                 npc.skin_name = None;
                 npc.skin_value = None;
@@ -3988,7 +4233,7 @@ mod tests {
             .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
             .unwrap();
 
-        assert_eq!(server.active_npcs().len(), 20);
+        assert_eq!(server.active_npcs().len(), 27);
         for (_, spec) in server.active_npcs() {
             let expected_name = npc_skins::default_skin_name_for_lobby_npc(&spec.id)
                 .unwrap_or_else(|| panic!("missing default skin name for '{}'", spec.id));
@@ -4066,7 +4311,7 @@ mod tests {
     }
 
     #[test]
-    fn three_tier_lobby_api_hotbars_scoreboards_switcher_gui_and_all_20_npcs() {
+    fn four_tier_lobby_api_hotbars_scoreboards_switcher_gui_and_all_27_npcs() {
         use std::sync::atomic::Ordering;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4076,6 +4321,7 @@ mod tests {
         let server = Arc::new(MockServerHandle::new());
         let bw_service = Arc::new(MockBedwarsService::new());
         let duels_service = Arc::new(MockDuelsService::new());
+        let skywars_service = Arc::new(MockSkywarsService::new());
         let social_service = Arc::new(MockSocialService::new(4));
         let replay_service = Arc::new(MockReplayService::new());
 
@@ -4087,6 +4333,9 @@ mod tests {
         manager
             .services()
             .register(Arc::clone(&duels_service) as Arc<dyn DuelsApi>);
+        manager
+            .services()
+            .register(Arc::clone(&skywars_service) as Arc<dyn SkywarsApi>);
         manager
             .services()
             .register(Arc::clone(&social_service) as Arc<dyn SocialApi>);
@@ -4101,13 +4350,25 @@ mod tests {
             .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
             .unwrap();
 
-        // 1. All 3 worlds loaded & registered, LobbyApi registered
+        // 1. All 4 worlds loaded & registered, LobbyApi registered, all 27 NPCs active
+        assert_eq!(server.active_npcs().len(), 27);
+        assert_eq!(server.active_holograms().len(), 98);
+        assert_eq!(
+            rt.config.read().all_lobby_world_names(),
+            vec![
+                "bw_lobby".to_string(),
+                "bedwars_lobby".to_string(),
+                "duels_lobby".to_string(),
+                "skywars_lobby".to_string(),
+            ]
+        );
         assert_eq!(
             server.registered_lobby_worlds(),
             vec![
                 "bedwars_lobby".to_string(),
                 "bw_lobby".to_string(),
-                "duels_lobby".to_string()
+                "duels_lobby".to_string(),
+                "skywars_lobby".to_string()
             ]
         );
         let lobby_api = manager
@@ -4120,9 +4381,14 @@ mod tests {
             Some("bedwars_lobby")
         );
         assert_eq!(lobby_api.duels_lobby_world().as_deref(), Some("duels_lobby"));
+        assert_eq!(
+            lobby_api.skywars_lobby_world().as_deref(),
+            Some("skywars_lobby")
+        );
         assert!(lobby_api.is_lobby_world("bw_lobby"));
         assert!(lobby_api.is_lobby_world("bedwars_lobby"));
         assert!(lobby_api.is_lobby_world("duels_lobby"));
+        assert!(lobby_api.is_lobby_world("skywars_lobby"));
         assert!(!lobby_api.is_lobby_world("arena_1"));
         assert_eq!(lobby_api.lobby_kind_of("bw_lobby"), Some(LobbyKind::Main));
         assert_eq!(
@@ -4133,14 +4399,20 @@ mod tests {
             lobby_api.lobby_kind_of("duels_lobby"),
             Some(LobbyKind::Duels)
         );
+        assert_eq!(
+            lobby_api.lobby_kind_of("skywars_lobby"),
+            Some(LobbyKind::SkyWars)
+        );
+        assert_eq!(rt.effective_profile(LobbyKind::SkyWars), LobbyProfile::SkyWars);
 
         let alice = uuid::Uuid::new_v4();
         duels_service.wins_streak.lock().insert(alice, (42, 7));
+        skywars_service.wins_kills.lock().insert(alice, (25, 138));
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
         server.add_player(PlayerSnapshot::new(
             EntityId(200),
             alice,
-            "ThreeTierAlice",
+            "FourTierAlice",
             Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
             addr,
         ));
@@ -4154,7 +4426,7 @@ mod tests {
         // 2. Join -> Main Hub (`bw_lobby`) hotbar, scoreboard, and Lobby Switcher (`window_id = 41`)
         manager.events().fire(&mut PlayerJoinEvent {
             uuid: alice,
-            username: "ThreeTierAlice".to_string(),
+            username: "FourTierAlice".to_string(),
             join_message: None,
         });
         assert_eq!(server.player_world(alice).as_deref(), Some("bw_lobby"));
@@ -4163,6 +4435,7 @@ mod tests {
         assert!(main_lines.iter().any(|l| l.contains("在线好友") && l.contains('4')));
         assert!(main_lines.iter().any(|l| l.contains("起床战争") && l.contains("53")));
         assert!(main_lines.iter().any(|l| l.contains("决斗竞技") && l.contains("28")));
+        assert!(main_lines.iter().any(|l| l.contains("空岛战争") && l.contains("10")));
         for line in &main_lines {
             assert_no_forbidden_player_text("main sb", line);
         }
@@ -4220,7 +4493,7 @@ mod tests {
         let mut forged_sw = InventoryClickEvent {
             uuid: alice,
             window_id: LOBBY_SWITCHER_WINDOW_ID,
-            slot: 15,
+            slot: 14,
             button: 0,
             mode: 0,
             clicked_item: Some(ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)),
@@ -4248,7 +4521,7 @@ mod tests {
             .find(|g| g.window_id == LOBBY_SWITCHER_WINDOW_ID)
             .expect("Lobby Switcher GUI (window_id=41) must open");
         assert_eq!(sw_gui.rows, LOBBY_SWITCHER_ROWS);
-        assert_eq!(sw_gui.items.len(), 6);
+        assert_eq!(sw_gui.items.len(), 7);
         let sw_slots: Vec<(usize, i16)> = sw_gui
             .items
             .iter()
@@ -4257,22 +4530,33 @@ mod tests {
         assert_eq!(
             sw_slots,
             vec![
-                (11, ITEM_NETHER_STAR),
-                (13, ITEM_BED),
-                (15, ITEM_DIAMOND_SWORD),
+                (10, ITEM_NETHER_STAR),
+                (12, ITEM_BED),
+                (14, ITEM_DIAMOND_SWORD),
+                (16, ITEM_FEATHER),
                 (21, ITEM_BOOK),
                 (22, ITEM_PAPER),
                 (23, ITEM_CLOCK),
             ]
         );
 
-        // Update live Duels counts and tick 20 ticks -> in-place refresh of window 41 + holograms
+        // Update live Duels & SkyWars counts and tick 20 ticks -> in-place refresh of window 41 + holograms
         duels_service.playing.store(34, Ordering::Relaxed);
         duels_service.queued.store(11, Ordering::Relaxed);
         duels_service
             .mode_counts
             .lock()
             .insert("classic".to_string(), (10, 4));
+        skywars_service.playing.store(18, Ordering::Relaxed);
+        skywars_service.waiting.store(6, Ordering::Relaxed);
+        skywars_service
+            .mode_counts
+            .lock()
+            .insert("normal".to_string(), 13);
+        skywars_service
+            .mode_counts
+            .lock()
+            .insert("insane".to_string(), 11);
         manager.scheduler().tick(20, server.as_ref());
         assert!(server
             .updated_guis()
@@ -4286,12 +4570,24 @@ mod tests {
             .active_holograms()
             .values()
             .any(|l| l.contains("10 人对战中") && l.contains("4 人排队中")));
+        assert!(server
+            .active_holograms()
+            .values()
+            .any(|l| l.contains("18 人游玩中") && l.contains("6 人等待中")));
+        assert!(server
+            .active_holograms()
+            .values()
+            .any(|l| l.contains("13 人正在游玩")));
+        assert!(server
+            .active_holograms()
+            .values()
+            .any(|l| l.contains("11 人正在游玩")));
 
-        // Click slot 15 (Duels Lobby) in window 41 -> transfers to `duels_lobby`!
+        // Click slot 14 (Duels Lobby) in window 41 -> transfers to `duels_lobby`!
         let mut click_duels = InventoryClickEvent {
             uuid: alice,
             window_id: LOBBY_SWITCHER_WINDOW_ID,
-            slot: 15,
+            slot: 14,
             button: 0,
             mode: 0,
             clicked_item: Some(ItemStack::new(ITEM_DIAMOND_SWORD, 1, 0)),
@@ -4413,11 +4709,227 @@ mod tests {
             2
         );
 
-        // Protection & drop protection & per-lobby void rescue across ALL 3 lobbies
+        // 4. Open Lobby Switcher (41) via Eye of Ender -> click slot 16 (SkyWars Lobby) -> `skywars_lobby`!
+        set_held(HOTBAR_SLOT_LOBBY_SWITCHER);
+        let mut eye_click = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(ITEM_EYE_OF_ENDER, 1, 0)),
+            clicked_block: None,
+            face: None,
+            is_right_click: true,
+            cancelled: false,
+        };
+        manager.events().fire(&mut eye_click);
+        assert!(eye_click.cancelled);
+        let mut click_skywars = InventoryClickEvent {
+            uuid: alice,
+            window_id: LOBBY_SWITCHER_WINDOW_ID,
+            slot: 16,
+            button: 0,
+            mode: 0,
+            clicked_item: Some(ItemStack::new(ITEM_FEATHER, 1, 0)),
+            cancelled: false,
+        };
+        manager.events().fire(&mut click_skywars);
+        assert!(click_skywars.cancelled);
+        assert_eq!(server.player_world(alice).as_deref(), Some("skywars_lobby"));
+
+        // Verify SkyWars Lobby hotbar (36 Feather, 37 Bow, 38 Eye of Ender, 40 Clock, 43 FREE, 44 Dye)
+        assert_eq!(
+            server.get_player_slot(alice, SLOT_SKYWARS_SELECTOR).unwrap().item_id,
+            ITEM_FEATHER
+        );
+        assert_eq!(
+            server.get_player_slot(alice, SLOT_SKYWARS_KITS).unwrap().item_id,
+            ITEM_BOW
+        );
+        assert_eq!(
+            server.get_player_slot(alice, SLOT_LOBBY_SWITCHER).unwrap().item_id,
+            ITEM_EYE_OF_ENDER
+        );
+        assert_eq!(
+            server.get_player_slot(alice, SLOT_REPLAYS).unwrap().item_id,
+            ITEM_CLOCK
+        );
+        assert!(
+            server.get_player_slot(alice, 43).is_none(),
+            "SkyWars Lobby hotbar slot 43 (hotbar 7) must remain free!"
+        );
+        assert_eq!(
+            server.get_player_slot(alice, SLOT_VISIBILITY).unwrap().item_id,
+            ITEM_DYE
+        );
+
+        // Verify SkyWars Lobby sidebar scoreboard & tablist header
+        let (sw_title, sw_lines) = server.sidebar_scoreboard(alice).unwrap();
+        assert_eq!(sw_title, "§b§l空岛战争大厅");
+        assert!(sw_lines.len() <= 15);
+        assert!(sw_lines.iter().any(|l| l.contains("空岛战争大厅")));
+        assert!(sw_lines.iter().any(|l| l.contains("胜场:") && l.contains("25")));
+        assert!(sw_lines.iter().any(|l| l.contains("击杀:") && l.contains("138")));
+        assert!(sw_lines.iter().any(|l| l.contains("游玩中:") && l.contains("18")));
+        assert!(sw_lines.iter().any(|l| l.contains("等待中:") && l.contains('6')));
+        assert_eq!(sw_lines.last().map(String::as_str), Some("§7by a05777"));
+        for line in &sw_lines {
+            assert_no_forbidden_player_text("skywars sb", line);
+        }
+        let (sw_tab_hdr, _) = server.tablist_header_footer(alice).unwrap();
+        assert!(sw_tab_hdr.to_plain_text().contains("空岛战争大厅"));
+
+        // SkyWars Lobby hotbar right-clicks: Feather -> mode selector, Bow -> kit selector, Clock -> replays
+        set_held(HOTBAR_SLOT_GAME_SELECTOR);
+        let mut feather_click = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(ITEM_FEATHER, 1, 0)),
+            clicked_block: None,
+            face: None,
+            is_right_click: true,
+            cancelled: false,
+        };
+        manager.events().fire(&mut feather_click);
+        assert!(feather_click.cancelled);
+        assert!(skywars_service
+            .calls
+            .lock()
+            .contains(&format!("sw_open_mode_selector:{alice}")));
+
+        set_held(HOTBAR_SLOT_QUICK_PLAY);
+        let mut bow_click = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(ITEM_BOW, 1, 0)),
+            clicked_block: None,
+            face: None,
+            is_right_click: true,
+            cancelled: false,
+        };
+        manager.events().fire(&mut bow_click);
+        assert!(bow_click.cancelled);
+        assert!(skywars_service
+            .calls
+            .lock()
+            .contains(&format!("sw_open_kit_selector:{alice}")));
+
+        set_held(HOTBAR_SLOT_STATS);
+        let mut sw_clock_click = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(ITEM_CLOCK, 1, 0)),
+            clicked_block: None,
+            face: None,
+            is_right_click: true,
+            cancelled: false,
+        };
+        manager.events().fire(&mut sw_clock_click);
+        assert!(sw_clock_click.cancelled);
+
+        // Click all 5 non-navigation SkyWars NPCs (`sw_normal`, `sw_insane`, `sw_kits`, `sw_perks`, `sw_replays`)
+        let sw_npcs: Vec<_> = server
+            .active_npcs()
+            .into_iter()
+            .filter(|(_, s)| s.world == "skywars_lobby")
+            .collect();
+        assert_eq!(sw_npcs.len(), 6);
+        for (eid, spec) in &sw_npcs {
+            if spec.id == "goto_main" {
+                continue;
+            }
+            server
+                .teleport_player(
+                    alice,
+                    Location::new(spec.location.x, spec.location.y, spec.location.z + 2.0, 0.0, 0.0, true),
+                )
+                .unwrap();
+            let mut click = PlayerInteractEntityEvent {
+                uuid: alice,
+                target_entity_id: *eid,
+                is_attack: false,
+                npc_id: Some(spec.id.clone()),
+                cancelled: false,
+            };
+            manager.events().fire(&mut click);
+            assert!(click.cancelled, "SkyWars NPC {} click must be cancelled", spec.id);
+        }
+        {
+            let swcalls = skywars_service.calls.lock();
+            assert!(swcalls.contains(&format!("sw_join_mode:{alice}:normal")));
+            assert!(swcalls.contains(&format!("sw_join_mode:{alice}:insane")));
+            assert!(swcalls.contains(&format!("sw_open_kit_selector:{alice}")));
+            assert!(swcalls.contains(&format!("sw_open_perk_manager:{alice}")));
+        }
+        assert_eq!(
+            replay_service
+                .calls
+                .lock()
+                .iter()
+                .filter(|c| *c == &format!("open_replay_browser:{alice}"))
+                .count(),
+            4
+        );
+
+        // Click `goto_main` inside `skywars_lobby` -> returns to `bw_lobby`
+        let (sw_goto_eid, sw_goto_spec) = sw_npcs
+            .iter()
+            .find(|(_, s)| s.id == "goto_main")
+            .expect("skywars_lobby goto_main");
+        server
+            .teleport_player(
+                alice,
+                Location::new(
+                    sw_goto_spec.location.x,
+                    sw_goto_spec.location.y,
+                    sw_goto_spec.location.z - 1.5,
+                    0.0,
+                    0.0,
+                    true,
+                ),
+            )
+            .unwrap();
+        let mut sw_goto_main_click = PlayerInteractEntityEvent {
+            uuid: alice,
+            target_entity_id: *sw_goto_eid,
+            is_attack: false,
+            npc_id: Some("goto_main".to_string()),
+            cancelled: false,
+        };
+        manager.events().fire(&mut sw_goto_main_click);
+        assert!(sw_goto_main_click.cancelled);
+        assert_eq!(server.player_world(alice).as_deref(), Some("bw_lobby"));
+
+        // Click `goto_skywars` in Main Hub -> transfers cleanly back to `skywars_lobby`!
+        let (gw_sw_eid, gw_sw_spec) = server
+            .active_npcs()
+            .into_iter()
+            .find(|(_, s)| s.world == "bw_lobby" && s.id == "goto_skywars")
+            .expect("goto_skywars NPC in bw_lobby");
+        server
+            .teleport_player(
+                alice,
+                Location::new(
+                    gw_sw_spec.location.x,
+                    gw_sw_spec.location.y,
+                    gw_sw_spec.location.z + 2.0,
+                    0.0,
+                    0.0,
+                    true,
+                ),
+            )
+            .unwrap();
+        let mut gw_sw_click = PlayerInteractEntityEvent {
+            uuid: alice,
+            target_entity_id: gw_sw_eid,
+            is_attack: false,
+            npc_id: Some("goto_skywars".to_string()),
+            cancelled: false,
+        };
+        manager.events().fire(&mut gw_sw_click);
+        assert!(gw_sw_click.cancelled);
+        assert_eq!(server.player_world(alice).as_deref(), Some("skywars_lobby"));
+
+        // Protection & drop protection & per-lobby void rescue across ALL 4 lobbies
         for (kind, expected_world, expected_spawn_z) in [
             (LobbyKind::Main, "bw_lobby", 0.5_f64),
             (LobbyKind::BedWars, "bedwars_lobby", 12.5_f64),
             (LobbyKind::Duels, "duels_lobby", 14.5_f64),
+            (LobbyKind::SkyWars, "skywars_lobby", 12.5_f64),
         ] {
             assert!(lobby_api.send_to_lobby(server.as_ref(), alice, kind));
             assert_eq!(server.player_world(alice).as_deref(), Some(expected_world));
@@ -4467,6 +4979,7 @@ mod tests {
         }
 
         // Click `goto_main` inside `duels_lobby` (verifying world-scoped NPC disambiguation) -> returns to `bw_lobby`
+        assert!(lobby_api.send_to_lobby(server.as_ref(), alice, LobbyKind::Duels));
         let (duels_goto_eid, duels_goto_spec) = duels_npcs
             .iter()
             .find(|(_, s)| s.id == "goto_main")
@@ -4506,7 +5019,7 @@ mod tests {
         let res = manager.commands().dispatch_with_services(
             CommandSender::Player {
                 uuid: alice,
-                name: "ThreeTierAlice".to_string(),
+                name: "FourTierAlice".to_string(),
             },
             "/setlobby",
             Arc::clone(&server) as Arc<dyn ServerHandle>,
@@ -4520,6 +5033,51 @@ mod tests {
         assert!((reloaded.duels_lobby.unwrap().spawn.x - 3.5).abs() < 1e-6);
         assert!((rt.spawn_location().x - 0.5).abs() < 1e-6);
 
+        // `/setlobby` inside `skywars_lobby` updates ONLY `skywars_lobby.spawn`
+        assert!(lobby_api.send_to_lobby(server.as_ref(), alice, LobbyKind::SkyWars));
+        server
+            .teleport_player(alice, Location::new(-2.5, 67.0, 9.5, 180.0, 0.0, true))
+            .unwrap();
+        let res_sw = manager.commands().dispatch_with_services(
+            CommandSender::Player {
+                uuid: alice,
+                name: "FourTierAlice".to_string(),
+            },
+            "/setlobby",
+            Arc::clone(&server) as Arc<dyn ServerHandle>,
+            Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
+            BungeeApi::new(Arc::clone(&server) as Arc<dyn ServerHandle>),
+            Arc::clone(manager.services()),
+        );
+        assert_eq!(res_sw, CommandDispatchResult::Executed);
+        let reloaded_sw = LobbyConfig::load_or_default(&cfg_path).unwrap();
+        assert!((reloaded_sw.skywars_lobby.unwrap().spawn.x - (-2.5)).abs() < 1e-6);
+        assert!((rt.spawn_location().x - 0.5).abs() < 1e-6);
+
+        // Verify tab-completion for `/lobby` and `/setlobby` includes `sw` and `skywars`
+        let lobby_tab = manager.commands().tab_complete(
+            CommandSender::Player {
+                uuid: alice,
+                name: "FourTierAlice".to_string(),
+            },
+            "/lobby s",
+            Arc::clone(&server) as Arc<dyn ServerHandle>,
+            Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
+            BungeeApi::new(Arc::clone(&server) as Arc<dyn ServerHandle>),
+        );
+        assert_eq!(lobby_tab, vec!["sw".to_string(), "skywars".to_string()]);
+        let setlobby_tab = manager.commands().tab_complete(
+            CommandSender::Player {
+                uuid: alice,
+                name: "FourTierAlice".to_string(),
+            },
+            "/setlobby s",
+            Arc::clone(&server) as Arc<dyn ServerHandle>,
+            Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
+            BungeeApi::new(Arc::clone(&server) as Arc<dyn ServerHandle>),
+        );
+        assert_eq!(setlobby_tab, vec!["sw".to_string(), "skywars".to_string()]);
+
         // Disable removes LobbyApi cleanly
         manager.disable_all();
         assert!(manager.services().get::<Arc<dyn LobbyApi>>().is_none());
@@ -4528,16 +5086,19 @@ mod tests {
     #[test]
     fn single_lobby_backwards_compatibility_mode_with_none_sub_lobbies() {
         let dir = tempfile::tempdir().unwrap();
-        // Legacy single-lobby TOML without `[bedwars_lobby]` or `[duels_lobby]` sections
+        // Legacy single-lobby TOML without `[bedwars_lobby]`, `[duels_lobby]`, or `[skywars_lobby]` sections
         let legacy_cfg = LobbyConfig::single_lobby_for_language(ServerLanguage::Zh);
         assert!(legacy_cfg.bedwars_lobby.is_none());
         assert!(legacy_cfg.duels_lobby.is_none());
+        assert!(legacy_cfg.skywars_lobby.is_none());
         let raw_toml = toml::to_string_pretty(&legacy_cfg).unwrap();
         assert!(!raw_toml.contains("bedwars_lobby"));
         assert!(!raw_toml.contains("duels_lobby"));
+        assert!(!raw_toml.contains("skywars_lobby"));
         let parsed: LobbyConfig = toml::from_str(&raw_toml).unwrap();
         assert!(parsed.bedwars_lobby.is_none());
         assert!(parsed.duels_lobby.is_none());
+        assert!(parsed.skywars_lobby.is_none());
 
         let server = Arc::new(MockServerHandle::new());
         let bw_service = Arc::new(MockBedwarsService::new());
@@ -4563,9 +5124,11 @@ mod tests {
         assert_eq!(lobby_api.main_lobby_world(), "bw_lobby");
         assert_eq!(lobby_api.bedwars_lobby_world(), None);
         assert_eq!(lobby_api.duels_lobby_world(), None);
+        assert_eq!(lobby_api.skywars_lobby_world(), None);
         assert!(lobby_api.is_lobby_world("bw_lobby"));
         assert!(!lobby_api.is_lobby_world("bedwars_lobby"));
         assert!(!lobby_api.is_lobby_world("duels_lobby"));
+        assert!(!lobby_api.is_lobby_world("skywars_lobby"));
 
         let bob = uuid::Uuid::new_v4();
         server.add_player(PlayerSnapshot::new(
@@ -4577,6 +5140,7 @@ mod tests {
         ));
         assert!(!lobby_api.send_to_lobby(server.as_ref(), bob, LobbyKind::BedWars));
         assert!(!lobby_api.send_to_lobby(server.as_ref(), bob, LobbyKind::Duels));
+        assert!(!lobby_api.send_to_lobby(server.as_ref(), bob, LobbyKind::SkyWars));
         assert!(lobby_api.send_to_lobby_world(server.as_ref(), bob));
         assert_eq!(server.player_world(bob).as_deref(), Some("bw_lobby"));
 
@@ -5084,7 +5648,7 @@ mod tests {
         in_arena.lock().insert(alice);
         server.clear_recorded();
         let res3 = manager.commands().dispatch_with_services(
-            sender,
+            sender.clone(),
             "/bwlobby",
             Arc::clone(&server) as Arc<dyn ServerHandle>,
             Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
@@ -5095,6 +5659,544 @@ mod tests {
         assert_eq!(server.player_world(alice).as_deref(), Some("bedwars_lobby"));
         assert_eq!(server.world_transfers().len(), 1);
         assert_eq!(leave_calls.load(Ordering::SeqCst), 1);
+
+        // 4. `/swlobby` from inside BedWars transfers ONCE directly to `skywars_lobby`!
+        server.transfer_player_world(
+            alice,
+            "arena_sunspire",
+            Location::new(0.5, 70.0, 0.5, 0.0, 0.0, true),
+        );
+        in_arena.lock().insert(alice);
+        server.clear_recorded();
+        let res4 = manager.commands().dispatch_with_services(
+            sender,
+            "/swlobby",
+            Arc::clone(&server) as Arc<dyn ServerHandle>,
+            Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
+            BungeeApi::new(Arc::clone(&server) as Arc<dyn ServerHandle>),
+            Arc::clone(manager.services()),
+        );
+        assert_eq!(res4, CommandDispatchResult::Executed);
+        assert_eq!(server.player_world(alice).as_deref(), Some("skywars_lobby"));
+        assert_eq!(
+            server.world_transfers().len(),
+            1,
+            "expected single direct transfer arena -> skywars_lobby without bedwars_lobby hop"
+        );
+        assert_eq!(leave_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(world_change_cleanups.load(Ordering::SeqCst), 3);
+        assert_eq!(bw.player_arena(alice), None);
+        assert_eq!(
+            server.get_player_slot(alice, SLOT_SKYWARS_SELECTOR).map(|i| i.item_id),
+            Some(ITEM_FEATHER)
+        );
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn four_tier_skywars_arena_departure_commands_and_setlobby_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        server
+            .load_world("skywars_arena_1", Path::new("maps/skywars/shire"), "empty")
+            .unwrap();
+
+        let mut manager = PluginManager::new();
+        server.attach_event_bus(Arc::clone(manager.events()));
+
+        let sw_service = Arc::new(MockSkywarsService::new());
+        manager
+            .services()
+            .register(Arc::clone(&sw_service) as Arc<dyn SkywarsApi>);
+
+        // Simulate SkyWars's `EventPriority::Low` unmanaged world-change departure cleanup
+        let sw_cleanups = Arc::new(AtomicUsize::new(0));
+        {
+            let sw_ref = Arc::clone(&sw_service);
+            let cleanups_ref = Arc::clone(&sw_cleanups);
+            let srv = Arc::clone(&server);
+            manager.events().register::<PlayerWorldChangeEvent, _>(
+                "sim-skywars-low",
+                EventPriority::Low,
+                move |ev| {
+                    if ev.from_world == "skywars_arena_1"
+                        && ev.to_world != "skywars_arena_1"
+                        && sw_ref.in_skywars.lock().remove(&ev.uuid)
+                    {
+                        sw_ref.match_world.lock().remove(&ev.uuid);
+                        cleanups_ref.fetch_add(1, Ordering::SeqCst);
+                        srv.clear_inventory(ev.uuid);
+                        srv.clear_sidebar_scoreboard(ev.uuid);
+                    }
+                },
+            );
+        }
+
+        let plugin = LobbyPlugin::with_config(LobbyConfig::default());
+        let rt = plugin.runtime();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let alice = uuid::Uuid::new_v4();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let mut snap = PlayerSnapshot::new(
+            EntityId(701),
+            alice,
+            "SkyRunner",
+            Location::new(0.5, 72.0, 0.5, 0.0, 0.0, true),
+            addr,
+        );
+        snap.world = "skywars_arena_1".to_string();
+        snap.gamemode = GameMode::Survival;
+        snap.invisible = true;
+        server.add_player(snap);
+        server.set_player_flight(alice, true, true);
+        sw_service.in_skywars.lock().insert(alice);
+        sw_service
+            .match_world
+            .lock()
+            .insert(alice, "skywars_arena_1".to_string());
+        manager
+            .permissions()
+            .grant_permission(alice, "a05777mc.lobby.admin");
+
+        let sender = CommandSender::Player {
+            uuid: alice,
+            name: "SkyRunner".to_string(),
+        };
+
+        // 1. `/setlobby` inside a SkyWars arena world must be rejected!
+        let set_res = manager.commands().dispatch_with_services(
+            sender.clone(),
+            "/setlobby sw",
+            Arc::clone(&server) as Arc<dyn ServerHandle>,
+            Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
+            BungeeApi::new(Arc::clone(&server) as Arc<dyn ServerHandle>),
+            Arc::clone(manager.services()),
+        );
+        assert_eq!(set_res, CommandDispatchResult::Executed);
+        assert_eq!(rt.skywars_lobby_world().as_deref(), Some("skywars_lobby"));
+        assert!(server
+            .sent_messages()
+            .iter()
+            .any(|(u, m)| *u == alice && m.to_plain_text().contains("空岛战争地图世界")));
+
+        // 2. `/hub`, `/bwlobby`, `/duellobby`, `/swlobby`, `/skywarslobby`, `/lobby sw` from
+        //    inside a SkyWars arena each perform ONE direct transfer triggering Low cleanup before High equip!
+        for (idx, (cmd, expected_world, expected_slot36)) in [
+            ("/hub", "bw_lobby", ITEM_COMPASS),
+            ("/bwlobby", "bedwars_lobby", ITEM_COMPASS),
+            ("/duellobby", "duels_lobby", ITEM_DIAMOND_SWORD),
+            ("/swlobby", "skywars_lobby", ITEM_FEATHER),
+            ("/skywarslobby", "skywars_lobby", ITEM_FEATHER),
+            ("/lobby sw", "skywars_lobby", ITEM_FEATHER),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            server.transfer_player_world(
+                alice,
+                "skywars_arena_1",
+                Location::new(0.5, 72.0, 0.5, 0.0, 0.0, true),
+            );
+            sw_service.in_skywars.lock().insert(alice);
+            sw_service
+                .match_world
+                .lock()
+                .insert(alice, "skywars_arena_1".to_string());
+            server.set_player_flight(alice, true, true);
+            server.set_invisible(alice, true);
+            let _ = server.set_gamemode(alice, GameMode::Survival);
+            server.clear_recorded();
+
+            let res = manager.commands().dispatch_with_services(
+                sender.clone(),
+                cmd,
+                Arc::clone(&server) as Arc<dyn ServerHandle>,
+                Arc::clone(manager.permissions()) as Arc<dyn PermissionProvider>,
+                BungeeApi::new(Arc::clone(&server) as Arc<dyn ServerHandle>),
+                Arc::clone(manager.services()),
+            );
+            assert_eq!(res, CommandDispatchResult::Executed, "cmd `{cmd}` failed");
+            assert_eq!(server.player_world(alice).as_deref(), Some(expected_world));
+            assert_eq!(
+                server.world_transfers().len(),
+                1,
+                "cmd `{cmd}` must perform a single direct transfer"
+            );
+            assert_eq!(sw_cleanups.load(Ordering::SeqCst), idx + 1);
+            assert!(!sw_service.is_in_skywars(alice));
+            assert_eq!(server.get_player(alice).unwrap().gamemode, GameMode::Adventure);
+            assert!(!server.get_player(alice).unwrap().invisible);
+            assert_eq!(server.player_flight(alice), (false, false));
+            assert_eq!(
+                server.get_player_slot(alice, SLOT_GAME_SELECTOR).map(|i| i.item_id),
+                Some(expected_slot36),
+                "cmd `{cmd}` did not equip expected slot 36 item after Low cleanup"
+            );
+        }
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn skywars_perks_npc_copy_describes_match_unlock_and_toggle_in_zh_and_en() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        let zh_file = LobbyConfig::load_or_default(&repo_root.join("config/lobby.toml")).unwrap();
+        let en_file =
+            LobbyConfig::load_or_default(&repo_root.join("config/lobby.en.toml")).unwrap();
+        let zh_default = LobbyConfig::default();
+        let en_default = LobbyConfig::default_for_language(ServerLanguage::En);
+
+        let find_sw_perks = |cfg: &LobbyConfig| {
+            cfg.active_skywars_lobby()
+                .expect("skywars_lobby active")
+                .npcs
+                .iter()
+                .find(|npc| npc.id == "sw_perks")
+                .expect("sw_perks NPC present")
+                .clone()
+        };
+
+        let zh_npc = find_sw_perks(&zh_file);
+        assert_eq!(zh_npc, find_sw_perks(&zh_default));
+        assert_eq!(zh_npc.name, "§d§l天赋技能管理");
+        assert!(zh_npc.name.chars().count() <= 16);
+        assert!(!zh_npc.name.contains("升级"));
+        assert_no_forbidden_player_text("zh sw_perks name", &zh_npc.name);
+        assert_eq!(
+            zh_npc.hologram_lines,
+            vec![
+                "§d§l空岛天赋技能".to_string(),
+                "§7累计对局解锁 6 项经典天赋".to_string(),
+                "§e▸ 点击查看进度与开关".to_string(),
+            ]
+        );
+        for line in &zh_npc.hologram_lines {
+            assert!(
+                !line.contains("升级"),
+                "ZH sw_perks hologram must not claim upgrade tiers: {line}"
+            );
+            assert_no_forbidden_player_text("zh sw_perks holo", line);
+        }
+        assert!(zh_npc.hologram_lines.iter().any(|l| l.contains("对局解锁")));
+        assert!(zh_npc.hologram_lines.iter().any(|l| l.contains("开关")));
+
+        let en_npc = find_sw_perks(&en_file);
+        assert_eq!(en_npc, find_sw_perks(&en_default));
+        assert_eq!(en_npc.name, "§d§lPerk Manager");
+        assert!(en_npc.name.chars().count() <= 16);
+        assert!(!en_npc.name.to_ascii_lowercase().contains("upgrade"));
+        assert!(!en_npc
+            .name
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+        assert_no_forbidden_player_text("en sw_perks name", &en_npc.name);
+        assert_eq!(
+            en_npc.hologram_lines,
+            vec![
+                "§d§lSKYWARS PERKS".to_string(),
+                "§7Unlock 6 Perks by Playing".to_string(),
+                "§e▸ Click to View & Toggle".to_string(),
+            ]
+        );
+        for line in &en_npc.hologram_lines {
+            assert!(
+                !line.to_ascii_lowercase().contains("upgrade"),
+                "EN sw_perks hologram must not claim upgrade tiers: {line}"
+            );
+            assert!(!line.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)));
+            assert_no_forbidden_player_text("en sw_perks holo", line);
+        }
+        assert!(en_npc
+            .hologram_lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("unlock")));
+        assert!(en_npc
+            .hologram_lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().contains("toggle")));
+    }
+
+    #[test]
+    fn skywars_void_y_sw_replays_yaw_and_main_hub_v_formation_match_all_configs() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        let configs = [
+            (
+                "config/lobby.toml",
+                LobbyConfig::load_or_default(&repo_root.join("config/lobby.toml")).unwrap(),
+            ),
+            (
+                "config/lobby.en.toml",
+                LobbyConfig::load_or_default(&repo_root.join("config/lobby.en.toml")).unwrap(),
+            ),
+            ("LobbyConfig::default()", LobbyConfig::default()),
+            (
+                "LobbyConfig::default_for_language(En)",
+                LobbyConfig::default_for_language(ServerLanguage::En),
+            ),
+        ];
+
+        for (label, cfg) in &configs {
+            // P1-1: skywars_lobby void_y = 60.5 (other lobbies remain 40.0)
+            assert!((cfg.void_y - 40.0).abs() < 1e-6, "{label} main void_y");
+            assert!(
+                (cfg.active_bedwars_lobby().unwrap().void_y - 40.0).abs() < 1e-6,
+                "{label} bedwars_lobby void_y"
+            );
+            assert!(
+                (cfg.active_duels_lobby().unwrap().void_y - 40.0).abs() < 1e-6,
+                "{label} duels_lobby void_y"
+            );
+            let sw = cfg.active_skywars_lobby().expect("skywars_lobby active");
+            assert!(
+                (sw.void_y - 60.5).abs() < 1e-6,
+                "{label} skywars_lobby void_y must be 60.5, got {}",
+                sw.void_y
+            );
+
+            // P2-5: sw_replays yaw = -70.0
+            let sw_replays = sw
+                .npcs
+                .iter()
+                .find(|n| n.id == "sw_replays")
+                .expect("sw_replays NPC");
+            assert!(
+                (sw_replays.yaw - (-70.0)).abs() < 1e-6,
+                "{label} sw_replays yaw must be -70.0, got {}",
+                sw_replays.yaw
+            );
+
+            // P2-4: Main Hub bw_lobby V-formation hologram separation on ELEVATED_NPC_PEDESTALS
+            let find_main = |id: &str| {
+                cfg.npcs
+                    .iter()
+                    .find(|n| n.id == id)
+                    .unwrap_or_else(|| panic!("{label} missing main NPC {id}"))
+            };
+            let goto_bw = find_main("goto_bedwars");
+            assert_eq!(
+                (goto_bw.x, goto_bw.y, goto_bw.z, goto_bw.yaw),
+                (-5.5, 66.0, -12.5, -23.0),
+                "{label} goto_bedwars placement mismatch"
+            );
+            let goto_duels = find_main("goto_duels");
+            assert_eq!(
+                (goto_duels.x, goto_duels.y, goto_duels.z, goto_duels.yaw),
+                (6.5, 66.0, -12.5, 23.0),
+                "{label} goto_duels placement mismatch"
+            );
+            let goto_sw = find_main("goto_skywars");
+            assert_eq!(
+                (goto_sw.x, goto_sw.y, goto_sw.z, goto_sw.yaw),
+                (0.5, 65.0, -5.5, 0.0),
+                "{label} goto_skywars placement mismatch"
+            );
+        }
+
+        // Verify live void rescue threshold in skywars_lobby (60.5):
+        // Y=61.0 does NOT trigger rescue; Y=60.0 DOES trigger rescue back to skywars_lobby spawn!
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut manager = PluginManager::new();
+        server.attach_event_bus(Arc::clone(manager.events()));
+        let plugin = LobbyPlugin::with_config(LobbyConfig::default());
+        let rt = plugin.runtime();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let alice = uuid::Uuid::new_v4();
+        server.add_player(PlayerSnapshot::new(
+            EntityId(301),
+            alice,
+            "SkyVoidTester",
+            Location::new(0.5, 65.0, 12.5, 180.0, 0.0, true),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565),
+        ));
+        assert!(rt.send_player_to_lobby_kind(
+            server.as_ref(),
+            manager.services(),
+            alice,
+            LobbyKind::SkyWars
+        ));
+        assert_eq!(server.player_world(alice).as_deref(), Some("skywars_lobby"));
+
+        let mut safe_move = PlayerMoveEvent {
+            uuid: alice,
+            from: Location::new(0.5, 62.0, 12.5, 180.0, 0.0, false),
+            to: Location::new(0.5, 61.0, 12.5, 180.0, 0.0, false),
+            cancelled: false,
+        };
+        manager.events().fire(&mut safe_move);
+        assert!(
+            !safe_move.cancelled,
+            "y=61.0 is above skywars_lobby void_y=60.5 and must not trigger rescue"
+        );
+
+        let mut void_move = PlayerMoveEvent {
+            uuid: alice,
+            from: Location::new(0.5, 61.0, 12.5, 180.0, 0.0, false),
+            to: Location::new(0.5, 60.0, 12.5, 180.0, 0.0, false),
+            cancelled: false,
+        };
+        manager.events().fire(&mut void_move);
+        assert!(
+            void_move.cancelled,
+            "y=60.0 is below skywars_lobby void_y=60.5 and must trigger void rescue"
+        );
+        let rescued = server.get_player(alice).unwrap().location;
+        assert!((rescued.y - 65.0).abs() < 1e-6);
+        assert!((rescued.z - 12.5).abs() < 1e-6);
+
+        manager.disable_all();
+    }
+
+    #[test]
+    fn crafting_table_interact_and_window_clicks_are_blocked_for_non_builders_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(MockServerHandle::new());
+        let mut manager = PluginManager::new();
+        let plugin = LobbyPlugin::with_config(LobbyConfig::default());
+        let rt = plugin.runtime();
+        manager.register_static(Box::new(plugin)).unwrap();
+        manager
+            .enable_all(dir.path(), Arc::clone(&server) as Arc<dyn ServerHandle>)
+            .unwrap();
+
+        let guest = uuid::Uuid::new_v4();
+        let builder = uuid::Uuid::new_v4();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+
+        for (eid, uuid, name) in [(801, guest, "CraftGuest"), (802, builder, "CraftBuilder")] {
+            let mut snap = PlayerSnapshot::new(
+                EntityId(eid),
+                uuid,
+                name,
+                Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+                addr,
+            );
+            snap.world = "bw_lobby".to_string();
+            server.add_player(snap);
+        }
+        manager
+            .permissions()
+            .grant_permission(builder, "a05777mc.lobby.build");
+
+        let table_pos = BlockPos::new(4, 65, 4);
+        let enchant_pos = BlockPos::new(5, 65, 4);
+        let anvil_pos = BlockPos::new(6, 65, 4);
+        server.set_block_in("bw_lobby", table_pos, BlockState::new(58, 0));
+        server.set_block_in("bw_lobby", enchant_pos, BlockState::new(116, 0));
+        server.set_block_in("bw_lobby", anvil_pos, BlockState::new(145, 0));
+        assert_eq!(WINDOW_ID_ANVIL, 54);
+
+        // Non-builder cannot interact with CRAFTING_TABLE (58) / ENCHANTING_TABLE (116) /
+        // ANVIL (145) or click WINDOW_ID_CRAFTING_TABLE (52) / WINDOW_ID_ENCHANTING_TABLE (53) /
+        // WINDOW_ID_ANVIL (54)
+        for (label, pos, win_id) in [
+            ("CRAFTING_TABLE (58)", table_pos, WINDOW_ID_CRAFTING_TABLE),
+            (
+                "ENCHANTING_TABLE (116)",
+                enchant_pos,
+                WINDOW_ID_ENCHANTING_TABLE,
+            ),
+            ("ANVIL (145)", anvil_pos, WINDOW_ID_ANVIL),
+        ] {
+            let mut guest_interact = PlayerInteractEvent {
+                uuid: guest,
+                item: None,
+                clicked_block: Some(pos),
+                face: Some(Direction::Up),
+                is_right_click: true,
+                cancelled: false,
+            };
+            manager.events().fire(&mut guest_interact);
+            assert!(
+                guest_interact.cancelled,
+                "non-builder right-clicking {label} in lobby must be cancelled"
+            );
+
+            let mut guest_click = InventoryClickEvent {
+                uuid: guest,
+                window_id: win_id,
+                slot: 1,
+                button: 0,
+                mode: 0,
+                clicked_item: None,
+                cancelled: false,
+            };
+            manager.events().fire(&mut guest_click);
+            assert!(
+                guest_click.cancelled,
+                "non-builder clicking window_id={win_id} ({label}) in lobby must be cancelled"
+            );
+
+            // Even with protect_blocks = false, container guard still blocks non-builder use
+            rt.config.write().protect_blocks = false;
+            let mut guest_interact_unprotected = PlayerInteractEvent {
+                uuid: guest,
+                item: None,
+                clicked_block: Some(pos),
+                face: Some(Direction::Up),
+                is_right_click: true,
+                cancelled: false,
+            };
+            manager.events().fire(&mut guest_interact_unprotected);
+            assert!(
+                guest_interact_unprotected.cancelled,
+                "{label} must remain blocked as a container even when protect_blocks=false"
+            );
+            rt.config.write().protect_blocks = true;
+
+            // Builder with `a05777mc.lobby.build` can still interact and click the window
+            let mut builder_interact = PlayerInteractEvent {
+                uuid: builder,
+                item: None,
+                clicked_block: Some(pos),
+                face: Some(Direction::Up),
+                is_right_click: true,
+                cancelled: false,
+            };
+            manager.events().fire(&mut builder_interact);
+            assert!(
+                !builder_interact.cancelled,
+                "builder must be allowed to right-click {label} in lobby"
+            );
+
+            let mut builder_click = InventoryClickEvent {
+                uuid: builder,
+                window_id: win_id,
+                slot: 1,
+                button: 0,
+                mode: 0,
+                clicked_item: None,
+                cancelled: false,
+            };
+            manager.events().fire(&mut builder_click);
+            assert!(
+                !builder_click.cancelled,
+                "builder must be allowed to click window_id={win_id} ({label}) in lobby"
+            );
+        }
 
         manager.disable_all();
     }

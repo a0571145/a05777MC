@@ -328,6 +328,10 @@ impl DuelsRuntime {
                 let _ = server.send_message(uuid, i18n::err_in_bedwars(lang));
                 return false;
             }
+            if Self::is_in_skywars(&services, uuid) {
+                let _ = server.send_message(uuid, i18n::err_in_skywars(lang));
+                return false;
+            }
             if Self::is_watching_replay(&services, uuid) {
                 let _ = server.send_message(uuid, i18n::err_watching_replay(lang));
                 return false;
@@ -469,6 +473,12 @@ impl DuelsRuntime {
             let _ = server.send_message(ev.uuid, i18n::err_in_bedwars(lang));
             return;
         }
+        if Self::is_in_skywars(services, ev.uuid) {
+            self.open_kit_pickers.write().remove(&ev.uuid);
+            server.close_window(ev.uuid, DUELS_KIT_PICKER_WINDOW_ID);
+            let _ = server.send_message(ev.uuid, i18n::err_in_skywars(lang));
+            return;
+        }
         if Self::is_watching_replay(services, ev.uuid) {
             self.open_kit_pickers.write().remove(&ev.uuid);
             server.close_window(ev.uuid, DUELS_KIT_PICKER_WINDOW_ID);
@@ -527,6 +537,12 @@ impl DuelsRuntime {
             self.open_kit_editors.write().remove(&ev.uuid);
             server.close_window(ev.uuid, DUELS_KIT_EDITOR_WINDOW_ID);
             let _ = server.send_message(ev.uuid, i18n::err_in_bedwars(lang));
+            return;
+        }
+        if Self::is_in_skywars(services, ev.uuid) {
+            self.open_kit_editors.write().remove(&ev.uuid);
+            server.close_window(ev.uuid, DUELS_KIT_EDITOR_WINDOW_ID);
+            let _ = server.send_message(ev.uuid, i18n::err_in_skywars(lang));
             return;
         }
         if Self::is_watching_replay(services, ev.uuid) {

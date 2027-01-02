@@ -8,13 +8,13 @@ a05777MC（工作区 Cargo Crate 统一采用 `a05777mc-*` 命名）基于 Rust 
 
 ## 1. 工作区分层与依赖关系
 
-工作区共包含 21 个 Crate，逐一职责清单见 [README.zh-CN.md](../../README.zh-CN.md#工作区架构21-个-crate)。按依赖方向从底向上分为四层。
+工作区共包含 22 个 Crate，逐一职责清单见 [README.zh-CN.md](../../README.zh-CN.md#工作区架构22-个-crate)。按依赖方向从底向上分为四层。
 
-**基础与协议世界层**由 `a05777mc-types`、`a05777mc-nbt`、`a05777mc-protocol` 和 `a05777mc-world` 组成。前两个提供基础值类型、配置结构体与二进制 NBT；`a05777mc-protocol` 负责 Protocol 47 线协议、跨版本 `VersionTranslator` 及 BungeeCord 协议；`a05777mc-world` 承担 1.8.9 区块序列化、光照、多世界隔离、Anvil `.mca` 读写与三层大厅、18 张起床地图和 5 张决斗竞技场的确定性生成。
+**基础与协议世界层**由 `a05777mc-types`、`a05777mc-nbt`、`a05777mc-protocol` 和 `a05777mc-world` 组成。前两个提供基础值类型、配置结构体与二进制 NBT；`a05777mc-protocol` 负责 Protocol 47 线协议、跨版本 `VersionTranslator` 及 BungeeCord 协议；`a05777mc-world` 承担 1.8.9 区块序列化、光照、多世界隔离、Anvil `.mca` 读写与四层大厅、18 张起床地图、4 张空岛战争地图和 5 张决斗竞技场的确定性生成。
 
-**服务端核心与内置反作弊**包含 `a05777mc-anticheat` 与 `a05777mc-server`。`a05777mc-anticheat` 直接查询 `a05777mc-world` 方块数据做进程内物理预测检测；`a05777mc-server` 组合异步网络、20 TPS 主循环、`MojangSessionVerifier`、反作弊桥接、虚拟实体注册表以及 CLI 入口。
+**服务端核心与内置反作弊**包含 `a05777mc-anticheat` 与 `a05777mc-server`。`a05777mc-anticheat` 直接查询 `a05777mc-world` 方块数据做进程内物理预测检测；`a05777mc-server` 组合异步网络、20 TPS 主循环、`MojangSessionVerifier`、原生跨版本工作台（工作台/附魔台/铁砧）、反作弊桥接、虚拟实体注册表以及 CLI 入口。
 
-**插件 SDK 与官方插件层**以 `a05777mc-plugin` 和 `a05777mc-bedwars-api` 为契约核心，前者定义跨 `cdylib` 的 `Plugin`、`EventBus`、`ServiceRegistry`、`ServerHandle` 与跨插件服务接口（`AuthApi`、`LobbyApi`、`DuelsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`），后者抽离起床战争对外接口以避免扩展依赖引擎本体。12 个官方双模式插件支持静态注册兜底（其中 11 个默认启用、示例插件按需开启），也能编成动态库外部加载。
+**插件 SDK 与官方插件层**以 `a05777mc-plugin` 和 `a05777mc-bedwars-api` 为契约核心，前者定义跨 `cdylib` 的 `Plugin`、`EventBus`、`ServiceRegistry`、`ServerHandle` 与跨插件服务接口（`AuthApi`、`LobbyApi`、`DuelsApi`、`SkywarsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`），后者抽离起床战争对外接口以避免扩展依赖引擎本体。13 个官方双模式插件支持静态注册兜底（其中 12 个默认启用、示例插件按需开启），也能编成动态库外部加载。
 
 **端到端测试层**为 `a05777mc-integration-tests`，通过多版本 `MockMcClient` 对真实本地 TCP 端口运行协议、反作弊、玩法、登录验证、双语与动态库回归。
 
@@ -29,6 +29,7 @@ flowchart TD
     example["a05777mc-example-plugin"]
     bwapi["a05777mc-bedwars-api"]
     bedwars["a05777mc-bedwars"]
+    skywars["a05777mc-skywars"]
     duels["a05777mc-duels"]
     lobby["a05777mc-lobby"]
     bwaddons["a05777mc-bwaddons"]
@@ -57,6 +58,9 @@ flowchart TD
     bedwars --> types
     bedwars --> plugin
     bedwars --> bwapi
+    skywars --> types
+    skywars --> plugin
+    skywars --> bwapi
     duels --> types
     duels --> plugin
     duels --> bwapi
@@ -93,6 +97,7 @@ flowchart TD
     server --> anticheat
     server --> example
     server --> bedwars
+    server --> skywars
     server --> duels
     server --> lobby
     server --> bwaddons
@@ -113,6 +118,7 @@ flowchart TD
     tests -. "dev-dependencies" .-> example
     tests -. "dev-dependencies" .-> bwapi
     tests -. "dev-dependencies" .-> bedwars
+    tests -. "dev-dependencies" .-> skywars
     tests -. "dev-dependencies" .-> duels
     tests -. "dev-dependencies" .-> lobby
     tests -. "dev-dependencies" .-> bwaddons
@@ -161,7 +167,7 @@ flowchart LR
     Client["Minecraft 客户端 (1.8.9 - 26.4.1+ / Proto 47..779+)"] <-->|"目标版本线格式 (扁平ID / 24段区块 / Network NBT)"| Trans["VersionTranslator + Config 阶段"]
     Trans <-->|"规范 Protocol 47 结构 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
     Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
-    Core <-->|"多世界 / 事件 / 服务"| Plugins["插件层 (BedWars / Duels / Lobby / Social / Replay / Moderation / Auth / Skins / Addons)"]
+    Core <-->|"多世界 / 事件 / 服务"| Plugins["插件层 (BedWars / SkyWars / Duels / Lobby / Social / Replay / Moderation / Auth / Skins / Addons)"]
 ```
 
 单条连接从建连到进入游戏的生命周期分为四个阶段，实现见 [crates/a05777mc-server/src/network/connection.rs](../../crates/a05777mc-server/src/network/connection.rs)。
@@ -202,7 +208,7 @@ Protocol 764 及以上版本在收到 `LoginAcknowledged` 后进入配置态，�
 
 ### 5.2 跨动态库总线与卸载安全
 
-宿主机与外部 `.so`/`.dylib`/`.dll` 之间可能因 Cargo feature unification 算出不同的 `TypeId`，因此 `EventBus` 与 `ServiceRegistry` 改用类型名、内存布局与 ABI 指纹做跨库解析，支持共享全部 27 类系统事件、17 类 BedWars 事件及跨插件服务接口（`BedwarsApi`、`AuthApi`、`LobbyApi`、`DuelsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`）。动态库加载时的 ABI 指纹校验以及卸载阶段将 `libloading::Library` 保留在 `PINNED_LIBRARIES` 中不调用 `dlclose` 的原因，完整见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
+宿主机与外部 `.so`/`.dylib`/`.dll` 之间可能因 Cargo feature unification 算出不同的 `TypeId`，因此 `EventBus` 与 `ServiceRegistry` 改用类型名、内存布局与 ABI 指纹做跨库解析，支持共享全部 27 类系统事件、17 类 BedWars 事件及跨插件服务接口（`BedwarsApi`、`AuthApi`、`LobbyApi`、`DuelsApi`、`SkywarsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`）。动态库加载时的 ABI 指纹校验以及卸载阶段将 `libloading::Library` 保留在 `PINNED_LIBRARIES` 中不调用 `dlclose` 的原因，完整见 [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-动态插件的-abi-与卸载安全)。
 
 ## 6. 并发模型与 Anvil `.mca` 持久化
 

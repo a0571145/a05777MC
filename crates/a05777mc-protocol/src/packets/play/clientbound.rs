@@ -540,6 +540,12 @@ pub enum PlayClientbound {
     },
     /// `0x30` — Updates all slots in a window.
     WindowItems { window_id: u8, slots: Vec<Slot> },
+    /// `0x31` — Updates a container/window property (enchanting table levels/clues/seed, furnace progress, etc.).
+    WindowProperty {
+        window_id: u8,
+        property: i16,
+        value: i16,
+    },
     /// `0x32` — Confirms or rejects an inventory transaction (`1.8.9–1.16.5`; no-op on `1.17+`).
     ConfirmTransaction {
         window_id: i8,
@@ -679,6 +685,7 @@ impl PacketEncode for PlayClientbound {
             Self::CloseWindow { .. } => 0x2E,
             Self::SetSlot { .. } => 0x2F,
             Self::WindowItems { .. } => 0x30,
+            Self::WindowProperty { .. } => 0x31,
             Self::ConfirmTransaction { .. } | Self::TransactionPing { .. } => 0x32,
             Self::UpdateSign { .. } => 0x33,
             Self::UpdateBlockEntity { .. } => 0x35,
@@ -1215,6 +1222,15 @@ impl PacketEncode for PlayClientbound {
                 for slot in slots {
                     writer.write_slot(slot);
                 }
+            }
+            Self::WindowProperty {
+                window_id,
+                property,
+                value,
+            } => {
+                writer.write_u8(*window_id);
+                writer.write_i16(*property);
+                writer.write_i16(*value);
             }
             Self::ConfirmTransaction {
                 window_id,
@@ -1866,6 +1882,11 @@ impl PacketDecode for PlayClientbound {
                 }
                 Ok(Self::WindowItems { window_id, slots })
             }
+            0x31 => Ok(Self::WindowProperty {
+                window_id: reader.read_u8()?,
+                property: reader.read_i16()?,
+                value: reader.read_i16()?,
+            }),
             0x32 => Ok(Self::ConfirmTransaction {
                 window_id: reader.read_i8()?,
                 action_number: reader.read_i16()?,
@@ -2563,6 +2584,11 @@ mod tests {
             PlayClientbound::WindowItems {
                 window_id: 0,
                 slots: vec![None, sword],
+            },
+            PlayClientbound::WindowProperty {
+                window_id: 3,
+                property: 4,
+                value: 16,
             },
             PlayClientbound::PlayerListItem(PlayerListAction::AddPlayer(vec![
                 PlayerListAddEntry {

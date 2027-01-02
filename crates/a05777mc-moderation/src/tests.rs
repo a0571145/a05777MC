@@ -969,6 +969,39 @@ fn auth_lock_guard_blocks_report_command_gui_and_watch() {
         CommandDispatchResult::Executed
     );
     assert!(replay.watch_calls.lock().is_empty());
+
+    // Defense-in-depth: an unauthenticated player MUST also be blocked even if `is_locked` is false.
+    struct UnauthedNotLockedAuth;
+    impl AuthApi for UnauthedNotLockedAuth {
+        fn is_authenticated(&self, _uuid: Uuid) -> bool {
+            false
+        }
+        fn is_locked(&self, _uuid: Uuid) -> bool {
+            false
+        }
+        fn is_registered(&self, _username: &str) -> bool {
+            true
+        }
+    }
+    h.services
+        .register(Arc::new(UnauthedNotLockedAuth) as Arc<dyn AuthApi>);
+    assert!(ModerationRuntime::is_auth_locked(&h.services, locked_player));
+    assert_eq!(
+        h.dispatch(
+            player_sender(locked_player, "Unauthed"),
+            "/report Suspect UnauthedOnly"
+        ),
+        CommandDispatchResult::Executed
+    );
+    assert_eq!(h.api().open_reports_count(), 1);
+    assert!(!h
+        .api()
+        .open_report_gui(h.server.as_ref(), locked_player, "Suspect"));
+    assert_eq!(
+        h.dispatch(player_sender(locked_player, "Unauthed"), "/reports watch 1"),
+        CommandDispatchResult::Executed
+    );
+    assert!(replay.watch_calls.lock().is_empty());
 }
 
 #[test]

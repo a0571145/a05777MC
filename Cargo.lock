@@ -138,6 +138,7 @@ dependencies = [
  "a05777mc-replay",
  "a05777mc-server",
  "a05777mc-skins",
+ "a05777mc-skywars",
  "a05777mc-social",
  "a05777mc-types",
  "a05777mc-world",
@@ -295,6 +296,7 @@ dependencies = [
  "a05777mc-protocol",
  "a05777mc-replay",
  "a05777mc-skins",
+ "a05777mc-skywars",
  "a05777mc-social",
  "a05777mc-types",
  "a05777mc-world",
@@ -334,6 +336,25 @@ dependencies = [
  "toml",
  "tracing",
  "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "a05777mc-skywars"
+version = "0.1.0"
+dependencies = [
+ "a05777mc-bedwars-api",
+ "a05777mc-plugin",
+ "a05777mc-types",
+ "a05777mc-world",
+ "anyhow",
+ "dashmap",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tracing",
  "uuid",
 ]
 

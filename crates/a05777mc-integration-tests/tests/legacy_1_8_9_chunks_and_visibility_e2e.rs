@@ -535,6 +535,15 @@ async fn legacy_1_8_9_bw_lobby_production_config_void_surrounding_chunks_and_pla
 
     let mut lobby_cfg = LobbyConfig::load_or_default(&repo.join("config/lobby.toml"))?;
     lobby_cfg.world_dir = repo.join("maps/bw_lobby").to_string_lossy().into_owned();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").to_string_lossy().into_owned();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").to_string_lossy().into_owned();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").to_string_lossy().into_owned();
+    }
 
     let server = ServerBuilder::new(cfg)
         .without_disk_persistence()
@@ -1062,6 +1071,7 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
     let abs_lobby = repo.join("maps/bw_lobby").display().to_string();
     let abs_bw_lobby = repo.join("maps/bedwars_lobby").display().to_string();
     let abs_duels_lobby = repo.join("maps/duels_lobby").display().to_string();
+    let abs_sw_lobby = repo.join("maps/skywars_lobby").display().to_string();
     let rewritten_lobby = lobby_raw
         .replace(
             "world_dir = \"maps/bw_lobby\"",
@@ -1074,12 +1084,17 @@ async fn legacy_1_8_9_bw_lobby_to_bedwars_arena_no_floating_banner_leak_e2e() ->
         .replace(
             "world_dir = \"maps/duels_lobby\"",
             &format!("world_dir = \"{abs_duels_lobby}\""),
+        )
+        .replace(
+            "world_dir = \"maps/skywars_lobby\"",
+            &format!("world_dir = \"{abs_sw_lobby}\""),
         );
     if !rewritten_lobby.contains(&abs_lobby)
         || !rewritten_lobby.contains(&abs_bw_lobby)
         || !rewritten_lobby.contains(&abs_duels_lobby)
+        || !rewritten_lobby.contains(&abs_sw_lobby)
     {
-        bail!("failed to rewrite 3-tier lobby world_dir paths in config/lobby.toml");
+        bail!("failed to rewrite 4-tier lobby world_dir paths in config/lobby.toml");
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, rewritten_lobby)?;

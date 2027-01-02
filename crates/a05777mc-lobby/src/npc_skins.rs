@@ -50,13 +50,19 @@ pub fn lookup_builtin_npc_skin(name: &str) -> Option<(&'static str, &'static str
 }
 
 /// Returns the default built-in player skin name for a standard Lobby NPC ID across
-/// Main Lobby, BedWars Lobby, and Duels Lobby.
+/// Main Lobby, BedWars Lobby, Duels Lobby, and SkyWars Lobby.
 pub fn default_skin_name_for_lobby_npc(npc_id: &str) -> Option<&'static str> {
     match npc_id {
-        "goto_bedwars" | "goto_main" | "bw_rush" | "duels_nodebuff" | "duels_op" => Some("a05777"),
-        "goto_duels" | "bw_solo" | "bw_quick_join" | "duels_classic" | "duels_bow" => Some("IKEv2"),
-        "bw_doubles" | "bw_stats" | "duels_boxing" | "duels_kit_editor" => Some("Kulomi_"),
-        "bw_quads" | "bw_shop" | "duels_builduhc" | "duels_combo" | "duels_replays" => Some("a057"),
+        "goto_bedwars" | "goto_main" | "bw_rush" | "duels_nodebuff" | "duels_op" | "sw_insane" => {
+            Some("a05777")
+        }
+        "goto_duels" | "bw_solo" | "bw_quick_join" | "duels_classic" | "duels_bow"
+        | "sw_normal" | "sw_replays" => Some("IKEv2"),
+        "goto_skywars" | "bw_doubles" | "bw_stats" | "duels_boxing" | "duels_kit_editor"
+        | "sw_perks" => Some("Kulomi_"),
+        "bw_quads" | "bw_shop" | "duels_builduhc" | "duels_combo" | "duels_replays" | "sw_kits" => {
+            Some("a057")
+        }
         _ => None,
     }
 }

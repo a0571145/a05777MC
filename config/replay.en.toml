@@ -6,6 +6,7 @@ enabled = true
 # Recording toggles
 record_duels = true
 record_bedwars = true
+record_skywars = true
 
 # Maximum recorded ticks per match (20 ticks = 1 second; default 24000 = 20 minutes)
 max_record_ticks = 24000

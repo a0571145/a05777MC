@@ -54,7 +54,7 @@ Version policies live in [version.rs](../crates/a05777mc-protocol/src/multiversi
     `- Inbound:  target wire frame                 -> decode_play_serverbound() -> Option<PlayServerbound (1.8.9)>
           |
           v
-  a05777mc-server core (World / Anticheat / EventBus / BedWars / Lobby)
+  a05777mc-server core (World / Anticheat / EventBus / BedWars / SkyWars / Duels / Lobby)
 ```
 
 Protocol 47 clients bypass translation and go straight through the native codec. For `1.9`–`26.4.1+` clients, `VersionTranslator` tracks per-connection state (`next_teleport_id`, `pending_teleports`, `window_state_id`, and passenger-to-vehicle bindings) and expands single canonical packets into multiple target packets where required — for example, `JoinGame` into `JoinGame + EntityProperties`, or `1.17+` `Title` into `SetTitleText`, `SetSubtitleText`, and `SetTitleTimes`.
@@ -130,6 +130,15 @@ Leaving `1.9+` swing cooldowns active puts modern clients at a steep disadvantag
 Outbound entity mounting translates canonical `0x1B AttachEntity` into `SetPassengers` for `1.9`–`26.4.1+` clients (exact per-era packet IDs live in [packet_ids.rs](../crates/a05777mc-protocol/src/multiversion/packet_ids.rs)). Each connection keeps a `passenger_to_vehicle` map: attaching records the pair and sends `SetPassengers(vehicle_id, [entity_id])`; detaching (`vehicle_id < 0`, `leash = false`) looks up the previous vehicle and sends an empty passenger list; leash packets are ignored.
 
 Inbound dismount handling normalizes `SteerVehicle` (`1.8.9`–`1.21.1`) and `1.21.2+` `PlayerInput` (`0x29`) into canonical `PlayServerbound::SteerVehicle`. On `protocol >= 768`, the single-byte input bitmask maps directional bits (`0x01`/`0x02`/`0x04`/`0x08`) to `forward`/`sideways`, `0x10` to `JUMP`, and `0x20` (sneak) to `UNMOUNT`, which triggers `EntityDismountEvent` on the server.
+
+### 4.6 Native Multi-Version Workstations & Gameplay Mechanics
+
+Across `1.8.9`–`26.4.1`, the server translates interactive gameplay mechanics natively over the same canonical core:
+
+- **2×2 Inventory Crafting & 3×3 Crafting Table (`58`, `window_id = 52`)**: Recipe matching, output crafting, shift-click crafting, and ingredient return on window close work across all protocol eras.
+- **Enchanting Table (`116`, `window_id = 53`) & Bottles o' Enchanting (`384`)**: Scans a `5×2×5` bookshelf ring for offer levels, sends cross-version enchantment clues (`WindowProperty`), consumes Lapis Lazuli (`351:4`) and player levels, and supports throwable Bottles o' Enchanting.
+- **Anvil (`145`, `window_id = 54`)**: Supports combining and upgrading enchantments, applying enchanted books, material repair, and sanitized cross-version item renaming.
+- **Snowballs (`332`), Eggs (`344`) & Hotbar Armor Equip**: Throwable Snowballs and Eggs apply knockback with void-kill credit and anticheat knockback sync; right-clicking armor from the hotbar equips empty slots on all versions and swaps occupied slots on `1.19.4+`.
 
 ## 5. Configuration and Plugin Queries
 

@@ -349,6 +349,7 @@ impl PlayerSessionGuard {
                 );
             }
             self.server.return_cursor_item(&self.player);
+            self.server.return_player_crafting_grid(&self.player);
             self.server.set_player_open_container(&self.player, None);
             *self.player.gui_window_slots.lock() = None;
             self.server.detach_all_links(uuid);

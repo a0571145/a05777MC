@@ -14,7 +14,7 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 | :--- | :--- | :--- | :--- |
 | `language` | `ServerLanguage` | `"zh"` | 界面、指令、插件消息、反作弊警报与日志语言，支持 `"zh"` / `"en"` 及 `zh-CN`/`en-US` 等常见别名，可用 `--lang` 覆盖。 |
 
-切换到英文模式后，若 `motd` 仍为默认中文标语会自动改为 `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"`，且未指定自定义配置路径时自动选用对应的 `.en.toml` 英文配置：[config/lobby.en.toml](../../config/lobby.en.toml)、[config/duels.en.toml](../../config/duels.en.toml)、[config/moderation.en.toml](../../config/moderation.en.toml)、[config/social.en.toml](../../config/social.en.toml) 与 [config/replay.en.toml](../../config/replay.en.toml)。
+切换到英文模式后，若 `motd` 仍为默认中文标语会自动改为 `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"`，且未指定自定义配置路径时自动选用对应的 `.en.toml` 英文配置：[config/lobby.en.toml](../../config/lobby.en.toml)、[config/duels.en.toml](../../config/duels.en.toml)、[config/skywars.en.toml](../../config/skywars.en.toml)、[config/moderation.en.toml](../../config/moderation.en.toml)、[config/social.en.toml](../../config/social.en.toml) 与 [config/replay.en.toml](../../config/replay.en.toml)。
 
 ### 1.1 `[network]` 网络与认证设置
 
@@ -122,21 +122,22 @@ a05777MC 的配置分为两部分：根目录的主配置 `server.toml`（对应
 
 ### 2.1 `config/lobby.toml` 与 `config/lobby.en.toml`
 
-中文默认读取 [config/lobby.toml](../../config/lobby.toml)，英文模式下未指定 `--lobby-config` 时自动切换至 [config/lobby.en.toml](../../config/lobby.en.toml)，统一配置三层大厅架构（主大厅 `maps/bw_lobby`、起床战争专属大厅 `maps/bedwars_lobby` 与决斗竞技专属大厅 `maps/duels_lobby`）：
+中文默认读取 [config/lobby.toml](../../config/lobby.toml)，英文模式下未指定 `--lobby-config` 时自动切换至 [config/lobby.en.toml](../../config/lobby.en.toml)，统一配置四层大厅架构（主大厅 `maps/bw_lobby`、起床战争专属大厅 `maps/bedwars_lobby`、决斗竞技专属大厅 `maps/duels_lobby` 与空岛战争专属大厅 `maps/skywars_lobby`）：
 
 | 字段 | 默认值 / 示例 | 说明 |
 | :--- | :--- | :--- |
 | `world_name` | `"bw_lobby"` | 主大厅世界名称。 |
 | `world_dir` | `"maps/bw_lobby"` | 主大厅 `.mca` 地图目录。 |
-| `void_y` | `40.0` | 跌破该高度时自动传回出生点。 |
+| `void_y` | `40.0` | 跌破该高度时自动传回出生点（`[skywars_lobby]` 默认覆写为 `60.5`）。 |
 | `protect_blocks` | `true` | 禁止无 `a05777mc.lobby.build` 权限的玩家破坏或放置方块。 |
 | `disable_pvp` | `true` | 禁用大厅内玩家伤害。 |
 | `scoreboard_title` | `"§6§l主大厅"` | 主大厅侧边栏计分板标题，英文版为 `"§6§lMain Lobby"`。 |
 | `scoreboard_footer` | `"§etest.rustmc.dev"` | 侧边栏与 Tab 页脚地址文本。 |
-| `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | 主大厅出生点与朝向，执行 `/setlobby [main\|bw\|duels]` 可写回对应大厅出生点。 |
-| `[[npcs]]` | 2 个主大厅入口 NPC | `goto_bedwars` 与 `goto_duels` 入口 NPC（含 `id`、`name`、`x`/`y`/`z`/`yaw`/`pitch`、`action`、`look_at_players`、`skin_name`、`hologram_lines`）。 |
+| `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | 主大厅出生点与朝向，执行 `/setlobby [main\|bw\|duels\|sw]` 可写回对应大厅出生点。 |
+| `[[npcs]]` | 3 个主大厅入口 NPC | `goto_bedwars`、`goto_duels` 与 `goto_skywars` 对称入口 NPC（含 `id`、`name`、`x`/`y`/`z`/`yaw`/`pitch`、`action`、`look_at_players`、`skin_name`、`hologram_lines`）。 |
 | `[bedwars_lobby]` | `world_name = "bedwars_lobby"`，`world_dir = "maps/bedwars_lobby"` | 起床战争专属大厅段（`enabled`、`spawn`、`scoreboard_title` 及 8 个 `[[bedwars_lobby.npcs]]`：单人、双人、四人、快速加入、战绩、快捷购买、极速起床、返回主大厅）。 |
 | `[duels_lobby]` | `world_name = "duels_lobby"`，`world_dir = "maps/duels_lobby"` | 决斗竞技专属大厅段（`enabled`、`spawn`、`scoreboard_title` 及 10 个 `[[duels_lobby.npcs]]`：7 大决斗模式、装备布局编辑器、对局录像回放、返回主大厅）。 |
+| `[skywars_lobby]` | `world_name = "skywars_lobby"`，`world_dir = "maps/skywars_lobby"`，`void_y = 60.5` | 空岛战争专属大厅段（`enabled`、`spawn = (0.5, 65.0, 12.5)`、`scoreboard_title` 及 6 个 `[[skywars_lobby.npcs]]`：普通单人、疯狂单人、职业选择、天赋技能管理、对局录像回放、返回主大厅）。 |
 
 ### 2.2 `config/bedwars/bedwars.toml`
 
@@ -246,7 +247,22 @@ participation_xp = 25
 
 对应 `DuelsConfig`（中文默认 [config/duels.toml](../../config/duels.toml)，`language = "en"` 且 `--duels-config` 保持默认值时自动切换为 [config/duels.en.toml](../../config/duels.en.toml)），胜场、连胜、装备布局与排行榜数据保存在 `data/duels.json`。可配置对局时间（`countdown_secs`、`max_match_secs`、`ending_secs`）、模式参数（`classic_fire_duration_secs`、`pearl_cooldown_secs`、`challenge_timeout_secs`、`boxing_hits_to_win`）、并发竞技场实例池（`warm_instances_per_map`、`max_instances_per_map`、`idle_reap_secs`）、`[lobby_npc]` 以及 5 张 `[[arenas]]` 竞技场模板（`colosseum`、`courtyard`、`temple`、`oasis`、`glacier`），支持全部 7 种决斗模式（`Classic`、`NoDebuff`、`BuildUHC`、`Boxing`、`Bow`、`OP`、`Combo`）。
 
-### 2.8 `config/social.toml` 与 `config/social.en.toml`（`a05777mc-social`）
+### 2.8 `config/skywars.toml` 与 `config/skywars.en.toml`（`a05777mc-skywars`）
+
+中文默认读取 [config/skywars.toml](../../config/skywars.toml)，`language = "en"` 且 `--skywars-config` 保持默认值时自动切换为 [config/skywars.en.toml](../../config/skywars.en.toml)；玩家战绩、已选职业与天赋开关通过后台异步写入 `data/skywars.json`：
+
+| 配置键 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | 单人空岛战争（`SoloNormal` / `SoloInsane`）总开关。 |
+| `min_players` / `max_players` | `usize` | `2` / `12` | 启动倒计时最低人数与单局人数上限。 |
+| `countdown_seconds` / `fast_countdown_seconds` / `fast_countdown_threshold` | `u64` / `u64` / `usize` | `10` / `5` / `8` | 常规倒计时、加速倒计时秒数与触发加速的人数门槛。 |
+| `refill_1_seconds` / `refill_2_seconds` / `doom_seconds` | `u64` | `180` / `300` / `420` | 一轮补给、二轮补给与末日阶段的触发时间（秒）。 |
+| `max_match_seconds` / `ending_seconds` | `u64` | `600` / `6` | 单局硬性时长上限与赛后庆祝时长（秒）。 |
+| `warm_instances_per_map` / `max_instances_per_map` / `idle_reap_seconds` | `usize` / `usize` / `u64` | `1` / `4` / `120` | 每张空岛模板的预热/并发实例上限与闲置回收秒数。 |
+| `[perk_unlock_games]` | 表 | `nourishment = 3`、`arrow_recovery = 5`、`juggernaut = 10`、`blazing_arrows = 20`、`ender_mastery = 30`、`bulldozer = 50` | 各天赋解锁所需的累计完成空岛战争局数（解锁后默认关闭，需在 `/sw perks` 手动开启）。 |
+| `[[arenas]]` | 数组 | 4 张模板（`aether`、`frostpeak`、`sakura`、`oasis`） | 12 个玻璃笼出生点（`y = 76.0`）、36 个出生岛宝箱（每岛 3 个）、6 个中岛宝箱、观战出生点、`void_y = 32.0` 与可建边界（`[-68..=68], y = 32..=112`）。 |
+
+### 2.9 `config/social.toml` 与 `config/social.en.toml`（`a05777mc-social`）
 
 中文默认 [config/social.toml](../../config/social.toml)，英文模式自动切换为 [config/social.en.toml](../../config/social.en.toml)，好友列表保存在 `data/social.json`：
 
@@ -266,14 +282,14 @@ participation_xp = 25
 | `default_party_duel_mode` | `String` | `"classic"` | `/p duel` 未指定模式时的默认决斗模式。 |
 | `party_chat_max_len` | `usize` | `256` | 单条 `/pc` 队内聊天最大字符长度。 |
 
-### 2.9 `config/replay.toml` 与 `config/replay.en.toml`（`a05777mc-replay`）
+### 2.10 `config/replay.toml` 与 `config/replay.en.toml`（`a05777mc-replay`）
 
-中文默认 [config/replay.toml](../../config/replay.toml)，英文模式自动切换为 [config/replay.en.toml](../../config/replay.en.toml)，20 Hz 增量 `.rplay.gz` 录像保存在 `data/replays/`：
+中文默认 [config/replay.toml](../../config/replay.toml)，英文模式自动切换为 [config/replay.en.toml](../../config/replay.en.toml)，20 Hz 增量 `.rplay.gz` 录像通过后台异步存储在 `data/replays/`：
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` | 对局录制与实时 NPC 回放总开关。 |
-| `record_duels` / `record_bedwars` | `bool` | `true` / `true` | 是否自动录制决斗与起床战争对局。 |
+| `record_duels` / `record_bedwars` / `record_skywars` | `bool` | `true` / `true` / `true` | 是否自动录制决斗、起床战争与空岛战争（`S-`）对局。 |
 | `max_record_ticks` | `u32` | `24000` | 单场最大录制 Tick 数（`24000` = 20 分钟）。 |
 | `max_unlocked_replays` | `usize` | `100` | 未锁定录像最大保留份数（已锁定录像永久保留）。 |
 | `max_age_days` | `u64` | `7` | 自动清理超过该天数的未锁定录像。 |
@@ -284,7 +300,7 @@ participation_xp = 25
 | `actionbar_update_interval_ticks` | `u32` | `5` | 回放进度条 ActionBar 刷新间隔（Tick）。 |
 | `scoreboard_footer` / `fallback_lobby_world` | `String` | `"§etest.rustmc.dev"` / `"bw_lobby"` | 回放侧边栏页脚与退出回放时的兜底返回大厅。 |
 
-### 2.10 `config/moderation.toml` 与 `config/moderation.en.toml`（`a05777mc-moderation`）
+### 2.11 `config/moderation.toml` 与 `config/moderation.en.toml`（`a05777mc-moderation`）
 
 中文默认 [config/moderation.toml](../../config/moderation.toml)，英文模式自动切换为 [config/moderation.en.toml](../../config/moderation.en.toml)，禁言、临封、处罚历史与玩家举报保存在 `data/moderation.json`：
 
@@ -301,7 +317,7 @@ participation_xp = 25
 
 ## 3. CLI 启动参数完整列表
 
-以下 39 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
+以下 42 项参数全部定义在 [crates/a05777mc-server/src/main.rs](../../crates/a05777mc-server/src/main.rs)，CLI 传入值优先级高于配置文件：
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -321,7 +337,7 @@ participation_xp = 25
 | `--no-lobby` | `false` | 禁用内置兜底 `LobbyPlugin`。 |
 | `--bedwars-config <PATH>` | `config/bedwars/bedwars.toml` | 指定起床战争全局配置路径，同时定位 `config/bedwars/` 目录。 |
 | `--bwaddons-config <PATH>` | `config/bwaddons.toml` | 指定 `BwAddonsPlugin` 配置文件路径。 |
-| `--lobby-config <PATH>` | `config/lobby.toml` | 指定三层大厅配置路径；`language = "en"` 且保持默认值时自动切换为 `config/lobby.en.toml`。 |
+| `--lobby-config <PATH>` | `config/lobby.toml` | 指定四层大厅配置路径；`language = "en"` 且保持默认值时自动切换为 `config/lobby.en.toml`。 |
 | `--no-killtitle` | `false` | 禁用内置兜底 `KillTitlePlugin`。 |
 | `--no-owner-announcer` | `false` | 禁用内置兜底 `OwnerAnnouncerPlugin`。 |
 | `--killtitle-data <PATH>` | `data/kill_titles.json` | 指定 `KillTitlePlugin` 持久化击杀数据路径。 |
@@ -335,6 +351,9 @@ participation_xp = 25
 | `--no-duels` | `false` | 禁用内置兜底 `DuelsPlugin`。 |
 | `--duels-config <PATH>` | `config/duels.toml` | 指定 `DuelsPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/duels.en.toml`。 |
 | `--duels-data <PATH>` | `data/duels.json` | 指定 `DuelsPlugin` 战绩、装备布局与排行榜 JSON 持久化路径。 |
+| `--no-skywars` | `false` | 禁用内置兜底 `SkywarsPlugin`。 |
+| `--skywars-config <PATH>` | `config/skywars.toml` | 指定 `SkywarsPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/skywars.en.toml`。 |
+| `--skywars-data <PATH>` | `data/skywars.json` | 指定 `SkywarsPlugin` 战绩、职业与天赋开关 JSON 持久化路径。 |
 | `--no-moderation` | `false` | 禁用内置兜底 `ModerationPlugin`。 |
 | `--moderation-config <PATH>` | `config/moderation.toml` | 指定 `ModerationPlugin` 配置文件路径；`language = "en"` 且保持默认值时自动切换为 `config/moderation.en.toml`。 |
 | `--moderation-data <PATH>` | `data/moderation.json` | 指定 `ModerationPlugin` 处罚与举报 JSON 持久化路径。 |

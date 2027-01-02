@@ -1,8 +1,9 @@
 //! Declarative configuration structs and TOML loader for `a05777mc-lobby`.
 //!
-//! Supports both the full 3-Tier Lobby Architecture (`bw_lobby` Main Hub + `bedwars_lobby`
-//! BedWars Exclusive Lobby + `duels_lobby` Duels Exclusive Lobby) and backwards-compatible
-//! single-lobby configurations where `bedwars_lobby` and `duels_lobby` are omitted (`None`).
+//! Supports both the full 4-Tier Lobby Architecture (`bw_lobby` Main Hub + `bedwars_lobby`
+//! BedWars Exclusive Lobby + `duels_lobby` Duels Exclusive Lobby + `skywars_lobby` SkyWars
+//! Exclusive Lobby) and backwards-compatible single-lobby configurations where `bedwars_lobby`,
+//! `duels_lobby`, and `skywars_lobby` are omitted (`None`).
 
 use a05777mc_plugin::LobbyKind;
 use a05777mc_types::{Location, ServerLanguage};
@@ -24,6 +25,9 @@ fn default_world_name() -> String {
 fn default_world_dir() -> String {
     "maps/bw_lobby".to_string()
 }
+
+/// Default void rescue Y threshold for `skywars_lobby`.
+pub const DEFAULT_SKYWARS_LOBBY_VOID_Y: f64 = 60.5;
 
 fn default_void_y() -> f64 {
     40.0
@@ -112,7 +116,8 @@ impl LobbyNpcConfig {
     }
 }
 
-/// Configuration section for a dedicated game sub-lobby (e.g., `bedwars_lobby`, `duels_lobby`).
+/// Configuration section for a dedicated game sub-lobby (e.g., `bedwars_lobby`, `duels_lobby`,
+/// `skywars_lobby`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubLobbyConfig {
     #[serde(default = "default_true")]
@@ -154,6 +159,8 @@ pub struct LobbyConfig {
     pub bedwars_lobby: Option<SubLobbyConfig>,
     #[serde(default)]
     pub duels_lobby: Option<SubLobbyConfig>,
+    #[serde(default)]
+    pub skywars_lobby: Option<SubLobbyConfig>,
 }
 
 impl Default for LobbyConfig {
@@ -170,12 +177,13 @@ impl Default for LobbyConfig {
             npcs: default_main_lobby_npcs_zh(),
             bedwars_lobby: Some(default_bedwars_lobby_config(ServerLanguage::Zh)),
             duels_lobby: Some(default_duels_lobby_config(ServerLanguage::Zh)),
+            skywars_lobby: Some(default_skywars_lobby_config(ServerLanguage::Zh)),
         }
     }
 }
 
 impl LobbyConfig {
-    /// Creates a default 3-tier [`LobbyConfig`] tailored for `lang` (`Zh` or `En`).
+    /// Creates a default 4-tier [`LobbyConfig`] tailored for `lang` (`Zh` or `En`).
     pub fn default_for_language(lang: ServerLanguage) -> Self {
         match lang {
             ServerLanguage::Zh => Self::default(),
@@ -184,13 +192,15 @@ impl LobbyConfig {
                 npcs: default_main_lobby_npcs_en(),
                 bedwars_lobby: Some(default_bedwars_lobby_config(ServerLanguage::En)),
                 duels_lobby: Some(default_duels_lobby_config(ServerLanguage::En)),
+                skywars_lobby: Some(default_skywars_lobby_config(ServerLanguage::En)),
                 ..Self::default()
             },
         }
     }
 
     /// Creates a legacy single-lobby BedWars [`LobbyConfig`] (`bedwars_lobby: None`,
-    /// `duels_lobby: None`) for backwards-compatible single-hub setups and tests.
+    /// `duels_lobby: None`, `skywars_lobby: None`) for backwards-compatible single-hub setups and
+    /// tests.
     pub fn single_lobby_for_language(lang: ServerLanguage) -> Self {
         match lang {
             ServerLanguage::Zh => Self {
@@ -198,6 +208,7 @@ impl LobbyConfig {
                 npcs: legacy_single_lobby_npcs_zh(),
                 bedwars_lobby: None,
                 duels_lobby: None,
+                skywars_lobby: None,
                 ..Self::default()
             },
             ServerLanguage::En => Self {
@@ -205,6 +216,7 @@ impl LobbyConfig {
                 npcs: legacy_single_lobby_npcs_en(),
                 bedwars_lobby: None,
                 duels_lobby: None,
+                skywars_lobby: None,
                 ..Self::default()
             },
         }
@@ -224,9 +236,18 @@ impl LobbyConfig {
             .filter(|sub| sub.enabled && !sub.world_name.trim().is_empty())
     }
 
-    /// Returns `true` when at least one dedicated game sub-lobby is active (3-tier mode).
+    /// Returns the active SkyWars sub-lobby configuration, if present and enabled.
+    pub fn active_skywars_lobby(&self) -> Option<&SubLobbyConfig> {
+        self.skywars_lobby
+            .as_ref()
+            .filter(|sub| sub.enabled && !sub.world_name.trim().is_empty())
+    }
+
+    /// Returns `true` when at least one dedicated game sub-lobby is active (multi-tier mode).
     pub fn has_sub_lobbies(&self) -> bool {
-        self.active_bedwars_lobby().is_some() || self.active_duels_lobby().is_some()
+        self.active_bedwars_lobby().is_some()
+            || self.active_duels_lobby().is_some()
+            || self.active_skywars_lobby().is_some()
     }
 
     /// Returns the [`LobbyKind`] associated with `world`, if `world` is any active lobby world.
@@ -246,10 +267,16 @@ impl LobbyConfig {
         {
             return Some(LobbyKind::Duels);
         }
+        if self
+            .active_skywars_lobby()
+            .is_some_and(|sub| sub.world_name == world)
+        {
+            return Some(LobbyKind::SkyWars);
+        }
         None
     }
 
-    /// Returns `true` if `world` is any active lobby world (Main, BedWars, or Duels).
+    /// Returns `true` if `world` is any active lobby world (Main, BedWars, Duels, or SkyWars).
     pub fn is_lobby_world(&self, world: &str) -> bool {
         self.lobby_kind_of(world).is_some()
     }
@@ -285,6 +312,15 @@ impl LobbyConfig {
                     sub.scoreboard_title.as_str(),
                 )
             }),
+            LobbyKind::SkyWars => self.active_skywars_lobby().map(|sub| {
+                (
+                    sub.world_name.as_str(),
+                    sub.world_dir.as_str(),
+                    sub.spawn.clone(),
+                    sub.void_y,
+                    sub.scoreboard_title.as_str(),
+                )
+            }),
         }
     }
 
@@ -297,7 +333,7 @@ impl LobbyConfig {
 
     /// Returns all active `(LobbyKind, world_name)` pairs in deterministic tier order.
     pub fn active_lobby_worlds(&self) -> Vec<(LobbyKind, String)> {
-        let mut worlds = Vec::with_capacity(3);
+        let mut worlds = Vec::with_capacity(4);
         if !self.world_name.trim().is_empty() {
             worlds.push((LobbyKind::Main, self.world_name.clone()));
         }
@@ -311,7 +347,20 @@ impl LobbyConfig {
                 worlds.push((LobbyKind::Duels, duels.world_name.clone()));
             }
         }
+        if let Some(skywars) = self.active_skywars_lobby() {
+            if !worlds.iter().any(|(_, w)| w == &skywars.world_name) {
+                worlds.push((LobbyKind::SkyWars, skywars.world_name.clone()));
+            }
+        }
         worlds
+    }
+
+    /// Returns all active lobby world names in deterministic tier order.
+    pub fn all_lobby_world_names(&self) -> Vec<String> {
+        self.active_lobby_worlds()
+            .into_iter()
+            .map(|(_, world)| world)
+            .collect()
     }
 
     /// Loads [`LobbyConfig`] from `path` if it exists; otherwise returns [`LobbyConfig::default()`].
@@ -398,10 +447,10 @@ fn default_main_lobby_npcs_zh() -> Vec<LobbyNpcConfig> {
         make_npc(
             "goto_bedwars",
             "§e§l起床战争大厅",
-            -1.5,
+            -5.5,
             66.0,
-            -13.5,
-            -8.0,
+            -12.5,
+            -23.0,
             "goto_bedwars",
             "a05777",
             &[
@@ -413,16 +462,31 @@ fn default_main_lobby_npcs_zh() -> Vec<LobbyNpcConfig> {
         make_npc(
             "goto_duels",
             "§c§l决斗竞技大厅",
-            2.5,
+            6.5,
             66.0,
-            -13.5,
-            8.0,
+            -12.5,
+            23.0,
             "goto_duels",
             "IKEv2",
             &[
                 "§c§l决斗竞技场",
                 "§77 大经典 1v1 / 2v2 PvP 玩法",
                 "§e▸ 点击进入决斗大厅",
+            ],
+        ),
+        make_npc(
+            "goto_skywars",
+            "§b§l空岛战争大厅",
+            0.5,
+            65.0,
+            -5.5,
+            0.0,
+            "lobby_skywars",
+            "Kulomi_",
+            &[
+                "§b§l空岛战争",
+                "§7普通单人 • 疯狂单人 • 职业与天赋",
+                "§e▸ 点击进入空岛大厅",
             ],
         ),
     ]
@@ -433,10 +497,10 @@ fn default_main_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
         make_npc(
             "goto_bedwars",
             "§e§lBedWars Lobby",
-            -1.5,
+            -5.5,
             66.0,
-            -13.5,
-            -8.0,
+            -12.5,
+            -23.0,
             "goto_bedwars",
             "a05777",
             &[
@@ -448,16 +512,31 @@ fn default_main_lobby_npcs_en() -> Vec<LobbyNpcConfig> {
         make_npc(
             "goto_duels",
             "§c§lDuels Lobby",
-            2.5,
+            6.5,
             66.0,
-            -13.5,
-            8.0,
+            -12.5,
+            23.0,
             "goto_duels",
             "IKEv2",
             &[
                 "§c§lPVP DUELS",
                 "§77 Classic 1v1 / 2v2 PvP Modes",
                 "§e▸ Click to enter Duels Lobby",
+            ],
+        ),
+        make_npc(
+            "goto_skywars",
+            "§b§lSkyWars Lobby",
+            0.5,
+            65.0,
+            -5.5,
+            0.0,
+            "lobby_skywars",
+            "Kulomi_",
+            &[
+                "§b§lSKYWARS",
+                "§7Normal Solo • Insane Solo • Kits & Perks",
+                "§e▸ Click to enter SkyWars Lobby",
             ],
         ),
     ]
@@ -1058,6 +1137,217 @@ fn default_duels_lobby_config(lang: ServerLanguage) -> SubLobbyConfig {
             x: 0.5,
             y: 65.0,
             z: 14.5,
+            yaw: 180.0,
+            pitch: 0.0,
+        },
+        npcs,
+    }
+}
+
+fn default_skywars_lobby_config(lang: ServerLanguage) -> SubLobbyConfig {
+    let (title, npcs) = match lang {
+        ServerLanguage::Zh => (
+            "§b§l空岛战争大厅".to_string(),
+            vec![
+                make_npc(
+                    "sw_normal",
+                    "§a§l空岛战争 · 普通单人",
+                    -5.5,
+                    66.0,
+                    -9.5,
+                    -20.0,
+                    "skywars_normal",
+                    "IKEv2",
+                    &[
+                        "§a§l空岛战争 普通单人",
+                        "§712 人孤岛混战 • 经典宝箱装备",
+                        "§e▸ 点击加入游戏！",
+                    ],
+                ),
+                make_npc(
+                    "sw_insane",
+                    "§c§l空岛战争 · 疯狂单人",
+                    6.5,
+                    66.0,
+                    -9.5,
+                    20.0,
+                    "skywars_insane",
+                    "a05777",
+                    &[
+                        "§c§l空岛战争 疯狂单人",
+                        "§712 人高能对决 • 附魔神装与珍珠",
+                        "§e▸ 点击加入游戏！",
+                    ],
+                ),
+                make_npc(
+                    "sw_kits",
+                    "§e§l职业选择与配置",
+                    -11.5,
+                    66.0,
+                    -4.5,
+                    -55.0,
+                    "skywars_kits",
+                    "a057",
+                    &[
+                        "§e§l空岛职业选择",
+                        "§7挑选开局武器、护甲与实用道具",
+                        "§e▸ 点击选择职业！",
+                    ],
+                ),
+                make_npc(
+                    "sw_perks",
+                    "§d§l天赋技能管理",
+                    12.5,
+                    66.0,
+                    -4.5,
+                    55.0,
+                    "skywars_perks",
+                    "Kulomi_",
+                    &[
+                        "§d§l空岛天赋技能",
+                        "§7累计对局解锁 6 项经典天赋",
+                        "§e▸ 点击查看进度与开关",
+                    ],
+                ),
+                make_npc(
+                    "sw_replays",
+                    "§b§l对局录像回放",
+                    -11.5,
+                    66.0,
+                    4.5,
+                    -70.0,
+                    "replays",
+                    "IKEv2",
+                    &[
+                        "§b§l对局录像回放",
+                        "§7重温近期精彩空岛战争录像",
+                        "§e▸ 点击浏览录像",
+                    ],
+                ),
+                make_npc(
+                    "goto_main",
+                    "§6§l返回主大厅",
+                    0.5,
+                    65.0,
+                    20.5,
+                    180.0,
+                    "lobby_main",
+                    "a05777",
+                    &[
+                        "§6§l返回主大厅",
+                        "§7切换至其他游戏大厅",
+                        "§e▸ 点击返回主大厅",
+                    ],
+                ),
+            ],
+        ),
+        ServerLanguage::En => (
+            "§b§lSkyWars Lobby".to_string(),
+            vec![
+                make_npc(
+                    "sw_normal",
+                    "§a§lSkyWars • Normal Solo",
+                    -5.5,
+                    66.0,
+                    -9.5,
+                    -20.0,
+                    "skywars_normal",
+                    "IKEv2",
+                    &[
+                        "§a§lSKYWARS NORMAL SOLO",
+                        "§712-Player Islands • Classic Loot",
+                        "§e▸ CLICK TO PLAY!",
+                    ],
+                ),
+                make_npc(
+                    "sw_insane",
+                    "§c§lSkyWars • Insane Solo",
+                    6.5,
+                    66.0,
+                    -9.5,
+                    20.0,
+                    "skywars_insane",
+                    "a05777",
+                    &[
+                        "§c§lSKYWARS INSANE SOLO",
+                        "§712-Player Chaos • Enchanted Loot",
+                        "§e▸ CLICK TO PLAY!",
+                    ],
+                ),
+                make_npc(
+                    "sw_kits",
+                    "§e§lSkyWars Kits",
+                    -11.5,
+                    66.0,
+                    -4.5,
+                    -55.0,
+                    "skywars_kits",
+                    "a057",
+                    &[
+                        "§e§lSKYWARS KITS",
+                        "§7Choose Starting Gear & Utility",
+                        "§e▸ Click to Select Kit",
+                    ],
+                ),
+                make_npc(
+                    "sw_perks",
+                    "§d§lPerk Manager",
+                    12.5,
+                    66.0,
+                    -4.5,
+                    55.0,
+                    "skywars_perks",
+                    "Kulomi_",
+                    &[
+                        "§d§lSKYWARS PERKS",
+                        "§7Unlock 6 Perks by Playing",
+                        "§e▸ Click to View & Toggle",
+                    ],
+                ),
+                make_npc(
+                    "sw_replays",
+                    "§b§lMatch Replays",
+                    -11.5,
+                    66.0,
+                    4.5,
+                    -70.0,
+                    "replays",
+                    "IKEv2",
+                    &[
+                        "§b§lMATCH REPLAYS",
+                        "§7Watch Recent SkyWars Replays",
+                        "§e▸ Click to Browse",
+                    ],
+                ),
+                make_npc(
+                    "goto_main",
+                    "§6§lMain Lobby",
+                    0.5,
+                    65.0,
+                    20.5,
+                    180.0,
+                    "lobby_main",
+                    "a05777",
+                    &[
+                        "§6§lRETURN TO MAIN LOBBY",
+                        "§7Switch to another game lobby",
+                        "§e▸ Click to return",
+                    ],
+                ),
+            ],
+        ),
+    };
+
+    SubLobbyConfig {
+        enabled: true,
+        world_name: "skywars_lobby".to_string(),
+        world_dir: "maps/skywars_lobby".to_string(),
+        void_y: DEFAULT_SKYWARS_LOBBY_VOID_Y,
+        scoreboard_title: title,
+        spawn: LobbySpawnConfig {
+            x: 0.5,
+            y: 65.0,
+            z: 12.5,
             yaw: 180.0,
             pitch: 0.0,
         },

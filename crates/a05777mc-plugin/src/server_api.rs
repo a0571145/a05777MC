@@ -502,6 +502,10 @@ pub trait ServerHandle: Send + Sync {
     /// Sends an experience bar update (`bar` in `0.0..=1.0`, `level`, `total_xp`) — e.g., for cooldown indicators.
     fn set_experience(&self, _uuid: Uuid, _bar: f32, _level: i32, _total_xp: i32) {}
 
+    /// Grants `points` experience points (non-negative; ignored if `<= 0`) to `uuid`, advancing
+    /// their level & XP bar using vanilla Minecraft experience thresholds and syncing `SetExperience`.
+    fn add_experience(&self, _uuid: Uuid, _points: i32) {}
+
     /// Returns the player's current absorption hearts value (in health points, e.g. `4.0` = 2 hearts).
     fn get_player_absorption(&self, _uuid: Uuid) -> f32 {
         0.0
@@ -752,6 +756,16 @@ pub trait ServerHandle: Send + Sync {
     /// Opens the persistent chest container at `(world, pos)` for `player_uuid`.
     fn open_world_chest(&self, _player_uuid: Uuid, _world: &str, _pos: BlockPos) -> bool {
         false
+    }
+
+    /// Replaces all 27 slots of the persistent world chest at `(world, pos)` and refreshes any
+    /// players currently viewing that chest.
+    fn set_world_chest_contents(&self, _world: &str, _pos: BlockPos, _slots: Vec<Slot>) {}
+
+    /// Removes and returns all non-empty items currently stored in the persistent world chest at
+    /// `(world, pos)` (closing open viewers if any), e.g. when a chest block is broken.
+    fn take_world_chest_contents(&self, _world: &str, _pos: BlockPos) -> Vec<Slot> {
+        Vec::new()
     }
 
     /// Opens `player_uuid`'s personal ender chest GUI.
@@ -1191,7 +1205,7 @@ pub mod testing {
         pub disable_relative_volume: bool,
     }
 
-    /// Recorded `set_experience` call on [`MockServerHandle`].
+    /// Recorded `set_experience` or `add_experience` call on [`MockServerHandle`].
     #[derive(Clone, Debug, PartialEq)]
     pub struct RecordedExperience {
         pub uuid: Uuid,
@@ -1202,6 +1216,18 @@ pub mod testing {
 
     type PotionEffectMap = HashMap<Uuid, HashMap<i8, (i8, i32)>>;
     type SkinTextureMap = HashMap<Uuid, (String, Option<String>)>;
+
+    /// Vanilla Minecraft 1.8–26.4 experience points required to advance from `level` to `level + 1`.
+    fn xp_to_next_level(level: i32) -> i32 {
+        let level = level.max(0);
+        if level < 16 {
+            2 * level + 7
+        } else if level <= 30 {
+            5 * level - 38
+        } else {
+            9i32.saturating_mul(level).saturating_sub(158)
+        }
+    }
 
     /// Complete in-memory [`ServerHandle`] mock that records all server interactions for assertions.
     pub struct MockServerHandle {
@@ -1471,7 +1497,7 @@ pub mod testing {
             self.world_effects.lock().clone()
         }
 
-        /// Returns all recorded `set_experience` calls.
+        /// Returns all recorded `set_experience` and `add_experience` calls.
         pub fn experience_updates(&self) -> Vec<RecordedExperience> {
             self.experience_updates.lock().clone()
         }
@@ -2600,6 +2626,47 @@ pub mod testing {
             });
         }
 
+        fn add_experience(&self, uuid: Uuid, points: i32) {
+            if points <= 0 {
+                return;
+            }
+            let (new_bar, new_level, new_total) = {
+                let mut xp_map = self.player_experience.write();
+                let (cur_bar, cur_level, cur_total) =
+                    xp_map.get(&uuid).copied().unwrap_or((0.0, 0, 0));
+                let clamped_bar = if cur_bar.is_finite() {
+                    cur_bar.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut level = cur_level.max(0);
+                let total_xp = cur_total.max(0).saturating_add(points);
+
+                let mut cap = i64::from(xp_to_next_level(level));
+                let mut progress_xp =
+                    ((f64::from(clamped_bar) * (cap as f64)).round() as i64) + i64::from(points);
+                while level < i32::MAX && progress_xp >= cap {
+                    progress_xp -= cap;
+                    level += 1;
+                    cap = i64::from(xp_to_next_level(level));
+                }
+                let new_bar = if cap > 0 {
+                    ((progress_xp as f64) / (cap as f64)) as f32
+                } else {
+                    0.0
+                }
+                .clamp(0.0, 1.0);
+                xp_map.insert(uuid, (new_bar, level, total_xp));
+                (new_bar, level, total_xp)
+            };
+            self.experience_updates.lock().push(RecordedExperience {
+                uuid,
+                bar: new_bar,
+                level: new_level,
+                total_xp: new_total,
+            });
+        }
+
         fn get_player_absorption(&self, uuid: Uuid) -> f32 {
             self.absorption.read().get(&uuid).copied().unwrap_or(0.0)
         }
@@ -2996,6 +3063,32 @@ pub mod testing {
                 .collect();
             let title = self.language().tr("箱子", "Chest");
             self.open_chest_gui(player_uuid, 98, ChatComponent::text(title), 3, items)
+        }
+
+        fn set_world_chest_contents(&self, world: &str, pos: BlockPos, mut slots: Vec<Slot>) {
+            slots.truncate(CHEST_CONTAINER_SLOTS);
+            slots.resize(CHEST_CONTAINER_SLOTS, None);
+            for slot in &mut slots {
+                if slot.as_ref().is_some_and(ItemStack::is_empty) {
+                    *slot = None;
+                }
+            }
+            self.world_chests
+                .write()
+                .insert((world.to_string(), pos), slots);
+        }
+
+        fn take_world_chest_contents(&self, world: &str, pos: BlockPos) -> Vec<Slot> {
+            self.world_chests
+                .write()
+                .remove(&(world.to_string(), pos))
+                .map(|slots| {
+                    slots
+                        .into_iter()
+                        .filter(|slot| slot.as_ref().is_some_and(|item| !item.is_empty()))
+                        .collect()
+                })
+                .unwrap_or_default()
         }
 
         fn open_ender_chest(&self, player_uuid: Uuid) -> bool {
@@ -3708,6 +3801,7 @@ mod tests {
         assert_eq!(handle.get_fire_ticks(pid), 0);
         handle.send_world_effect("world", 2002, BlockPos::new(1, 64, 2), 16421, false);
         handle.set_experience(pid, 0.5, 12, 120);
+        handle.add_experience(pid, 10);
         handle.set_food_saturation(pid, 5.0);
         handle.set_held_slot(pid, 3);
 
@@ -3721,6 +3815,16 @@ mod tests {
         handle.set_npc_equipment(EntityId(1), 0, Some(ItemStack::new(276, 1, 0)));
         handle.set_npc_flags(EntityId(1), 0x02);
         handle.send_entity_animation("world", EntityId(1), 0);
+
+        // Persistent world chest bulk replace / take defaulted no-ops
+        handle.set_world_chest_contents(
+            "world",
+            BlockPos::new(1, 64, 2),
+            vec![Some(ItemStack::new(264, 1, 0))],
+        );
+        assert!(handle
+            .take_world_chest_contents("world", BlockPos::new(1, 64, 2))
+            .is_empty());
     }
 
     #[test]
@@ -4015,5 +4119,137 @@ mod tests {
         assert!(!mock.player_zero_damage_melee(alice));
         assert!(!mock.player_armor_durability_damage(alice));
         assert_eq!(mock.player_flight(alice), (false, false));
+    }
+
+    #[test]
+    fn mock_server_handle_set_and_take_world_chest_contents() {
+        let mock = MockServerHandle::new();
+        let srv: &dyn ServerHandle = &mock;
+        let pos = BlockPos::new(4, 65, -8);
+
+        // Taking from a missing chest returns empty
+        assert!(srv.take_world_chest_contents("sw_1", pos).is_empty());
+
+        // Short slice (< 27) is padded to 27 slots and empty ItemStacks are normalized to None
+        let sword = ItemStack::new(276, 1, 0);
+        let gapple = ItemStack::new(322, 2, 0);
+        let empty_stack = ItemStack::new(264, 0, 0);
+        srv.set_world_chest_contents(
+            "sw_1",
+            pos,
+            vec![Some(sword.clone()), None, Some(empty_stack), Some(gapple.clone())],
+        );
+        let stored = mock.world_chest_contents("sw_1", pos);
+        assert_eq!(stored.len(), 27);
+        assert_eq!(stored[0], Some(sword.clone()));
+        assert_eq!(stored[1], None);
+        assert_eq!(stored[2], None);
+        assert_eq!(stored[3], Some(gapple.clone()));
+        assert!(stored[4..].iter().all(Option::is_none));
+
+        // Taking removes the chest and returns only non-empty items in slot order
+        let taken = srv.take_world_chest_contents("sw_1", pos);
+        assert_eq!(taken, vec![Some(sword), Some(gapple)]);
+        assert!(mock.world_chest_contents("sw_1", pos).iter().all(Option::is_none));
+        assert!(srv.take_world_chest_contents("sw_1", pos).is_empty());
+
+        // Oversized slice (> 27) is clamped to 27 slots and replaces existing contents
+        let mut oversized: Vec<Slot> = (0..32)
+            .map(|i| Some(ItemStack::new(265, (i + 1) as i8, 0)))
+            .collect();
+        oversized[1] = None;
+        srv.set_world_chest_contents("sw_1", pos, oversized);
+        let clamped = mock.world_chest_contents("sw_1", pos);
+        assert_eq!(clamped.len(), 27);
+        assert_eq!(clamped[0].as_ref().unwrap().count, 1);
+        assert_eq!(clamped[1], None);
+        assert_eq!(clamped[26].as_ref().unwrap().count, 27);
+
+        let taken_clamped = srv.take_world_chest_contents("sw_1", pos);
+        assert_eq!(taken_clamped.len(), 26);
+        assert_eq!(taken_clamped[0].as_ref().unwrap().count, 1);
+        assert_eq!(taken_clamped[25].as_ref().unwrap().count, 27);
+    }
+
+    #[test]
+    fn mock_server_handle_add_experience_thresholds_and_non_positive_ignored() {
+        let mock = MockServerHandle::new();
+        let srv: &dyn ServerHandle = &mock;
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+
+        // Non-positive points are ignored and do not initialize or record experience.
+        srv.add_experience(alice, 0);
+        srv.add_experience(alice, -5);
+        srv.add_experience(alice, i32::MIN);
+        assert_eq!(mock.player_experience(alice), None);
+        assert!(mock.experience_updates().is_empty());
+
+        // Incremental leveling across 0 -> 1 -> 2 (thresholds: 7, 9, 11).
+        srv.add_experience(alice, 3);
+        let (bar, level, total) = mock.player_experience(alice).expect("xp recorded");
+        assert_eq!((level, total), (0, 3));
+        assert!((bar - (3.0 / 7.0)).abs() < 1e-6);
+
+        srv.add_experience(alice, 4); // 7 total -> exact level 1
+        assert_eq!(mock.player_experience(alice), Some((0.0, 1, 7)));
+
+        srv.add_experience(alice, 5); // 5/9 through level 1
+        let (bar, level, total) = mock.player_experience(alice).unwrap();
+        assert_eq!((level, total), (1, 12));
+        assert!((bar - (5.0 / 9.0)).abs() < 1e-6);
+
+        srv.add_experience(alice, 4); // 16 total -> exact level 2
+        assert_eq!(mock.player_experience(alice), Some((0.0, 2, 16)));
+
+        srv.add_experience(alice, 6); // 6/11 through level 2
+        let (bar, level, total) = mock.player_experience(alice).unwrap();
+        assert_eq!((level, total), (2, 22));
+        assert!((bar - (6.0 / 11.0)).abs() < 1e-6);
+
+        // Non-positive grants after XP exists are still ignored.
+        let count_before = mock.experience_updates().len();
+        assert_eq!(count_before, 5);
+        srv.add_experience(alice, 0);
+        srv.add_experience(alice, -10);
+        assert_eq!(mock.experience_updates().len(), count_before);
+        assert_eq!(mock.player_experience(alice).map(|(_, l, t)| (l, t)), Some((2, 22)));
+
+        // RecordedExperience entries match the final update.
+        let last = mock.experience_updates().pop().unwrap();
+        assert_eq!(last.uuid, alice);
+        assert_eq!(last.level, 2);
+        assert_eq!(last.total_xp, 22);
+        assert!((last.bar - (6.0 / 11.0)).abs() < 1e-6);
+
+        // Multi-level single grant across 0 -> 2 with remainder (7 + 9 + 2 = 18).
+        srv.add_experience(bob, 18);
+        let (bar, level, total) = mock.player_experience(bob).unwrap();
+        assert_eq!((level, total), (2, 18));
+        assert!((bar - (2.0 / 11.0)).abs() < 1e-6);
+
+        // Reset via set_experience and verify all three vanilla threshold tiers:
+        // < 16: 2L + 7 (sum 0..16 = 352)
+        // 16..=30: 5L - 38 (L=16 -> 42, sum 0..30 = 1395, L=30 -> 112)
+        // >= 31: 9L - 158 (L=31 -> 121, L=32 -> 130)
+        srv.set_experience(bob, 0.0, 0, 0);
+        srv.add_experience(bob, 352);
+        assert_eq!(mock.player_experience(bob), Some((0.0, 16, 352)));
+        srv.add_experience(bob, 42);
+        assert_eq!(mock.player_experience(bob), Some((0.0, 17, 394)));
+        srv.add_experience(bob, 1001);
+        assert_eq!(mock.player_experience(bob), Some((0.0, 30, 1395)));
+        srv.add_experience(bob, 112);
+        assert_eq!(mock.player_experience(bob), Some((0.0, 31, 1507)));
+        srv.add_experience(bob, 121);
+        assert_eq!(mock.player_experience(bob), Some((0.0, 32, 1628)));
+        srv.add_experience(bob, 65); // 65 / 130 = 0.5 at level 32
+        assert_eq!(mock.player_experience(bob), Some((0.5, 32, 1693)));
+
+        // Rounding stability on cap = 25 (level 9), where 1.0_f32 / 25.0_f32 rounds down.
+        srv.set_experience(bob, 0.0, 9, 135);
+        srv.add_experience(bob, 1);
+        srv.add_experience(bob, 24);
+        assert_eq!(mock.player_experience(bob), Some((0.0, 10, 160)));
     }
 }

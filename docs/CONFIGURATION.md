@@ -14,7 +14,7 @@ Copy [server.toml.example](../server.toml.example) (Simplified Chinese default) 
 | :--- | :--- | :--- | :--- |
 | `language` | `ServerLanguage` | `"zh"` | Server UI, commands, BedWars/lobby/addon text, anticheat alerts, and log language (`"zh"` or `"en"`; accepts aliases `zh-CN`/`zh_CN`/`cn`/`chinese` and `en-US`/`en_US`/`english`). Overridable with `--lang <zh\|en>`. |
 
-When `language = "en"` (or `--lang en`), the CLI automatically replaces an untouched default Chinese MOTD with `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"` and automatically selects the `.en.toml` bilingual configs when left at their default paths: [config/lobby.en.toml](../config/lobby.en.toml), [config/duels.en.toml](../config/duels.en.toml), [config/moderation.en.toml](../config/moderation.en.toml), [config/social.en.toml](../config/social.en.toml), and [config/replay.en.toml](../config/replay.en.toml).
+When `language = "en"` (or `--lang en`), the CLI automatically replaces an untouched default Chinese MOTD with `"§a§la05777MC §7| §fMulti-Version BedWars Server §e(1.8.9 - 26.4.1+)"` and automatically selects the `.en.toml` bilingual configs when left at their default paths: [config/lobby.en.toml](../config/lobby.en.toml), [config/duels.en.toml](../config/duels.en.toml), [config/skywars.en.toml](../config/skywars.en.toml), [config/moderation.en.toml](../config/moderation.en.toml), [config/social.en.toml](../config/social.en.toml), and [config/replay.en.toml](../config/replay.en.toml).
 
 ### 1.1 `[network]` (`NetworkConfig`)
 
@@ -122,21 +122,22 @@ Default per-check thresholds under `[anticheat.checks.<name>]` (`AnticheatCheckC
 
 ### 2.1 `config/lobby.toml` and `config/lobby.en.toml` (`a05777mc-lobby`)
 
-[config/lobby.toml](../config/lobby.toml) (`zh`) and [config/lobby.en.toml](../config/lobby.en.toml) (`en`, auto-selected when `language = "en"` and `--lobby-config` is left at its default) configure the 3-tier lobby architecture (`LobbyConfig`): the Main Lobby (`maps/bw_lobby`), the dedicated BedWars Lobby (`maps/bedwars_lobby`), and the dedicated Duels Lobby (`maps/duels_lobby`):
+[config/lobby.toml](../config/lobby.toml) (`zh`) and [config/lobby.en.toml](../config/lobby.en.toml) (`en`, auto-selected when `language = "en"` and `--lobby-config` is left at its default) configure the 4-tier lobby architecture (`LobbyConfig`): the Main Lobby (`maps/bw_lobby`), the dedicated BedWars Lobby (`maps/bedwars_lobby`), the dedicated Duels Lobby (`maps/duels_lobby`), and the dedicated SkyWars Lobby (`maps/skywars_lobby`):
 
 | Field | Default (`zh` / `en`) | Description |
 | :--- | :--- | :--- |
 | `world_name` | `"bw_lobby"` | Main Lobby world name. |
 | `world_dir` | `"maps/bw_lobby"` | Main Lobby `.mca` world directory. |
-| `void_y` | `40.0` | Teleport players back to spawn if they fall below this Y. |
+| `void_y` | `40.0` | Teleport players back to spawn if they fall below this Y (overridden to `60.5` in `[skywars_lobby]`). |
 | `protect_blocks` | `true` | Block edits across lobbies without `a05777mc.lobby.build`. |
 | `disable_pvp` | `true` | Disable player damage inside lobbies. |
 | `scoreboard_title` | `"§6§l主大厅"` / `"§6§lMain Lobby"` | Main Lobby sidebar title (Tab header uses `a05777MC`; sidebar footer ends with `by a05777`). |
 | `scoreboard_footer` | `"§etest.rustmc.dev"` | Footer address shown on sidebar and Tablist. |
 | `[spawn]` | `{ x=0.5, y=65.0, z=0.5, yaw=180.0, pitch=0.0 }` | Main Lobby spawn coordinates and facing. |
-| `[[npcs]]` | 2 Main Lobby gateway NPCs | `goto_bedwars` and `goto_duels` gateway NPCs (each with `id`, `name`, `x/y/z/yaw/pitch`, `action`, `look_at_players`, `skin_name`, `hologram_lines`). |
+| `[[npcs]]` | 3 Main Lobby gateway NPCs | `goto_bedwars`, `goto_duels`, and `goto_skywars` symmetrical gateway NPCs (each with `id`, `name`, `x/y/z/yaw/pitch`, `action`, `look_at_players`, `skin_name`, `hologram_lines`). |
 | `[bedwars_lobby]` | `world_name = "bedwars_lobby"`, `world_dir = "maps/bedwars_lobby"` | Dedicated BedWars Lobby (`enabled`, `spawn`, `scoreboard_title`, and 8 `[[bedwars_lobby.npcs]]`: Solo, Doubles, Quads, Quick Join, Stats, Quick Buy, Rush, Return to Main Lobby). |
 | `[duels_lobby]` | `world_name = "duels_lobby"`, `world_dir = "maps/duels_lobby"` | Dedicated Duels Lobby (`enabled`, `spawn`, `scoreboard_title`, and 10 `[[duels_lobby.npcs]]`: 7 Duels modes, Kit Layout Editor, Match Replays, Return to Main Lobby). |
+| `[skywars_lobby]` | `world_name = "skywars_lobby"`, `world_dir = "maps/skywars_lobby"`, `void_y = 60.5` | Dedicated SkyWars Lobby (`enabled`, `spawn = (0.5, 65.0, 12.5)`, `scoreboard_title`, and 6 `[[skywars_lobby.npcs]]`: Normal Solo, Insane Solo, SkyWars Kits, Perk Manager, Match Replays, Return to Main Lobby). |
 
 ### 2.2 `config/bedwars/bedwars.toml` (`BedwarsGlobalConfig`)
 
@@ -250,7 +251,22 @@ Settings in [config/auth.toml](../config/auth.toml) (`AuthConfig`, 21 fields); a
 
 Settings in [config/duels.toml](../config/duels.toml) (Chinese) and [config/duels.en.toml](../config/duels.en.toml) (auto-selected in `language = "en"` mode when `--duels-config` is left at default). Player wins, losses, streaks, kit layouts, and leaderboard records persist to `data/duels.json`. Configures match timings (`countdown_secs`, `max_match_secs`, `ending_secs`), mode parameters (`classic_fire_duration_secs`, `pearl_cooldown_secs`, `challenge_timeout_secs`, `boxing_hits_to_win`), pooled concurrent arena instances (`warm_instances_per_map`, `max_instances_per_map`, `idle_reap_secs`), the `[lobby_npc]` entry, and the 5 `[[arenas]]` templates (`colosseum`, `courtyard`, `temple`, `oasis`, `glacier`) supporting all 7 modes (`Classic`, `NoDebuff`, `BuildUHC`, `Boxing`, `Bow`, `OP`, `Combo`).
 
-### 2.9 `config/social.toml` & `config/social.en.toml` (`a05777mc-social`)
+### 2.9 `config/skywars.toml` & `config/skywars.en.toml` (`a05777mc-skywars`)
+
+Settings in [config/skywars.toml](../config/skywars.toml) (Chinese) and [config/skywars.en.toml](../config/skywars.en.toml) (auto-selected in `language = "en"` mode when `--skywars-config` is left at default). Player stats, selected kits, and perk toggles persist asynchronously to `data/skywars.json`.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `bool` | `true` | Enable Solo SkyWars (`SoloNormal` & `SoloInsane`). |
+| `min_players` / `max_players` | `usize` | `2` / `12` | Minimum players to start countdown and maximum players per match. |
+| `countdown_seconds` / `fast_countdown_seconds` / `fast_countdown_threshold` | `u64` / `u64` / `usize` | `10` / `5` / `8` | Standard countdown, shortened fast countdown, and player threshold triggering fast countdown. |
+| `refill_1_seconds` / `refill_2_seconds` / `doom_seconds` | `u64` | `180` / `300` / `420` | Timestamps for Chest Refill 1, Chest Refill 2, and Doom phase (seconds). |
+| `max_match_seconds` / `ending_seconds` | `u64` | `600` / `6` | Hard match time limit and post-victory celebration duration (seconds). |
+| `warm_instances_per_map` / `max_instances_per_map` / `idle_reap_seconds` | `usize` / `usize` / `u64` | `1` / `4` / `120` | Pooled concurrent arena instances per map template and idle cleanup interval. |
+| `[perk_unlock_games]` | table | `nourishment = 3`, `arrow_recovery = 5`, `juggernaut = 10`, `blazing_arrows = 20`, `ender_mastery = 30`, `bulldozer = 50` | Completed SkyWars matches required to unlock each classic perk (unlocked perks default OFF until toggled via `/sw perks`). |
+| `[[arenas]]` | array | 4 templates (`aether`, `frostpeak`, `sakura`, `oasis`) | 12 spawn coordinates (`y = 76.0`), 36 `island_chests` (3/island), 6 `mid_chests`, `spectator_spawn`, `void_y = 32.0`, and `bounds` (`[-68..=68], y = 32..=112`). |
+
+### 2.10 `config/social.toml` & `config/social.en.toml` (`a05777mc-social`)
 
 Settings in [config/social.toml](../config/social.toml) (Chinese) and [config/social.en.toml](../config/social.en.toml) (auto-selected in `language = "en"` mode); friends lists persist to `data/social.json`:
 
@@ -270,14 +286,14 @@ Settings in [config/social.toml](../config/social.toml) (Chinese) and [config/so
 | `default_party_duel_mode` | `String` | `"classic"` | Default Duels mode used by `/p duel` when no mode argument is passed. |
 | `party_chat_max_len` | `usize` | `256` | Maximum character length of a `/pc` message. |
 
-### 2.10 `config/replay.toml` & `config/replay.en.toml` (`a05777mc-replay`)
+### 2.11 `config/replay.toml` & `config/replay.en.toml` (`a05777mc-replay`)
 
-Settings in [config/replay.toml](../config/replay.toml) (Chinese) and [config/replay.en.toml](../config/replay.en.toml) (auto-selected in `language = "en"` mode); 20 Hz delta `.rplay.gz` recordings are stored under `data/replays/`:
+Settings in [config/replay.toml](../config/replay.toml) (Chinese) and [config/replay.en.toml](../config/replay.en.toml) (auto-selected in `language = "en"` mode); 20 Hz delta `.rplay.gz` recordings are stored asynchronously under `data/replays/`:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `bool` | `true` | Enable match recording and live NPC replay playback. |
-| `record_duels` / `record_bedwars` | `bool` | `true` / `true` | Toggle automatic recording for Duels and BedWars matches. |
+| `record_duels` / `record_bedwars` / `record_skywars` | `bool` | `true` / `true` / `true` | Toggle automatic recording for Duels, BedWars, and SkyWars (`S-`) matches. |
 | `max_record_ticks` | `u32` | `24000` | Maximum ticks recorded per match (`24000` = 20 minutes). |
 | `max_unlocked_replays` | `usize` | `100` | Retention cap for unlocked replays (locked replays are kept permanently). |
 | `max_age_days` | `u64` | `7` | Auto-prune unlocked replays older than this many days. |
@@ -288,7 +304,7 @@ Settings in [config/replay.toml](../config/replay.toml) (Chinese) and [config/re
 | `actionbar_update_interval_ticks` | `u32` | `5` | Refresh interval for playback ActionBar progress display. |
 | `scoreboard_footer` / `fallback_lobby_world` | `String` | `"§etest.rustmc.dev"` / `"bw_lobby"` | Replay sidebar footer and fallback return lobby world/spawn. |
 
-### 2.11 `config/moderation.toml` & `config/moderation.en.toml` (`a05777mc-moderation`)
+### 2.12 `config/moderation.toml` & `config/moderation.en.toml` (`a05777mc-moderation`)
 
 Settings in [config/moderation.toml](../config/moderation.toml) (Chinese) and [config/moderation.en.toml](../config/moderation.en.toml) (auto-selected in `language = "en"` mode); active mutes, temporary bans, punishment history, and player reports persist to `data/moderation.json`:
 
@@ -305,7 +321,7 @@ Settings in [config/moderation.toml](../config/moderation.toml) (Chinese) and [c
 
 ## 3. CLI Flags
 
-All 39 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
+All 42 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server/src/main.rs](../crates/a05777mc-server/src/main.rs)):
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -328,12 +344,13 @@ All 39 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--no-skins` | `false` | Disable built-in fallback `SkinsPlugin`. |
 | `--no-auth` | `false` | Disable built-in fallback `AuthPlugin`. |
 | `--no-duels` | `false` | Disable built-in fallback `DuelsPlugin`. |
+| `--no-skywars` | `false` | Disable built-in fallback `SkywarsPlugin`. |
 | `--no-moderation` | `false` | Disable built-in fallback `ModerationPlugin`. |
 | `--no-social` | `false` | Disable built-in fallback `SocialPlugin`. |
 | `--no-replay` | `false` | Disable built-in fallback `ReplayPlugin`. |
 | `--bedwars-config <PATH>` | `config/bedwars/bedwars.toml` | BedWars global config path (also locates `config/bedwars/`). |
 | `--bwaddons-config <PATH>` | `config/bwaddons.toml` | `BwAddonsPlugin` config path. |
-| `--lobby-config <PATH>` | `config/lobby.toml` | 3-tier lobby config path (auto-selects `config/lobby.en.toml` in `language = "en"` mode if left at default). |
+| `--lobby-config <PATH>` | `config/lobby.toml` | 4-tier lobby config path (auto-selects `config/lobby.en.toml` in `language = "en"` mode if left at default). |
 | `--killtitle-data <PATH>` | `data/kill_titles.json` | JSON persistence path for `KillTitlePlugin`. |
 | `--owner-announcer-config <PATH>` | `config/owner_announcer.toml` | `OwnerAnnouncerPlugin` config path. |
 | `--skins-config <PATH>` | `config/skins.toml` | `SkinsPlugin` config path. |
@@ -342,6 +359,8 @@ All 39 command-line flags accepted by `a05777mc-server` ([crates/a05777mc-server
 | `--auth-data <PATH>` | `data/auth.json` | JSON account storage path for `AuthPlugin`. |
 | `--duels-config <PATH>` | `config/duels.toml` | `DuelsPlugin` config path (auto-selects `config/duels.en.toml` in `language = "en"` mode if left at default). |
 | `--duels-data <PATH>` | `data/duels.json` | JSON stats, kit layouts, and leaderboard storage path for `DuelsPlugin`. |
+| `--skywars-config <PATH>` | `config/skywars.toml` | `SkywarsPlugin` config path (auto-selects `config/skywars.en.toml` in `language = "en"` mode if left at default). |
+| `--skywars-data <PATH>` | `data/skywars.json` | JSON stats, kit selections, and perk toggles storage path for `SkywarsPlugin`. |
 | `--moderation-config <PATH>` | `config/moderation.toml` | `ModerationPlugin` config path (auto-selects `config/moderation.en.toml` in `language = "en"` mode if left at default). |
 | `--moderation-data <PATH>` | `data/moderation.json` | JSON punishments and reports storage path for `ModerationPlugin`. |
 | `--social-config <PATH>` | `config/social.toml` | `SocialPlugin` config path (auto-selects `config/social.en.toml` in `language = "en"` mode if left at default). |

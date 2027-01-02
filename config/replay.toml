@@ -1,4 +1,4 @@
-# a05777MC 对局回放插件配置（支持决斗 & 起床战争 20 Hz 增量录制与实时 NPC 回放）
+# a05777MC 对局回放插件配置（支持决斗、起床战争与空岛战争 20 Hz 增量录制与实时 NPC 回放）
 # 默认路径：config/replay.toml
 
 enabled = true
@@ -6,6 +6,7 @@ enabled = true
 # 录制开关
 record_duels = true
 record_bedwars = true
+record_skywars = true
 
 # 单局最大录制刻数（20 刻 = 1 秒；默认 24000 刻 = 20 分钟）
 max_record_ticks = 24000

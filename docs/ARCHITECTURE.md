@@ -2,9 +2,9 @@
 
 **English** | [简体中文](zh-CN/ARCHITECTURE.md)
 
-a05777MC is split into 21 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
+a05777MC is split into 22 Cargo crates (`a05777mc-*`) built on Rust and Tokio. All world storage, physics, anticheat checks, and plugin APIs operate against canonical Minecraft 1.8.9 (Protocol 47) structs, while a per-connection `VersionTranslator` handles wire differences for `1.8.9`–`26.4.1+` clients at the socket edge.
 
-## 1. Workspace Structure (21 Crates)
+## 1. Workspace Structure (22 Crates)
 
 ### 1.1 Crate Responsibilities
 
@@ -13,22 +13,23 @@ a05777MC is split into 21 Cargo crates (`a05777mc-*`) built on Rust and Tokio. A
 | `a05777mc-types` | [Cargo.toml](../crates/a05777mc-types/Cargo.toml) | Value types (`BlockPos`, `Location`, `BlockState`, `ItemStack`, `ChatComponent`, `GameProfile`, `NpcSpec`) and `ServerConfig`. |
 | `a05777mc-nbt` | [Cargo.toml](../crates/a05777mc-nbt/Cargo.toml) | Binary NBT reader/writer (Modified UTF-8, Gzip/Zlib, max depth 512) and SNBT formatting. |
 | `a05777mc-protocol` | [Cargo.toml](../crates/a05777mc-protocol/Cargo.toml) | Protocol 47 codecs, framing (`PacketCodec`, `MinecraftStream`), `VersionTranslator`, Configuration phase, Network NBT, and BungeeCord framing. |
-| `a05777mc-world` | [Cargo.toml](../crates/a05777mc-world/Cargo.toml) | Block registry, chunk sections, lighting, `WorldManager`, `ArenaChangeTracker`, `AnvilStorage`, `Schematic`, `map_builder`, 3-tier lobby builders, 18 BedWars generators, and 5 Duels arena generators. |
-| `a05777mc-plugin` | [Cargo.toml](../crates/a05777mc-plugin/Cargo.toml) | Plugin SDK: `Plugin`, `PluginManager`, `declare_plugin!`, `EventBus`, `ServiceRegistry`, cross-plugin service traits (`AuthApi`, `LobbyApi`, `DuelsApi`, `SocialApi`, `ModerationApi`, `ReplayApi`), commands, `TaskScheduler`, `ServerHandle`, `MockServerHandle`, `BungeeApi`. |
+| `a05777mc-world` | [Cargo.toml](../crates/a05777mc-world/Cargo.toml) | Block registry, chunk sections, lighting, `WorldManager`, `ArenaChangeTracker`, `AnvilStorage`, `Schematic`, `map_builder`, 4-tier lobby builders, 18 BedWars generators, 4 SkyWars generators, and 5 Duels arena generators. |
+| `a05777mc-plugin` | [Cargo.toml](../crates/a05777mc-plugin/Cargo.toml) | Plugin SDK: `Plugin`, `PluginManager`, `declare_plugin!`, `EventBus`, `ServiceRegistry`, cross-plugin service traits (`AuthApi`, `LobbyApi`, `DuelsApi`, `SkywarsApi`, `SocialApi`, `ModerationApi`, `ReplayApi`), commands, `TaskScheduler`, `ServerHandle`, `MockServerHandle`, `BungeeApi`. |
 | `a05777mc-anticheat` | [Cargo.toml](../crates/a05777mc-anticheat/Cargo.toml) | In-process prediction anticheat (`AnticheatEngine`) with 14 check families, 1000 ms AABB history, `BlockLookup`, alerts, and VL escalation. |
-| `a05777mc-server` | [Cargo.toml](../crates/a05777mc-server/Cargo.toml) | Async server core (`ServerBuilder`/`Server`/`RunningServer`), 20 TPS tick loop, `MojangSessionVerifier`, `anticheat_bridge`, virtual entities, and CLI binary. |
+| `a05777mc-server` | [Cargo.toml](../crates/a05777mc-server/Cargo.toml) | Async server core (`ServerBuilder`/`Server`/`RunningServer`), 20 TPS tick loop, `MojangSessionVerifier`, native multi-version workstations (`52`/`53`/`54`), `anticheat_bridge`, virtual entities, and CLI binary. |
 | `a05777mc-example-plugin` | [Cargo.toml](../crates/a05777mc-example-plugin/Cargo.toml) | Dual `rlib` + `cdylib` opt-in example plugin (`ExamplePlugin`) demonstrating events, commands, timers, and `BungeeApi`. |
 | `a05777mc-bedwars-api` | [Cargo.toml](../crates/a05777mc-bedwars-api/Cargo.toml) | Contract crate defining `BedwarsApi`, 17 `Bedwars*Event` structs, 10 extension hooks, and stats/config models. |
 | `a05777mc-bedwars` | [Cargo.toml](../crates/a05777mc-bedwars/Cargo.toml) | Multi-arena BedWars engine (`rlib` + `cdylib`): lazy arena loading, idle tick-skipping, shop, upgrades, traps, tactical items, spectator teleporter, party-aware join/warp, rollback, and stats. |
+| `a05777mc-skywars` | [Cargo.toml](../crates/a05777mc-skywars/Cargo.toml) | Solo SkyWars (`rlib` + `cdylib`): `SoloNormal` & `SoloInsane` across 4 original 12-island arenas, 8 classic free Kits, 6 progression-unlocked Perks, glass cages, tiered chests/refills, ore auto-smelt, soft spectator mode, Replay `S-` integration, and async JSON stats. |
 | `a05777mc-duels` | [Cargo.toml](../crates/a05777mc-duels/Cargo.toml) | 7-mode `1v1`/`2v2` Duels (`rlib` + `cdylib`): `/duel` selector GUI, Kit Layout Editor (`/duel kit`), queues, challenges, spectator teleporter, stats/leaderboards, and 5 scenic `48×48` arenas. |
-| `a05777mc-lobby` | [Cargo.toml](../crates/a05777mc-lobby/Cargo.toml) | 3-tier lobby plugin (`rlib` + `cdylib`): manages `bw_lobby`, `bedwars_lobby`, and `duels_lobby` with NPCs, live holograms, head tracking, protection, Game Selector & Lobby Switcher GUIs, and scoreboards. |
+| `a05777mc-lobby` | [Cargo.toml](../crates/a05777mc-lobby/Cargo.toml) | 4-tier lobby plugin (`rlib` + `cdylib`): manages `bw_lobby`, `bedwars_lobby`, `duels_lobby`, and `skywars_lobby` with 27 NPCs, live holograms, head tracking, protection, Game Selector & Lobby Switcher GUIs, and scoreboards. |
 | `a05777mc-bwaddons` | [Cargo.toml](../crates/a05777mc-bwaddons/Cargo.toml) | BedWars gameplay extensions (`rlib` + `cdylib`): Quick Deposit and Rush Mode. |
 | `a05777mc-killtitle` | [Cargo.toml](../crates/a05777mc-killtitle/Cargo.toml) | Persistent 4-tier kill titles (`rlib` + `cdylib`), chat prefixes, Tablist sorting, and `data/kill_titles.json` storage. |
 | `a05777mc-owner-announcer` | [Cargo.toml](../crates/a05777mc-owner-announcer/Cargo.toml) | Config-driven join banners (`rlib` + `cdylib`) matching UUID first and case-insensitive usernames second. |
 | `a05777mc-skins` | [Cargo.toml](../crates/a05777mc-skins/Cargo.toml) | Offline skin restoration and live `/skin` switcher (`rlib` + `cdylib`) using pure-Rust TLS and disk caching. |
 | `a05777mc-auth` | [Cargo.toml](../crates/a05777mc-auth/Cargo.toml) | Offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown (`rlib` + `cdylib`). |
 | `a05777mc-social` | [Cargo.toml](../crates/a05777mc-social/Cargo.toml) | Friends, private messaging, and Party system (`rlib` + `cdylib`): `/f`, `/p`, `/pc`, `/msg`, `/r`, `/p warp`, `/p duel`, lobby auto-follow, BedWars party grouping, and GUIs. |
-| `a05777mc-replay` | [Cargo.toml](../crates/a05777mc-replay/Cargo.toml) | 20 Hz delta `.rplay.gz` match recording and live NPC playback (`rlib` + `cdylib`) for Duels & BedWars with rewind/speed hotbar, browser GUI, and report auto-locking. |
+| `a05777mc-replay` | [Cargo.toml](../crates/a05777mc-replay/Cargo.toml) | 20 Hz delta `.rplay.gz` match recording (async background storage) and live NPC playback (`rlib` + `cdylib`) for Duels, BedWars & SkyWars (`S-`) with rewind/speed hotbar, browser GUI, and report auto-locking. |
 | `a05777mc-moderation` | [Cargo.toml](../crates/a05777mc-moderation/Cargo.toml) | Staff moderation and player reports (`rlib` + `cdylib`): `/mute`, `/tempban`, `/history`, unified `/unban` sync, `/report` GUI with auto replay lock, and `/reports`. |
 | `a05777mc-integration-tests` | [Cargo.toml](../crates/a05777mc-integration-tests/Cargo.toml) | Real-TCP end-to-end tests using a multi-version `MockMcClient`. |
 
@@ -45,6 +46,7 @@ flowchart TD
     example["a05777mc-example-plugin"]
     bwapi["a05777mc-bedwars-api"]
     bedwars["a05777mc-bedwars"]
+    skywars["a05777mc-skywars"]
     duels["a05777mc-duels"]
     lobby["a05777mc-lobby"]
     bwaddons["a05777mc-bwaddons"]
@@ -73,6 +75,9 @@ flowchart TD
     bedwars --> types
     bedwars --> plugin
     bedwars --> bwapi
+    skywars --> types
+    skywars --> plugin
+    skywars --> bwapi
     duels --> types
     duels --> plugin
     duels --> bwapi
@@ -109,6 +114,7 @@ flowchart TD
     server --> anticheat
     server --> example
     server --> bedwars
+    server --> skywars
     server --> duels
     server --> lobby
     server --> bwaddons
@@ -129,6 +135,7 @@ flowchart TD
     tests -. "dev-dependencies" .-> example
     tests -. "dev-dependencies" .-> bwapi
     tests -. "dev-dependencies" .-> bedwars
+    tests -. "dev-dependencies" .-> skywars
     tests -. "dev-dependencies" .-> duels
     tests -. "dev-dependencies" .-> lobby
     tests -. "dev-dependencies" .-> bwaddons
@@ -179,7 +186,7 @@ flowchart LR
     Client["Minecraft Client (1.8.9 - 26.4.1+ / Proto 47..779+)"] <-->|"target wire format (flattened IDs / 24-section chunks / Network NBT)"| Trans["VersionTranslator + Config Phase"]
     Trans <-->|"canonical Protocol 47 (PlayServerbound / PlayClientbound)"| Core["a05777mc-server Handler & ServerInner"]
     Core <-->|"AABB / BlockLookup / Tick"| AC["a05777mc-anticheat (AnticheatEngine)"]
-    Core <-->|"multi-world / events / services"| Plugins["Plugins (BedWars / Duels / Lobby / Social / Replay / Moderation / Auth / Skins / Addons)"]
+    Core <-->|"multi-world / events / services"| Plugins["Plugins (BedWars / SkyWars / Duels / Lobby / Social / Replay / Moderation / Auth / Skins / Addons)"]
 ```
 
 A client moves through four phases from TCP accept to gameplay:
@@ -214,7 +221,7 @@ Display and minigame entities live in a lightweight virtual entity registry (`en
 
 ### 5.2 Cross-`cdylib` Plugin Buses and Unload Safety
 
-Because Rust has no stable ABI across dynamic libraries, `EventBus` and `ServiceRegistry` resolve cross-DSO types by `(type_name, size, align)` plus an ABI fingerprint rather than `std::any::TypeId`, letting `.so`/`.dylib`/`.dll` plugins share all 27 system events, 17 BedWars events, and cross-plugin service traits (`BedwarsApi`, `AuthApi`, `LobbyApi`, `DuelsApi`, `SocialApi`, `ModerationApi`, `ReplayApi`) with the host. During shutdown, `PluginManager::disable_all` tears down plugins in reverse order, waits on `DrainGate` for in-flight callbacks, destroys plugin objects, and keeps loaded `libloading::Library` handles pinned until process exit (`PINNED_LIBRARIES`) to avoid post-`dlclose` crashes. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety) for the full ABI contract.
+Because Rust has no stable ABI across dynamic libraries, `EventBus` and `ServiceRegistry` resolve cross-DSO types by `(type_name, size, align)` plus an ABI fingerprint rather than `std::any::TypeId`, letting `.so`/`.dylib`/`.dll` plugins share all 27 system events, 17 BedWars events, and cross-plugin service traits (`BedwarsApi`, `AuthApi`, `LobbyApi`, `DuelsApi`, `SkywarsApi`, `SocialApi`, `ModerationApi`, `ReplayApi`) with the host. During shutdown, `PluginManager::disable_all` tears down plugins in reverse order, waits on `DrainGate` for in-flight callbacks, destroys plugin objects, and keeps loaded `libloading::Library` handles pinned until process exit (`PINNED_LIBRARIES`) to avoid post-`dlclose` crashes. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety) for the full ABI contract.
 
 ## 6. Concurrency, Backpressure, and Anvil `.mca` Storage
 

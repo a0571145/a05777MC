@@ -156,11 +156,11 @@ impl ModerationRuntime {
             .store(unix_secs.unwrap_or(0).max(0), Ordering::Relaxed);
     }
 
-    /// Returns `true` if `AuthApi` reports `uuid` as locked (unauthenticated).
+    /// Returns `true` if `AuthApi` reports `uuid` as unauthenticated or locked.
     pub fn is_auth_locked(services: &ServiceRegistry, uuid: Uuid) -> bool {
         services
             .get::<Arc<dyn AuthApi>>()
-            .is_some_and(|auth| auth.is_locked(uuid))
+            .is_some_and(|auth| !auth.is_authenticated(uuid) || auth.is_locked(uuid))
     }
 
     // ---- Event Handlers ----

@@ -63,6 +63,15 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        bw.world_dir = repo.join("maps/bedwars_lobby").display().to_string();
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 

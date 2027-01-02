@@ -16,7 +16,7 @@ use a05777mc_plugin::{
     InventoryCloseEvent, LobbyApi, PermissionProvider, PlayerDamageEvent, PlayerDeathEvent,
     PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerPickupItemEvent,
     PlayerShootBowEvent, ReplayApi, ReplayMatchKind, ReplayParticipantSeed, ServerHandle,
-    ServiceRegistry,
+    ServiceRegistry, SkywarsApi,
 };
 use a05777mc_types::{BlockPos, BlockState, ServerLanguage};
 use chrono::Utc;
@@ -76,11 +76,11 @@ impl ReplayRuntime {
         *self.language.write() = lang;
     }
 
-    /// Returns `true` if `AuthApi` is registered and reports `uuid` is pre-login locked.
+    /// Returns `true` if `AuthApi` is registered and reports `uuid` as unauthenticated or locked.
     pub fn is_auth_locked(services: &ServiceRegistry, uuid: Uuid) -> bool {
         services
             .get::<Arc<dyn AuthApi>>()
-            .is_some_and(|auth| auth.is_locked(uuid))
+            .is_some_and(|auth| !auth.is_authenticated(uuid) || auth.is_locked(uuid))
     }
 
     /// Returns `true` if `uuid` has `a05777mc.replay.staff`, `a05777mc.replay.admin`,
@@ -143,8 +143,8 @@ impl ReplayRuntime {
     }
 
     /// Starts live NPC playback for `viewer`, running all safety guards (`AuthApi`, already watching,
-    /// `BedwarsApi`, `DuelsApi`, active match recording, `LobbyApi` world check, and participant /
-    /// staff authorization).
+    /// `BedwarsApi`, `DuelsApi`, `SkywarsApi`, active match recording, `LobbyApi` world check, and
+    /// participant / staff authorization).
     pub fn start_watching_with_services(
         &self,
         server: &dyn ServerHandle,
@@ -182,6 +182,12 @@ impl ReplayRuntime {
             if svc
                 .get::<Arc<dyn DuelsApi>>()
                 .is_some_and(|duels| duels.is_in_duel_or_queue(viewer))
+            {
+                return Err(i18n::err_in_active_game(lang));
+            }
+            if svc
+                .get::<Arc<dyn SkywarsApi>>()
+                .is_some_and(|sw| sw.is_in_skywars(viewer))
             {
                 return Err(i18n::err_in_active_game(lang));
             }
@@ -488,7 +494,8 @@ impl ReplayRuntime {
         }
     }
 
-    /// Tears down all active playback sessions and persists any locked in-progress recordings on shutdown.
+    /// Tears down all active playback sessions, persists any locked in-progress recordings,
+    /// and drains + joins the background replay writer thread on shutdown.
     pub fn shutdown_all(&self, server: &dyn ServerHandle) {
         self.open_browsers.clear();
         let stored_services = self.services.read().clone();
@@ -499,19 +506,21 @@ impl ReplayRuntime {
         let locked_files = self.recorder.drain_locked_on_shutdown("Server Shutdown");
         let now_unix = Utc::now().timestamp();
         for replay in locked_files {
-            if let Err(err) = self.storage.save_replay_and_prune(
-                &replay,
+            let replay_id = replay.header.replay_id.clone();
+            if let Err(err) = self.storage.save_replay_and_prune_owned(
+                replay,
                 cfg.max_unlocked_replays,
                 cfg.max_age_days,
                 now_unix,
             ) {
                 warn!(
-                    replay_id = %replay.header.replay_id,
+                    replay_id = %replay_id,
                     error = %err,
                     "failed to save locked active replay during shutdown"
                 );
             }
         }
+        self.storage.shutdown_and_flush();
     }
 }
 
@@ -565,8 +574,8 @@ impl ReplayApi for ReplayRuntime {
         let replay_id = replay.header.replay_id.clone();
         let cfg = self.config.read().clone();
         let now_unix = Utc::now().timestamp();
-        match self.storage.save_replay_and_prune(
-            &replay,
+        match self.storage.save_replay_and_prune_owned(
+            replay,
             cfg.max_unlocked_replays,
             cfg.max_age_days,
             now_unix,
@@ -577,7 +586,7 @@ impl ReplayApi for ReplayRuntime {
                     replay_id = %replay_id,
                     arena_world = %arena_world,
                     error = %err,
-                    "failed to persist finished replay archive"
+                    "failed to enqueue finished replay archive for persistence"
                 );
                 None
             }

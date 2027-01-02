@@ -2,8 +2,10 @@
 //! - `bw_lobby`: Main Hub Lobby with 7-NPC Plaza, 11-step parkour, and cathedral hall
 //! - `bedwars_lobby`: Exclusive BedWars Sky Archipelago Citadel Lobby with 8 NPCs & 10-step sky parkour
 //! - `duels_lobby`: Exclusive Duels Grand Martial Colosseum Lobby with 10 NPCs & sunken sparring ring
+//! - `skywars_lobby`: Exclusive SkyWars Cloudtop Sky Archipelago Lobby with 6 NPCs & 10-step sky parkour
 //! - `arenas/<slug>`: All 18 original themed BedWars `.mca` worlds generating 36 arena configs
 //!   across `Solo`, `Doubles`, `Trios`, `Quads`, `4v4`, and `Rush`!
+//! - `skywars/<slug>`: All 4 original 12-Island Solo SkyWars arenas (`aether`, `frostpeak`, `sakura`, `oasis`)
 
 use crate::anvil::{AnvilError, AnvilStorage};
 use crate::block;
@@ -18,9 +20,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Builds and persists all 3 lobbies (`bw_lobby`, `bedwars_lobby`, `duels_lobby`) and all 18
-/// original themed BedWars `.mca` worlds under `maps_root` (writing all 36 arena TOML configs
-/// when `configs_arenas_dir` is `Some`).
+/// Builds and persists all 4 lobbies (`bw_lobby`, `bedwars_lobby`, `duels_lobby`, `skywars_lobby`)
+/// and all 18 original themed BedWars `.mca` worlds under `maps_root` (writing all 36 arena TOML
+/// configs when `configs_arenas_dir` is `Some`).
 pub fn build_all_maps_with_configs(
     maps_root: impl AsRef<Path>,
     configs_arenas_dir: Option<&Path>,
@@ -29,6 +31,7 @@ pub fn build_all_maps_with_configs(
     build_bw_lobby(root.join("bw_lobby"))?;
     build_bedwars_lobby(root.join("bedwars_lobby"))?;
     build_duels_lobby(root.join("duels_lobby"))?;
+    build_skywars_lobby(root.join("skywars_lobby"))?;
     build_all_original_arenas(root.join("arenas"), configs_arenas_dir)
 }
 
@@ -364,6 +367,27 @@ pub fn build_duels_lobby_in_memory() -> World {
     );
     crate::duels_lobby_builder::populate_duels_lobby(&world);
     world.recalculate_all_lighting();
+    world
+}
+
+/// Builds the exclusive SkyWars Cloudtop Sky Archipelago Lobby (`maps/skywars_lobby`) with
+/// spawn Sky Gazebo at `(0.5, 65.0, 12.5)`, 6 unobstructed NPC pedestals, Grand North Sky-Portal
+/// Arch, 4 orbiting mini theme islets, 3 themed alcoves, and 10-step East Wing Sky-Parkour.
+pub fn build_skywars_lobby(out_dir: impl AsRef<Path>) -> Result<(), AnvilError> {
+    let _ = crate::skywars_lobby_builder::build_skywars_lobby_world(out_dir)?;
+    Ok(())
+}
+
+/// Constructs the exact deterministic `skywars_lobby` world in memory (without touching disk).
+pub fn build_skywars_lobby_in_memory() -> World {
+    let world = World::new(
+        "skywars_lobby",
+        Arc::new(EmptyGenerator::new()),
+        None,
+        Difficulty::Peaceful,
+        Dimension::Overworld,
+    );
+    crate::skywars_lobby_builder::populate_skywars_lobby(&world);
     world
 }
 

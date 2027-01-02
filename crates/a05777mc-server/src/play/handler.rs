@@ -5,10 +5,14 @@ use crate::anticheat_bridge::{
     process_violations, process_violations_with_movement, SingleWorldBlockLookup,
 };
 use crate::combat::{self, HurtFrameDecision, MeleeAttackInput};
-use crate::entities::{ActiveFishingBobber, ActiveSplashPotion, ArrowEntry};
+use crate::entities::{
+    ActiveExpBottle, ActiveFishingBobber, ActiveSplashPotion, ActiveThrowable, ArrowEntry,
+    ThrowableKind, ITEM_EXP_BOTTLE,
+};
 use crate::server::{
-    chunks_in_radius, deposit_into_container_slots, ActiveItemUse, ActiveItemUseKind,
-    ConnectedPlayer, OpenContainer, ServerInner, CONTAINER_CHEST_SLOTS,
+    chunks_in_radius, deposit_into_container_slots, send_enchanting_window_properties,
+    ActiveItemUse, ActiveItemUseKind, ConnectedPlayer, OpenContainer, ServerInner,
+    CONTAINER_CHEST_SLOTS, WINDOW_ID_ANVIL, WINDOW_ID_ENCHANTING_TABLE,
 };
 use rand::Rng;
 use a05777mc_nbt::{read_named_tag_with_budget, NbtBudget, NbtCompound, NbtTag};
@@ -518,6 +522,7 @@ pub fn handle_play_packet(
                 *player.gui_window_slots.lock() = None;
                 player.gui_seq.fetch_add(1, Ordering::Release);
                 server.return_cursor_item(player);
+                server.return_player_crafting_grid(player);
                 let mut ev = InventoryCloseEvent {
                     uuid: player.profile.uuid,
                     window_id,
@@ -858,6 +863,7 @@ pub fn handle_play_packet(
                     });
                 }
                 server.set_player_open_container(player, None);
+                server.return_player_crafting_grid(player);
                 *player.gui_window_slots.lock() = None;
                 player.gui_seq.fetch_add(1, Ordering::Release);
                 *player.cursor_item.lock() = None;
@@ -1262,6 +1268,15 @@ pub fn handle_play_packet(
                 .anticheat
                 .on_client_tick_end_at(player.profile.uuid, now_ms);
         }
+        PlayServerbound::EnchantItem {
+            window_id,
+            enchantment,
+        } => {
+            handle_enchant_item(server, player, window_id, enchantment);
+        }
+        PlayServerbound::RenameItem { name } => {
+            handle_rename_item(server, player, &name);
+        }
         PlayServerbound::Spectate { .. } | PlayServerbound::ResourcePackStatus { .. } => {}
     }
 }
@@ -1317,28 +1332,113 @@ fn resync_cancelled_window_click(
     if window_id != 0 {
         let open_opt = player.open_container.lock().clone();
         if let Some(open) = open_opt {
-            let resolved = match open {
+            match open {
                 OpenContainer::WorldChest {
                     window_id: wid,
                     world,
                     pos,
-                } => server
-                    .world_chests
-                    .get(&(world, pos))
-                    .map(|r| (wid, Arc::clone(r.value()))),
+                } => {
+                    if wid == window_id {
+                        if let Some(container_arc) = server
+                            .world_chests
+                            .get(&(world, pos))
+                            .map(|r| Arc::clone(r.value()))
+                        {
+                            let cslots = container_arc.lock().to_vec();
+                            player.send(PlayClientbound::WindowItems {
+                                window_id,
+                                slots: cslots,
+                            });
+                        }
+                    }
+                }
                 OpenContainer::EnderChest {
                     window_id: wid,
                     owner,
                     ..
-                } => Some((wid, server.ender_chest_arc(owner))),
-            };
-            if let Some((expected_wid, container_arc)) = resolved {
-                if expected_wid == window_id {
-                    let cslots = container_arc.lock().to_vec();
-                    player.send(PlayClientbound::WindowItems {
-                        window_id,
-                        slots: cslots,
-                    });
+                } => {
+                    if wid == window_id {
+                        let container_arc = server.ender_chest_arc(owner);
+                        let cslots = container_arc.lock().to_vec();
+                        player.send(PlayClientbound::WindowItems {
+                            window_id,
+                            slots: cslots,
+                        });
+                    }
+                }
+                OpenContainer::CraftingTable {
+                    window_id: wid,
+                    grid,
+                    ..
+                } => {
+                    if wid == window_id {
+                        let mut cslots = Vec::with_capacity(46);
+                        cslots.push(crate::crafting::match_3x3(&grid));
+                        cslots.extend(grid.iter().cloned());
+                        let st = player.state.read();
+                        for inv_idx in 9..45 {
+                            cslots.push(st.inventory.get_slot(inv_idx).clone());
+                        }
+                        drop(st);
+                        player.send(PlayClientbound::WindowItems {
+                            window_id,
+                            slots: cslots,
+                        });
+                    }
+                }
+                OpenContainer::EnchantingTable {
+                    window_id: wid,
+                    item,
+                    lapis,
+                    offers,
+                    ..
+                } => {
+                    if wid == window_id {
+                        let mut cslots = Vec::with_capacity(38);
+                        cslots.push(item);
+                        cslots.push(lapis);
+                        let st = player.state.read();
+                        for inv_idx in 9..45 {
+                            cslots.push(st.inventory.get_slot(inv_idx).clone());
+                        }
+                        drop(st);
+                        player.send(PlayClientbound::WindowItems {
+                            window_id,
+                            slots: cslots,
+                        });
+                        let xp_seed = player.xp_seed.load(Ordering::Relaxed);
+                        send_enchanting_window_properties(player, window_id, xp_seed, &offers);
+                    }
+                }
+                OpenContainer::Anvil {
+                    window_id: wid,
+                    left,
+                    right,
+                    output,
+                    xp_cost,
+                    ..
+                } => {
+                    if wid == window_id {
+                        let mut cslots = Vec::with_capacity(39);
+                        let st = player.state.read();
+                        let wire_out = anvil_wire_output(&output, xp_cost, st.gamemode);
+                        cslots.push(left);
+                        cslots.push(right);
+                        cslots.push(wire_out);
+                        for inv_idx in 9..45 {
+                            cslots.push(st.inventory.get_slot(inv_idx).clone());
+                        }
+                        drop(st);
+                        player.send(PlayClientbound::WindowItems {
+                            window_id,
+                            slots: cslots,
+                        });
+                        player.send(PlayClientbound::WindowProperty {
+                            window_id,
+                            property: 0,
+                            value: xp_cost,
+                        });
+                    }
                 }
             }
         } else {
@@ -3955,6 +4055,12 @@ fn handle_digging(
             server.world_chests.remove(&(world_name.clone(), location));
         } else if previous_state.block_id() == block::ENDER_CHEST {
             server.close_viewers_of_world_chest(&world_name, location);
+        } else if previous_state.block_id() == block::CRAFTING_TABLE {
+            server.close_viewers_of_crafting_table(&world_name, location);
+        } else if previous_state.block_id() == block::ENCHANTING_TABLE {
+            server.close_viewers_of_enchanting_table(&world_name, location);
+        } else if previous_state.block_id() == block::ANVIL {
+            server.close_viewers_of_anvil(&world_name, location);
         }
         server.broadcast_world(
             &world_name,
@@ -4319,6 +4425,180 @@ fn handle_splash_potion_throw(
     server.splash_potions.insert(entity_id, pot);
     server.broadcast_spawn_world_entity(world_name, entity_id, spawn_chunk, &pkts);
     server.play_sound_world(world_name, "random.bow", loc, 0.5, 0.5);
+}
+
+/// Throws a native Snowball (`332`, `SpawnObject kind=61`) or Egg (`344`, `SpawnObject kind=62`)
+/// without arming `using_item`, consuming 1 item in Survival and leaving count intact in Creative.
+fn handle_throwable_use(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    item: &ItemStack,
+    kind: ThrowableKind,
+    gamemode: GameMode,
+) {
+    if gamemode == GameMode::Survival {
+        let consumed = {
+            let mut st = player.state.write();
+            let active_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+            if let Some(mut stack) = st.inventory.get_slot(active_idx).clone() {
+                if !stack.is_empty()
+                    && stack.item_id == item.item_id
+                    && stack.damage == item.damage
+                    && stack.nbt_bytes == item.nbt_bytes
+                {
+                    stack.count -= 1;
+                    let next = if stack.count > 0 { Some(stack) } else { None };
+                    st.inventory.set_slot(active_idx, next.clone());
+                    Some((active_idx, next))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some((active_idx, next_item)) = consumed else {
+            resync_held_slot(player, gamemode);
+            return;
+        };
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: active_idx as i16,
+            item: next_item.clone(),
+        });
+        server.broadcast_world_except(
+            world_name,
+            player.profile.uuid,
+            PlayClientbound::EntityEquipment {
+                entity_id: player.entity_id,
+                slot: 0,
+                item: next_item,
+            },
+        );
+    }
+
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let (eye_x, eye_y, eye_z) = player_eye_pos(player, loc, sneaking);
+    let yaw_rad = f64::from(loc.yaw).to_radians();
+    let pitch_rad = f64::from(loc.pitch).to_radians();
+    let spawn_x = eye_x - yaw_rad.cos() * 0.16;
+    let spawn_y = eye_y - 0.10;
+    let spawn_z = eye_z - yaw_rad.sin() * 0.16;
+    let dx = -yaw_rad.sin() * pitch_rad.cos();
+    let dy = -pitch_rad.sin();
+    let dz = yaw_rad.cos() * pitch_rad.cos();
+    let speed = 1.5_f64;
+
+    let entity_id = server.allocate_entity_id();
+    let throwable = ActiveThrowable {
+        entity_id,
+        kind,
+        shooter_uuid: player.profile.uuid,
+        world_name: world_name.to_string(),
+        x: spawn_x,
+        y: spawn_y,
+        z: spawn_z,
+        vx: dx * speed,
+        vy: dy * speed,
+        vz: dz * speed,
+        ticks_lived: 0,
+    };
+    let spawn_chunk = throwable.location().chunk_pos();
+    let pkts = throwable.spawn_packets();
+    server.throwables.insert(entity_id, throwable);
+    server.broadcast_spawn_world_entity(world_name, entity_id, spawn_chunk, &pkts);
+    let pitch = 0.4_f32 / (rand::thread_rng().gen_range(0.0_f32..1.0_f32) * 0.4_f32 + 0.8_f32);
+    server.play_sound_world(world_name, "random.bow", loc, 0.5, pitch);
+}
+
+/// Throws a native Bottle o' Enchanting (`ITEM_EXP_BOTTLE = 384`, `SpawnObject kind=75`),
+/// consuming 1 bottle in Survival and leaving count intact in Creative.
+fn handle_exp_bottle_throw(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    world_name: &str,
+    item: &ItemStack,
+    gamemode: GameMode,
+) {
+    if gamemode == GameMode::Survival {
+        let consumed = {
+            let mut st = player.state.write();
+            let active_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+            if let Some(mut stack) = st.inventory.get_slot(active_idx).clone() {
+                if !stack.is_empty()
+                    && stack.item_id == item.item_id
+                    && stack.damage == item.damage
+                    && stack.nbt_bytes == item.nbt_bytes
+                {
+                    stack.count -= 1;
+                    let next = if stack.count > 0 { Some(stack) } else { None };
+                    st.inventory.set_slot(active_idx, next.clone());
+                    Some((active_idx, next))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let Some((active_idx, next_item)) = consumed else {
+            resync_held_slot(player, gamemode);
+            return;
+        };
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: active_idx as i16,
+            item: next_item.clone(),
+        });
+        server.broadcast_world_except(
+            world_name,
+            player.profile.uuid,
+            PlayClientbound::EntityEquipment {
+                entity_id: player.entity_id,
+                slot: 0,
+                item: next_item,
+            },
+        );
+    }
+
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let (eye_x, eye_y, eye_z) = player_eye_pos(player, loc, sneaking);
+    let yaw_rad = f64::from(loc.yaw).to_radians();
+    let pitch_rad = f64::from(loc.pitch).to_radians();
+    let spawn_x = eye_x - yaw_rad.cos() * 0.16;
+    let spawn_y = eye_y - 0.10;
+    let spawn_z = eye_z - yaw_rad.sin() * 0.16;
+    let dx = -yaw_rad.sin() * pitch_rad.cos();
+    let dy = -pitch_rad.sin();
+    let dz = yaw_rad.cos() * pitch_rad.cos();
+    let speed = 0.7_f64;
+
+    let entity_id = server.allocate_entity_id();
+    let bottle = ActiveExpBottle {
+        entity_id,
+        owner_uuid: player.profile.uuid,
+        world_name: world_name.to_string(),
+        x: spawn_x,
+        y: spawn_y,
+        z: spawn_z,
+        vx: dx * speed,
+        vy: dy * speed + 0.1,
+        vz: dz * speed,
+        ticks_lived: 0,
+    };
+    let spawn_chunk = bottle.location().chunk_pos();
+    let pkts = bottle.spawn_packets();
+    server.exp_bottles.insert(entity_id, bottle);
+    server.broadcast_spawn_world_entity(world_name, entity_id, spawn_chunk, &pkts);
+    let pitch = 0.4_f32 / (rand::thread_rng().gen_range(0.0_f32..1.0_f32) * 0.4_f32 + 0.8_f32);
+    server.play_sound_world(world_name, "random.bow", loc, 0.5, pitch);
 }
 
 /// Ignites `block::FIRE (51)` in the adjacent `AIR` cell when right-clicking a block face with
@@ -4793,7 +5073,7 @@ fn handle_filled_bucket_use(
         return;
     }
 
-    if !is_replaceable_target(existing_target.block_id()) {
+    if !valid_clicked_support || !is_replaceable_target(existing_target.block_id()) {
         player.send(PlayClientbound::BlockChange {
             location: target_pos,
             block_state: existing_target,
@@ -5638,6 +5918,9 @@ fn handle_block_placement(
     };
     server.events.fire(&mut interact_ev);
     if interact_ev.cancelled {
+        if player.is_dead.load(Ordering::Acquire) || *player.world.read() != world_name {
+            return;
+        }
         if let Some(dir) = face_dir {
             if let Some(w) = server.worlds.get_world(&world_name) {
                 let now_ms = server.anticheat.elapsed_ms();
@@ -5686,6 +5969,31 @@ fn handle_block_placement(
             }
         }
         resync_held_slot(player, gamemode);
+        if let Some(armor_idx) = effective_item
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| armor_slot_for_item(s.item_id))
+        {
+            let (active_idx, active_slot, armor_slot) = {
+                let st = player.state.read();
+                let a_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+                (
+                    a_idx,
+                    st.inventory.get_slot(a_idx).clone(),
+                    st.inventory.get_slot(armor_idx).clone(),
+                )
+            };
+            player.send(PlayClientbound::SetSlot {
+                window_id: 0,
+                slot: active_idx as i16,
+                item: active_slot,
+            });
+            player.send(PlayClientbound::SetSlot {
+                window_id: 0,
+                slot: armor_idx as i16,
+                item: armor_slot,
+            });
+        }
         return;
     }
 
@@ -5694,9 +6002,9 @@ fn handle_block_placement(
     if player.is_dead.load(Ordering::Acquire) || *player.world.read() != world_name {
         return;
     }
-    let (effective_item, gamemode) = {
+    let (effective_item, gamemode, abilities) = {
         let st = player.state.read();
-        (st.inventory.held_item().clone(), st.gamemode)
+        (st.inventory.held_item().clone(), st.gamemode, st.abilities)
     };
     if gamemode == GameMode::Spectator {
         return;
@@ -5708,8 +6016,8 @@ fn handle_block_placement(
     });
 
     let Some(dir) = face_dir else {
-        // Right-clicking air (face = -1): Fishing Rod, Splash Potion, Empty Bucket liquid raycast,
-        // or Bow / Consume / SwordBlock.
+        // Right-clicking air (face = -1): Fishing Rod, Splash Potion, Snowball/Egg, Empty Bucket
+        // liquid raycast, Hotbar Armor equip/swap, or Bow / Consume / SwordBlock.
         if let Some(ref stack) = effective_item {
             if !stack.is_empty() && stack.item_id == 346 {
                 handle_fishing_rod_use(server, player, &world_name);
@@ -5717,6 +6025,31 @@ fn handle_block_placement(
             }
             if combat::is_splash_potion(stack) {
                 handle_splash_potion_throw(server, player, &world_name, stack, gamemode);
+                return;
+            }
+            if let Some(kind) = (!stack.is_empty())
+                .then_some(stack.item_id)
+                .and_then(ThrowableKind::from_item_id)
+            {
+                if matches!(gamemode, GameMode::Survival | GameMode::Creative) {
+                    handle_throwable_use(server, player, &world_name, stack, kind, gamemode);
+                } else {
+                    resync_held_slot(player, gamemode);
+                }
+                return;
+            }
+            if !stack.is_empty() && stack.item_id == ITEM_EXP_BOTTLE {
+                if matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                    && !is_non_creative_soft_spectator(
+                        gamemode,
+                        abilities,
+                        player.invisible.load(Ordering::Relaxed),
+                    )
+                {
+                    handle_exp_bottle_throw(server, player, &world_name, stack, gamemode);
+                } else {
+                    resync_held_slot(player, gamemode);
+                }
                 return;
             }
             if !stack.is_empty() && stack.item_id == 325 {
@@ -5727,6 +6060,20 @@ fn handle_block_placement(
                     gamemode,
                     loc,
                     is_sneaking,
+                );
+                return;
+            }
+            if let Some(armor_idx) = (!stack.is_empty())
+                .then_some(stack.item_id)
+                .and_then(armor_slot_for_item)
+            {
+                handle_hotbar_armor_equip(
+                    server,
+                    player,
+                    &world_name,
+                    gamemode,
+                    abilities,
+                    armor_idx,
                 );
                 return;
             }
@@ -5811,6 +6158,139 @@ fn handle_block_placement(
             }
             return;
         }
+        if block_id == block::CRAFTING_TABLE {
+            if !is_sneaking
+                && matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                && !is_non_creative_soft_spectator(
+                    gamemode,
+                    abilities,
+                    player.invisible.load(Ordering::Relaxed),
+                )
+            {
+                let eye = player_eye_pos(player, loc, is_sneaking);
+                if block_center_dist_sq(eye, location) <= 8.0 * 8.0 {
+                    let _ = server.open_crafting_table(player.profile.uuid, &world_name, location);
+                }
+            }
+            // Also guard against 1-tick sneak-place packet skew when holding a placeable block.
+            if !empty_hand {
+                let adj = location.offset(dir);
+                if (0..256).contains(&adj.y) {
+                    if let Some(existing_adj) = world.get_block_if_loaded_or_empty(adj) {
+                        player.send(PlayClientbound::BlockChange {
+                            location: adj,
+                            block_state: existing_adj,
+                        });
+                        if holds_placeable {
+                            record_cancelled_place_with_tx(
+                                server,
+                                player,
+                                adj,
+                                existing_adj,
+                                server.anticheat.elapsed_ms(),
+                            );
+                        }
+                    } else if holds_placeable {
+                        server.anticheat.on_cancelled_block_place(
+                            player.profile.uuid,
+                            adj,
+                            server.anticheat.elapsed_ms(),
+                        );
+                    }
+                }
+                resync_held_slot(player, gamemode);
+            }
+            return;
+        }
+        if block_id == block::ENCHANTING_TABLE {
+            if !is_sneaking
+                && matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                && !is_non_creative_soft_spectator(
+                    gamemode,
+                    abilities,
+                    player.invisible.load(Ordering::Relaxed),
+                )
+            {
+                let eye = player_eye_pos(player, loc, is_sneaking);
+                if block_center_dist_sq(eye, location) <= 8.0 * 8.0 {
+                    let _ =
+                        server.open_enchanting_table(player.profile.uuid, &world_name, location);
+                }
+            }
+            // Also guard against 1-tick sneak-place packet skew when holding a placeable block.
+            if !empty_hand {
+                let adj = location.offset(dir);
+                if (0..256).contains(&adj.y) {
+                    if let Some(existing_adj) = world.get_block_if_loaded_or_empty(adj) {
+                        player.send(PlayClientbound::BlockChange {
+                            location: adj,
+                            block_state: existing_adj,
+                        });
+                        if holds_placeable {
+                            record_cancelled_place_with_tx(
+                                server,
+                                player,
+                                adj,
+                                existing_adj,
+                                server.anticheat.elapsed_ms(),
+                            );
+                        }
+                    } else if holds_placeable {
+                        server.anticheat.on_cancelled_block_place(
+                            player.profile.uuid,
+                            adj,
+                            server.anticheat.elapsed_ms(),
+                        );
+                    }
+                }
+                resync_held_slot(player, gamemode);
+            }
+            return;
+        }
+        if block_id == block::ANVIL {
+            if !is_sneaking
+                && matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                && !is_non_creative_soft_spectator(
+                    gamemode,
+                    abilities,
+                    player.invisible.load(Ordering::Relaxed),
+                )
+            {
+                let eye = player_eye_pos(player, loc, is_sneaking);
+                if block_center_dist_sq(eye, location) <= 8.0 * 8.0 {
+                    let _ = server.open_anvil(player.profile.uuid, &world_name, location);
+                }
+            }
+            // Also guard against 1-tick sneak-place packet skew when holding a placeable block.
+            if !empty_hand {
+                let adj = location.offset(dir);
+                if (0..256).contains(&adj.y) {
+                    if let Some(existing_adj) = world.get_block_if_loaded_or_empty(adj) {
+                        player.send(PlayClientbound::BlockChange {
+                            location: adj,
+                            block_state: existing_adj,
+                        });
+                        if holds_placeable {
+                            record_cancelled_place_with_tx(
+                                server,
+                                player,
+                                adj,
+                                existing_adj,
+                                server.anticheat.elapsed_ms(),
+                            );
+                        }
+                    } else if holds_placeable {
+                        server.anticheat.on_cancelled_block_place(
+                            player.profile.uuid,
+                            adj,
+                            server.anticheat.elapsed_ms(),
+                        );
+                    }
+                }
+                resync_held_slot(player, gamemode);
+            }
+            return;
+        }
         if is_right_click_interactable_block(block_id) {
             // Vanilla clients locally toggle wooden doors, wooden trapdoors, and fence gates on
             // right-click: revert `location` (plus door partner half) and record cancelled-place
@@ -5858,8 +6338,8 @@ fn handle_block_placement(
         }
     }
 
-    // Handle Fishing Rod (346), Splash Potion (373 with 0x4000), and Flint and Steel (259) on
-    // non-interactable block clicks in Survival, Adventure, and Creative.
+    // Handle Fishing Rod (346), Splash Potion (373 with 0x4000), Snowball (332), Egg (344),
+    // and Flint and Steel (259) on non-interactable block clicks.
     if let Some(ref stack) = effective_item {
         if !stack.is_empty() && stack.item_id == 346 {
             handle_fishing_rod_use(server, player, &world_name);
@@ -5867,6 +6347,31 @@ fn handle_block_placement(
         }
         if combat::is_splash_potion(stack) {
             handle_splash_potion_throw(server, player, &world_name, stack, gamemode);
+            return;
+        }
+        if let Some(kind) = (!stack.is_empty())
+            .then_some(stack.item_id)
+            .and_then(ThrowableKind::from_item_id)
+        {
+            if matches!(gamemode, GameMode::Survival | GameMode::Creative) {
+                handle_throwable_use(server, player, &world_name, stack, kind, gamemode);
+            } else {
+                resync_held_slot(player, gamemode);
+            }
+            return;
+        }
+        if !stack.is_empty() && stack.item_id == ITEM_EXP_BOTTLE {
+            if matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                && !is_non_creative_soft_spectator(
+                    gamemode,
+                    abilities,
+                    player.invisible.load(Ordering::Relaxed),
+                )
+            {
+                handle_exp_bottle_throw(server, player, &world_name, stack, gamemode);
+            } else {
+                resync_held_slot(player, gamemode);
+            }
             return;
         }
         if !stack.is_empty() && stack.item_id == 259 {
@@ -5910,6 +6415,20 @@ fn handle_block_placement(
                 gamemode,
                 loc,
                 is_sneaking,
+            );
+            return;
+        }
+        if let Some(armor_idx) = (!stack.is_empty())
+            .then_some(stack.item_id)
+            .and_then(armor_slot_for_item)
+        {
+            handle_hotbar_armor_equip(
+                server,
+                player,
+                &world_name,
+                gamemode,
+                abilities,
+                armor_idx,
             );
             return;
         }
@@ -6601,24 +7120,174 @@ fn normalize_slot(slot: Slot) -> Slot {
     slot.filter(|s| !s.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_container_click(
+/// Returns `true` for true `Spectator` or non-Creative soft spectators
+/// (`Adventure + allow_flying + invisible`, or non-Creative `abilities.invulnerable`)
+/// while preserving Creative builders/admins.
+#[inline]
+fn is_non_creative_soft_spectator(
+    gamemode: GameMode,
+    abilities: a05777mc_types::PlayerAbilities,
+    invisible: bool,
+) -> bool {
+    gamemode != GameMode::Creative
+        && crate::server::is_soft_spectator(gamemode, abilities, invisible)
+}
+
+/// Maps player inventory armor slot (`5..=8`) to MC 1.8.9 `EntityEquipment` slot (`4..=1`).
+#[inline]
+const fn armor_equipment_slot(armor_idx: usize) -> Option<i16> {
+    match armor_idx {
+        5 => Some(4), // Helmet
+        6 => Some(3), // Chestplate
+        7 => Some(2), // Leggings
+        8 => Some(1), // Boots
+        _ => None,
+    }
+}
+
+/// Handles hotbar right-click armor equip (all versions) and occupied armor swap (`1.19.4+`,
+/// protocol `>= 762`, where vanilla clients locally predict swapping occupied armor on right-click).
+/// Resyncs both `active_idx` and `armor_idx` when blocked (Adventure / soft spectator) or when an
+/// occupied armor slot is right-clicked on legacy `< 762` (e.g. `1.8.9`) so clients never retain
+/// ghost armor.
+fn handle_hotbar_armor_equip(
     server: &Arc<ServerInner>,
     player: &Arc<ConnectedPlayer>,
-    open: &OpenContainer,
+    world_name: &str,
+    gamemode: GameMode,
+    abilities: a05777mc_types::PlayerAbilities,
+    armor_idx: usize,
+) {
+    let blocked = !matches!(gamemode, GameMode::Survival | GameMode::Creative)
+        || is_non_creative_soft_spectator(
+            gamemode,
+            abilities,
+            player.invisible.load(Ordering::Relaxed),
+        );
+    if blocked {
+        let (active_idx, active_slot, armor_slot) = {
+            let st = player.state.read();
+            let a_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+            (
+                a_idx,
+                st.inventory.get_slot(a_idx).clone(),
+                st.inventory.get_slot(armor_idx).clone(),
+            )
+        };
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: active_idx as i16,
+            item: active_slot,
+        });
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: armor_idx as i16,
+            item: armor_slot,
+        });
+        return;
+    }
+
+    let (active_idx, final_active, final_armor, changed) = {
+        let mut st = player.state.write();
+        let active_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+        let held = normalize_slot(st.inventory.get_slot(active_idx).clone());
+        let cur_armor = normalize_slot(st.inventory.get_slot(armor_idx).clone());
+        let still_matches = held
+            .as_ref()
+            .and_then(|h| armor_slot_for_item(h.item_id))
+            == Some(armor_idx);
+        let mut changed = false;
+        if still_matches {
+            if let Some(mut held_stack) = held {
+                if cur_armor.is_none() {
+                    let mut equipped = held_stack.clone();
+                    equipped.count = 1;
+                    st.inventory
+                        .set_slot(armor_idx, normalize_slot(Some(equipped)));
+                    held_stack.count -= 1;
+                    let rem = if held_stack.count > 0 {
+                        Some(held_stack)
+                    } else {
+                        None
+                    };
+                    st.inventory.set_slot(active_idx, normalize_slot(rem));
+                    changed = true;
+                } else if player.protocol_version >= 762 && held_stack.count <= 1 {
+                    st.inventory.set_slot(armor_idx, Some(held_stack));
+                    st.inventory.set_slot(active_idx, cur_armor);
+                    changed = true;
+                }
+            }
+        }
+        (
+            active_idx,
+            st.inventory.get_slot(active_idx).clone(),
+            st.inventory.get_slot(armor_idx).clone(),
+            changed,
+        )
+    };
+
+    player.send(PlayClientbound::SetSlot {
+        window_id: 0,
+        slot: active_idx as i16,
+        item: final_active.clone(),
+    });
+    player.send(PlayClientbound::SetSlot {
+        window_id: 0,
+        slot: armor_idx as i16,
+        item: final_armor.clone(),
+    });
+    if changed {
+        let _ = server.clear_active_item_use(player);
+        server.record_player_equipment_change(player, world_name, 0, final_active);
+        if let Some(eq_slot) = armor_equipment_slot(armor_idx) {
+            server.record_player_equipment_change(player, world_name, eq_slot, final_armor);
+        }
+    }
+}
+
+/// Recomputes player inventory 2×2 crafting output (`slot 0`) from input grid (`slots 1..=4`).
+fn recompute_player_crafting_output(inv: &mut a05777mc_world::PlayerInventory) -> Slot {
+    let grid: [Slot; 4] = [
+        normalize_slot(inv.get_slot(1).clone()),
+        normalize_slot(inv.get_slot(2).clone()),
+        normalize_slot(inv.get_slot(3).clone()),
+        normalize_slot(inv.get_slot(4).clone()),
+    ];
+    let result = crate::crafting::match_2x2(&grid);
+    inv.set_slot(0, result.clone());
+    result
+}
+
+/// Consumes 1 item from each non-empty slot in the player's 2×2 crafting grid (`slots 1..=4`).
+fn consume_player_crafting_grid_once(inv: &mut a05777mc_world::PlayerInventory) {
+    let mut grid: [Slot; 4] = [
+        normalize_slot(inv.get_slot(1).clone()),
+        normalize_slot(inv.get_slot(2).clone()),
+        normalize_slot(inv.get_slot(3).clone()),
+        normalize_slot(inv.get_slot(4).clone()),
+    ];
+    crate::crafting::consume_grid_once(&mut grid);
+    for (idx, slot) in grid.into_iter().enumerate() {
+        inv.set_slot(1 + idx, slot);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_crafting_table_click(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    expected_wid: u8,
+    table_pos: BlockPos,
+    table_world: &str,
     clicked_window_id: u8,
     slot: i16,
     button: i8,
     action_number: i16,
     mode: i8,
+    gamemode: GameMode,
 ) {
-    let expected_wid = match open {
-        OpenContainer::WorldChest { window_id, .. }
-        | OpenContainer::EnderChest { window_id, .. } => *window_id,
-    };
-
-    let gamemode = player.state.read().gamemode;
-    if player.is_dead.load(Ordering::Acquire) || gamemode == GameMode::Spectator {
+    if !matches!(gamemode, GameMode::Survival | GameMode::Creative) {
         server.close_window(player.profile.uuid, expected_wid);
         if player.protocol_version < 755 {
             player.send(PlayClientbound::ConfirmTransaction {
@@ -6641,7 +7310,2721 @@ fn handle_container_click(
         return;
     }
 
+    let Some(w) = server.worlds.get_world(table_world) else {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    };
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let eye = player_eye_pos(player, loc, sneaking);
+    let still_table = w
+        .get_block_if_loaded(table_pos)
+        .is_some_and(|s| s.block_id() == block::CRAFTING_TABLE);
+    if !still_table
+        || *player.world.read() != table_world
+        || block_center_dist_sq(eye, table_pos) > 8.0 * 8.0
+    {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    }
+
+    if clicked_window_id != expected_wid {
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: clicked_window_id as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        return;
+    }
+
+    let world_name = player.world.read().clone();
+    const CRAFTING_WINDOW_SLOTS: usize = 46; // 0=output, 1..=9=grid, 10..=45=inv 9..=44
+    let valid_slot = usize::try_from(slot)
+        .ok()
+        .filter(|&s| s < CRAFTING_WINDOW_SLOTS);
+
+    let snapshot_window_46 = |grid: &[Slot; 9], inv: &a05777mc_world::PlayerInventory| -> (Slot, Vec<Slot>) {
+        let output = crate::crafting::match_3x3(grid);
+        let mut slots = Vec::with_capacity(CRAFTING_WINDOW_SLOTS);
+        slots.push(output.clone());
+        slots.extend(grid.iter().cloned());
+        for inv_idx in 9..45 {
+            slots.push(inv.get_slot(inv_idx).clone());
+        }
+        (output, slots)
+    };
+
+    let unsupported_mode = !matches!(mode, 0 | 1 | 2 | 4 | 6) || (mode == 2 && button == 40);
+    if unsupported_mode {
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        let (window_slots, inv_slots, cursor_now) = {
+            let open_guard = player.open_container.lock();
+            let st = player.state.read();
+            let cursor = player.cursor_item.lock();
+            let wslots = match &*open_guard {
+                Some(OpenContainer::CraftingTable { grid, .. }) => {
+                    Some(snapshot_window_46(grid, &st.inventory).1)
+                }
+                _ => None,
+            };
+            (wslots, st.inventory.slots().to_vec(), cursor.clone())
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        if let Some(cslots) = window_slots {
+            player.send(PlayClientbound::WindowItems {
+                window_id: expected_wid,
+                slots: cslots,
+            });
+        }
+        if mode == 2 && button == 40 {
+            let _ = server.clear_active_item_use(player);
+            if player.protocol_version >= 107 {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 45,
+                    item: None,
+                });
+            }
+        }
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    // Outside-window cursor drop (slot == -999, mode 0, button 0=all / 1=one).
+    if mode == 0 && slot == -999 && (button == 0 || button == 1) {
+        let peek_drop = player.cursor_item.lock().clone().and_then(|stack| {
+            if stack.is_empty() {
+                None
+            } else {
+                let mut drop_stack = stack.clone();
+                if button == 1 && stack.count > 1 {
+                    drop_stack.count = 1;
+                }
+                Some((stack, drop_stack))
+            }
+        });
+        let mut accepted = true;
+        if let Some((orig, drop_stack)) = peek_drop {
+            if !server.can_player_drop_item(player, &world_name) {
+                accepted = false;
+            } else {
+                let mut drop_ev = PlayerDropItemEvent {
+                    uuid: player.profile.uuid,
+                    slot: 0,
+                    item: drop_stack,
+                    cancelled: false,
+                };
+                server.events.fire(&mut drop_ev);
+                if drop_ev.cancelled {
+                    accepted = false;
+                } else {
+                    let actual_drop = {
+                        let mut cursor = player.cursor_item.lock();
+                        if let Some(mut cur) = cursor.clone() {
+                            if cur.item_id == orig.item_id && cur.damage == orig.damage {
+                                let take = drop_ev.item.count.clamp(0, cur.count);
+                                if take > 0 {
+                                    let mut d = drop_ev.item.clone();
+                                    d.count = take;
+                                    cur.count -= take;
+                                    *cursor = if cur.count > 0 { Some(cur) } else { None };
+                                    Some(d)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(d) = actual_drop {
+                        drop_item_from_player(server, player, &world_name, d);
+                    }
+                }
+            }
+        }
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted,
+            });
+        }
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    // Mode 4 (Q / Ctrl-Q drop from hovered slot 1..46; slot 0 virtual output cannot be raw-dropped).
+    if mode == 4 && (button == 0 || button == 1) {
+        let mut accepted = true;
+        let mut held_changed = false;
+        if let Some(slot_idx) = valid_slot.filter(|&s| s >= 1) {
+            let peek = {
+                let open_guard = player.open_container.lock();
+                let st = player.state.read();
+                let cursor_empty = player.cursor_item.lock().is_none();
+                if !cursor_empty {
+                    None
+                } else if let Some(OpenContainer::CraftingTable {
+                    window_id,
+                    pos,
+                    world,
+                    grid,
+                }) = &*open_guard
+                {
+                    if *window_id != expected_wid || *pos != table_pos || world != table_world {
+                        None
+                    } else {
+                        let (ev_slot, maybe_stack) = if (1..=9).contains(&slot_idx) {
+                            (slot_idx, grid[slot_idx - 1].clone())
+                        } else {
+                            let inv_idx = slot_idx - 1;
+                            (inv_idx, st.inventory.get_slot(inv_idx).clone())
+                        };
+                        maybe_stack.and_then(|stack| {
+                            if stack.is_empty() {
+                                None
+                            } else {
+                                let mut dropped = stack.clone();
+                                if button == 0 && stack.count > 1 {
+                                    dropped.count = 1;
+                                }
+                                Some((ev_slot, stack, dropped))
+                            }
+                        })
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((ev_slot, orig, dropped)) = peek {
+                if !server.can_player_drop_item(player, &world_name) {
+                    accepted = false;
+                } else {
+                    let mut drop_ev = PlayerDropItemEvent {
+                        uuid: player.profile.uuid,
+                        slot: ev_slot,
+                        item: dropped,
+                        cancelled: false,
+                    };
+                    server.events.fire(&mut drop_ev);
+                    if drop_ev.cancelled {
+                        accepted = false;
+                    } else {
+                        let actual_drop = {
+                            let mut open_guard = player.open_container.lock();
+                            let mut st = player.state.write();
+                            let old_held = st.inventory.held_item().clone();
+                            if let Some(OpenContainer::CraftingTable {
+                                window_id,
+                                pos,
+                                world,
+                                grid,
+                            }) = &mut *open_guard
+                            {
+                                if *window_id == expected_wid
+                                    && *pos == table_pos
+                                    && world == table_world
+                                {
+                                    let current = if (1..=9).contains(&slot_idx) {
+                                        grid[slot_idx - 1].clone()
+                                    } else {
+                                        st.inventory.get_slot(slot_idx - 1).clone()
+                                    };
+                                    if let Some(mut stack) = current {
+                                        if stack.item_id == orig.item_id
+                                            && stack.damage == orig.damage
+                                        {
+                                            let take = drop_ev.item.count.clamp(0, stack.count);
+                                            if take > 0 {
+                                                let mut d = drop_ev.item.clone();
+                                                d.count = take;
+                                                stack.count -= take;
+                                                let rem = if stack.count > 0 {
+                                                    Some(stack)
+                                                } else {
+                                                    None
+                                                };
+                                                if (1..=9).contains(&slot_idx) {
+                                                    grid[slot_idx - 1] = rem;
+                                                } else {
+                                                    st.inventory.set_slot(slot_idx - 1, rem);
+                                                    if *st.inventory.held_item() != old_held {
+                                                        held_changed = true;
+                                                    }
+                                                }
+                                                Some(d)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(d) = actual_drop {
+                            drop_item_from_player(server, player, &world_name, d);
+                        }
+                    }
+                }
+            }
+        }
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted,
+            });
+        }
+        let (output_and_window, inv_slots, cursor_now, held_update) = {
+            let open_guard = player.open_container.lock();
+            let st = player.state.read();
+            let cursor = player.cursor_item.lock();
+            let out_win = match &*open_guard {
+                Some(OpenContainer::CraftingTable { grid, .. }) => {
+                    Some(snapshot_window_46(grid, &st.inventory))
+                }
+                _ => None,
+            };
+            (
+                out_win,
+                st.inventory.slots().to_vec(),
+                cursor.clone(),
+                held_changed.then(|| st.inventory.held_item().clone()),
+            )
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        if let Some((output_slot, window_slots)) = output_and_window {
+            player.send(PlayClientbound::WindowItems {
+                window_id: expected_wid,
+                slots: window_slots,
+            });
+            player.send(PlayClientbound::SetSlot {
+                window_id: expected_wid as i8,
+                slot: 0,
+                item: output_slot,
+            });
+        }
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        if let Some(held_item) = held_update {
+            let _ = server.clear_active_item_use(player);
+            server.record_player_equipment_change(player, &world_name, 0, held_item);
+        }
+        return;
+    }
+
+    let Some((output_slot, window_slots, inv_slots, cursor_now, held_update)) = ({
+        let mut open_guard = player.open_container.lock();
+        if let Some(OpenContainer::CraftingTable {
+            window_id,
+            pos,
+            world,
+            grid,
+        }) = &mut *open_guard
+        {
+            if *window_id != expected_wid || *pos != table_pos || world != table_world {
+                None
+            } else {
+            let grid: &mut [Slot; 9] = grid.as_mut();
+            let mut st = player.state.write();
+            let mut cursor = player.cursor_item.lock();
+            *cursor = normalize_slot(cursor.take());
+            for g in grid.iter_mut() {
+                *g = normalize_slot(g.take());
+            }
+            let old_held = st.inventory.held_item().clone();
+
+            if mode == 6 && button == 0 {
+                // Double-click gather across 3×3 grid (1..=9) + player inventory (9..45); never output 0.
+                if cursor.is_some() {
+                    let mut combined: Vec<Slot> = Vec::with_capacity(9 + 36);
+                    combined.extend(grid.iter().cloned().map(normalize_slot));
+                    for inv_idx in 9..45 {
+                        combined.push(normalize_slot(st.inventory.get_slot(inv_idx).clone()));
+                    }
+                    gather_double_click_into_cursor(&mut cursor, &mut combined);
+                    for (idx, val) in combined.iter().take(9).enumerate() {
+                        grid[idx] = normalize_slot(val.clone());
+                    }
+                    for (offset, val) in combined.iter().skip(9).enumerate() {
+                        st.inventory.set_slot(9 + offset, normalize_slot(val.clone()));
+                    }
+                }
+            } else if let Some(slot_idx) = valid_slot {
+                if mode == 0 && (button == 0 || button == 1) {
+                    if slot_idx == 0 {
+                        // Output slot: take craft result onto cursor (never place items into output).
+                        if let Some(output) = crate::crafting::match_3x3(grid) {
+                            let took = match &mut *cursor {
+                                None => {
+                                    *cursor = Some(output);
+                                    true
+                                }
+                                Some(cur)
+                                    if cur.can_stack_with(&output)
+                                        && i16::from(cur.count) + i16::from(output.count)
+                                            <= i16::from(cur.max_stack_size()) =>
+                                {
+                                    cur.count += output.count;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if took {
+                                crate::crafting::consume_grid_once(grid);
+                            }
+                        }
+                    } else {
+                        let mut target_slot = normalize_slot(if (1..=9).contains(&slot_idx) {
+                            grid[slot_idx - 1].clone()
+                        } else {
+                            st.inventory.get_slot(slot_idx - 1).clone()
+                        });
+                        if button == 0 {
+                            match (&mut target_slot, &mut *cursor) {
+                                (Some(dst), Some(src))
+                                    if dst.can_stack_with(src)
+                                        && dst.count < dst.max_stack_size() =>
+                                {
+                                    let add = src.count.min(dst.max_stack_size() - dst.count);
+                                    dst.count += add;
+                                    src.count -= add;
+                                    if src.count <= 0 {
+                                        *cursor = None;
+                                    }
+                                }
+                                _ => std::mem::swap(&mut target_slot, &mut *cursor),
+                            }
+                        } else {
+                            match (&mut target_slot, &mut *cursor) {
+                                (Some(dst), None) => {
+                                    let take = (dst.count / 2) + (dst.count % 2);
+                                    let mut picked = dst.clone();
+                                    picked.count = take;
+                                    *cursor = normalize_slot(Some(picked));
+                                    dst.count -= take;
+                                    if dst.count <= 0 {
+                                        target_slot = None;
+                                    }
+                                }
+                                (None, Some(src)) => {
+                                    let mut one = src.clone();
+                                    one.count = 1;
+                                    target_slot = normalize_slot(Some(one));
+                                    src.count -= 1;
+                                    if src.count <= 0 {
+                                        *cursor = None;
+                                    }
+                                }
+                                (Some(dst), Some(src))
+                                    if dst.can_stack_with(src)
+                                        && dst.count < dst.max_stack_size() =>
+                                {
+                                    dst.count += 1;
+                                    src.count -= 1;
+                                    if src.count <= 0 {
+                                        *cursor = None;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        target_slot = normalize_slot(target_slot);
+                        *cursor = normalize_slot(cursor.take());
+                        if (1..=9).contains(&slot_idx) {
+                            grid[slot_idx - 1] = target_slot;
+                        } else {
+                            st.inventory.set_slot(slot_idx - 1, target_slot);
+                        }
+                    }
+                } else if mode == 1 {
+                    if slot_idx == 0 {
+                        // Shift-click output: craft maximum full batches that fit in inventory (9..45).
+                        for _ in 0..64 {
+                            let Some(output) = crate::crafting::match_3x3(grid) else {
+                                break;
+                            };
+                            if st.inventory.give_item_all_or_nothing_slots(output).is_none() {
+                                break;
+                            }
+                            crate::crafting::consume_grid_once(grid);
+                        }
+                    } else if (1..=9).contains(&slot_idx) {
+                        // Shift-click out of 3×3 grid into main inventory (9..36) then hotbar (36..45).
+                        if let Some(item) = normalize_slot(grid[slot_idx - 1].take()) {
+                            let order: Vec<usize> =
+                                (9..HOTBAR_START).chain(HOTBAR_START..45).collect();
+                            let mut inv_slice: Vec<Slot> = order
+                                .iter()
+                                .map(|&i| normalize_slot(st.inventory.get_slot(i).clone()))
+                                .collect();
+                            let rem = deposit_into_container_slots(&mut inv_slice, item);
+                            for (offset, inv_idx) in order.iter().enumerate() {
+                                st.inventory
+                                    .set_slot(*inv_idx, normalize_slot(inv_slice[offset].clone()));
+                            }
+                            if let Err(leftover) = rem {
+                                grid[slot_idx - 1] = normalize_slot(Some(leftover));
+                            }
+                        }
+                    } else {
+                        // Shift-click from player inventory (10..=45) into 3×3 grid (1..=9).
+                        let inv_idx = slot_idx - 1;
+                        if let Some(item) = normalize_slot(st.inventory.get_slot(inv_idx).clone()) {
+                            st.inventory.set_slot(inv_idx, None);
+                            if let Err(leftover) = deposit_into_container_slots(grid, item) {
+                                st.inventory
+                                    .set_slot(inv_idx, normalize_slot(Some(leftover)));
+                            }
+                        }
+                    }
+                } else if mode == 2 && (0..=8).contains(&button) && cursor.is_none() {
+                    let hotbar_idx = HOTBAR_START + button as usize;
+                    if slot_idx == 0 {
+                        // Output slot: only craft into an empty hotbar slot (never place into output).
+                        if normalize_slot(st.inventory.get_slot(hotbar_idx).clone()).is_none() {
+                            if let Some(output) = crate::crafting::match_3x3(grid) {
+                                st.inventory.set_slot(hotbar_idx, Some(output));
+                                crate::crafting::consume_grid_once(grid);
+                            }
+                        }
+                    } else if (1..=9).contains(&slot_idx) {
+                        let hb_item = normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                        let grid_item = normalize_slot(grid[slot_idx - 1].take());
+                        grid[slot_idx - 1] = hb_item;
+                        st.inventory.set_slot(hotbar_idx, grid_item);
+                    } else {
+                        let inv_idx = slot_idx - 1;
+                        if inv_idx != hotbar_idx {
+                            let hb_item = normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                            let inv_item = normalize_slot(st.inventory.get_slot(inv_idx).clone());
+                            st.inventory.set_slot(inv_idx, hb_item);
+                            st.inventory.set_slot(hotbar_idx, inv_item);
+                        }
+                    }
+                }
+            }
+
+            let (output_slot, window_slots) = snapshot_window_46(grid, &st.inventory);
+            let new_held = st.inventory.held_item().clone();
+            let held_update = (new_held != old_held).then_some(new_held);
+            Some((
+                output_slot,
+                window_slots,
+                st.inventory.slots().to_vec(),
+                cursor.clone(),
+                held_update,
+            ))
+            }
+        } else {
+            None
+        }
+    }) else {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    };
+
+    if player.protocol_version < 755 {
+        player.send(PlayClientbound::ConfirmTransaction {
+            window_id: expected_wid as i8,
+            action_number,
+            accepted: true,
+        });
+    }
+    player.send(PlayClientbound::WindowItems {
+        window_id: 0,
+        slots: inv_slots,
+    });
+    player.send(PlayClientbound::WindowItems {
+        window_id: expected_wid,
+        slots: window_slots,
+    });
+    player.send(PlayClientbound::SetSlot {
+        window_id: expected_wid as i8,
+        slot: 0,
+        item: output_slot,
+    });
+    player.send(PlayClientbound::SetSlot {
+        window_id: -1,
+        slot: -1,
+        item: cursor_now,
+    });
+    if let Some(held_item) = held_update {
+        let _ = server.clear_active_item_use(player);
+        server.record_player_equipment_change(player, &world_name, 0, held_item);
+    }
+}
+
+#[inline]
+fn is_lapis_item(item: &ItemStack) -> bool {
+    !item.is_empty()
+        && item.item_id == crate::enchanting::ITEM_LAPIS_ID
+        && item.damage == crate::enchanting::ITEM_LAPIS_DAMAGE
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_enchanting_table_click(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    expected_wid: u8,
+    table_pos: BlockPos,
+    table_world: &str,
+    clicked_window_id: u8,
+    slot: i16,
+    button: i8,
+    action_number: i16,
+    mode: i8,
+    gamemode: GameMode,
+) {
+    if !matches!(gamemode, GameMode::Survival | GameMode::Creative) {
+        server.close_window(player.profile.uuid, expected_wid);
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: clicked_window_id as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        let inv_slots = player.state.read().inventory.slots().to_vec();
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    let Some(w) = server.worlds.get_world(table_world) else {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    };
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let eye = player_eye_pos(player, loc, sneaking);
+    let still_table = w
+        .get_block_if_loaded(table_pos)
+        .is_some_and(|s| s.block_id() == block::ENCHANTING_TABLE);
+    if !still_table
+        || *player.world.read() != table_world
+        || block_center_dist_sq(eye, table_pos) > 8.0 * 8.0
+    {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    }
+
+    if clicked_window_id != expected_wid {
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: clicked_window_id as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        return;
+    }
+
+    let world_name = player.world.read().clone();
+    const ENCHANT_WINDOW_SLOTS: usize = 38; // 0=item, 1=lapis, 2..=37=inv 9..=44
+    let valid_slot = usize::try_from(slot)
+        .ok()
+        .filter(|&s| s < ENCHANT_WINDOW_SLOTS);
+
+    let snapshot_window_38 =
+        |item: &Slot, lapis: &Slot, inv: &a05777mc_world::PlayerInventory| -> Vec<Slot> {
+            let mut slots = Vec::with_capacity(ENCHANT_WINDOW_SLOTS);
+            slots.push(item.clone());
+            slots.push(lapis.clone());
+            for inv_idx in 9..45 {
+                slots.push(inv.get_slot(inv_idx).clone());
+            }
+            slots
+        };
+
+    let unsupported_mode = !matches!(mode, 0 | 1 | 2 | 4 | 6) || (mode == 2 && button == 40);
+    if unsupported_mode {
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        let (window_and_offers, inv_slots, cursor_now) = {
+            let open_guard = player.open_container.lock();
+            let st = player.state.read();
+            let cursor = player.cursor_item.lock();
+            let w_info = match &*open_guard {
+                Some(OpenContainer::EnchantingTable {
+                    item,
+                    lapis,
+                    offers,
+                    ..
+                }) => Some((snapshot_window_38(item, lapis, &st.inventory), offers.clone())),
+                _ => None,
+            };
+            (w_info, st.inventory.slots().to_vec(), cursor.clone())
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        if let Some((cslots, offers)) = window_and_offers {
+            player.send(PlayClientbound::WindowItems {
+                window_id: expected_wid,
+                slots: cslots,
+            });
+            let xp_seed = player.xp_seed.load(Ordering::Relaxed);
+            send_enchanting_window_properties(player, expected_wid, xp_seed, &offers);
+        }
+        if mode == 2 && button == 40 {
+            let _ = server.clear_active_item_use(player);
+            if player.protocol_version >= 107 {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 45,
+                    item: None,
+                });
+            }
+        }
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    // Outside-window cursor drop (slot == -999, mode 0, button 0=all / 1=one).
+    if mode == 0 && slot == -999 && (button == 0 || button == 1) {
+        let peek_drop = player.cursor_item.lock().clone().and_then(|stack| {
+            if stack.is_empty() {
+                None
+            } else {
+                let mut drop_stack = stack.clone();
+                if button == 1 && stack.count > 1 {
+                    drop_stack.count = 1;
+                }
+                Some((stack, drop_stack))
+            }
+        });
+        let mut accepted = true;
+        if let Some((orig, drop_stack)) = peek_drop {
+            if !server.can_player_drop_item(player, &world_name) {
+                accepted = false;
+            } else {
+                let mut drop_ev = PlayerDropItemEvent {
+                    uuid: player.profile.uuid,
+                    slot: 0,
+                    item: drop_stack,
+                    cancelled: false,
+                };
+                server.events.fire(&mut drop_ev);
+                if drop_ev.cancelled {
+                    accepted = false;
+                } else {
+                    let actual_drop = {
+                        let mut cursor = player.cursor_item.lock();
+                        if let Some(mut cur) = cursor.clone() {
+                            if cur.item_id == orig.item_id && cur.damage == orig.damage {
+                                let take = drop_ev.item.count.clamp(0, cur.count);
+                                if take > 0 {
+                                    let mut d = drop_ev.item.clone();
+                                    d.count = take;
+                                    cur.count -= take;
+                                    *cursor = if cur.count > 0 { Some(cur) } else { None };
+                                    Some(d)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(d) = actual_drop {
+                        drop_item_from_player(server, player, &world_name, d);
+                    }
+                }
+            }
+        }
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted,
+            });
+        }
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    // Mode 4 (Q / Ctrl-Q drop from hovered slot 0..38).
+    if mode == 4 && (button == 0 || button == 1) {
+        let mut accepted = true;
+        let mut held_changed = false;
+        let mut item_slot_changed = false;
+        if let Some(slot_idx) = valid_slot {
+            let peek = {
+                let open_guard = player.open_container.lock();
+                let st = player.state.read();
+                let cursor_empty = player.cursor_item.lock().is_none();
+                if !cursor_empty {
+                    None
+                } else if let Some(OpenContainer::EnchantingTable {
+                    window_id,
+                    pos,
+                    world,
+                    item,
+                    lapis,
+                    ..
+                }) = &*open_guard
+                {
+                    if *window_id != expected_wid || *pos != table_pos || world != table_world {
+                        None
+                    } else {
+                        let (ev_slot, maybe_stack) = match slot_idx {
+                            0 => (0, item.clone()),
+                            1 => (1, lapis.clone()),
+                            _ => {
+                                let inv_idx = slot_idx + 7;
+                                (inv_idx, st.inventory.get_slot(inv_idx).clone())
+                            }
+                        };
+                        maybe_stack.and_then(|stack| {
+                            if stack.is_empty() {
+                                None
+                            } else {
+                                let mut dropped = stack.clone();
+                                if button == 0 && stack.count > 1 {
+                                    dropped.count = 1;
+                                }
+                                Some((ev_slot, stack, dropped))
+                            }
+                        })
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((ev_slot, orig, dropped)) = peek {
+                if !server.can_player_drop_item(player, &world_name) {
+                    accepted = false;
+                } else {
+                    let mut drop_ev = PlayerDropItemEvent {
+                        uuid: player.profile.uuid,
+                        slot: ev_slot,
+                        item: dropped,
+                        cancelled: false,
+                    };
+                    server.events.fire(&mut drop_ev);
+                    if drop_ev.cancelled {
+                        accepted = false;
+                    } else {
+                        let shelves = crate::enchanting::count_bookshelves(&w, table_pos);
+                        let xp_seed = player.xp_seed.load(Ordering::Relaxed);
+                        let actual_drop = {
+                            let mut open_guard = player.open_container.lock();
+                            let mut st = player.state.write();
+                            let old_held = st.inventory.held_item().clone();
+                            if let Some(OpenContainer::EnchantingTable {
+                                window_id,
+                                pos,
+                                world,
+                                item,
+                                lapis,
+                                offers,
+                            }) = &mut *open_guard
+                            {
+                                if *window_id == expected_wid
+                                    && *pos == table_pos
+                                    && world == table_world
+                                {
+                                    let current = match slot_idx {
+                                        0 => item.clone(),
+                                        1 => lapis.clone(),
+                                        _ => st.inventory.get_slot(slot_idx + 7).clone(),
+                                    };
+                                    if let Some(mut stack) = current {
+                                        if stack.item_id == orig.item_id
+                                            && stack.damage == orig.damage
+                                        {
+                                            let take = drop_ev.item.count.clamp(0, stack.count);
+                                            if take > 0 {
+                                                let mut d = drop_ev.item.clone();
+                                                d.count = take;
+                                                stack.count -= take;
+                                                let rem = if stack.count > 0 {
+                                                    Some(stack)
+                                                } else {
+                                                    None
+                                                };
+                                                match slot_idx {
+                                                    0 => {
+                                                        *item = rem;
+                                                        *offers =
+                                                            crate::enchanting::compute_offers(
+                                                                item, shelves, xp_seed,
+                                                            );
+                                                        item_slot_changed = true;
+                                                    }
+                                                    1 => {
+                                                        *lapis = rem;
+                                                    }
+                                                    _ => {
+                                                        st.inventory.set_slot(slot_idx + 7, rem);
+                                                        if *st.inventory.held_item() != old_held {
+                                                            held_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                Some(d)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(d) = actual_drop {
+                            drop_item_from_player(server, player, &world_name, d);
+                        }
+                    }
+                }
+            }
+        }
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted,
+            });
+        }
+        let (window_and_offers, inv_slots, cursor_now, held_update) = {
+            let open_guard = player.open_container.lock();
+            let st = player.state.read();
+            let cursor = player.cursor_item.lock();
+            let w_info = match &*open_guard {
+                Some(OpenContainer::EnchantingTable {
+                    item,
+                    lapis,
+                    offers,
+                    ..
+                }) => Some((snapshot_window_38(item, lapis, &st.inventory), offers.clone())),
+                _ => None,
+            };
+            (
+                w_info,
+                st.inventory.slots().to_vec(),
+                cursor.clone(),
+                held_changed.then(|| st.inventory.held_item().clone()),
+            )
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        if let Some((window_slots, offers)) = window_and_offers {
+            player.send(PlayClientbound::WindowItems {
+                window_id: expected_wid,
+                slots: window_slots,
+            });
+            if item_slot_changed {
+                let xp_seed = player.xp_seed.load(Ordering::Relaxed);
+                send_enchanting_window_properties(player, expected_wid, xp_seed, &offers);
+            }
+        }
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        if let Some(held_item) = held_update {
+            let _ = server.clear_active_item_use(player);
+            server.record_player_equipment_change(player, &world_name, 0, held_item);
+        }
+        return;
+    }
+
+    let shelves = crate::enchanting::count_bookshelves(&w, table_pos);
+    let xp_seed = player.xp_seed.load(Ordering::Relaxed);
+
+    struct EnchantClickResult {
+        accepted: bool,
+        offers_updated: bool,
+        offers: [Option<crate::enchanting::EnchantOffer>; 3],
+        window_slots: Vec<Slot>,
+        inv_slots: Vec<Slot>,
+        cursor_now: Slot,
+        held_update: Option<Slot>,
+    }
+
+    let Some(res) = ({
+        let mut open_guard = player.open_container.lock();
+        if let Some(OpenContainer::EnchantingTable {
+            window_id,
+            pos,
+            world,
+            item,
+            lapis,
+            offers,
+        }) = &mut *open_guard
+        {
+            if *window_id != expected_wid || *pos != table_pos || world != table_world {
+                None
+            } else {
+                let mut st = player.state.write();
+                let mut cursor = player.cursor_item.lock();
+                *cursor = normalize_slot(cursor.take());
+                *item = normalize_slot(item.take());
+                *lapis = normalize_slot(lapis.take());
+                let old_held = st.inventory.held_item().clone();
+                let item_before = item.clone();
+                let mut accepted = true;
+
+                if mode == 6 && button == 0 {
+                    // Double-click gather into cursor across slot 0, slot 1, and player inventory.
+                    // Respects slot 1 Lapis-only restriction and never increases slot 0/1 counts.
+                    if valid_slot == Some(1) && !cursor.as_ref().is_some_and(is_lapis_item) {
+                        accepted = false;
+                    } else if cursor.is_some() {
+                        let mut combined: Vec<Slot> = Vec::with_capacity(ENCHANT_WINDOW_SLOTS);
+                        combined.push(item.clone());
+                        combined.push(lapis.clone());
+                        for inv_idx in 9..45 {
+                            combined.push(normalize_slot(st.inventory.get_slot(inv_idx).clone()));
+                        }
+                        gather_double_click_into_cursor(&mut cursor, &mut combined);
+                        *item = normalize_slot(combined[0].clone());
+                        *lapis = normalize_slot(combined[1].clone());
+                        for (offset, val) in combined.iter().skip(2).enumerate() {
+                            st.inventory
+                                .set_slot(9 + offset, normalize_slot(val.clone()));
+                        }
+                    }
+                } else if let Some(slot_idx) = valid_slot {
+                    if mode == 0 && (button == 0 || button == 1) {
+                        match slot_idx {
+                            0 => {
+                                // Slot 0 (Enchantable item): strict max stack size 1.
+                                match (item.take(), cursor.take()) {
+                                    (None, None) => {}
+                                    (Some(dst), None) => {
+                                        *cursor = Some(dst);
+                                    }
+                                    (None, Some(mut src)) => {
+                                        let mut one = src.clone();
+                                        one.count = 1;
+                                        *item = normalize_slot(Some(one));
+                                        src.count -= 1;
+                                        *cursor = if src.count > 0 {
+                                            normalize_slot(Some(src))
+                                        } else {
+                                            None
+                                        };
+                                    }
+                                    (Some(dst), Some(src)) => {
+                                        if src.count == 1 {
+                                            *item = Some(src);
+                                            *cursor = Some(dst);
+                                        } else {
+                                            *item = Some(dst);
+                                            *cursor = Some(src);
+                                            accepted = false;
+                                        }
+                                    }
+                                }
+                            }
+                            1 => {
+                                // Slot 1 (Lapis Lazuli): ONLY accepts item_id == 351 && damage == 4.
+                                if button == 0 {
+                                    match (lapis.take(), cursor.take()) {
+                                        (None, None) => {}
+                                        (Some(dst), None) => {
+                                            *cursor = Some(dst);
+                                        }
+                                        (existing, Some(src)) if !is_lapis_item(&src) => {
+                                            *lapis = existing;
+                                            *cursor = Some(src);
+                                            accepted = false;
+                                        }
+                                        (None, Some(src)) => {
+                                            *lapis = Some(src);
+                                        }
+                                        (Some(mut dst), Some(mut src)) => {
+                                            if dst.can_stack_with(&src)
+                                                && dst.count < dst.max_stack_size()
+                                            {
+                                                let add = src
+                                                    .count
+                                                    .min(dst.max_stack_size() - dst.count);
+                                                dst.count += add;
+                                                src.count -= add;
+                                                *lapis = Some(dst);
+                                                *cursor = if src.count > 0 {
+                                                    Some(src)
+                                                } else {
+                                                    None
+                                                };
+                                            } else {
+                                                *lapis = Some(src);
+                                                *cursor = Some(dst);
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    match (lapis.take(), cursor.take()) {
+                                        (None, None) => {}
+                                        (Some(mut dst), None) => {
+                                            let take = (dst.count / 2) + (dst.count % 2);
+                                            let mut picked = dst.clone();
+                                            picked.count = take;
+                                            *cursor = normalize_slot(Some(picked));
+                                            dst.count -= take;
+                                            *lapis = if dst.count > 0 {
+                                                normalize_slot(Some(dst))
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                        (existing, Some(src)) if !is_lapis_item(&src) => {
+                                            *lapis = existing;
+                                            *cursor = Some(src);
+                                            accepted = false;
+                                        }
+                                        (None, Some(mut src)) => {
+                                            let mut one = src.clone();
+                                            one.count = 1;
+                                            *lapis = normalize_slot(Some(one));
+                                            src.count -= 1;
+                                            *cursor = if src.count > 0 {
+                                                normalize_slot(Some(src))
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                        (Some(mut dst), Some(mut src)) => {
+                                            if dst.can_stack_with(&src)
+                                                && dst.count < dst.max_stack_size()
+                                            {
+                                                dst.count += 1;
+                                                src.count -= 1;
+                                            }
+                                            *lapis = normalize_slot(Some(dst));
+                                            *cursor = if src.count > 0 {
+                                                normalize_slot(Some(src))
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Player inventory slots 2..=37 -> inv 9..=44.
+                                let inv_idx = slot_idx + 7;
+                                let mut target_slot =
+                                    normalize_slot(st.inventory.get_slot(inv_idx).clone());
+                                if button == 0 {
+                                    match (&mut target_slot, &mut *cursor) {
+                                        (Some(dst), Some(src))
+                                            if dst.can_stack_with(src)
+                                                && dst.count < dst.max_stack_size() =>
+                                        {
+                                            let add =
+                                                src.count.min(dst.max_stack_size() - dst.count);
+                                            dst.count += add;
+                                            src.count -= add;
+                                            if src.count <= 0 {
+                                                *cursor = None;
+                                            }
+                                        }
+                                        _ => std::mem::swap(&mut target_slot, &mut *cursor),
+                                    }
+                                } else {
+                                    match (&mut target_slot, &mut *cursor) {
+                                        (Some(dst), None) => {
+                                            let take = (dst.count / 2) + (dst.count % 2);
+                                            let mut picked = dst.clone();
+                                            picked.count = take;
+                                            *cursor = normalize_slot(Some(picked));
+                                            dst.count -= take;
+                                            if dst.count <= 0 {
+                                                target_slot = None;
+                                            }
+                                        }
+                                        (None, Some(src)) => {
+                                            let mut one = src.clone();
+                                            one.count = 1;
+                                            target_slot = normalize_slot(Some(one));
+                                            src.count -= 1;
+                                            if src.count <= 0 {
+                                                *cursor = None;
+                                            }
+                                        }
+                                        (Some(dst), Some(src))
+                                            if dst.can_stack_with(src)
+                                                && dst.count < dst.max_stack_size() =>
+                                        {
+                                            dst.count += 1;
+                                            src.count -= 1;
+                                            if src.count <= 0 {
+                                                *cursor = None;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                target_slot = normalize_slot(target_slot);
+                                *cursor = normalize_slot(cursor.take());
+                                st.inventory.set_slot(inv_idx, target_slot);
+                            }
+                        }
+                    } else if mode == 1 {
+                        match slot_idx {
+                            0 => {
+                                // Shift-click slot 0 item back into player inventory (9..45).
+                                if let Some(moving) = normalize_slot(item.take()) {
+                                    let order: Vec<usize> =
+                                        (9..HOTBAR_START).chain(HOTBAR_START..45).collect();
+                                    let mut inv_slice: Vec<Slot> = order
+                                        .iter()
+                                        .map(|&i| normalize_slot(st.inventory.get_slot(i).clone()))
+                                        .collect();
+                                    let rem = deposit_into_container_slots(&mut inv_slice, moving);
+                                    for (offset, inv_idx) in order.iter().enumerate() {
+                                        st.inventory.set_slot(
+                                            *inv_idx,
+                                            normalize_slot(inv_slice[offset].clone()),
+                                        );
+                                    }
+                                    if let Err(leftover) = rem {
+                                        *item = normalize_slot(Some(leftover));
+                                    }
+                                }
+                            }
+                            1 => {
+                                // Shift-click slot 1 lapis back into player inventory (9..45).
+                                if let Some(moving) = normalize_slot(lapis.take()) {
+                                    let order: Vec<usize> =
+                                        (9..HOTBAR_START).chain(HOTBAR_START..45).collect();
+                                    let mut inv_slice: Vec<Slot> = order
+                                        .iter()
+                                        .map(|&i| normalize_slot(st.inventory.get_slot(i).clone()))
+                                        .collect();
+                                    let rem = deposit_into_container_slots(&mut inv_slice, moving);
+                                    for (offset, inv_idx) in order.iter().enumerate() {
+                                        st.inventory.set_slot(
+                                            *inv_idx,
+                                            normalize_slot(inv_slice[offset].clone()),
+                                        );
+                                    }
+                                    if let Err(leftover) = rem {
+                                        *lapis = normalize_slot(Some(leftover));
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Shift-click from player inventory 2..=37:
+                                // - Lapis Lazuli -> slot 1
+                                // - Enchantable item -> slot 0 (max 1) if empty
+                                let inv_idx = slot_idx + 7;
+                                if let Some(mut moving) =
+                                    normalize_slot(st.inventory.get_slot(inv_idx).clone())
+                                {
+                                    if is_lapis_item(&moving) {
+                                        let mut lapis_slice = [lapis.take()];
+                                        let rem =
+                                            deposit_into_container_slots(&mut lapis_slice, moving);
+                                        *lapis = normalize_slot(lapis_slice[0].take());
+                                        match rem {
+                                            Ok(()) => st.inventory.set_slot(inv_idx, None),
+                                            Err(leftover) => st.inventory.set_slot(
+                                                inv_idx,
+                                                normalize_slot(Some(leftover)),
+                                            ),
+                                        }
+                                    } else if item.is_none() {
+                                        let mut single = moving.clone();
+                                        single.count = 1;
+                                        if crate::enchanting::is_enchantable(&Some(single.clone()))
+                                        {
+                                            *item = Some(single);
+                                            moving.count -= 1;
+                                            let rem = if moving.count > 0 {
+                                                normalize_slot(Some(moving))
+                                            } else {
+                                                None
+                                            };
+                                            st.inventory.set_slot(inv_idx, rem);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if mode == 2 && (0..=8).contains(&button) && cursor.is_none() {
+                        let hotbar_idx = HOTBAR_START + button as usize;
+                        match slot_idx {
+                            0 => {
+                                let hb_item =
+                                    normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                                if hb_item.as_ref().is_none_or(|h| h.count == 1) {
+                                    let prev_item = normalize_slot(item.take());
+                                    *item = hb_item;
+                                    st.inventory.set_slot(hotbar_idx, prev_item);
+                                } else {
+                                    accepted = false;
+                                }
+                            }
+                            1 => {
+                                let hb_item =
+                                    normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                                if hb_item.as_ref().is_none_or(is_lapis_item) {
+                                    let prev_lapis = normalize_slot(lapis.take());
+                                    *lapis = hb_item;
+                                    st.inventory.set_slot(hotbar_idx, prev_lapis);
+                                } else {
+                                    accepted = false;
+                                }
+                            }
+                            _ => {
+                                let inv_idx = slot_idx + 7;
+                                if inv_idx != hotbar_idx {
+                                    let hb_item =
+                                        normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                                    let inv_item =
+                                        normalize_slot(st.inventory.get_slot(inv_idx).clone());
+                                    st.inventory.set_slot(inv_idx, hb_item);
+                                    st.inventory.set_slot(hotbar_idx, inv_item);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                *item = normalize_slot(item.take());
+                *lapis = normalize_slot(lapis.take());
+                *cursor = normalize_slot(cursor.take());
+
+                let new_offers = crate::enchanting::compute_offers(item, shelves, xp_seed);
+                let offers_updated = *item != item_before || new_offers != *offers;
+                *offers = new_offers;
+
+                let window_slots = snapshot_window_38(item, lapis, &st.inventory);
+                let new_held = st.inventory.held_item().clone();
+                let held_update = (new_held != old_held).then_some(new_held);
+                Some(EnchantClickResult {
+                    accepted,
+                    offers_updated,
+                    offers: offers.clone(),
+                    window_slots,
+                    inv_slots: st.inventory.slots().to_vec(),
+                    cursor_now: cursor.clone(),
+                    held_update,
+                })
+            }
+        } else {
+            None
+        }
+    }) else {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    };
+
+    if player.protocol_version < 755 {
+        player.send(PlayClientbound::ConfirmTransaction {
+            window_id: expected_wid as i8,
+            action_number,
+            accepted: res.accepted,
+        });
+    }
+    player.send(PlayClientbound::WindowItems {
+        window_id: 0,
+        slots: res.inv_slots,
+    });
+    player.send(PlayClientbound::WindowItems {
+        window_id: expected_wid,
+        slots: res.window_slots,
+    });
+    if res.offers_updated {
+        send_enchanting_window_properties(player, expected_wid, xp_seed, &res.offers);
+    }
+    player.send(PlayClientbound::SetSlot {
+        window_id: -1,
+        slot: -1,
+        item: res.cursor_now,
+    });
+    if let Some(held_item) = res.held_update {
+        let _ = server.clear_active_item_use(player);
+        server.record_player_equipment_change(player, &world_name, 0, held_item);
+    }
+}
+
+/// Processes `PlayServerbound::EnchantItem { window_id, enchantment }` for an open
+/// `OpenContainer::EnchantingTable` (`WINDOW_ID_ENCHANTING_TABLE = 53`).
+fn handle_enchant_item(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    window_id: u8,
+    enchantment: i8,
+) {
+    if window_id != WINDOW_ID_ENCHANTING_TABLE || !(0..=2).contains(&enchantment) {
+        return;
+    }
+    let button = enchantment as usize;
+
+    let (loc, sneaking, gamemode, abilities) = {
+        let st = player.state.read();
+        (st.location, st.sneaking, st.gamemode, st.abilities)
+    };
+    if player.is_dead.load(Ordering::Acquire)
+        || !matches!(gamemode, GameMode::Survival | GameMode::Creative)
+        || is_non_creative_soft_spectator(
+            gamemode,
+            abilities,
+            player.invisible.load(Ordering::Relaxed),
+        )
+    {
+        if player.open_window_id.load(Ordering::Acquire) == WINDOW_ID_ENCHANTING_TABLE {
+            server.close_window(player.profile.uuid, WINDOW_ID_ENCHANTING_TABLE);
+        }
+        return;
+    }
+
+    let table_info = {
+        let open = player.open_container.lock();
+        match &*open {
+            Some(OpenContainer::EnchantingTable {
+                window_id: wid,
+                pos,
+                world,
+                ..
+            }) if *wid == WINDOW_ID_ENCHANTING_TABLE => Some((*pos, world.clone())),
+            _ => None,
+        }
+    };
+    let Some((table_pos, table_world)) = table_info else {
+        return;
+    };
+
+    let eye = player_eye_pos(player, loc, sneaking);
+    let still_valid = *player.world.read() == table_world
+        && server
+            .worlds
+            .get_world(&table_world)
+            .and_then(|w| w.get_block_if_loaded(table_pos))
+            .is_some_and(|s| s.block_id() == block::ENCHANTING_TABLE)
+        && block_center_dist_sq(eye, table_pos) <= 8.0 * 8.0;
+    if !still_valid {
+        server.close_window(player.profile.uuid, WINDOW_ID_ENCHANTING_TABLE);
+        return;
+    }
+
+    let lapis_cost = (button as i8) + 1;
+    let level_cost = (button as i32) + 1;
+
+    let applied = {
+        let mut open = player.open_container.lock();
+        let st = player.state.read();
+        let cur_gm = st.gamemode;
+        let cur_xp_level = st.xp_level;
+        drop(st);
+
+        if !matches!(cur_gm, GameMode::Survival | GameMode::Creative) {
+            None
+        } else if let Some(OpenContainer::EnchantingTable {
+            window_id: wid,
+            pos,
+            world,
+            item,
+            lapis,
+            offers,
+        }) = &mut *open
+        {
+            if *wid != WINDOW_ID_ENCHANTING_TABLE || *pos != table_pos || *world != table_world {
+                None
+            } else {
+                let offer_opt = offers[button].clone();
+                let item_opt = item.as_ref().cloned();
+                match (offer_opt, item_opt) {
+                    (Some(offer), Some(cur_item))
+                        if offer.cost > 0
+                            && !offer.enchants.is_empty()
+                            && !cur_item.is_empty()
+                            && cur_item.count == 1
+                            && cur_item.enchants().is_empty() =>
+                    {
+                        let is_creative = cur_gm == GameMode::Creative;
+                        let has_lapis = is_creative
+                            || lapis
+                                .as_ref()
+                                .is_some_and(|lp| is_lapis_item(lp) && lp.count >= lapis_cost);
+                        let has_xp = is_creative || cur_xp_level >= i32::from(offer.cost);
+                        if !has_lapis || !has_xp {
+                            None
+                        } else {
+                            let enchanted = cur_item.with_merged_enchants(&offer.enchants);
+                            *item = Some(enchanted.clone());
+                            if !is_creative {
+                                if let Some(ref mut lp) = lapis {
+                                    lp.count -= lapis_cost;
+                                    if lp.count <= 0 {
+                                        *lapis = None;
+                                    }
+                                }
+                            }
+                            let rem_lapis = lapis.clone();
+                            *offers = [None, None, None];
+                            Some((enchanted, rem_lapis, is_creative))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        }
+    };
+
+    let Some((enchanted_item, remaining_lapis, is_creative)) = applied else {
+        return;
+    };
+
+    if !is_creative {
+        server.deduct_experience_levels(player.profile.uuid, level_cost);
+    }
+    let new_seed = player.rotate_xp_seed();
+
+    player.send(PlayClientbound::SetSlot {
+        window_id: WINDOW_ID_ENCHANTING_TABLE as i8,
+        slot: 0,
+        item: Some(enchanted_item),
+    });
+    player.send(PlayClientbound::SetSlot {
+        window_id: WINDOW_ID_ENCHANTING_TABLE as i8,
+        slot: 1,
+        item: remaining_lapis,
+    });
+    send_enchanting_window_properties(
+        player,
+        WINDOW_ID_ENCHANTING_TABLE,
+        new_seed,
+        &[None, None, None],
+    );
+    let sound_loc = Location::new(
+        table_pos.x as f64 + 0.5,
+        table_pos.y as f64 + 0.5,
+        table_pos.z as f64 + 0.5,
+        0.0,
+        0.0,
+        false,
+    );
+    server.play_sound_world(&table_world, "random.levelup", sound_loc, 0.75, 1.0);
+}
+
+#[inline]
+fn anvil_wire_output(output: &Slot, xp_cost: i16, gamemode: GameMode) -> Slot {
+    if gamemode != GameMode::Creative && crate::anvil::is_too_expensive(xp_cost) {
+        None
+    } else {
+        output.clone()
+    }
+}
+
+/// Processes `PlayServerbound::RenameItem { name }` for an open
+/// `OpenContainer::Anvil` (`WINDOW_ID_ANVIL = 54`).
+fn handle_rename_item(server: &Arc<ServerInner>, player: &Arc<ConnectedPlayer>, raw_name: &str) {
+    let (loc, sneaking, gamemode, abilities) = {
+        let st = player.state.read();
+        (st.location, st.sneaking, st.gamemode, st.abilities)
+    };
+    if player.is_dead.load(Ordering::Acquire)
+        || !matches!(gamemode, GameMode::Survival | GameMode::Creative)
+        || is_non_creative_soft_spectator(
+            gamemode,
+            abilities,
+            player.invisible.load(Ordering::Relaxed),
+        )
+    {
+        if player.open_window_id.load(Ordering::Acquire) == WINDOW_ID_ANVIL {
+            server.close_window(player.profile.uuid, WINDOW_ID_ANVIL);
+        }
+        return;
+    }
+
+    let anvil_info = {
+        let open = player.open_container.lock();
+        match &*open {
+            Some(OpenContainer::Anvil {
+                window_id: wid,
+                pos,
+                world,
+                ..
+            }) if *wid == WINDOW_ID_ANVIL => Some((*pos, world.clone())),
+            _ => None,
+        }
+    };
+    let Some((anvil_pos, anvil_world)) = anvil_info else {
+        return;
+    };
+
+    let eye = player_eye_pos(player, loc, sneaking);
+    let still_valid = *player.world.read() == anvil_world
+        && server
+            .worlds
+            .get_world(&anvil_world)
+            .and_then(|w| w.get_block_if_loaded(anvil_pos))
+            .is_some_and(|s| s.block_id() == block::ANVIL)
+        && block_center_dist_sq(eye, anvil_pos) <= 8.0 * 8.0;
+    if !still_valid {
+        server.close_window(player.profile.uuid, WINDOW_ID_ANVIL);
+        return;
+    }
+
+    let sanitized = crate::anvil::sanitize_rename(raw_name);
+    let updated = {
+        let mut open = player.open_container.lock();
+        if let Some(OpenContainer::Anvil {
+            window_id: wid,
+            pos,
+            world,
+            left,
+            right,
+            rename_text,
+            output,
+            xp_cost,
+            right_consumed,
+        }) = &mut *open
+        {
+            if *wid != WINDOW_ID_ANVIL || *pos != anvil_pos || *world != anvil_world {
+                None
+            } else {
+                if left.is_none() {
+                    rename_text.clear();
+                } else {
+                    *rename_text = sanitized;
+                }
+                match crate::anvil::compute_anvil_outcome(left, right, rename_text) {
+                    Some(outcome) => {
+                        *output = outcome.result;
+                        *xp_cost = outcome.xp_cost;
+                        *right_consumed = outcome.right_consumed;
+                    }
+                    None => {
+                        *output = None;
+                        *xp_cost = 0;
+                        *right_consumed = 0;
+                    }
+                }
+                let wire_out = anvil_wire_output(output, *xp_cost, gamemode);
+                Some((wire_out, *xp_cost))
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((wire_out, new_cost)) = updated {
+        player.send(PlayClientbound::SetSlot {
+            window_id: WINDOW_ID_ANVIL as i8,
+            slot: 2,
+            item: wire_out,
+        });
+        player.send(PlayClientbound::WindowProperty {
+            window_id: WINDOW_ID_ANVIL,
+            property: 0,
+            value: new_cost,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_anvil_click(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    expected_wid: u8,
+    anvil_pos: BlockPos,
+    anvil_world: &str,
+    clicked_window_id: u8,
+    slot: i16,
+    button: i8,
+    action_number: i16,
+    mode: i8,
+    gamemode: GameMode,
+) {
+    if !matches!(gamemode, GameMode::Survival | GameMode::Creative) {
+        server.close_window(player.profile.uuid, expected_wid);
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: clicked_window_id as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        let inv_slots = player.state.read().inventory.slots().to_vec();
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    let Some(w) = server.worlds.get_world(anvil_world) else {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    };
+    let (loc, sneaking) = {
+        let st = player.state.read();
+        (st.location, st.sneaking)
+    };
+    let eye = player_eye_pos(player, loc, sneaking);
+    let still_anvil = w
+        .get_block_if_loaded(anvil_pos)
+        .is_some_and(|s| s.block_id() == block::ANVIL);
+    if !still_anvil
+        || *player.world.read() != anvil_world
+        || block_center_dist_sq(eye, anvil_pos) > 8.0 * 8.0
+    {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    }
+
+    if clicked_window_id != expected_wid {
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: clicked_window_id as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        return;
+    }
+
+    let world_name = player.world.read().clone();
+    const ANVIL_WINDOW_SLOTS: usize = 39; // 0=left, 1=right, 2=output, 3..=38=inv 9..=44
+    let valid_slot = usize::try_from(slot)
+        .ok()
+        .filter(|&s| s < ANVIL_WINDOW_SLOTS);
+
+    let snapshot_window_39 = |left: &Slot,
+                              right: &Slot,
+                              output: &Slot,
+                              xp_cost: i16,
+                              inv: &a05777mc_world::PlayerInventory|
+     -> (Slot, Vec<Slot>) {
+        let wire_out = anvil_wire_output(output, xp_cost, gamemode);
+        let mut slots = Vec::with_capacity(ANVIL_WINDOW_SLOTS);
+        slots.push(left.clone());
+        slots.push(right.clone());
+        slots.push(wire_out.clone());
+        for inv_idx in 9..45 {
+            slots.push(inv.get_slot(inv_idx).clone());
+        }
+        (wire_out, slots)
+    };
+
+    let unsupported_mode = !matches!(mode, 0 | 1 | 2 | 4 | 6) || (mode == 2 && button == 40);
+    if unsupported_mode {
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        let (window_and_cost, inv_slots, cursor_now) = {
+            let open_guard = player.open_container.lock();
+            let st = player.state.read();
+            let cursor = player.cursor_item.lock();
+            let w_info = match &*open_guard {
+                Some(OpenContainer::Anvil {
+                    left,
+                    right,
+                    output,
+                    xp_cost,
+                    ..
+                }) => {
+                    let (_, cslots) =
+                        snapshot_window_39(left, right, output, *xp_cost, &st.inventory);
+                    Some((cslots, *xp_cost))
+                }
+                _ => None,
+            };
+            (w_info, st.inventory.slots().to_vec(), cursor.clone())
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        if let Some((cslots, xp_cost)) = window_and_cost {
+            player.send(PlayClientbound::WindowItems {
+                window_id: expected_wid,
+                slots: cslots,
+            });
+            player.send(PlayClientbound::WindowProperty {
+                window_id: expected_wid,
+                property: 0,
+                value: xp_cost,
+            });
+        }
+        if mode == 2 && button == 40 {
+            let _ = server.clear_active_item_use(player);
+            if player.protocol_version >= 107 {
+                player.send(PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 45,
+                    item: None,
+                });
+            }
+        }
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    // Outside-window cursor drop (slot == -999, mode 0, button 0=all / 1=one).
+    if mode == 0 && slot == -999 && (button == 0 || button == 1) {
+        let peek_drop = player.cursor_item.lock().clone().and_then(|stack| {
+            if stack.is_empty() {
+                None
+            } else {
+                let mut drop_stack = stack.clone();
+                if button == 1 && stack.count > 1 {
+                    drop_stack.count = 1;
+                }
+                Some((stack, drop_stack))
+            }
+        });
+        let mut accepted = true;
+        if let Some((orig, drop_stack)) = peek_drop {
+            if !server.can_player_drop_item(player, &world_name) {
+                accepted = false;
+            } else {
+                let mut drop_ev = PlayerDropItemEvent {
+                    uuid: player.profile.uuid,
+                    slot: 0,
+                    item: drop_stack,
+                    cancelled: false,
+                };
+                server.events.fire(&mut drop_ev);
+                if drop_ev.cancelled {
+                    accepted = false;
+                } else {
+                    let actual_drop = {
+                        let mut cursor = player.cursor_item.lock();
+                        if let Some(mut cur) = cursor.clone() {
+                            if cur.item_id == orig.item_id && cur.damage == orig.damage {
+                                let take = drop_ev.item.count.clamp(0, cur.count);
+                                if take > 0 {
+                                    let mut d = drop_ev.item.clone();
+                                    d.count = take;
+                                    cur.count -= take;
+                                    *cursor = if cur.count > 0 { Some(cur) } else { None };
+                                    Some(d)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(d) = actual_drop {
+                        drop_item_from_player(server, player, &world_name, d);
+                    }
+                }
+            }
+        }
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted,
+            });
+        }
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    // Mode 4 (Q / Ctrl-Q drop from hovered slot; slot 2 virtual output is strictly rejected!).
+    if mode == 4 && (button == 0 || button == 1) {
+        let mut accepted = true;
+        let mut held_changed = false;
+        let mut inputs_changed = false;
+        if valid_slot == Some(2) {
+            accepted = false;
+        } else if let Some(slot_idx) = valid_slot {
+            let peek = {
+                let open_guard = player.open_container.lock();
+                let st = player.state.read();
+                let cursor_empty = player.cursor_item.lock().is_none();
+                if !cursor_empty {
+                    None
+                } else if let Some(OpenContainer::Anvil {
+                    window_id,
+                    pos,
+                    world,
+                    left,
+                    right,
+                    ..
+                }) = &*open_guard
+                {
+                    if *window_id != expected_wid || *pos != anvil_pos || world != anvil_world {
+                        None
+                    } else {
+                        let (ev_slot, maybe_stack) = match slot_idx {
+                            0 => (0, left.clone()),
+                            1 => (1, right.clone()),
+                            _ => {
+                                let inv_idx = slot_idx + 6;
+                                (inv_idx, st.inventory.get_slot(inv_idx).clone())
+                            }
+                        };
+                        maybe_stack.and_then(|stack| {
+                            if stack.is_empty() {
+                                None
+                            } else {
+                                let mut dropped = stack.clone();
+                                if button == 0 && stack.count > 1 {
+                                    dropped.count = 1;
+                                }
+                                Some((ev_slot, stack, dropped))
+                            }
+                        })
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((ev_slot, orig, dropped)) = peek {
+                if !server.can_player_drop_item(player, &world_name) {
+                    accepted = false;
+                } else {
+                    let mut drop_ev = PlayerDropItemEvent {
+                        uuid: player.profile.uuid,
+                        slot: ev_slot,
+                        item: dropped,
+                        cancelled: false,
+                    };
+                    server.events.fire(&mut drop_ev);
+                    if drop_ev.cancelled {
+                        accepted = false;
+                    } else {
+                        let actual_drop = {
+                            let mut open_guard = player.open_container.lock();
+                            let mut st = player.state.write();
+                            let old_held = st.inventory.held_item().clone();
+                            if let Some(OpenContainer::Anvil {
+                                window_id,
+                                pos,
+                                world,
+                                left,
+                                right,
+                                rename_text,
+                                output,
+                                xp_cost,
+                                right_consumed,
+                            }) = &mut *open_guard
+                            {
+                                if *window_id == expected_wid
+                                    && *pos == anvil_pos
+                                    && world == anvil_world
+                                {
+                                    let current = match slot_idx {
+                                        0 => left.clone(),
+                                        1 => right.clone(),
+                                        _ => st.inventory.get_slot(slot_idx + 6).clone(),
+                                    };
+                                    if let Some(mut stack) = current {
+                                        if stack.item_id == orig.item_id
+                                            && stack.damage == orig.damage
+                                        {
+                                            let take = drop_ev.item.count.clamp(0, stack.count);
+                                            if take > 0 {
+                                                let mut d = drop_ev.item.clone();
+                                                d.count = take;
+                                                stack.count -= take;
+                                                let rem = if stack.count > 0 {
+                                                    Some(stack)
+                                                } else {
+                                                    None
+                                                };
+                                                match slot_idx {
+                                                    0 => {
+                                                        *left = rem;
+                                                        if left.is_none() {
+                                                            rename_text.clear();
+                                                        }
+                                                        inputs_changed = true;
+                                                    }
+                                                    1 => {
+                                                        *right = rem;
+                                                        inputs_changed = true;
+                                                    }
+                                                    _ => {
+                                                        st.inventory.set_slot(slot_idx + 6, rem);
+                                                        if *st.inventory.held_item() != old_held {
+                                                            held_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                if inputs_changed {
+                                                    match crate::anvil::compute_anvil_outcome(
+                                                        left,
+                                                        right,
+                                                        rename_text,
+                                                    ) {
+                                                        Some(outcome) => {
+                                                            *output = outcome.result;
+                                                            *xp_cost = outcome.xp_cost;
+                                                            *right_consumed =
+                                                                outcome.right_consumed;
+                                                        }
+                                                        None => {
+                                                            *output = None;
+                                                            *xp_cost = 0;
+                                                            *right_consumed = 0;
+                                                        }
+                                                    }
+                                                }
+                                                Some(d)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(d) = actual_drop {
+                            drop_item_from_player(server, player, &world_name, d);
+                        }
+                    }
+                }
+            }
+        }
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: expected_wid as i8,
+                action_number,
+                accepted,
+            });
+        }
+        let (window_info, inv_slots, cursor_now, held_update) = {
+            let open_guard = player.open_container.lock();
+            let st = player.state.read();
+            let cursor = player.cursor_item.lock();
+            let w_info = match &*open_guard {
+                Some(OpenContainer::Anvil {
+                    left,
+                    right,
+                    output,
+                    xp_cost,
+                    ..
+                }) => {
+                    let (wire_out, cslots) =
+                        snapshot_window_39(left, right, output, *xp_cost, &st.inventory);
+                    Some((wire_out, cslots, *xp_cost))
+                }
+                _ => None,
+            };
+            (
+                w_info,
+                st.inventory.slots().to_vec(),
+                cursor.clone(),
+                held_changed.then(|| st.inventory.held_item().clone()),
+            )
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        if let Some((wire_out, window_slots, xp_cost)) = window_info {
+            player.send(PlayClientbound::WindowItems {
+                window_id: expected_wid,
+                slots: window_slots,
+            });
+            player.send(PlayClientbound::SetSlot {
+                window_id: expected_wid as i8,
+                slot: 2,
+                item: wire_out,
+            });
+            if inputs_changed || valid_slot == Some(2) {
+                player.send(PlayClientbound::WindowProperty {
+                    window_id: expected_wid,
+                    property: 0,
+                    value: xp_cost,
+                });
+            }
+        }
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        if let Some(held_item) = held_update {
+            let _ = server.clear_active_item_use(player);
+            server.record_player_equipment_change(player, &world_name, 0, held_item);
+        }
+        return;
+    }
+
+    struct AnvilClickResult {
+        accepted: bool,
+        anvil_used: Option<i32>,
+        outcome_changed: bool,
+        left_now: Slot,
+        right_now: Slot,
+        wire_output: Slot,
+        xp_cost: i16,
+        window_slots: Vec<Slot>,
+        inv_slots: Vec<Slot>,
+        cursor_now: Slot,
+        held_update: Option<Slot>,
+    }
+
+    let Some(res) = ({
+        let mut open_guard = player.open_container.lock();
+        if let Some(OpenContainer::Anvil {
+            window_id,
+            pos,
+            world,
+            left,
+            right,
+            rename_text,
+            output,
+            xp_cost,
+            right_consumed,
+        }) = &mut *open_guard
+        {
+            if *window_id != expected_wid || *pos != anvil_pos || world != anvil_world {
+                None
+            } else {
+                let mut st = player.state.write();
+                let mut cursor = player.cursor_item.lock();
+                *cursor = normalize_slot(cursor.take());
+                *left = normalize_slot(left.take());
+                *right = normalize_slot(right.take());
+                let old_held = st.inventory.held_item().clone();
+                let left_before = left.clone();
+                let output_before = output.clone();
+                let cost_before = *xp_cost;
+                let mut accepted = true;
+                let mut anvil_used: Option<i32> = None;
+
+                let consume_anvil_inputs = |left: &mut Slot,
+                                            right: &mut Slot,
+                                            rename_text: &mut String,
+                                            output: &mut Slot,
+                                            xp_cost: &mut i16,
+                                            right_consumed: &mut u8| {
+                    let consumed = *right_consumed;
+                    *left = None;
+                    if consumed > 0 {
+                        if let Some(ref mut r) = right {
+                            let rem = i16::from(r.count) - i16::from(consumed);
+                            if rem > 0 {
+                                r.count = rem as i8;
+                            } else {
+                                *right = None;
+                            }
+                        }
+                    }
+                    rename_text.clear();
+                    *output = None;
+                    *xp_cost = 0;
+                    *right_consumed = 0;
+                };
+
+                if mode == 6 {
+                    // Double-click gather across slot 0, slot 1, and player inventory ONLY (never virtual slot 2!).
+                    if button != 0 || valid_slot == Some(2) {
+                        accepted = false;
+                    } else if cursor.is_some() {
+                        let mut combined: Vec<Slot> = Vec::with_capacity(2 + 36);
+                        combined.push(left.clone());
+                        combined.push(right.clone());
+                        for inv_idx in 9..45 {
+                            combined.push(normalize_slot(st.inventory.get_slot(inv_idx).clone()));
+                        }
+                        gather_double_click_into_cursor(&mut cursor, &mut combined);
+                        *left = normalize_slot(combined[0].clone());
+                        *right = normalize_slot(combined[1].clone());
+                        for (offset, val) in combined.iter().skip(2).enumerate() {
+                            st.inventory
+                                .set_slot(9 + offset, normalize_slot(val.clone()));
+                        }
+                    }
+                } else if let Some(slot_idx) = valid_slot {
+                    if mode == 0 && (button == 0 || button == 1) {
+                        if slot_idx == 2 {
+                            // Virtual output slot: take onto EMPTY cursor only if valid & affordable.
+                            let is_creative = gamemode == GameMode::Creative;
+                            let can_take = cursor.is_none()
+                                && output.as_ref().is_some_and(|o| !o.is_empty())
+                                && (is_creative
+                                    || (*xp_cost > 0
+                                        && !crate::anvil::is_too_expensive(*xp_cost)
+                                        && st.xp_level >= i32::from(*xp_cost)));
+                            if can_take {
+                                let taken = output.take().expect("checked non-empty");
+                                let paid = if is_creative { 0 } else { i32::from(*xp_cost) };
+                                *cursor = Some(taken);
+                                consume_anvil_inputs(
+                                    left,
+                                    right,
+                                    rename_text,
+                                    output,
+                                    xp_cost,
+                                    right_consumed,
+                                );
+                                anvil_used = Some(paid);
+                            } else {
+                                accepted = false;
+                            }
+                        } else {
+                            let mut target_slot = normalize_slot(match slot_idx {
+                                0 => left.clone(),
+                                1 => right.clone(),
+                                _ => st.inventory.get_slot(slot_idx + 6).clone(),
+                            });
+                            if button == 0 {
+                                match (&mut target_slot, &mut *cursor) {
+                                    (Some(dst), Some(src))
+                                        if dst.can_stack_with(src)
+                                            && dst.count < dst.max_stack_size() =>
+                                    {
+                                        let add =
+                                            src.count.min(dst.max_stack_size() - dst.count);
+                                        dst.count += add;
+                                        src.count -= add;
+                                        if src.count <= 0 {
+                                            *cursor = None;
+                                        }
+                                    }
+                                    _ => std::mem::swap(&mut target_slot, &mut *cursor),
+                                }
+                            } else {
+                                match (&mut target_slot, &mut *cursor) {
+                                    (Some(dst), None) => {
+                                        let take = (dst.count / 2) + (dst.count % 2);
+                                        let mut picked = dst.clone();
+                                        picked.count = take;
+                                        *cursor = normalize_slot(Some(picked));
+                                        dst.count -= take;
+                                        if dst.count <= 0 {
+                                            target_slot = None;
+                                        }
+                                    }
+                                    (None, Some(src)) => {
+                                        let mut one = src.clone();
+                                        one.count = 1;
+                                        target_slot = normalize_slot(Some(one));
+                                        src.count -= 1;
+                                        if src.count <= 0 {
+                                            *cursor = None;
+                                        }
+                                    }
+                                    (Some(dst), Some(src))
+                                        if dst.can_stack_with(src)
+                                            && dst.count < dst.max_stack_size() =>
+                                    {
+                                        dst.count += 1;
+                                        src.count -= 1;
+                                        if src.count <= 0 {
+                                            *cursor = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            target_slot = normalize_slot(target_slot);
+                            *cursor = normalize_slot(cursor.take());
+                            match slot_idx {
+                                0 => *left = target_slot,
+                                1 => *right = target_slot,
+                                _ => st.inventory.set_slot(slot_idx + 6, target_slot),
+                            }
+                        }
+                    } else if mode == 1 {
+                        match slot_idx {
+                            2 => {
+                                // Shift-click virtual output into player inventory atomically.
+                                let is_creative = gamemode == GameMode::Creative;
+                                let can_take = output.as_ref().is_some_and(|o| !o.is_empty())
+                                    && (is_creative
+                                        || (*xp_cost > 0
+                                            && !crate::anvil::is_too_expensive(*xp_cost)
+                                            && st.xp_level >= i32::from(*xp_cost)));
+                                if can_take {
+                                    let out_clone = output.as_ref().expect("checked").clone();
+                                    if st
+                                        .inventory
+                                        .give_item_all_or_nothing_slots(out_clone)
+                                        .is_some()
+                                    {
+                                        let paid =
+                                            if is_creative { 0 } else { i32::from(*xp_cost) };
+                                        consume_anvil_inputs(
+                                            left,
+                                            right,
+                                            rename_text,
+                                            output,
+                                            xp_cost,
+                                            right_consumed,
+                                        );
+                                        anvil_used = Some(paid);
+                                    } else {
+                                        accepted = false;
+                                    }
+                                } else {
+                                    accepted = false;
+                                }
+                            }
+                            0 | 1 => {
+                                let src_slot: &mut Slot = if slot_idx == 0 {
+                                    &mut *left
+                                } else {
+                                    &mut *right
+                                };
+                                if let Some(moving) = normalize_slot(src_slot.take()) {
+                                    let order: Vec<usize> =
+                                        (9..HOTBAR_START).chain(HOTBAR_START..45).collect();
+                                    let mut inv_slice: Vec<Slot> = order
+                                        .iter()
+                                        .map(|&i| normalize_slot(st.inventory.get_slot(i).clone()))
+                                        .collect();
+                                    let rem = deposit_into_container_slots(&mut inv_slice, moving);
+                                    for (offset, inv_idx) in order.iter().enumerate() {
+                                        st.inventory.set_slot(
+                                            *inv_idx,
+                                            normalize_slot(inv_slice[offset].clone()),
+                                        );
+                                    }
+                                    if let Err(leftover) = rem {
+                                        *src_slot = normalize_slot(Some(leftover));
+                                    }
+                                }
+                            }
+                            _ => {
+                                // Shift-click from player inv 3..=38: fill slot 0 if empty, else slot 1 if empty/stackable.
+                                let inv_idx = slot_idx + 6;
+                                if let Some(moving) =
+                                    normalize_slot(st.inventory.get_slot(inv_idx).clone())
+                                {
+                                    if left.is_none() {
+                                        *left = Some(moving);
+                                        st.inventory.set_slot(inv_idx, None);
+                                    } else {
+                                        let mut right_slice = [right.take()];
+                                        let rem =
+                                            deposit_into_container_slots(&mut right_slice, moving);
+                                        *right = normalize_slot(right_slice[0].take());
+                                        match rem {
+                                            Ok(()) => st.inventory.set_slot(inv_idx, None),
+                                            Err(leftover) => st.inventory.set_slot(
+                                                inv_idx,
+                                                normalize_slot(Some(leftover)),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if mode == 2 && (0..=8).contains(&button) && cursor.is_none() {
+                        let hotbar_idx = HOTBAR_START + button as usize;
+                        match slot_idx {
+                            2 => {
+                                // Hotbar swap from virtual output into an EMPTY hotbar slot only.
+                                let is_creative = gamemode == GameMode::Creative;
+                                let hb_empty = normalize_slot(
+                                    st.inventory.get_slot(hotbar_idx).clone(),
+                                )
+                                .is_none();
+                                let can_take = hb_empty
+                                    && output.as_ref().is_some_and(|o| !o.is_empty())
+                                    && (is_creative
+                                        || (*xp_cost > 0
+                                            && !crate::anvil::is_too_expensive(*xp_cost)
+                                            && st.xp_level >= i32::from(*xp_cost)));
+                                if can_take {
+                                    let taken = output.take().expect("checked non-empty");
+                                    let paid = if is_creative { 0 } else { i32::from(*xp_cost) };
+                                    st.inventory.set_slot(hotbar_idx, Some(taken));
+                                    consume_anvil_inputs(
+                                        left,
+                                        right,
+                                        rename_text,
+                                        output,
+                                        xp_cost,
+                                        right_consumed,
+                                    );
+                                    anvil_used = Some(paid);
+                                } else {
+                                    accepted = false;
+                                }
+                            }
+                            0 => {
+                                let hb_item =
+                                    normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                                let prev_left = normalize_slot(left.take());
+                                *left = hb_item;
+                                st.inventory.set_slot(hotbar_idx, prev_left);
+                            }
+                            1 => {
+                                let hb_item =
+                                    normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                                let prev_right = normalize_slot(right.take());
+                                *right = hb_item;
+                                st.inventory.set_slot(hotbar_idx, prev_right);
+                            }
+                            _ => {
+                                let inv_idx = slot_idx + 6;
+                                if inv_idx != hotbar_idx {
+                                    let hb_item =
+                                        normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                                    let inv_item =
+                                        normalize_slot(st.inventory.get_slot(inv_idx).clone());
+                                    st.inventory.set_slot(inv_idx, hb_item);
+                                    st.inventory.set_slot(hotbar_idx, inv_item);
+                                }
+                            }
+                        }
+                    } else {
+                        accepted = false;
+                    }
+                } else {
+                    accepted = false;
+                }
+
+                *left = normalize_slot(left.take());
+                *right = normalize_slot(right.take());
+                *cursor = normalize_slot(cursor.take());
+
+                if anvil_used.is_none() {
+                    if *left != left_before {
+                        rename_text.clear();
+                    }
+                    match crate::anvil::compute_anvil_outcome(left, right, rename_text) {
+                        Some(outcome) => {
+                            *output = outcome.result;
+                            *xp_cost = outcome.xp_cost;
+                            *right_consumed = outcome.right_consumed;
+                        }
+                        None => {
+                            *output = None;
+                            *xp_cost = 0;
+                            *right_consumed = 0;
+                        }
+                    }
+                }
+
+                let outcome_changed = *output != output_before || *xp_cost != cost_before;
+                let (wire_output, window_slots) =
+                    snapshot_window_39(left, right, output, *xp_cost, &st.inventory);
+                let new_held = st.inventory.held_item().clone();
+                let held_update = (new_held != old_held).then_some(new_held);
+                Some(AnvilClickResult {
+                    accepted,
+                    anvil_used,
+                    outcome_changed,
+                    left_now: left.clone(),
+                    right_now: right.clone(),
+                    wire_output,
+                    xp_cost: *xp_cost,
+                    window_slots,
+                    inv_slots: st.inventory.slots().to_vec(),
+                    cursor_now: cursor.clone(),
+                    held_update,
+                })
+            }
+        } else {
+            None
+        }
+    }) else {
+        server.close_window(player.profile.uuid, expected_wid);
+        return;
+    };
+
+    if let Some(deduct_levels) = res.anvil_used {
+        if deduct_levels > 0 {
+            server.deduct_experience_levels(player.profile.uuid, deduct_levels);
+        }
+    }
+
+    if player.protocol_version < 755 {
+        player.send(PlayClientbound::ConfirmTransaction {
+            window_id: expected_wid as i8,
+            action_number,
+            accepted: res.accepted,
+        });
+    }
+    player.send(PlayClientbound::WindowItems {
+        window_id: 0,
+        slots: res.inv_slots,
+    });
+    player.send(PlayClientbound::WindowItems {
+        window_id: expected_wid,
+        slots: res.window_slots,
+    });
+    if res.anvil_used.is_some() {
+        player.send(PlayClientbound::SetSlot {
+            window_id: expected_wid as i8,
+            slot: 0,
+            item: res.left_now,
+        });
+        player.send(PlayClientbound::SetSlot {
+            window_id: expected_wid as i8,
+            slot: 1,
+            item: res.right_now,
+        });
+    }
+    player.send(PlayClientbound::SetSlot {
+        window_id: expected_wid as i8,
+        slot: 2,
+        item: res.wire_output,
+    });
+    if res.anvil_used.is_some() || res.outcome_changed || valid_slot == Some(2) {
+        player.send(PlayClientbound::WindowProperty {
+            window_id: expected_wid,
+            property: 0,
+            value: res.xp_cost,
+        });
+    }
+    player.send(PlayClientbound::SetSlot {
+        window_id: -1,
+        slot: -1,
+        item: res.cursor_now,
+    });
+    if let Some(held_item) = res.held_update {
+        let _ = server.clear_active_item_use(player);
+        server.record_player_equipment_change(player, &world_name, 0, held_item);
+    }
+    if res.anvil_used.is_some() {
+        let sound_loc = Location::new(
+            anvil_pos.x as f64 + 0.5,
+            anvil_pos.y as f64 + 0.5,
+            anvil_pos.z as f64 + 0.5,
+            0.0,
+            0.0,
+            false,
+        );
+        server.play_sound_world(anvil_world, "random.anvil_use", sound_loc, 1.0, 1.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_container_click(
+    server: &Arc<ServerInner>,
+    player: &Arc<ConnectedPlayer>,
+    open: &OpenContainer,
+    clicked_window_id: u8,
+    slot: i16,
+    button: i8,
+    action_number: i16,
+    mode: i8,
+) {
+    let expected_wid = match open {
+        OpenContainer::WorldChest { window_id, .. }
+        | OpenContainer::EnderChest { window_id, .. }
+        | OpenContainer::CraftingTable { window_id, .. }
+        | OpenContainer::EnchantingTable { window_id, .. }
+        | OpenContainer::Anvil { window_id, .. } => *window_id,
+    };
+
+    let (gamemode, abilities) = {
+        let st = player.state.read();
+        (st.gamemode, st.abilities)
+    };
+    if player.is_dead.load(Ordering::Acquire)
+        || is_non_creative_soft_spectator(
+            gamemode,
+            abilities,
+            player.invisible.load(Ordering::Relaxed),
+        )
+    {
+        server.close_window(player.profile.uuid, expected_wid);
+        if player.protocol_version < 755 {
+            player.send(PlayClientbound::ConfirmTransaction {
+                window_id: clicked_window_id as i8,
+                action_number,
+                accepted: false,
+            });
+        }
+        let inv_slots = player.state.read().inventory.slots().to_vec();
+        let cursor_now = player.cursor_item.lock().clone();
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots: inv_slots,
+        });
+        player.send(PlayClientbound::SetSlot {
+            window_id: -1,
+            slot: -1,
+            item: cursor_now,
+        });
+        return;
+    }
+
+    if let OpenContainer::CraftingTable {
+        window_id,
+        pos,
+        world,
+        ..
+    } = open
+    {
+        handle_crafting_table_click(
+            server,
+            player,
+            *window_id,
+            *pos,
+            world,
+            clicked_window_id,
+            slot,
+            button,
+            action_number,
+            mode,
+            gamemode,
+        );
+        return;
+    }
+
+    if let OpenContainer::EnchantingTable {
+        window_id,
+        pos,
+        world,
+        ..
+    } = open
+    {
+        handle_enchanting_table_click(
+            server,
+            player,
+            *window_id,
+            *pos,
+            world,
+            clicked_window_id,
+            slot,
+            button,
+            action_number,
+            mode,
+            gamemode,
+        );
+        return;
+    }
+
+    if let OpenContainer::Anvil {
+        window_id,
+        pos,
+        world,
+        ..
+    } = open
+    {
+        handle_anvil_click(
+            server,
+            player,
+            *window_id,
+            *pos,
+            world,
+            clicked_window_id,
+            slot,
+            button,
+            action_number,
+            mode,
+            gamemode,
+        );
+        return;
+    }
+
     let (world_chest_loc, container_arc) = match open {
+        OpenContainer::CraftingTable { .. }
+        | OpenContainer::EnchantingTable { .. }
+        | OpenContainer::Anvil { .. } => {
+            unreachable!()
+        }
         OpenContainer::WorldChest {
             window_id,
             world,
@@ -7255,7 +10638,10 @@ fn handle_player_inventory_click(
     action_number: i16,
     mode: i8,
 ) {
-    let gamemode = player.state.read().gamemode;
+    let (gamemode, abilities) = {
+        let st = player.state.read();
+        (st.gamemode, st.abilities)
+    };
     if player.is_dead.load(Ordering::Acquire) || gamemode == GameMode::Spectator {
         if player.protocol_version < 755 {
             player.send(PlayClientbound::ConfirmTransaction {
@@ -7282,7 +10668,15 @@ fn handle_player_inventory_click(
     if slot == 45 {
         let _ = server.clear_active_item_use(player);
     }
-    let valid_slot = usize::try_from(slot).ok().filter(|&s| (5..45).contains(&s));
+    let can_craft_2x2 = matches!(gamemode, GameMode::Survival | GameMode::Creative)
+        && !is_non_creative_soft_spectator(
+            gamemode,
+            abilities,
+            player.invisible.load(Ordering::Relaxed),
+        );
+    let valid_slot = usize::try_from(slot)
+        .ok()
+        .filter(|&s| if can_craft_2x2 { s < 45 } else { (5..45).contains(&s) });
 
     // Reject unsupported click modes (e.g. mode 3 middle-click clone, mode 5 drag paint) and
     // 1.16+ offhand hotbar swap (mode=2, button=40) with full resync.
@@ -7406,7 +10800,8 @@ fn handle_player_inventory_click(
         return;
     }
 
-    // Mode 4 (Q / Ctrl-Q drop from hovered slot 5..45 in player inventory).
+    // Mode 4 (Q / Ctrl-Q drop from hovered slot 1..45 in player inventory; slot 0 virtual output
+    // cannot be raw-dropped without consuming grid ingredients).
     if mode == 4 && (button == 0 || button == 1) {
         if !matches!(gamemode, GameMode::Survival | GameMode::Creative) {
             if player.protocol_version < 755 {
@@ -7431,7 +10826,8 @@ fn handle_player_inventory_click(
         }
         let mut accepted = true;
         let mut equip_updates: Vec<(i16, Slot)> = Vec::new();
-        if let Some(slot_idx) = valid_slot {
+        let mut craft_output_updated = false;
+        if let Some(slot_idx) = valid_slot.filter(|&s| s >= 1) {
             let peek = {
                 let st = player.state.read();
                 let cursor_empty = player.cursor_item.lock().is_none();
@@ -7486,6 +10882,10 @@ fn handle_player_inventory_click(
                                         stack.count -= take;
                                         let rem = if stack.count > 0 { Some(stack) } else { None };
                                         st.inventory.set_slot(slot_idx, rem);
+                                        if (1..=4).contains(&slot_idx) {
+                                            recompute_player_crafting_output(&mut st.inventory);
+                                            craft_output_updated = true;
+                                        }
                                         Some(d)
                                     } else {
                                         None
@@ -7527,11 +10927,19 @@ fn handle_player_inventory_click(
             });
         }
         let inv_slots = player.state.read().inventory.slots().to_vec();
+        let craft_result = inv_slots[0].clone();
         let cursor_now = player.cursor_item.lock().clone();
         player.send(PlayClientbound::WindowItems {
             window_id: 0,
             slots: inv_slots,
         });
+        if craft_output_updated {
+            player.send(PlayClientbound::SetSlot {
+                window_id: 0,
+                slot: 0,
+                item: craft_result,
+            });
+        }
         player.send(PlayClientbound::SetSlot {
             window_id: -1,
             slot: -1,
@@ -7552,7 +10960,7 @@ fn handle_player_inventory_click(
         return;
     }
 
-    let (inv_slots, cursor_now, equip_updates) = {
+    let (inv_slots, cursor_now, equip_updates, sync_craft_output) = {
         let mut st = player.state.write();
         let mut cursor = player.cursor_item.lock();
         *cursor = normalize_slot(cursor.take());
@@ -7564,94 +10972,155 @@ fn handle_player_inventory_click(
             (3i16, st.inventory.get_slot(6).clone()),
             (4i16, st.inventory.get_slot(5).clone()),
         ];
+        let prev_craft_out = st.inventory.get_slot(0).clone();
+        let mut crafting_touched = false;
 
         if mode == 6 && button == 0 {
-            // Double-click stack gather across main inventory + hotbar (9..45).
+            // Double-click stack gather across 2×2 crafting grid (1..=4, when allowed) + main inv + hotbar (9..45);
+            // never gather from output slot 0 or armor slots 5..=8.
             if cursor.is_some() {
-                let mut inv_copy: Vec<Slot> = (9..45)
-                    .map(|i| normalize_slot(st.inventory.get_slot(i).clone()))
+                let gather_indices: Vec<usize> = if can_craft_2x2 {
+                    (1..=4).chain(9..45).collect()
+                } else {
+                    (9..45).collect()
+                };
+                let mut inv_copy: Vec<Slot> = gather_indices
+                    .iter()
+                    .map(|&i| normalize_slot(st.inventory.get_slot(i).clone()))
                     .collect();
                 gather_double_click_into_cursor(&mut cursor, &mut inv_copy);
-                for (offset, val) in inv_copy.into_iter().enumerate() {
-                    st.inventory.set_slot(9 + offset, normalize_slot(val));
+                for (offset, inv_idx) in gather_indices.into_iter().enumerate() {
+                    st.inventory
+                        .set_slot(inv_idx, normalize_slot(inv_copy[offset].clone()));
+                }
+                if can_craft_2x2 {
+                    recompute_player_crafting_output(&mut st.inventory);
+                    crafting_touched = true;
                 }
             }
         } else if let Some(slot_idx) = valid_slot {
             if mode == 0 && (button == 0 || button == 1) {
-                let is_armor_slot = (5..=8).contains(&slot_idx);
-                let mut target_slot = normalize_slot(st.inventory.get_slot(slot_idx).clone());
-                let armor_ok = cursor
-                    .as_ref()
-                    .is_none_or(|src| is_valid_armor_for_slot(slot_idx, src.item_id));
-                if !armor_ok {
-                    // Reject placing non-armor items into armor slots 5..=8.
-                } else if button == 0 {
-                    match (&mut target_slot, &mut *cursor) {
-                        (None, Some(src)) if is_armor_slot && src.count > 1 => {
-                            let mut one = src.clone();
-                            one.count = 1;
-                            target_slot = normalize_slot(Some(one));
-                            src.count -= 1;
-                            if src.count <= 0 {
-                                *cursor = None;
+                if slot_idx == 0 {
+                    // Crafting output slot: take crafted result onto cursor (never place items into slot 0).
+                    let output_opt = recompute_player_crafting_output(&mut st.inventory);
+                    if let Some(output) = output_opt {
+                        let took = match &mut *cursor {
+                            None => {
+                                *cursor = Some(output);
+                                true
                             }
-                        }
-                        (Some(_), Some(src)) if is_armor_slot && src.count > 1 => {
-                            // Armor slots hold at most 1 item; reject swapping a stacked cursor in.
-                        }
-                        (Some(dst), Some(src))
-                            if !is_armor_slot
-                                && dst.can_stack_with(src)
-                                && dst.count < dst.max_stack_size() =>
-                        {
-                            let add = src.count.min(dst.max_stack_size() - dst.count);
-                            dst.count += add;
-                            src.count -= add;
-                            if src.count <= 0 {
-                                *cursor = None;
+                            Some(cur)
+                                if cur.can_stack_with(&output)
+                                    && i16::from(cur.count) + i16::from(output.count)
+                                        <= i16::from(cur.max_stack_size()) =>
+                            {
+                                cur.count += output.count;
+                                true
                             }
+                            _ => false,
+                        };
+                        if took {
+                            consume_player_crafting_grid_once(&mut st.inventory);
+                            recompute_player_crafting_output(&mut st.inventory);
                         }
-                        _ => std::mem::swap(&mut target_slot, &mut *cursor),
                     }
+                    crafting_touched = true;
                 } else {
-                    match (&mut target_slot, &mut *cursor) {
-                        (Some(dst), None) => {
-                            let take = (dst.count / 2) + (dst.count % 2);
-                            let mut picked = dst.clone();
-                            picked.count = take;
-                            *cursor = normalize_slot(Some(picked));
-                            dst.count -= take;
-                            if dst.count <= 0 {
-                                target_slot = None;
+                    let is_armor_slot = (5..=8).contains(&slot_idx);
+                    let mut target_slot = normalize_slot(st.inventory.get_slot(slot_idx).clone());
+                    let armor_ok = cursor
+                        .as_ref()
+                        .is_none_or(|src| is_valid_armor_for_slot(slot_idx, src.item_id));
+                    if !armor_ok {
+                        // Reject placing non-armor items into armor slots 5..=8.
+                    } else if button == 0 {
+                        match (&mut target_slot, &mut *cursor) {
+                            (None, Some(src)) if is_armor_slot && src.count > 1 => {
+                                let mut one = src.clone();
+                                one.count = 1;
+                                target_slot = normalize_slot(Some(one));
+                                src.count -= 1;
+                                if src.count <= 0 {
+                                    *cursor = None;
+                                }
                             }
-                        }
-                        (None, Some(src)) => {
-                            let mut one = src.clone();
-                            one.count = 1;
-                            target_slot = normalize_slot(Some(one));
-                            src.count -= 1;
-                            if src.count <= 0 {
-                                *cursor = None;
+                            (Some(_), Some(src)) if is_armor_slot && src.count > 1 => {
+                                // Armor slots hold at most 1 item; reject swapping a stacked cursor in.
                             }
-                        }
-                        (Some(dst), Some(src))
-                            if !is_armor_slot
-                                && dst.can_stack_with(src)
-                                && dst.count < dst.max_stack_size() =>
-                        {
-                            dst.count += 1;
-                            src.count -= 1;
-                            if src.count <= 0 {
-                                *cursor = None;
+                            (Some(dst), Some(src))
+                                if !is_armor_slot
+                                    && dst.can_stack_with(src)
+                                    && dst.count < dst.max_stack_size() =>
+                            {
+                                let add = src.count.min(dst.max_stack_size() - dst.count);
+                                dst.count += add;
+                                src.count -= add;
+                                if src.count <= 0 {
+                                    *cursor = None;
+                                }
                             }
+                            _ => std::mem::swap(&mut target_slot, &mut *cursor),
                         }
-                        _ => {}
+                    } else {
+                        match (&mut target_slot, &mut *cursor) {
+                            (Some(dst), None) => {
+                                let take = (dst.count / 2) + (dst.count % 2);
+                                let mut picked = dst.clone();
+                                picked.count = take;
+                                *cursor = normalize_slot(Some(picked));
+                                dst.count -= take;
+                                if dst.count <= 0 {
+                                    target_slot = None;
+                                }
+                            }
+                            (None, Some(src)) => {
+                                let mut one = src.clone();
+                                one.count = 1;
+                                target_slot = normalize_slot(Some(one));
+                                src.count -= 1;
+                                if src.count <= 0 {
+                                    *cursor = None;
+                                }
+                            }
+                            (Some(dst), Some(src))
+                                if !is_armor_slot
+                                    && dst.can_stack_with(src)
+                                    && dst.count < dst.max_stack_size() =>
+                            {
+                                dst.count += 1;
+                                src.count -= 1;
+                                if src.count <= 0 {
+                                    *cursor = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    *cursor = normalize_slot(cursor.take());
+                    st.inventory.set_slot(slot_idx, normalize_slot(target_slot));
+                    if (1..=4).contains(&slot_idx) {
+                        recompute_player_crafting_output(&mut st.inventory);
+                        crafting_touched = true;
                     }
                 }
-                *cursor = normalize_slot(cursor.take());
-                st.inventory.set_slot(slot_idx, normalize_slot(target_slot));
             } else if mode == 1 {
-                if let Some(mut item) = normalize_slot(st.inventory.get_slot(slot_idx).clone()) {
+                if slot_idx == 0 {
+                    // Shift-click 2×2 crafting output: craft max full batches into inventory (9..45).
+                    for _ in 0..64 {
+                        let Some(output) = recompute_player_crafting_output(&mut st.inventory)
+                        else {
+                            break;
+                        };
+                        if st.inventory.give_item_all_or_nothing_slots(output).is_none() {
+                            break;
+                        }
+                        consume_player_crafting_grid_once(&mut st.inventory);
+                    }
+                    recompute_player_crafting_output(&mut st.inventory);
+                    crafting_touched = true;
+                } else if let Some(mut item) =
+                    normalize_slot(st.inventory.get_slot(slot_idx).clone())
+                {
                     // Auto-equip armor when shift-clicking wearable armor from main inv / hotbar (9..45).
                     let equipped_armor = if (9..45).contains(&slot_idx) {
                         if let Some(armor_idx) = armor_slot_for_item(item.item_id) {
@@ -7674,8 +11143,8 @@ fn handle_player_inventory_click(
                     };
 
                     if !equipped_armor {
-                        let target_indices: Vec<usize> = if (5..=8).contains(&slot_idx) {
-                            // Armor slots try main inventory (9..36) first, then spill into hotbar (36..45).
+                        let target_indices: Vec<usize> = if (1..=8).contains(&slot_idx) {
+                            // Crafting grid (1..=4) and armor (5..=8) try main inv (9..36) first, then hotbar (36..45).
                             (9..HOTBAR_START).chain(HOTBAR_START..45).collect()
                         } else if (HOTBAR_START..45).contains(&slot_idx) {
                             (9..HOTBAR_START).collect()
@@ -7697,19 +11166,39 @@ fn handle_player_inventory_click(
                                 .set_slot(slot_idx, normalize_slot(Some(leftover)));
                         }
                     }
+                    if (1..=4).contains(&slot_idx) {
+                        recompute_player_crafting_output(&mut st.inventory);
+                        crafting_touched = true;
+                    }
                 }
             } else if mode == 2 && (0..=8).contains(&button) && cursor.is_none() {
-                let is_armor_slot = (5..=8).contains(&slot_idx);
                 let hotbar_idx = HOTBAR_START + button as usize;
-                let hb_item = normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
-                let armor_ok = hb_item.as_ref().is_none_or(|src| {
-                    is_valid_armor_for_slot(slot_idx, src.item_id)
-                        && (!is_armor_slot || src.count <= 1)
-                });
-                if armor_ok {
-                    let target_item = normalize_slot(st.inventory.get_slot(slot_idx).clone());
-                    st.inventory.set_slot(slot_idx, hb_item);
-                    st.inventory.set_slot(hotbar_idx, target_item);
+                if slot_idx == 0 {
+                    // Output slot: only craft into an empty hotbar slot (never place into slot 0).
+                    if normalize_slot(st.inventory.get_slot(hotbar_idx).clone()).is_none() {
+                        if let Some(output) = recompute_player_crafting_output(&mut st.inventory) {
+                            st.inventory.set_slot(hotbar_idx, Some(output));
+                            consume_player_crafting_grid_once(&mut st.inventory);
+                            recompute_player_crafting_output(&mut st.inventory);
+                        }
+                    }
+                    crafting_touched = true;
+                } else {
+                    let is_armor_slot = (5..=8).contains(&slot_idx);
+                    let hb_item = normalize_slot(st.inventory.get_slot(hotbar_idx).clone());
+                    let armor_ok = hb_item.as_ref().is_none_or(|src| {
+                        is_valid_armor_for_slot(slot_idx, src.item_id)
+                            && (!is_armor_slot || src.count <= 1)
+                    });
+                    if armor_ok {
+                        let target_item = normalize_slot(st.inventory.get_slot(slot_idx).clone());
+                        st.inventory.set_slot(slot_idx, hb_item);
+                        st.inventory.set_slot(hotbar_idx, target_item);
+                    }
+                    if (1..=4).contains(&slot_idx) {
+                        recompute_player_crafting_output(&mut st.inventory);
+                        crafting_touched = true;
+                    }
                 }
             }
         }
@@ -7726,7 +11215,14 @@ fn handle_player_inventory_click(
             .zip(prev_equip)
             .filter_map(|((slot_id, now), (_, prev))| (now != prev).then_some((slot_id, now)))
             .collect();
-        (st.inventory.slots().to_vec(), cursor.clone(), updates)
+        let sync_craft_output =
+            crafting_touched || (*st.inventory.get_slot(0) != prev_craft_out);
+        (
+            st.inventory.slots().to_vec(),
+            cursor.clone(),
+            updates,
+            sync_craft_output,
+        )
     };
 
     if player.protocol_version < 755 {
@@ -7736,10 +11232,18 @@ fn handle_player_inventory_click(
             accepted: true,
         });
     }
+    let craft_result = inv_slots[0].clone();
     player.send(PlayClientbound::WindowItems {
         window_id: 0,
         slots: inv_slots,
     });
+    if sync_craft_output {
+        player.send(PlayClientbound::SetSlot {
+            window_id: 0,
+            slot: 0,
+            item: craft_result,
+        });
+    }
     player.send(PlayClientbound::SetSlot {
         window_id: -1,
         slot: -1,
@@ -11234,5 +14738,3073 @@ mod tests {
 
         running.shutdown();
         running.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn throwable_snowball_and_egg_respect_gamemode_and_interact_cancel() {
+        use crate::entities::{ITEM_EGG, ITEM_SNOWBALL};
+        use crate::server::ServerBuilder;
+        use a05777mc_plugin::EventPriority;
+        use a05777mc_protocol::packets::play::clientbound::object_type;
+        use a05777mc_types::ServerConfig;
+        use std::sync::atomic::AtomicBool;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = server.server_inner_for_test();
+
+        let block_interact = Arc::new(AtomicBool::new(false));
+        let block_cb = Arc::clone(&block_interact);
+        inner.events.register::<PlayerInteractEvent, _>(
+            "throwable_cancel_gate",
+            EventPriority::Normal,
+            move |ev| {
+                if block_cb.load(Ordering::Relaxed) {
+                    ev.cancelled = true;
+                }
+            },
+        );
+
+        let origin = Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true);
+        let (surv, mut rx_surv) =
+            insert_handler_test_player(&inner, "SnowThrower", origin, GameMode::Survival);
+        let (creat, mut rx_creat) =
+            insert_handler_test_player(&inner, "EggCreative", origin, GameMode::Creative);
+        let (adv, mut rx_adv) =
+            insert_handler_test_player(&inner, "AdvCage", origin, GameMode::Adventure);
+        let _ = drain_test_receiver(&mut rx_surv);
+        let _ = drain_test_receiver(&mut rx_creat);
+        let _ = drain_test_receiver(&mut rx_adv);
+
+        // 1. Survival right-clicking Snowball (332) consumes 1, spawns SpawnObject(61, data=0) + sound.
+        let snowballs = ItemStack::new(ITEM_SNOWBALL, 3, 0);
+        surv.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(snowballs.clone()));
+        handle_play_packet(
+            &inner,
+            &surv,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(snowballs),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(inner.throwables.len(), 1);
+        assert_eq!(
+            surv.state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|s| s.count),
+            Some(2),
+            "Survival throw must consume 1 snowball"
+        );
+        let surv_pkts = drain_test_receiver(&mut rx_surv);
+        assert!(
+            surv_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::SpawnObject {
+                    kind: object_type::SNOWBALL,
+                    data: 0,
+                    ..
+                }
+            )),
+            "must broadcast SpawnObject(kind=61, data=0): {surv_pkts:?}"
+        );
+        assert!(
+            surv_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::EntityVelocity {
+                    velocity_z,
+                    ..
+                } if *velocity_z > 0
+            )),
+            "must emit non-zero initial EntityVelocity for 1.8.9 SpawnObject(data=0): {surv_pkts:?}"
+        );
+        assert!(
+            surv_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::SoundEffect { sound_name, .. } if sound_name == "random.bow"
+            )),
+            "must broadcast random.bow sound: {surv_pkts:?}"
+        );
+        assert!(
+            surv.active_item_use.lock().is_none(),
+            "throwing snowball must never arm continuous using_item"
+        );
+
+        // 2. Creative right-clicking Egg (344) spawns SpawnObject(62, data=0) without consuming count.
+        let eggs = ItemStack::new(ITEM_EGG, 5, 0);
+        creat
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(eggs.clone()));
+        handle_play_packet(
+            &inner,
+            &creat,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(eggs),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(inner.throwables.len(), 2);
+        assert_eq!(
+            creat
+                .state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|s| s.count),
+            Some(5),
+            "Creative throw must leave item count intact"
+        );
+        let creat_pkts = drain_test_receiver(&mut rx_creat);
+        assert!(
+            creat_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::SpawnObject {
+                    kind: object_type::EGG,
+                    data: 0,
+                    ..
+                }
+            )),
+            "must broadcast SpawnObject(kind=62, data=0): {creat_pkts:?}"
+        );
+
+        // 3. Cancelled PlayerInteractEvent blocks throwing and preserves item count.
+        block_interact.store(true, Ordering::Relaxed);
+        let held_now = surv.state.read().inventory.held_item().clone();
+        handle_play_packet(
+            &inner,
+            &surv,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: held_now,
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(
+            inner.throwables.len(),
+            2,
+            "cancelled PlayerInteractEvent must block throwing"
+        );
+        assert_eq!(
+            surv.state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|s| s.count),
+            Some(2)
+        );
+        block_interact.store(false, Ordering::Relaxed);
+
+        // 4. Adventure player (e.g. SkyWars waiting cage / lobby) cannot throw and gets slot resync.
+        let adv_snow = ItemStack::new(ITEM_SNOWBALL, 4, 0);
+        adv.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(adv_snow.clone()));
+        handle_play_packet(
+            &inner,
+            &adv,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(adv_snow),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(
+            inner.throwables.len(),
+            2,
+            "Adventure player must not spawn throwables"
+        );
+        assert_eq!(
+            adv.state
+                .read()
+                .inventory
+                .get_slot(HOTBAR_START)
+                .as_ref()
+                .map(|s| s.count),
+            Some(4)
+        );
+        let adv_pkts = drain_test_receiver(&mut rx_adv);
+        assert!(adv_pkts.iter().any(|p| matches!(
+            p,
+            PlayClientbound::SetSlot {
+                window_id: 0,
+                slot,
+                item: Some(it),
+            } if *slot == HOTBAR_START as i16 && it.item_id == ITEM_SNOWBALL && it.count == 4
+        )));
+    }
+
+    fn insert_handler_test_player_with_protocol(
+        inner: &Arc<ServerInner>,
+        name: &str,
+        loc: Location,
+        gamemode: GameMode,
+        protocol_version: i32,
+        version_name: &str,
+    ) -> (
+        Arc<ConnectedPlayer>,
+        tokio::sync::mpsc::Receiver<crate::server::OutboundPacket>,
+    ) {
+        use a05777mc_types::GameProfile;
+        use a05777mc_world::PlayerState;
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        let profile = GameProfile::offline(name);
+        let eid = inner.entity_ids.allocate();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565);
+        let mut state = PlayerState::new(eid, profile.clone(), loc, gamemode, addr);
+        for cpos in chunks_in_radius(loc.chunk_pos(), state.view_distance as i32) {
+            state.loaded_chunks.insert(cpos);
+        }
+        let default_world = inner.default_world_name.clone();
+        let (player, rx) = ConnectedPlayer::new(
+            eid,
+            profile.clone(),
+            protocol_version,
+            version_name.to_string(),
+            default_world.clone(),
+            state,
+        );
+        player.sent_tab_players.lock().insert(profile.uuid);
+        let arc = Arc::new(player);
+        let my_chunk = loc.chunk_pos();
+        for other in inner.all_players() {
+            arc.sent_tab_players.lock().insert(other.profile.uuid);
+            other.sent_tab_players.lock().insert(profile.uuid);
+            if *other.world.read() == default_world {
+                let other_chunk = other.state.read().location.chunk_pos();
+                if arc.state.read().loaded_chunks.contains(&other_chunk) {
+                    ServerInner::track_player_link(&arc, &other);
+                }
+                if other.state.read().loaded_chunks.contains(&my_chunk) {
+                    ServerInner::track_player_link(&other, &arc);
+                }
+            }
+        }
+        inner.register_online_player(Arc::clone(&arc), profile.name.to_ascii_lowercase());
+        (arc, rx)
+    }
+
+    #[tokio::test]
+    async fn hotbar_right_click_armor_equip_and_swap_multiversion() {
+        use crate::server::ServerBuilder;
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let stone_pos = BlockPos::new(1, 4, 0);
+        let chest_pos = BlockPos::new(0, 4, 1);
+        inner
+            .default_world()
+            .set_block(stone_pos, BlockState::new(block::STONE, 0));
+        inner
+            .default_world()
+            .set_block(chest_pos, BlockState::new(block::CHEST, 0));
+
+        let (viewer, mut rx_viewer) =
+            insert_handler_test_player(&inner, "ArmorViewer", loc, GameMode::Survival);
+        let (p189, mut rx_189) = insert_handler_test_player_with_protocol(
+            &inner,
+            "Armor189",
+            loc,
+            GameMode::Survival,
+            47,
+            "1.8.9",
+        );
+        let (p1204, mut rx_1204) = insert_handler_test_player_with_protocol(
+            &inner,
+            "Armor1204",
+            loc,
+            GameMode::Survival,
+            765,
+            "1.20.4",
+        );
+        let (p1214, mut rx_1214) = insert_handler_test_player_with_protocol(
+            &inner,
+            "Armor1214",
+            loc,
+            GameMode::Survival,
+            769,
+            "1.21.4",
+        );
+        let (p2641, mut rx_2641) = insert_handler_test_player_with_protocol(
+            &inner,
+            "Armor2641",
+            loc,
+            GameMode::Survival,
+            779,
+            "26.4.1",
+        );
+        let (adv, mut rx_adv) =
+            insert_handler_test_player(&inner, "ArmorAdv", loc, GameMode::Adventure);
+        let (soft_spec, mut rx_soft) =
+            insert_handler_test_player(&inner, "ArmorSoftSpec", loc, GameMode::Adventure);
+        soft_spec.state.write().abilities.allow_flying = true;
+        soft_spec.invisible.store(true, Ordering::Relaxed);
+        let _ = viewer;
+        let _ = drain_test_receiver(&mut rx_viewer);
+
+        // 1. 1.8.9 right-click air with empty chestplate slot -> equips Iron Chestplate (307) into slot 6.
+        let iron_chest = ItemStack::new(307, 1, 0);
+        p189.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(iron_chest.clone()));
+        handle_play_packet(
+            &inner,
+            &p189,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(iron_chest.clone()),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(p189.state.read().inventory.get_slot(HOTBAR_START), &None);
+        assert_eq!(
+            p189.state.read().inventory.get_slot(6),
+            &Some(iron_chest.clone())
+        );
+        let pkts_189 = drain_test_receiver(&mut rx_189);
+        assert!(pkts_189.iter().any(|p| matches!(
+            p,
+            PlayClientbound::SetSlot {
+                window_id: 0,
+                slot: 6,
+                item: Some(it),
+            } if it.item_id == 307
+        )));
+        let viewer_pkts = drain_test_receiver(&mut rx_viewer);
+        assert!(
+            viewer_pkts.iter().any(|p| matches!(
+                p,
+                PlayClientbound::EntityEquipment {
+                    entity_id,
+                    slot: 3,
+                    item: Some(it),
+                } if *entity_id == p189.entity_id && it.item_id == 307
+            )),
+            "chestplate equip must broadcast EntityEquipment(slot=3): {viewer_pkts:?}"
+        );
+
+        // 2. 1.8.9 right-click non-interactable block with occupied armor slot -> NO swap (< 762), resyncs both slots!
+        let dia_chest = ItemStack::new(311, 1, 0);
+        p189.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(dia_chest.clone()));
+        handle_play_packet(
+            &inner,
+            &p189,
+            PlayServerbound::PlayerBlockPlacement {
+                location: stone_pos,
+                face: 1,
+                held_item: Some(dia_chest.clone()),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            p189.state.read().inventory.get_slot(HOTBAR_START),
+            &Some(dia_chest.clone())
+        );
+        assert_eq!(
+            p189.state.read().inventory.get_slot(6),
+            &Some(iron_chest.clone())
+        );
+        let pkts_189_occ = drain_test_receiver(&mut rx_189);
+        assert!(pkts_189_occ.iter().any(|p| matches!(
+            p,
+            PlayClientbound::SetSlot { window_id: 0, slot, item: Some(it) }
+                if *slot == HOTBAR_START as i16 && it.item_id == 311
+        )));
+        assert!(pkts_189_occ.iter().any(|p| matches!(
+            p,
+            PlayClientbound::SetSlot { window_id: 0, slot: 6, item: Some(it) } if it.item_id == 307
+        )));
+
+        // 3. 1.20.4 (765), 1.21.4 (769), and 26.4.1 (779) swap occupied armor cleanly on air AND stone clicks!
+        for (idx, (p, rx)) in [
+            (&p1204, &mut rx_1204),
+            (&p1214, &mut rx_1214),
+            (&p2641, &mut rx_2641),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.state
+                .write()
+                .inventory
+                .set_slot(6, Some(iron_chest.clone()));
+            p.state
+                .write()
+                .inventory
+                .set_slot(HOTBAR_START, Some(dia_chest.clone()));
+            let _ = drain_test_receiver(rx);
+            let _ = drain_test_receiver(&mut rx_viewer);
+            let (loc_click, face_click) = if idx % 2 == 0 {
+                (BlockPos::new(-1, -1, -1), -1)
+            } else {
+                (stone_pos, 1)
+            };
+            handle_play_packet(
+                &inner,
+                p,
+                PlayServerbound::PlayerBlockPlacement {
+                    location: loc_click,
+                    face: face_click,
+                    held_item: Some(dia_chest.clone()),
+                    cursor_x: 8,
+                    cursor_y: 16,
+                    cursor_z: 8,
+                },
+            );
+            assert_eq!(
+                p.state.read().inventory.get_slot(6),
+                &Some(dia_chest.clone()),
+                "protocol {} must swap Diamond Chestplate into slot 6",
+                p.protocol_version
+            );
+            assert_eq!(
+                p.state.read().inventory.get_slot(HOTBAR_START),
+                &Some(iron_chest.clone()),
+                "protocol {} must swap Iron Chestplate back into hotbar",
+                p.protocol_version
+            );
+            let v_pkts = drain_test_receiver(&mut rx_viewer);
+            assert!(v_pkts.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::EntityEquipment {
+                    entity_id,
+                    slot: 3,
+                    item: Some(it),
+                } if *entity_id == p.entity_id && it.item_id == 311
+            )));
+        }
+
+        // 4. Right-clicking interactable block (Chest) while not sneaking must NOT equip armor.
+        let helm = ItemStack::new(310, 1, 0);
+        p1214
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(helm.clone()));
+        handle_play_packet(
+            &inner,
+            &p1214,
+            PlayServerbound::PlayerBlockPlacement {
+                location: chest_pos,
+                face: 1,
+                held_item: Some(helm.clone()),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            p1214.state.read().inventory.get_slot(5),
+            &None,
+            "clicking interactable chest must not equip held helmet"
+        );
+
+        // 5. Adventure & soft spectator cannot equip armor and receive SetSlot resync for both slots.
+        for (p, rx) in [(&adv, &mut rx_adv), (&soft_spec, &mut rx_soft)] {
+            p.state
+                .write()
+                .inventory
+                .set_slot(HOTBAR_START, Some(helm.clone()));
+            let _ = drain_test_receiver(rx);
+            handle_play_packet(
+                &inner,
+                p,
+                PlayServerbound::PlayerBlockPlacement {
+                    location: BlockPos::new(-1, -1, -1),
+                    face: -1,
+                    held_item: Some(helm.clone()),
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_z: 0,
+                },
+            );
+            assert_eq!(p.state.read().inventory.get_slot(5), &None);
+            assert_eq!(
+                p.state.read().inventory.get_slot(HOTBAR_START),
+                &Some(helm.clone())
+            );
+            let pkts = drain_test_receiver(rx);
+            assert!(pkts.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::SetSlot { window_id: 0, slot: 5, item: None }
+            )));
+            assert!(pkts.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::SetSlot { window_id: 0, slot, item: Some(it) }
+                    if *slot == HOTBAR_START as i16 && it.item_id == 310
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn player_2x2_and_crafting_table_3x3_full_workflows_and_grid_return() {
+        use crate::server::ServerBuilder;
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let table_pos = BlockPos::new(1, 4, 0);
+        inner
+            .default_world()
+            .set_block(table_pos, BlockState::new(block::CRAFTING_TABLE, 0));
+
+        let (p, mut rx) =
+            insert_handler_test_player(&inner, "Crafter", loc, GameMode::Survival);
+        let _ = drain_test_receiver(&mut rx);
+
+        // --- Part A: 2×2 Player Inventory Crafting (Logs -> Planks -> Sticks + CloseWindow return) ---
+        // Give 2 Oak Logs in slot 9, pick up onto cursor, place into 2×2 slot 1.
+        p.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(17, 2, 0)));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: 9,
+                button: 0,
+                action_number: 1,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: 1,
+                button: 0,
+                action_number: 2,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(
+            p.state.read().inventory.get_slot(0),
+            &Some(ItemStack::new(5, 4, 0)),
+            "placing Oak Logs into 2×2 slot 1 must populate slot 0 with 4 Oak Planks"
+        );
+        let pkts_log = drain_test_receiver(&mut rx);
+        assert!(pkts_log.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetSlot {
+                window_id: 0,
+                slot: 0,
+                item: Some(it),
+            } if it.item_id == 5 && it.count == 4
+        )));
+
+        // Shift-click output slot 0 -> crafts both logs into 8 Oak Planks into hotbar/inv!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: 0,
+                button: 0,
+                action_number: 3,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().inventory.get_slot(1), &None);
+        assert_eq!(p.state.read().inventory.get_slot(0), &None);
+        assert_eq!(
+            p.state.read().inventory.get_slot(HOTBAR_START),
+            &Some(ItemStack::new(5, 8, 0))
+        );
+
+        // Place 2 vertical planks in slots 1 & 3 (right-click 1 each) -> 4 Sticks, then test CloseWindow return!
+        // Pick up 8 planks from hotbar slot 36.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: HOTBAR_START as i16,
+                button: 0,
+                action_number: 4,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        // Right-click 1 plank into slot 1, 1 plank into slot 3.
+        for (act, sl) in [(5, 1i16), (6, 3i16)] {
+            handle_play_packet(
+                &inner,
+                &p,
+                PlayServerbound::ClickWindow {
+                    window_id: 0,
+                    slot: sl,
+                    button: 1,
+                    action_number: act,
+                    mode: 0,
+                    clicked_item: None,
+                },
+            );
+        }
+        assert_eq!(
+            p.state.read().inventory.get_slot(0),
+            &Some(ItemStack::new(280, 4, 0)),
+            "2 vertical planks must preview 4 sticks in slot 0"
+        );
+        // Clicking slot 0 while holding planks on cursor MUST NOT place planks into slot 0 or craft!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: 0,
+                button: 0,
+                action_number: 7,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(
+            p.state.read().inventory.get_slot(0),
+            &Some(ItemStack::new(280, 4, 0))
+        );
+        // Put remaining 6 planks back into slot 9, then take 4 sticks from slot 0 onto cursor!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: 9,
+                button: 0,
+                action_number: 8,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: 0,
+                slot: 0,
+                button: 0,
+                action_number: 9,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(*p.cursor_item.lock(), Some(ItemStack::new(280, 4, 0)));
+        assert_eq!(p.state.read().inventory.get_slot(1), &None);
+        assert_eq!(p.state.read().inventory.get_slot(3), &None);
+        assert_eq!(p.state.read().inventory.get_slot(0), &None);
+
+        // Place 6 planks in slot 1 and close window 0 -> planks + cursor sticks returned, slots 0..=4 empty!
+        p.state
+            .write()
+            .inventory
+            .set_slot(1, Some(ItemStack::new(5, 6, 0)));
+        p.state.write().inventory.set_slot(9, None);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow { window_id: 0 },
+        );
+        for idx in 0..=4 {
+            assert_eq!(p.state.read().inventory.get_slot(idx), &None);
+        }
+        let total_planks: i32 = (9..45)
+            .filter_map(|i| p.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 5)
+            .map(|it| i32::from(it.count))
+            .sum();
+        let total_sticks: i32 = (9..45)
+            .filter_map(|i| p.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 280)
+            .map(|it| i32::from(it.count))
+            .sum();
+        assert_eq!(total_planks, 6, "CloseWindow(0) must return crafting grid planks");
+        assert_eq!(total_sticks, 4, "CloseWindow(0) must return cursor sticks");
+
+        // --- Part B: 3×3 CRAFTING_TABLE (58) Open, Diamond Sword, Golden Apple, Grid Return ---
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::PlayerBlockPlacement {
+                location: table_pos,
+                face: 1,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        let open_pkts = drain_test_receiver(&mut rx);
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::OpenWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                window_type,
+                slot_count: 0,
+                ..
+            } if window_type == "minecraft:crafting_table"
+        )));
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowItems {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slots,
+            } if slots.len() == 46
+        )));
+
+        // Load 2 Diamonds into slot 10 (inv 9) and craft Diamond Sword (276) in grid slots 2, 5, 8!
+        p.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(264, 2, 0)));
+        p.state
+            .write()
+            .inventory
+            .set_slot(10, Some(ItemStack::new(280, 1, 0)));
+        // Pick up 2 diamonds (window slot 10 = inv 9), right-click 1 into grid slot 2 and 1 into grid slot 5.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 10,
+                button: 0,
+                action_number: 10,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        for (act, gslot) in [(11, 2i16), (12, 5i16)] {
+            handle_play_packet(
+                &inner,
+                &p,
+                PlayServerbound::ClickWindow {
+                    window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                    slot: gslot,
+                    button: 1,
+                    action_number: act,
+                    mode: 0,
+                    clicked_item: None,
+                },
+            );
+        }
+        // Pick up stick (window slot 11 = inv 10), place into grid slot 8.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 11,
+                button: 0,
+                action_number: 13,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 8,
+                button: 0,
+                action_number: 14,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        let preview_pkts = drain_test_receiver(&mut rx);
+        assert!(preview_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetSlot {
+                window_id,
+                slot: 0,
+                item: Some(it),
+            } if *window_id == crate::server::WINDOW_ID_CRAFTING_TABLE as i8 && it.item_id == 276
+        )));
+        // Q-drop (mode=4) on output slot 0 must NOT dupe or consume the sword!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 15,
+                mode: 4,
+                clicked_item: None,
+            },
+        );
+        assert!(inner.dropped_items.is_empty(), "mode=4 on slot 0 must not dupe-drop");
+        // Shift-click output slot 0 -> crafts Diamond Sword directly into inventory!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 16,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        let has_diamond_sword = (9..45).any(|i| {
+            p.state
+                .read()
+                .inventory
+                .get_slot(i)
+                .as_ref()
+                .is_some_and(|it| it.item_id == 276)
+        });
+        assert!(has_diamond_sword, "shift-clicking slot 0 must craft Diamond Sword");
+
+        // Place 5 Iron Ingots in grid slot 1 via mode=2 hotbar swap, then close window -> returned!
+        p.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START + 2, Some(ItemStack::new(265, 5, 0)));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 1,
+                button: 2,
+                action_number: 17,
+                mode: 2,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().inventory.get_slot(HOTBAR_START + 2), &None);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+            },
+        );
+        assert!(p.open_container.lock().is_none());
+        let total_iron: i32 = (9..45)
+            .filter_map(|i| p.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 265)
+            .map(|it| i32::from(it.count))
+            .sum();
+        assert_eq!(
+            total_iron, 5,
+            "closing CraftingTable must return all remaining grid items to player inventory"
+        );
+
+        // Re-open crafting table, put 3 gold ingots in grid, walk > 8 blocks away -> tick closes & returns!
+        assert!(inner.open_crafting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        if let Some(OpenContainer::CraftingTable { ref mut grid, .. }) = *p.open_container.lock() {
+            grid[0] = Some(ItemStack::new(266, 3, 0));
+        }
+        p.state.write().location = Location::new(25.5, 4.0, 0.5, 0.0, 0.0, true);
+        crate::server::tick_open_crafting_tables(&inner);
+        assert!(
+            p.open_container.lock().is_none(),
+            "walking > 8 blocks from crafting table must close it"
+        );
+        let total_gold: i32 = (9..45)
+            .filter_map(|i| p.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 266)
+            .map(|it| i32::from(it.count))
+            .sum();
+        assert_eq!(total_gold, 3, "distance close must return crafting table grid items");
+
+        // Move back next to crafting table, then test 3×3 Iron Helmet (306), Golden Apple (322:0),
+        // and full-inventory overflow drop on CloseWindow(52)!
+        p.state.write().location = loc;
+        assert!(inner.open_crafting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        if let Some(OpenContainer::CraftingTable { ref mut grid, .. }) = *p.open_container.lock() {
+            grid[0] = Some(ItemStack::new(265, 1, 0));
+            grid[1] = Some(ItemStack::new(265, 1, 0));
+            grid[2] = Some(ItemStack::new(265, 1, 0));
+            grid[3] = Some(ItemStack::new(265, 1, 0));
+            grid[5] = Some(ItemStack::new(265, 1, 0));
+        }
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 18,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert!(
+            (9..45).any(|i| p.state.read().inventory.get_slot(i).as_ref().is_some_and(|it| it.item_id == 306)),
+            "3×3 crafting table must craft Iron Helmet (306)"
+        );
+        if let Some(OpenContainer::CraftingTable { ref mut grid, .. }) = *p.open_container.lock() {
+            for idx in 0..9 {
+                grid[idx] = Some(ItemStack::new(if idx == 4 { 260 } else { 266 }, 1, 0));
+            }
+        }
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 19,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert!(
+            (9..45).any(|i| p.state.read().inventory.get_slot(i).as_ref().is_some_and(|it| it.item_id == 322 && it.damage == 0)),
+            "3×3 crafting table must craft Golden Apple (322:0)"
+        );
+
+        // Full inventory overflow on CloseWindow(52) must drop items in world (never delete!)
+        {
+            let mut st = p.state.write();
+            st.location = loc;
+            for i in 9..45 {
+                st.inventory.set_slot(i, Some(ItemStack::new(1, 64, 0)));
+            }
+        }
+        if let Some(OpenContainer::CraftingTable { ref mut grid, .. }) = *p.open_container.lock() {
+            grid[0] = Some(ItemStack::new(388, 2, 0)); // 2 Emeralds
+        }
+        let drops_before = inner.dropped_items.len();
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: crate::server::WINDOW_ID_CRAFTING_TABLE,
+            },
+        );
+        assert!(
+            inner.dropped_items.len() > drops_before,
+            "full-inventory CraftingTable close must drop overflow emeralds instead of deleting them"
+        );
+        assert!(
+            inner
+                .dropped_items
+                .iter()
+                .any(|e| e.value().item.item_id == 388 && e.value().item.count == 2),
+            "dropped overflow must contain the 2 emeralds from the crafting grid"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_air_bucket_rejected_soft_spectator_container_blocked_and_cancelled_interact_world_guard() {
+        use crate::server::ServerBuilder;
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+
+        // 1. Mid-air Water/Lava Bucket AirPlace bypass must be rejected!
+        let (p_bucket, mut rx_bucket) =
+            insert_handler_test_player(&inner, "BucketCheck", loc, GameMode::Survival);
+        let air_pos = BlockPos::new(1, 5, 0);
+        let target_above_air = air_pos.offset(Direction::Up);
+        inner
+            .default_world()
+            .set_block(air_pos, BlockState::AIR);
+        inner
+            .default_world()
+            .set_block(target_above_air, BlockState::AIR);
+        let water_bucket = ItemStack::new(326, 1, 0);
+        p_bucket
+            .state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(water_bucket.clone()));
+        let _ = drain_test_receiver(&mut rx_bucket);
+        handle_play_packet(
+            &inner,
+            &p_bucket,
+            PlayServerbound::PlayerBlockPlacement {
+                location: air_pos,
+                face: 1,
+                held_item: Some(water_bucket.clone()),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(
+            inner.default_world().get_block(target_above_air),
+            BlockState::AIR,
+            "mid-air Water Bucket AirPlace must NOT place floating water"
+        );
+        assert_eq!(
+            p_bucket.state.read().inventory.get_slot(HOTBAR_START),
+            &Some(water_bucket),
+            "rejected AirPlace water bucket must remain a Water Bucket"
+        );
+
+        // 2. Soft spectator (`Adventure + allow_flying + invisible`) blocked in `handle_container_click`!
+        let (soft_spec, mut rx_soft) =
+            insert_handler_test_player(&inner, "SoftSpecChest", loc, GameMode::Adventure);
+        soft_spec.state.write().abilities.allow_flying = true;
+        soft_spec.invisible.store(true, Ordering::Relaxed);
+        let chest_pos = BlockPos::new(2, 4, 0);
+        let world_name = inner.default_world_name.clone();
+        inner
+            .default_world()
+            .set_block(chest_pos, BlockState::new(block::CHEST, 0));
+        let chest_arc = inner.chest_container_arc(&world_name, chest_pos);
+        chest_arc.lock()[0] = Some(ItemStack::new(264, 4, 0));
+        inner.set_player_open_container(
+            &soft_spec,
+            Some(OpenContainer::WorldChest {
+                window_id: crate::server::WINDOW_ID_WORLD_CHEST,
+                world: world_name.clone(),
+                pos: chest_pos,
+            }),
+        );
+        soft_spec
+            .open_window_id
+            .store(crate::server::WINDOW_ID_WORLD_CHEST, Ordering::Release);
+        let _ = drain_test_receiver(&mut rx_soft);
+        handle_play_packet(
+            &inner,
+            &soft_spec,
+            PlayServerbound::ClickWindow {
+                window_id: crate::server::WINDOW_ID_WORLD_CHEST,
+                slot: 0,
+                button: 0,
+                action_number: 1,
+                mode: 0,
+                clicked_item: Some(ItemStack::new(264, 4, 0)),
+            },
+        );
+        assert_eq!(
+            chest_arc.lock()[0],
+            Some(ItemStack::new(264, 4, 0)),
+            "soft spectator must NOT loot chest slot"
+        );
+        assert!(
+            soft_spec.open_container.lock().is_none(),
+            "soft spectator container click must close the open container"
+        );
+        let soft_pkts = drain_test_receiver(&mut rx_soft);
+        assert!(soft_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::CloseWindow {
+                window_id: crate::server::WINDOW_ID_WORLD_CHEST
+            }
+        )));
+
+        // 3. Cancelled `PlayerInteractEvent` that changes player's world must NOT send stale BlockChange!
+        let dest_world = Arc::new(a05777mc_world::World::new(
+            "interact_dest_world",
+            Arc::new(a05777mc_world::EmptyGenerator::new()),
+            None,
+            a05777mc_types::Difficulty::Normal,
+            a05777mc_types::Dimension::Overworld,
+        ));
+        inner.worlds.register_world("interact_dest_world", dest_world);
+        let (p_warp, mut rx_warp) =
+            insert_handler_test_player(&inner, "WarpClick", loc, GameMode::Survival);
+        let warp_uuid = p_warp.profile.uuid;
+        let inner_cb = Arc::clone(&inner);
+        inner.events.register::<PlayerInteractEvent, _>(
+            "warp_cancel_guard_test",
+            a05777mc_plugin::EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == warp_uuid {
+                    let _ = inner_cb.transfer_player_world_internal(
+                        warp_uuid,
+                        "interact_dest_world",
+                        Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true),
+                        false,
+                    );
+                    ev.cancelled = true;
+                }
+            });
+        let clicked_old = BlockPos::new(1, 4, 0);
+        inner
+            .default_world()
+            .set_block(clicked_old, BlockState::new(block::STONE, 0));
+        let _ = drain_test_receiver(&mut rx_warp);
+        handle_play_packet(
+            &inner,
+            &p_warp,
+            PlayServerbound::PlayerBlockPlacement {
+                location: clicked_old,
+                face: 1,
+                held_item: Some(ItemStack::new(1, 1, 0)),
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert_eq!(*p_warp.world.read(), "interact_dest_world");
+        let warp_pkts = drain_test_receiver(&mut rx_warp);
+        let stale_block_change = warp_pkts.iter().any(|pkt| {
+            matches!(
+                pkt,
+                PlayClientbound::BlockChange { location, .. }
+                    if *location == clicked_old || *location == clicked_old.offset(Direction::Up)
+            )
+        });
+        assert!(
+            !stale_block_change,
+            "cancelled PlayerInteractEvent after world transfer must not send stale old-world BlockChange"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_enchanting_table_full_flow_security_and_lossless_returns() {
+        use crate::enchanting::{ITEM_LAPIS_DAMAGE, ITEM_LAPIS_ID};
+        use crate::server::{ServerBuilder, WINDOW_ID_ENCHANTING_TABLE};
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = inner.clone();
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (p, mut rx) = insert_handler_test_player(&inner, "Enchanter", loc, GameMode::Survival);
+        let table_pos = BlockPos::new(2, 4, 0);
+        inner
+            .default_world()
+            .set_block(table_pos, BlockState::new(block::ENCHANTING_TABLE, 0));
+
+        // 1. Right-click Enchanting Table -> OpenWindow(53) + WindowItems(38) + initial WindowProperty.
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::PlayerBlockPlacement {
+                location: table_pos,
+                face: 1,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        let open_pkts = drain_test_receiver(&mut rx);
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::OpenWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                window_type,
+                slot_count: 0,
+                ..
+            } if window_type == "minecraft:enchanting_table"
+        )));
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowItems {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slots,
+            } if slots.len() == 38
+        )));
+        for prop in 0..=2_i16 {
+            assert!(open_pkts.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::WindowProperty {
+                    window_id: WINDOW_ID_ENCHANTING_TABLE,
+                    property,
+                    value: 0,
+                } if *property == prop
+            )));
+        }
+        for prop in 4..=6_i16 {
+            assert!(open_pkts.iter().any(|pkt| matches!(
+                pkt,
+                PlayClientbound::WindowProperty {
+                    window_id: WINDOW_ID_ENCHANTING_TABLE,
+                    property,
+                    value: -1,
+                } if *property == prop
+            )));
+        }
+
+        // 2. Slot 1 (Lapis-only) MUST reject non-lapis (normal click + hotbar swap mode=2).
+        p.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(1, 5, 0))); // 5 stone at window slot 2
+        p.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(351, 4, 1))); // rose red dye (damage != 4)
+        // Pick up stone (window slot 2 = inv 9) onto cursor, attempt click into slot 1 -> rejected!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 2,
+                button: 0,
+                action_number: 1,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 1,
+                button: 0,
+                action_number: 2,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        let rej_pkts = drain_test_receiver(&mut rx);
+        assert!(rej_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::ConfirmTransaction {
+                window_id,
+                action_number: 2,
+                accepted: false,
+            } if *window_id == WINDOW_ID_ENCHANTING_TABLE as i8
+        )));
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable { lapis: None, .. })
+        ));
+        assert_eq!(*p.cursor_item.lock(), Some(ItemStack::new(1, 5, 0)));
+
+        // 3. Slot 0 max-stack-1 enforcement: placing 5 stone into empty slot 0 splits 1 off cursor!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 3,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                item: Some(ref it),
+                ..
+            }) if it.item_id == 1 && it.count == 1
+        ));
+        assert_eq!(*p.cursor_item.lock(), Some(ItemStack::new(1, 4, 0)));
+        // Attempting to swap count=4 cursor into occupied slot 0 must be rejected!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 4,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(*p.cursor_item.lock(), Some(ItemStack::new(1, 4, 0)));
+        // Put remaining 4 stone back in slot 2, pick up 1 stone from slot 0 via shift-click -> merges back to 5!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 2,
+                button: 0,
+                action_number: 5,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 6,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().inventory.get_slot(9), &Some(ItemStack::new(1, 5, 0)));
+
+        // Hotbar swap (mode=2) with non-lapis dye into slot 1 must be rejected!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 1,
+                button: 0,
+                action_number: 7,
+                mode: 2,
+                clicked_item: None,
+            },
+        );
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable { lapis: None, .. })
+        ));
+        // Hotbar swap (mode=2) with stacked item (count=4) into slot 0 must be rejected!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 8,
+                mode: 2,
+                clicked_item: None,
+            },
+        );
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable { item: None, .. })
+        ));
+
+        // 4. Place 15 bookshelves around the table, shift-click Diamond Sword (276) -> slot 0
+        //    and Lapis Lazuli (351:4) -> slot 1, and verify WindowProperty offers reach level 30!
+        let mut placed_shelves = 0;
+        for dy in 0..=1 {
+            for dx in -2..=2_i32 {
+                for dz in -2..=2_i32 {
+                    if (dx.abs() == 2 || dz.abs() == 2) && placed_shelves < 15 {
+                        inner.default_world().set_block(
+                            BlockPos::new(table_pos.x + dx, table_pos.y + dy, table_pos.z + dz),
+                            BlockState::new(block::BOOKSHELF, 0),
+                        );
+                        placed_shelves += 1;
+                    }
+                }
+            }
+        }
+        p.state
+            .write()
+            .inventory
+            .set_slot(10, Some(ItemStack::new(276, 1, 0))); // window slot 3
+        p.state
+            .write()
+            .inventory
+            .set_slot(11, Some(ItemStack::new(ITEM_LAPIS_ID, 2, ITEM_LAPIS_DAMAGE))); // window slot 4
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 3,
+                button: 0,
+                action_number: 9,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        let offer_pkts = drain_test_receiver(&mut rx);
+        assert!(offer_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                property: 2,
+                value: 30,
+            }
+        )));
+        assert!(offer_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                property: 6,
+                value,
+            } if *value >= 256
+        )));
+        // Shift-click 2 lapis (slot 4) into slot 1.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 4,
+                button: 0,
+                action_number: 10,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                lapis: Some(ref lp),
+                ..
+            }) if lp.item_id == ITEM_LAPIS_ID && lp.damage == ITEM_LAPIS_DAMAGE && lp.count == 2
+        ));
+
+        // 5. EnchantItem rejected when XP insufficient (level 0) OR Lapis insufficient (button 2 needs 3 lapis).
+        let seed_before = p.xp_seed.load(Ordering::Relaxed);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::EnchantItem {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                enchantment: 0,
+            },
+        );
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                item: Some(ref it),
+                ..
+            }) if it.enchants().is_empty()
+        ));
+        // Give 30 levels (bar = 0.5) -> button 2 still rejected because only 2 lapis!
+        handle.set_experience(p.profile.uuid, 0.5, 30, 1451);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::EnchantItem {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                enchantment: 2,
+            },
+        );
+        assert_eq!(p.state.read().xp_level, 30, "insufficient lapis must not deduct XP");
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                item: Some(ref it),
+                lapis: Some(ref lp),
+                ..
+            }) if it.enchants().is_empty() && lp.count == 2
+        ));
+
+        // 6. Add 4 more lapis (total 6) and enchant with button 2 (cost 30, deducts 3 levels & 3 lapis)!
+        p.state
+            .write()
+            .inventory
+            .set_slot(11, Some(ItemStack::new(ITEM_LAPIS_ID, 4, ITEM_LAPIS_DAMAGE)));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 4,
+                button: 0,
+                action_number: 11,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::EnchantItem {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                enchantment: 2,
+            },
+        );
+        let ench_pkts = drain_test_receiver(&mut rx);
+        let seed_after = p.xp_seed.load(Ordering::Relaxed);
+        assert_ne!(seed_after, seed_before, "enchanting must rotate xp_seed");
+        assert_eq!(p.state.read().xp_level, 27, "button 2 must deduct 3 XP levels");
+        assert!((p.state.read().xp_bar - 0.5).abs() < 1e-5, "xp_bar must stay intact");
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                item: Some(ref it),
+                lapis: Some(ref lp),
+                ref offers,
+                ..
+            }) if !it.enchants().is_empty() && lp.count == 3 && offers.iter().all(Option::is_none)
+        ));
+        assert!(ench_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetSlot {
+                window_id,
+                slot: 0,
+                item: Some(it),
+            } if *window_id == WINDOW_ID_ENCHANTING_TABLE as i8 && !it.enchants().is_empty()
+        )));
+        assert!(ench_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetSlot {
+                window_id,
+                slot: 1,
+                item: Some(lp),
+            } if *window_id == WINDOW_ID_ENCHANTING_TABLE as i8 && lp.count == 3
+        )));
+        assert!(ench_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                property: 4,
+                value: -1,
+            }
+        )));
+        assert!(ench_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SoundEffect { sound_name, .. } if sound_name == "random.levelup"
+        )));
+
+        // Double-enchant must be blocked (no extra lapis or XP deducted).
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::EnchantItem {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                enchantment: 0,
+            },
+        );
+        assert_eq!(p.state.read().xp_level, 27);
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                lapis: Some(ref lp),
+                ..
+            }) if lp.count == 3
+        ));
+
+        // 7. CloseWindow(53) returns BOTH enchanted sword & remaining 3 lapis losslessly!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+            },
+        );
+        assert!(p.open_container.lock().is_none());
+        assert!((9..45).any(|i| p
+            .state
+            .read()
+            .inventory
+            .get_slot(i)
+            .as_ref()
+            .is_some_and(|it| it.item_id == 276 && !it.enchants().is_empty())));
+        let lapis_after_close: i32 = (9..45)
+            .filter_map(|i| p.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == ITEM_LAPIS_ID && it.damage == ITEM_LAPIS_DAMAGE)
+            .map(|it| i32::from(it.count))
+            .sum();
+        assert_eq!(lapis_after_close, 3, "CloseWindow must return remaining lapis");
+
+        // 8. Creative mode free enchant (0 XP, 0 Lapis -> succeeds without deducting XP or Lapis).
+        let (pc, _rxc) = insert_handler_test_player(&inner, "CreativeEnch", loc, GameMode::Creative);
+        assert!(inner.open_enchanting_table(pc.profile.uuid, &inner.default_world_name, table_pos));
+        pc.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(261, 1, 0))); // Bow
+        handle_play_packet(
+            &inner,
+            &pc,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 2,
+                button: 0,
+                action_number: 1,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        handle_play_packet(
+            &inner,
+            &pc,
+            PlayServerbound::EnchantItem {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                enchantment: 2,
+            },
+        );
+        assert_eq!(pc.state.read().xp_level, 0);
+        assert!(matches!(
+            *pc.open_container.lock(),
+            Some(OpenContainer::EnchantingTable {
+                item: Some(ref it),
+                lapis: None,
+                ..
+            }) if it.item_id == 261 && !it.enchants().is_empty()
+        ));
+        handle_play_packet(
+            &inner,
+            &pc,
+            PlayServerbound::CloseWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+            },
+        );
+
+        // 9. Soft spectator blocked from opening AND from EnchantItem!
+        let (soft, _rxs) =
+            insert_handler_test_player(&inner, "SoftEnch", loc, GameMode::Adventure);
+        soft.state.write().abilities.allow_flying = true;
+        soft.invisible.store(true, Ordering::Relaxed);
+        handle_play_packet(
+            &inner,
+            &soft,
+            PlayServerbound::PlayerBlockPlacement {
+                location: table_pos,
+                face: 1,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert!(soft.open_container.lock().is_none(), "soft spectator must not open enchanting table");
+
+        // Even if soft spectator somehow has EnchantingTable state open, EnchantItem must close without mutating.
+        inner.set_player_open_container(
+            &soft,
+            Some(OpenContainer::EnchantingTable {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                pos: table_pos,
+                world: inner.default_world_name.clone(),
+                item: Some(ItemStack::new(276, 1, 0)),
+                lapis: Some(ItemStack::new(ITEM_LAPIS_ID, 3, ITEM_LAPIS_DAMAGE)),
+                offers: crate::enchanting::compute_offers(
+                    &Some(ItemStack::new(276, 1, 0)),
+                    15,
+                    soft.xp_seed.load(Ordering::Relaxed),
+                ),
+            }),
+        );
+        soft.open_window_id
+            .store(WINDOW_ID_ENCHANTING_TABLE, Ordering::Release);
+        handle_play_packet(
+            &inner,
+            &soft,
+            PlayServerbound::EnchantItem {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                enchantment: 0,
+            },
+        );
+        assert!(soft.open_container.lock().is_none(), "soft spectator EnchantItem must close window");
+
+        // 9b. Q-drop (mode=4) from slot 0 drops the item and clears WindowProperty offers.
+        assert!(inner.open_enchanting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        if let Some(OpenContainer::EnchantingTable {
+            ref mut item,
+            ref mut offers,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *item = Some(ItemStack::new(276, 1, 0));
+            *offers = crate::enchanting::compute_offers(item, 15, p.xp_seed.load(Ordering::Relaxed));
+        }
+        let drops_before_q = inner.dropped_items.len();
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                slot: 0,
+                button: 0,
+                action_number: 50,
+                mode: 4,
+                clicked_item: None,
+            },
+        );
+        assert!(inner.dropped_items.len() > drops_before_q, "mode=4 on slot 0 must drop item");
+        let q_pkts = drain_test_receiver(&mut rx);
+        assert!(q_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                property: 4,
+                value: -1,
+            }
+        )));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+            },
+        );
+
+        // 9c. Full-inventory overflow on CloseWindow(53) drops item + lapis into world instead of deleting.
+        assert!(inner.open_enchanting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        {
+            let mut st = p.state.write();
+            for i in 9..45 {
+                st.inventory.set_slot(i, Some(ItemStack::new(1, 64, 0)));
+            }
+        }
+        if let Some(OpenContainer::EnchantingTable {
+            ref mut item,
+            ref mut lapis,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *item = Some(ItemStack::new(276, 1, 0));
+            *lapis = Some(ItemStack::new(ITEM_LAPIS_ID, 6, ITEM_LAPIS_DAMAGE));
+        }
+        let drops_before_full = inner.dropped_items.len();
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+            },
+        );
+        assert!(
+            inner.dropped_items.len() >= drops_before_full + 2,
+            "full-inventory EnchantingTable close must drop both item and lapis instead of deleting"
+        );
+
+        // 10. Lossless return on block break (`set_block_in`), distance > 8, death (`keep_inventory`), and world transfer!
+        let clear_inv = |player: &Arc<ConnectedPlayer>| {
+            let mut st = player.state.write();
+            for i in 9..45 {
+                st.inventory.set_slot(i, None);
+            }
+        };
+        let count_item = |player: &Arc<ConnectedPlayer>, id: i16, dmg: i16| -> i32 {
+            (9..45)
+                .filter_map(|i| player.state.read().inventory.get_slot(i).clone())
+                .filter(|it| it.item_id == id && it.damage == dmg)
+                .map(|it| i32::from(it.count))
+                .sum()
+        };
+
+        // 10a. Block break (`set_block_in` replacing enchanting table with AIR) returns item + lapis!
+        clear_inv(&p);
+        assert!(inner.open_enchanting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        if let Some(OpenContainer::EnchantingTable {
+            ref mut item,
+            ref mut lapis,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *item = Some(ItemStack::new(278, 1, 0));
+            *lapis = Some(ItemStack::new(ITEM_LAPIS_ID, 7, ITEM_LAPIS_DAMAGE));
+        }
+        assert!(handle.set_block_in(&inner.default_world_name, table_pos, BlockState::AIR));
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 278, 0), 1);
+        assert_eq!(count_item(&p, ITEM_LAPIS_ID, ITEM_LAPIS_DAMAGE), 7);
+
+        // Restore table for distance, transfer, and death checks.
+        inner
+            .default_world()
+            .set_block(table_pos, BlockState::new(block::ENCHANTING_TABLE, 0));
+
+        // 10b. Distance > 8 (`tick_open_enchanting_tables`) returns item + lapis!
+        clear_inv(&p);
+        assert!(inner.open_enchanting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        if let Some(OpenContainer::EnchantingTable {
+            ref mut item,
+            ref mut lapis,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *item = Some(ItemStack::new(310, 1, 0));
+            *lapis = Some(ItemStack::new(ITEM_LAPIS_ID, 5, ITEM_LAPIS_DAMAGE));
+        }
+        p.state.write().location = Location::new(30.5, 4.0, 0.5, 0.0, 0.0, true);
+        crate::server::tick_open_enchanting_tables(&inner);
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 310, 0), 1);
+        assert_eq!(count_item(&p, ITEM_LAPIS_ID, ITEM_LAPIS_DAMAGE), 5);
+        p.state.write().location = loc;
+
+        // 10c. World transfer returns item + lapis!
+        let dest_w = Arc::new(a05777mc_world::World::new(
+            "ench_transfer_world",
+            Arc::new(a05777mc_world::EmptyGenerator::new()),
+            None,
+            a05777mc_types::Difficulty::Normal,
+            a05777mc_types::Dimension::Overworld,
+        ));
+        inner.worlds.register_world("ench_transfer_world", dest_w);
+        clear_inv(&p);
+        assert!(inner.open_enchanting_table(p.profile.uuid, &inner.default_world_name, table_pos));
+        if let Some(OpenContainer::EnchantingTable {
+            ref mut item,
+            ref mut lapis,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *item = Some(ItemStack::new(313, 1, 0));
+            *lapis = Some(ItemStack::new(ITEM_LAPIS_ID, 9, ITEM_LAPIS_DAMAGE));
+        }
+        assert!(inner.transfer_player_world_internal(
+            p.profile.uuid,
+            "ench_transfer_world",
+            loc,
+            false
+        ));
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 313, 0), 1);
+        assert_eq!(count_item(&p, ITEM_LAPIS_ID, ITEM_LAPIS_DAMAGE), 9);
+
+        // 10d. Death (`keep_inventory = true`) returns item + lapis!
+        let puuid = p.profile.uuid;
+        inner.events.register::<a05777mc_plugin::PlayerDeathEvent, _>(
+            "keep_inv_enchant_test",
+            a05777mc_plugin::EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == puuid {
+                    ev.keep_inventory = true;
+                }
+            },
+        );
+        clear_inv(&p);
+        assert!(inner.open_enchanting_table(p.profile.uuid, "ench_transfer_world", table_pos));
+        if let Some(OpenContainer::EnchantingTable {
+            ref mut item,
+            ref mut lapis,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *item = Some(ItemStack::new(346, 1, 0));
+            *lapis = Some(ItemStack::new(ITEM_LAPIS_ID, 4, ITEM_LAPIS_DAMAGE));
+        }
+        inner.damage_player_internal(p.profile.uuid, 40.0, None, DamageCause::Void, true);
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 346, 0), 1);
+        assert_eq!(count_item(&p, ITEM_LAPIS_ID, ITEM_LAPIS_DAMAGE), 4);
+    }
+
+    #[tokio::test]
+    async fn bottle_of_enchanting_throw_impact_xp_and_despawn_cleanup() {
+        use crate::entities::{ITEM_EXP_BOTTLE, OBJECT_TYPE_EXP_BOTTLE};
+        use crate::server::ServerBuilder;
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = inner.clone();
+
+        // Build solid stone floor at y = 3 so downward throw impacts cleanly.
+        for x in -4..=4 {
+            for z in -4..=4 {
+                inner
+                    .default_world()
+                    .set_block(BlockPos::new(x, 3, z), BlockState::new(block::STONE, 0));
+            }
+        }
+        // Look downward (pitch = 85°) so bottle hits stone floor within a few ticks.
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 85.0, true);
+        let (p, mut rx) = insert_handler_test_player(&inner, "ExpThrower", loc, GameMode::Survival);
+        p.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(ITEM_EXP_BOTTLE, 3, 0)));
+        let _ = drain_test_receiver(&mut rx);
+
+        // 1. Survival air right-click consumes 1 bottle & spawns SpawnObject(75).
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(ItemStack::new(ITEM_EXP_BOTTLE, 3, 0)),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(
+            p.state.read().inventory.get_slot(HOTBAR_START),
+            &Some(ItemStack::new(ITEM_EXP_BOTTLE, 2, 0)),
+            "Survival throw must consume 1 Bottle o' Enchanting"
+        );
+        assert_eq!(inner.exp_bottles.len(), 1);
+        let bottle_eid = *inner.exp_bottles.iter().next().unwrap().key();
+        let spawn_pkts = drain_test_receiver(&mut rx);
+        assert!(spawn_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SpawnObject {
+                entity_id,
+                kind: OBJECT_TYPE_EXP_BOTTLE,
+                ..
+            } if *entity_id == bottle_eid
+        )));
+
+        // 2. Tick until impact -> DestroyEntities + Effect(2002) + random.orb + SetExperience (6..=11 XP).
+        let xp_before = p.state.read().total_xp;
+        for _ in 0..30 {
+            crate::server::tick_exp_bottles(&inner);
+            if inner.exp_bottles.is_empty() {
+                break;
+            }
+        }
+        assert!(inner.exp_bottles.is_empty(), "exp bottle must impact stone floor");
+        let xp_after = p.state.read().total_xp;
+        let gained = xp_after - xp_before;
+        assert!(
+            (6..=11).contains(&gained),
+            "exp bottle impact must grant 6..=11 XP, got {gained}"
+        );
+        let impact_pkts = drain_test_receiver(&mut rx);
+        assert!(impact_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::DestroyEntities { entity_ids } if entity_ids.contains(&bottle_eid)
+        )));
+        assert!(impact_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::Effect {
+                effect_id: 2002,
+                data: 0,
+                disable_relative_volume: false,
+                ..
+            }
+        )));
+        assert!(impact_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SoundEffect { sound_name, .. } if sound_name == "random.orb"
+        )));
+        assert!(impact_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetExperience { total_experience, .. } if *total_experience == xp_after
+        )));
+
+        // 3. Adventure & soft spectator blocked from throwing Bottle o' Enchanting.
+        let (adv, _rxa) = insert_handler_test_player(&inner, "AdvExp", loc, GameMode::Adventure);
+        adv.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(ITEM_EXP_BOTTLE, 4, 0)));
+        handle_play_packet(
+            &inner,
+            &adv,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(ItemStack::new(ITEM_EXP_BOTTLE, 4, 0)),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert!(inner.exp_bottles.is_empty(), "Adventure player must not throw exp bottles");
+        assert_eq!(
+            adv.state.read().inventory.get_slot(HOTBAR_START),
+            &Some(ItemStack::new(ITEM_EXP_BOTTLE, 4, 0))
+        );
+
+        // 4. Creative throw does NOT consume stack, and despawn_world_arrows cleans mid-air exp bottles!
+        let (cr, _rxc) = insert_handler_test_player(&inner, "CreativeExp", loc, GameMode::Creative);
+        cr.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(ITEM_EXP_BOTTLE, 1, 0)));
+        handle_play_packet(
+            &inner,
+            &cr,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(ItemStack::new(ITEM_EXP_BOTTLE, 1, 0)),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(inner.exp_bottles.len(), 1);
+        assert_eq!(
+            cr.state.read().inventory.get_slot(HOTBAR_START),
+            &Some(ItemStack::new(ITEM_EXP_BOTTLE, 1, 0)),
+            "Creative throw must keep bottle count intact"
+        );
+        let mid_air_eid = *inner.exp_bottles.iter().next().unwrap().key();
+        let _ = drain_test_receiver(&mut rx);
+        handle.despawn_world_arrows(&inner.default_world_name);
+        assert!(
+            inner.exp_bottles.is_empty(),
+            "despawn_world_arrows must clean up mid-air exp bottles"
+        );
+        let cleanup_pkts = drain_test_receiver(&mut rx);
+        assert!(cleanup_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::DestroyEntities { entity_ids } if entity_ids.contains(&mid_air_eid)
+        )));
+
+        // 5. Mid-air EXP bottle impacting after thrower transitions to an Adventure soft
+        //    spectator in the same arena world must NOT grant XP!
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::PlayerBlockPlacement {
+                location: BlockPos::new(-1, -1, -1),
+                face: -1,
+                held_item: Some(ItemStack::new(ITEM_EXP_BOTTLE, 2, 0)),
+                cursor_x: 0,
+                cursor_y: 0,
+                cursor_z: 0,
+            },
+        );
+        assert_eq!(
+            inner.exp_bottles.len(),
+            1,
+            "Survival throw before soft-spectator transition must spawn mid-air bottle"
+        );
+        let spec_bottle_eid = *inner.exp_bottles.iter().next().unwrap().key();
+        // Transition thrower to an eliminated Adventure soft spectator in the same world.
+        {
+            let mut st = p.state.write();
+            st.gamemode = GameMode::Adventure;
+            st.abilities.allow_flying = true;
+            st.abilities.flying = true;
+        }
+        p.invisible.store(true, Ordering::Relaxed);
+        let xp_before_spec_impact = p.state.read().total_xp;
+        let _ = drain_test_receiver(&mut rx);
+        for _ in 0..30 {
+            crate::server::tick_exp_bottles(&inner);
+            if inner.exp_bottles.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            inner.exp_bottles.is_empty(),
+            "mid-air exp bottle must still impact and despawn cleanly"
+        );
+        assert_eq!(
+            p.state.read().total_xp,
+            xp_before_spec_impact,
+            "eliminated Adventure soft spectator must NOT gain XP from earlier mid-air exp bottle"
+        );
+        let spec_impact_pkts = drain_test_receiver(&mut rx);
+        assert!(spec_impact_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::DestroyEntities { entity_ids } if entity_ids.contains(&spec_bottle_eid)
+        )));
+        assert!(
+            !spec_impact_pkts
+                .iter()
+                .any(|pkt| matches!(pkt, PlayClientbound::SetExperience { .. })),
+            "soft spectator must NOT receive SetExperience on earlier mid-air exp bottle impact"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_anvil_full_flow_security_and_lossless_returns() {
+        use crate::anvil::{with_stored_enchants, ITEM_ENCHANTED_BOOK};
+        use crate::enchanting::ench;
+        use crate::server::{ServerBuilder, WINDOW_ID_ANVIL};
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = inner.clone();
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (p, mut rx) = insert_handler_test_player(&inner, "Smith", loc, GameMode::Survival);
+        let anvil_pos = BlockPos::new(2, 4, 0);
+        inner
+            .default_world()
+            .set_block(anvil_pos, BlockState::new(block::ANVIL, 0));
+
+        let clear_inv = |player: &Arc<ConnectedPlayer>| {
+            let mut st = player.state.write();
+            for i in 9..45 {
+                st.inventory.set_slot(i, None);
+            }
+        };
+        let count_item = |player: &Arc<ConnectedPlayer>, id: i16| -> i32 {
+            (9..45)
+                .filter_map(|i| player.state.read().inventory.get_slot(i).clone())
+                .filter(|it| it.item_id == id)
+                .map(|it| i32::from(it.count))
+                .sum()
+        };
+
+        // 1. Right-click ANVIL (145) -> OpenWindow(54, "minecraft:anvil", slot_count=0),
+        //    WindowItems(54, 39 slots), WindowProperty(54, 0, 0).
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::PlayerBlockPlacement {
+                location: anvil_pos,
+                face: 1,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        let open_pkts = drain_test_receiver(&mut rx);
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::OpenWindow {
+                window_id: WINDOW_ID_ANVIL,
+                window_type,
+                slot_count: 0,
+                ..
+            } if window_type == "minecraft:anvil"
+        )));
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowItems {
+                window_id: WINDOW_ID_ANVIL,
+                slots,
+            } if slots.len() == 39
+        )));
+        assert!(open_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ANVIL,
+                property: 0,
+                value: 0,
+            }
+        )));
+
+        // 2. Shift-click two Sharpness I Diamond Swords (inv 9 -> window slot 3, inv 10 -> window slot 4)
+        //    into slot 0 & slot 1 -> WindowProperty(54, 0, 2) + SetSlot(54, 2, Sharpness II).
+        p.state.write().inventory.set_slot(
+            9,
+            Some(ItemStack::new(276, 1, 0).with_enchants(&[(ench::SHARPNESS, 1)])),
+        );
+        p.state.write().inventory.set_slot(
+            10,
+            Some(ItemStack::new(276, 1, 0).with_enchants(&[(ench::SHARPNESS, 1)])),
+        );
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 3,
+                button: 0,
+                action_number: 1,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 4,
+                button: 0,
+                action_number: 2,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        let combine_preview_pkts = drain_test_receiver(&mut rx);
+        assert!(combine_preview_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ANVIL,
+                property: 0,
+                value: 2,
+            }
+        )));
+        assert!(combine_preview_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetSlot {
+                window_id,
+                slot: 2,
+                item: Some(it),
+            } if *window_id == WINDOW_ID_ANVIL as i8
+                && it.item_id == 276
+                && it.enchants() == vec![(ench::SHARPNESS, 2)]
+        )));
+
+        // 3. Guard virtual slot 2: Q-drop (mode=4), drag (mode=5), creative-middle (mode=3),
+        //    double-click (mode=6), and offhand swap (mode=2, button=40) MUST all be blocked!
+        let drops_before = inner.dropped_items.len();
+        for (idx, (mode, button)) in [(4, 0), (4, 1), (5, 1), (3, 2), (6, 0), (2, 40)]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = drain_test_receiver(&mut rx);
+            handle_play_packet(
+                &inner,
+                &p,
+                PlayServerbound::ClickWindow {
+                    window_id: WINDOW_ID_ANVIL,
+                    slot: 2,
+                    button,
+                    action_number: 10 + idx as i16,
+                    mode,
+                    clicked_item: None,
+                },
+            );
+            let rej = drain_test_receiver(&mut rx);
+            assert!(
+                rej.iter().any(|pkt| matches!(
+                    pkt,
+                    PlayClientbound::ConfirmTransaction {
+                        accepted: false,
+                        ..
+                    }
+                )),
+                "mode={mode} button={button} on virtual slot 2 must be rejected"
+            );
+        }
+        assert_eq!(
+            inner.dropped_items.len(),
+            drops_before,
+            "Q-drop on virtual slot 2 must NEVER spawn a dropped item"
+        );
+        assert!(p.cursor_item.lock().is_none());
+
+        // 4. Insufficient XP (level 1 < cost 2): taking slot 2 MUST be rejected!
+        p.state.write().xp_level = 1;
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 20,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        let no_xp_pkts = drain_test_receiver(&mut rx);
+        assert!(no_xp_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::ConfirmTransaction {
+                action_number: 20,
+                accepted: false,
+                ..
+            }
+        )));
+        assert!(p.cursor_item.lock().is_none());
+        assert_eq!(p.state.read().xp_level, 1);
+
+        // 5. Sufficient XP (level 5 >= cost 2): succeeds! Sharpness II on cursor, inputs consumed,
+        //    XP deducted (5 -> 3), WindowProperty(54, 0, 0), "random.anvil_use" sound, block intact!
+        p.state.write().xp_level = 5;
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 21,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        let take_pkts = drain_test_receiver(&mut rx);
+        assert_eq!(p.state.read().xp_level, 3, "XP must be deducted by 2 levels");
+        let cur = p.cursor_item.lock().clone().expect("result on cursor");
+        assert_eq!(cur.item_id, 276);
+        assert_eq!(cur.enchants(), vec![(ench::SHARPNESS, 2)]);
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::Anvil {
+                left: None,
+                right: None,
+                output: None,
+                xp_cost: 0,
+                ..
+            })
+        ));
+        assert!(take_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ANVIL,
+                property: 0,
+                value: 0,
+            }
+        )));
+        assert!(take_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SoundEffect { sound_name, .. } if sound_name == "random.anvil_use"
+        )));
+        assert_eq!(
+            inner.default_world().get_block_if_loaded(anvil_pos),
+            Some(BlockState::new(block::ANVIL, 0)),
+            "Anvil block must never be damaged/broken on use"
+        );
+        *p.cursor_item.lock() = None;
+
+        // 6. RenameItem updates preview & cost, and shift-click output (`mode=1`) moves atomically.
+        p.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(276, 1, 0)));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 3,
+                button: 0,
+                action_number: 22,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        let _ = drain_test_receiver(&mut rx);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::RenameItem {
+                name: "  §b§lMid\x07Slayer  ".to_string(),
+            },
+        );
+        let rename_pkts = drain_test_receiver(&mut rx);
+        assert!(rename_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::WindowProperty {
+                window_id: WINDOW_ID_ANVIL,
+                property: 0,
+                value: 1,
+            }
+        )));
+        assert!(rename_pkts.iter().any(|pkt| matches!(
+            pkt,
+            PlayClientbound::SetSlot {
+                window_id,
+                slot: 2,
+                item: Some(it),
+            } if *window_id == WINDOW_ID_ANVIL as i8
+                && it.display_name().as_deref() == Some("blMidSlayer")
+        )));
+        // Fill inventory completely -> shift-click output MUST fail atomically without consuming input/XP!
+        {
+            let mut st = p.state.write();
+            for i in 9..45 {
+                st.inventory.set_slot(i, Some(ItemStack::new(1, 64, 0)));
+            }
+        }
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 23,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().xp_level, 3, "full inv shift-click must NOT deduct XP");
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::Anvil {
+                left: Some(_),
+                output: Some(_),
+                ..
+            })
+        ));
+        // Free one slot -> shift-click output succeeds!
+        p.state.write().inventory.set_slot(12, None);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 24,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().xp_level, 2);
+        assert_eq!(
+            p.state
+                .read()
+                .inventory
+                .get_slot(12)
+                .as_ref()
+                .and_then(ItemStack::display_name)
+                .as_deref(),
+            Some("blMidSlayer")
+        );
+
+        // 7. Partial material repair + hotbar swap output (`mode=2, button=1`).
+        clear_inv(&p);
+        p.state.write().xp_level = 10;
+        p.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(276, 1, 400))); // needs 2 diamonds
+        p.state
+            .write()
+            .inventory
+            .set_slot(10, Some(ItemStack::new(264, 5, 0))); // 5 diamonds
+        p.state
+            .write()
+            .inventory
+            .set_slot(HOTBAR_START, Some(ItemStack::new(4, 1, 0))); // occupied hotbar 0
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 3,
+                button: 0,
+                action_number: 25,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 4,
+                button: 0,
+                action_number: 26,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        // Hotbar swap into occupied hotbar slot 0 -> rejected!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 27,
+                mode: 2,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().xp_level, 10);
+        // Hotbar swap into EMPTY hotbar slot 1 -> succeeds, consuming only 2 of 5 diamonds!
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 1,
+                action_number: 28,
+                mode: 2,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(p.state.read().xp_level, 8);
+        let repaired = p
+            .state
+            .read()
+            .inventory
+            .get_slot(HOTBAR_START + 1)
+            .clone()
+            .expect("repaired sword in hotbar 1");
+        assert_eq!(repaired.item_id, 276);
+        assert_eq!(repaired.damage, 0);
+        assert!(matches!(
+            *p.open_container.lock(),
+            Some(OpenContainer::Anvil {
+                left: None,
+                right: Some(ref rem_diamonds),
+                ..
+            }) if rem_diamonds.item_id == 264 && rem_diamonds.count == 3
+        ));
+
+        // 8. Double-click gather (`mode=6`) on another slot MUST NOT gather virtual slot 2!
+        clear_inv(&p);
+        if let Some(OpenContainer::Anvil {
+            ref mut left,
+            ref mut right,
+            ref mut rename_text,
+            ref mut output,
+            ref mut xp_cost,
+            ref mut right_consumed,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *left = Some(ItemStack::new(4, 1, 0));
+            *right = None;
+            *rename_text = "Bridge".to_string();
+            let o = crate::anvil::compute_anvil_outcome(left, right, rename_text).unwrap();
+            *output = o.result;
+            *xp_cost = o.xp_cost;
+            *right_consumed = o.right_consumed;
+        }
+        *p.cursor_item.lock() = Some(ItemStack::new(4, 1, 0).with_display_name("Bridge"));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 5,
+                button: 0,
+                action_number: 29,
+                mode: 6,
+                clicked_item: None,
+            },
+        );
+        assert_eq!(
+            p.cursor_item.lock().as_ref().map(|c| c.count),
+            Some(1),
+            "mode=6 double-click must NEVER gather virtual slot 2"
+        );
+        *p.cursor_item.lock() = None;
+
+        // 9. Survival >= 40 Too Expensive blocked even at level 100; Creative free combine bypasses!
+        let heavy_left = with_stored_enchants(
+            ItemStack::new(ITEM_ENCHANTED_BOOK, 1, 0),
+            &[(ench::THORNS, 2)],
+        );
+        let heavy_right = with_stored_enchants(
+            ItemStack::new(ITEM_ENCHANTED_BOOK, 1, 0),
+            &[
+                (ench::THORNS, 2),
+                (ench::SILK_TOUCH, 1),
+                (ench::INFINITY, 1),
+                (ench::LOOTING, 3),
+                (ench::FORTUNE, 3),
+                (ench::FIRE_ASPECT, 2),
+                (ench::LUCK_OF_THE_SEA, 3),
+                (ench::LURE, 3),
+            ],
+        );
+        if let Some(OpenContainer::Anvil {
+            ref mut left,
+            ref mut right,
+            ref mut rename_text,
+            ref mut output,
+            ref mut xp_cost,
+            ref mut right_consumed,
+            ..
+        }) = *p.open_container.lock()
+        {
+            *left = Some(heavy_left);
+            *right = Some(heavy_right);
+            rename_text.clear();
+            let o = crate::anvil::compute_anvil_outcome(left, right, rename_text).unwrap();
+            assert!(o.xp_cost >= 40);
+            *output = o.result;
+            *xp_cost = o.xp_cost;
+            *right_consumed = o.right_consumed;
+        }
+        p.state.write().xp_level = 100;
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 30,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert!(
+            p.cursor_item.lock().is_none(),
+            "Survival must reject xp_cost >= 40 (Too Expensive!) even at level 100"
+        );
+        assert_eq!(p.state.read().xp_level, 100);
+
+        // Switch to Creative -> free combine succeeds even at level 0 and xp_cost >= 40!
+        p.state.write().gamemode = GameMode::Creative;
+        p.state.write().xp_level = 0;
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 2,
+                button: 0,
+                action_number: 31,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert!(
+            p.cursor_item.lock().is_some(),
+            "Creative mode must allow free combine regardless of XP level or >= 40 cost"
+        );
+        assert_eq!(p.state.read().xp_level, 0);
+        *p.cursor_item.lock() = None;
+        p.state.write().gamemode = GameMode::Survival;
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: WINDOW_ID_ANVIL,
+            },
+        );
+
+        // 10. Soft spectator (both Adventure invisible-flying AND Survival invulnerable) blocked
+        //     from opening, clicking, AND RenameItem!
+        let (soft, _soft_rx) =
+            insert_handler_test_player(&inner, "SoftSpecAnvil", loc, GameMode::Survival);
+        {
+            let mut st = soft.state.write();
+            st.abilities.invulnerable = true;
+            st.abilities.allow_flying = true;
+            st.abilities.flying = true;
+        }
+        soft.invisible.store(true, Ordering::Relaxed);
+        handle_play_packet(
+            &inner,
+            &soft,
+            PlayServerbound::PlayerBlockPlacement {
+                location: anvil_pos,
+                face: 1,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert!(
+            soft.open_container.lock().is_none(),
+            "Survival invulnerable soft spectator must not open anvil"
+        );
+        // Force-inject Anvil state -> RenameItem must close window without mutating!
+        inner.set_player_open_container(
+            &soft,
+            Some(OpenContainer::Anvil {
+                window_id: WINDOW_ID_ANVIL,
+                pos: anvil_pos,
+                world: inner.default_world_name.clone(),
+                left: Some(ItemStack::new(276, 1, 0)),
+                right: None,
+                rename_text: String::new(),
+                output: None,
+                xp_cost: 0,
+                right_consumed: 0,
+            }),
+        );
+        soft.open_window_id.store(WINDOW_ID_ANVIL, Ordering::Release);
+        handle_play_packet(
+            &inner,
+            &soft,
+            PlayServerbound::RenameItem {
+                name: "Blocked".to_string(),
+            },
+        );
+        assert!(
+            soft.open_container.lock().is_none(),
+            "soft spectator RenameItem must close window"
+        );
+        // Adventure invisible-flying soft spectator also blocked from opening and ClickWindow!
+        let (soft_adv, _soft_adv_rx) =
+            insert_handler_test_player(&inner, "SoftAdvAnvil", loc, GameMode::Adventure);
+        soft_adv.state.write().abilities.allow_flying = true;
+        soft_adv.invisible.store(true, Ordering::Relaxed);
+        handle_play_packet(
+            &inner,
+            &soft_adv,
+            PlayServerbound::PlayerBlockPlacement {
+                location: anvil_pos,
+                face: 1,
+                held_item: None,
+                cursor_x: 8,
+                cursor_y: 16,
+                cursor_z: 8,
+            },
+        );
+        assert!(soft_adv.open_container.lock().is_none());
+        inner.set_player_open_container(
+            &soft_adv,
+            Some(OpenContainer::Anvil {
+                window_id: WINDOW_ID_ANVIL,
+                pos: anvil_pos,
+                world: inner.default_world_name.clone(),
+                left: Some(ItemStack::new(276, 1, 0)),
+                right: None,
+                rename_text: String::new(),
+                output: None,
+                xp_cost: 0,
+                right_consumed: 0,
+            }),
+        );
+        soft_adv
+            .open_window_id
+            .store(WINDOW_ID_ANVIL, Ordering::Release);
+        handle_play_packet(
+            &inner,
+            &soft_adv,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 0,
+                button: 0,
+                action_number: 40,
+                mode: 0,
+                clicked_item: None,
+            },
+        );
+        assert!(
+            soft_adv.open_container.lock().is_none(),
+            "soft spectator ClickWindow must close window"
+        );
+
+        // 11. Lossless return of ONLY `left`/`right` (NEVER virtual `output`) on close,
+        //     block break, distance > 8, world transfer, and death!
+        let seed_anvil_with_preview = |player: &Arc<ConnectedPlayer>, world: &str| {
+            assert!(inner.open_anvil(player.profile.uuid, world, anvil_pos));
+            if let Some(OpenContainer::Anvil {
+                ref mut left,
+                ref mut right,
+                ref mut output,
+                ref mut xp_cost,
+                ref mut right_consumed,
+                ..
+            }) = *player.open_container.lock()
+            {
+                *left = Some(ItemStack::new(276, 1, 0).with_enchants(&[(ench::SHARPNESS, 1)]));
+                *right = Some(ItemStack::new(276, 1, 0).with_enchants(&[(ench::SHARPNESS, 1)]));
+                let o = crate::anvil::compute_anvil_outcome(left, right, "").unwrap();
+                *output = o.result; // virtual Sharpness II preview — must NEVER be returned!
+                *xp_cost = o.xp_cost;
+                *right_consumed = o.right_consumed;
+            }
+        };
+
+        // 11a. CloseWindow returns ONLY 2 swords (left + right), NEVER the 3rd virtual preview sword!
+        clear_inv(&p);
+        seed_anvil_with_preview(&p, &inner.default_world_name);
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::CloseWindow {
+                window_id: WINDOW_ID_ANVIL,
+            },
+        );
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 276), 2, "CloseWindow must return ONLY left+right (2), not virtual output (3)");
+
+        // 11b. Block break (`set_block_in` replacing ANVIL with AIR) returns ONLY 2 swords!
+        clear_inv(&p);
+        seed_anvil_with_preview(&p, &inner.default_world_name);
+        assert!(handle.set_block_in(&inner.default_world_name, anvil_pos, BlockState::AIR));
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 276), 2);
+        inner
+            .default_world()
+            .set_block(anvil_pos, BlockState::new(block::ANVIL, 0));
+
+        // 11c. Distance > 8 (`tick_open_anvils`) returns ONLY 2 swords!
+        clear_inv(&p);
+        seed_anvil_with_preview(&p, &inner.default_world_name);
+        p.state.write().location = Location::new(30.5, 4.0, 0.5, 0.0, 0.0, true);
+        crate::server::tick_open_anvils(&inner);
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 276), 2);
+        p.state.write().location = loc;
+
+        // 11d. World transfer returns ONLY 2 swords!
+        let dest_w = Arc::new(a05777mc_world::World::new(
+            "anvil_transfer_world",
+            Arc::new(a05777mc_world::EmptyGenerator::new()),
+            None,
+            a05777mc_types::Difficulty::Normal,
+            a05777mc_types::Dimension::Overworld,
+        ));
+        inner.worlds.register_world("anvil_transfer_world", dest_w);
+        clear_inv(&p);
+        seed_anvil_with_preview(&p, &inner.default_world_name);
+        assert!(inner.transfer_player_world_internal(
+            p.profile.uuid,
+            "anvil_transfer_world",
+            loc,
+            false
+        ));
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 276), 2);
+
+        // 11e. Death (`keep_inventory = true`) returns ONLY 2 swords!
+        let puuid = p.profile.uuid;
+        inner.events.register::<a05777mc_plugin::PlayerDeathEvent, _>(
+            "keep_inv_anvil_test",
+            a05777mc_plugin::EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == puuid {
+                    ev.keep_inventory = true;
+                }
+            },
+        );
+        clear_inv(&p);
+        seed_anvil_with_preview(&p, "anvil_transfer_world");
+        inner.damage_player_internal(p.profile.uuid, 40.0, None, DamageCause::Void, true);
+        assert!(p.open_container.lock().is_none());
+        assert_eq!(count_item(&p, 276), 2);
+    }
+
+    #[tokio::test]
+    async fn anvil_rename_item_while_slot0_empty_does_not_apply_stale_rename() {
+        use crate::server::{ServerBuilder, WINDOW_ID_ANVIL};
+        use a05777mc_types::ServerConfig;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+
+        let loc = Location::new(0.5, 4.0, 0.5, 0.0, 0.0, true);
+        let (p, mut rx) = insert_handler_test_player(&inner, "RenameGuard", loc, GameMode::Survival);
+        let anvil_pos = BlockPos::new(2, 4, 0);
+        inner
+            .default_world()
+            .set_block(anvil_pos, BlockState::new(block::ANVIL, 0));
+
+        assert!(inner.open_anvil(p.profile.uuid, &inner.default_world_name, anvil_pos));
+        let _ = drain_test_receiver(&mut rx);
+
+        // 1. Send RenameItem while slot 0 is empty -> rename_text must remain empty.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::RenameItem {
+                name: "Stale Name".to_string(),
+            },
+        );
+        {
+            let open = p.open_container.lock();
+            match &*open {
+                Some(OpenContainer::Anvil {
+                    left,
+                    rename_text,
+                    output,
+                    xp_cost,
+                    ..
+                }) => {
+                    assert!(left.is_none());
+                    assert!(
+                        rename_text.is_empty(),
+                        "RenameItem with empty slot 0 must not store stale rename_text"
+                    );
+                    assert!(output.is_none());
+                    assert_eq!(*xp_cost, 0);
+                }
+                other => panic!("expected open Anvil, got {other:?}"),
+            }
+        }
+
+        // 2. Place a Diamond Sword into slot 0 via shift-click from inventory slot 9 (window slot 3).
+        p.state
+            .write()
+            .inventory
+            .set_slot(9, Some(ItemStack::new(276, 1, 0)));
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 3,
+                button: 0,
+                action_number: 1,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        {
+            let open = p.open_container.lock();
+            match &*open {
+                Some(OpenContainer::Anvil {
+                    left,
+                    rename_text,
+                    output,
+                    xp_cost,
+                    ..
+                }) => {
+                    assert_eq!(left.as_ref().map(|it| it.item_id), Some(276));
+                    assert!(rename_text.is_empty());
+                    assert!(
+                        output.is_none(),
+                        "placing Diamond Sword into slot 0 must NOT produce a stale rename output"
+                    );
+                    assert_eq!(*xp_cost, 0);
+                }
+                other => panic!("expected open Anvil, got {other:?}"),
+            }
+        }
+
+        // 3. Defense-in-depth: even if rename_text were somehow non-empty while slot 0 is None,
+        //    a None -> Some(...) transition in handle_anvil_click must clear rename_text.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 0,
+                button: 0,
+                action_number: 2,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        {
+            let mut open = p.open_container.lock();
+            if let Some(OpenContainer::Anvil {
+                left, rename_text, ..
+            }) = &mut *open
+            {
+                assert!(left.is_none());
+                *rename_text = "Injected Stale".to_string();
+            }
+        }
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::ClickWindow {
+                window_id: WINDOW_ID_ANVIL,
+                slot: 3,
+                button: 0,
+                action_number: 3,
+                mode: 1,
+                clicked_item: None,
+            },
+        );
+        {
+            let open = p.open_container.lock();
+            match &*open {
+                Some(OpenContainer::Anvil {
+                    left,
+                    rename_text,
+                    output,
+                    xp_cost,
+                    ..
+                }) => {
+                    assert_eq!(left.as_ref().map(|it| it.item_id), Some(276));
+                    assert!(
+                        rename_text.is_empty(),
+                        "None -> Some(...) slot 0 transition must clear stale rename_text"
+                    );
+                    assert!(output.is_none());
+                    assert_eq!(*xp_cost, 0);
+                }
+                other => panic!("expected open Anvil, got {other:?}"),
+            }
+        }
+
+        // 4. Sending RenameItem AFTER Diamond Sword is in slot 0 works normally.
+        handle_play_packet(
+            &inner,
+            &p,
+            PlayServerbound::RenameItem {
+                name: "Sky Edge".to_string(),
+            },
+        );
+        {
+            let open = p.open_container.lock();
+            match &*open {
+                Some(OpenContainer::Anvil {
+                    rename_text,
+                    output,
+                    xp_cost,
+                    ..
+                }) => {
+                    assert_eq!(rename_text, "Sky Edge");
+                    assert_eq!(
+                        output.as_ref().and_then(|it| it.display_name()).as_deref(),
+                        Some("Sky Edge")
+                    );
+                    assert_eq!(*xp_cost, 1);
+                }
+                other => panic!("expected open Anvil, got {other:?}"),
+            }
+        }
     }
 }

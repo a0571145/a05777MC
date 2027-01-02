@@ -71,6 +71,7 @@ fn minimal_lobby_config() -> LobbyConfig {
         npcs: Vec::new(),
         bedwars_lobby: None,
         duels_lobby: None,
+        skywars_lobby: None,
         ..LobbyConfig::default()
     }
 }

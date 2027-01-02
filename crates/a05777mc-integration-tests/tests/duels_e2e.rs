@@ -139,7 +139,7 @@ fn prepare_duels_test_env(countdown_secs: u32, ending_secs: u32) -> anyhow::Resu
         assert!(dir.is_dir(), "missing duels map at {}", dir.display());
     }
 
-    // 1. Rewritten 3-tier lobby.toml pointing at real on-disk maps/bw_lobby, maps/bedwars_lobby, maps/duels_lobby
+    // 1. Rewritten 4-tier lobby.toml pointing at real on-disk maps/bw_lobby, maps/bedwars_lobby, maps/duels_lobby, maps/skywars_lobby
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
@@ -148,6 +148,9 @@ fn prepare_duels_test_env(countdown_secs: u32, ending_secs: u32) -> anyhow::Resu
     }
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").display().to_string();
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
@@ -951,18 +954,18 @@ async fn classic_1v1_cross_version_1_8_9_vs_26_4_1_full_pvp_and_zero_ac_fp() -> 
     assert_eq!(handle.player_world(player_a.uuid).as_deref(), Some("bw_lobby"));
     assert_eq!(handle.player_world(player_b.uuid).as_deref(), Some("bw_lobby"));
 
-    // 2. In 3-tier lobby mode, legacy `duels_npc` is skipped in `bw_lobby` while BOTH 1.8.9 and
-    //    26.4.1 clients observe the `goto_duels` gateway NPC near (2.5, 66.0, -13.5).
+    // 2. In 4-tier lobby mode, legacy `duels_npc` is skipped in `bw_lobby` while BOTH 1.8.9 and
+    //    26.4.1 clients observe the `goto_duels` gateway NPC near (6.5, 66.0, -12.5).
     assert!(
         duels_rt.lobby_npc.read().is_none(),
-        "legacy standalone duels_npc must be skipped in bw_lobby when 3-tier duels_lobby is enabled"
+        "legacy standalone duels_npc must be skipped in bw_lobby when 4-tier duels_lobby is enabled"
     );
     let goto_duels_a = player_a
-        .find_npc_near(2.5, 66.0, -13.5, 1.0)
-        .expect("1.8.9 PlayerA must observe goto_duels gateway NPC near (2.5, 66.0, -13.5)");
+        .find_npc_near(6.5, 66.0, -12.5, 1.0)
+        .expect("1.8.9 PlayerA must observe goto_duels gateway NPC near (6.5, 66.0, -12.5)");
     let goto_duels_b = player_b
-        .find_npc_near(2.5, 66.0, -13.5, 1.0)
-        .expect("26.4.1 PlayerB must observe goto_duels gateway NPC near (2.5, 66.0, -13.5)");
+        .find_npc_near(6.5, 66.0, -12.5, 1.0)
+        .expect("26.4.1 PlayerB must observe goto_duels gateway NPC near (6.5, 66.0, -12.5)");
     assert_eq!(goto_duels_a, goto_duels_b);
 
     // 3. PlayerA walks legitimately toward `goto_duels` (within 6.5 block reach), clicks it to
@@ -970,14 +973,14 @@ async fn classic_1v1_cross_version_1_8_9_vs_26_4_1_full_pvp_and_zero_ac_fp() -> 
     //    receives OpenWindow(window_id = 60) -> clicks slot 10 (Classic 1v1) -> queued.
     walk_pair_to(
         &mut player_a,
-        (2.5, -8.5),
+        (5.5, -8.5),
         &mut player_b,
         (0.5, 0.5),
         0.6,
         90,
     )
     .await?;
-    let (npc_yaw, npc_pitch) = yaw_pitch_to((player_a.x, player_a.y, player_a.z), (2.5, 66.0, -13.5));
+    let (npc_yaw, npc_pitch) = yaw_pitch_to((player_a.x, player_a.y, player_a.z), (6.5, 66.0, -12.5));
     step_pair(
         &mut player_a,
         &mut player_b,
@@ -2316,7 +2319,7 @@ async fn duels_auth_bedwars_isolation_disconnect_forfeit_and_cdylib_load() -> an
         user_a.clear_history();
         user_a.inner.send_command("duel queue classic 1v1").await?;
         let goto_duels_eid = user_a
-            .find_npc_near(2.5, 66.0, -13.5, 1.0)
+            .find_npc_near(6.5, 66.0, -12.5, 1.0)
             .expect("goto_duels gateway NPC spawned in bw_lobby");
         user_a
             .inner

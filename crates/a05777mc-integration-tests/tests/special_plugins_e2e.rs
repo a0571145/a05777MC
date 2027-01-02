@@ -61,6 +61,9 @@ fn prepare_special_env() -> anyhow::Result<SpecialTestEnv> {
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
     }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -809,8 +812,8 @@ async fn lobby_7_npcs_prefix_join_and_dynamic_cdylib_e2e() -> anyhow::Result<()>
     let npcs = lobby_rt.active_npcs();
     assert_eq!(
         npcs.len(),
-        20,
-        "expected all 20 3-tier Lobby NPCs (2 Main + 8 BedWars + 10 Duels)"
+        27,
+        "expected all 27 4-tier Lobby NPCs (3 Main + 8 BedWars + 10 Duels + 6 SkyWars)"
     );
     let rush_npc = npcs
         .iter()

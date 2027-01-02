@@ -10,7 +10,8 @@ use crate::storage::{AddFriendError, SocialStorage};
 use a05777mc_bedwars_api::{BedwarsApi, PartyHook};
 use a05777mc_plugin::{
     AuthApi, DuelsApi, LobbyApi, ModerationApi, PartySnapshot, PlayerChatEvent, PlayerJoinEvent,
-    PlayerQuitEvent, PlayerWorldChangeEvent, ReplayApi, ServerHandle, ServiceRegistry, SocialApi,
+    PlayerQuitEvent, PlayerWorldChangeEvent, ReplayApi, ServerHandle, ServiceRegistry, SkywarsApi,
+    SocialApi,
 };
 use a05777mc_types::{ChatComponent, ServerLanguage};
 use parking_lot::{Mutex, RwLock};
@@ -177,7 +178,7 @@ impl SocialRuntime {
     }
 
     /// Returns `true` if `uuid` is currently Auth-locked, in a BedWars match, in a Duels
-    /// match/queue, or watching a Replay.
+    /// match/queue, in a SkyWars match, or watching a Replay.
     pub fn is_player_busy(services: &ServiceRegistry, uuid: Uuid) -> bool {
         if Self::is_auth_locked(services, uuid) {
             return true;
@@ -191,6 +192,12 @@ impl SocialRuntime {
         if services
             .get::<Arc<dyn DuelsApi>>()
             .is_some_and(|duels| duels.is_in_duel_or_queue(uuid))
+        {
+            return true;
+        }
+        if services
+            .get::<Arc<dyn SkywarsApi>>()
+            .is_some_and(|sw| sw.is_in_skywars(uuid))
         {
             return true;
         }
@@ -222,6 +229,11 @@ impl SocialRuntime {
             if let Some(duels) = svc.get::<Arc<dyn DuelsApi>>() {
                 if duels.is_in_duel_or_queue(uuid) {
                     return PlayerActivityStatus::InDuels;
+                }
+            }
+            if let Some(sw) = svc.get::<Arc<dyn SkywarsApi>>() {
+                if sw.is_in_skywars(uuid) {
+                    return PlayerActivityStatus::InSkyWars;
                 }
             }
             if let Some(replay) = svc.get::<Arc<dyn ReplayApi>>() {

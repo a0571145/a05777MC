@@ -386,6 +386,7 @@ pub fn localized_plugin_name(
         "a05777mc-owner-announcer" => "OwnerAnnouncer",
         "a05777mc-replay" => "Replay",
         "a05777mc-skins" => "Skins",
+        "a05777mc-skywars" => "SkyWars",
         "a05777mc-social" => "Social",
         _ => &meta.name,
     }
@@ -3783,6 +3784,7 @@ mod tests {
             ("a05777mc-owner-announcer", "OwnerAnnouncer"),
             ("a05777mc-replay", "Replay"),
             ("a05777mc-skins", "Skins"),
+            ("a05777mc-skywars", "SkyWars"),
             ("a05777mc-social", "Social"),
         ] {
             let meta = a05777mc_plugin::PluginMetadata {

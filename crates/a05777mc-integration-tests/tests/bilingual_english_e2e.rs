@@ -109,6 +109,7 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
     let maps_lobby = repo.join("maps/bw_lobby");
     let maps_bw_lobby = repo.join("maps/bedwars_lobby");
     let maps_duels_lobby = repo.join("maps/duels_lobby");
+    let maps_skywars_lobby = repo.join("maps/skywars_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
 
     let lobby_en_raw = std::fs::read_to_string(repo.join("config/lobby.en.toml"))?;
@@ -119,6 +120,9 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
     }
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = maps_duels_lobby.display().to_string();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = maps_skywars_lobby.display().to_string();
     }
     let lobby_en_toml = root.join("lobby.en.toml");
     std::fs::write(&lobby_en_toml, toml::to_string_pretty(&lobby_cfg)?)?;
@@ -232,7 +236,7 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
     assert_packets_have_no_cjk("lobby-1.8.9", &pkts1);
     assert_packets_have_no_cjk("lobby-1.21.4", &pkts2);
 
-    // Verify English 3-Tier Main Lobby TabList + Scoreboard + all 20 English NPCs across all 3 lobbies
+    // Verify English 4-Tier Main Lobby TabList + Scoreboard + all 27 English NPCs across all 4 lobbies
     for (label, pkts) in [("1.8.9", &pkts1), ("1.21.4", &pkts2)] {
         assert!(
             pkts.iter().any(|p| matches!(
@@ -269,7 +273,11 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
     }
 
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 20, "expected 20 English NPCs across 3-tier lobbies (2 + 8 + 10)");
+    assert_eq!(
+        npcs.len(),
+        27,
+        "expected 27 English NPCs across 4-tier lobbies (3 + 8 + 10 + 6)"
+    );
     for npc in &npcs {
         assert!(!has_cjk(&npc.name), "English lobby NPC has CJK: {}", npc.name);
         for line in &npc.last_rendered_lines {
@@ -277,7 +285,7 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
         }
     }
 
-    // Verify English BedWars Lobby & Duels Lobby TabLists + Scoreboards have zero CJK
+    // Verify English BedWars Lobby, Duels Lobby, & SkyWars Lobby TabLists + Scoreboards have zero CJK
     c1.send_command("bwlobby").await?;
     let bwlobby_pkts = c1.collect_for(Duration::from_millis(500), true).await?;
     assert_eq!(handle.player_world(u1).as_deref(), Some("bedwars_lobby"));
@@ -303,6 +311,19 @@ async fn full_stack_english_server_lobby_bedwars_skins_killtitle_bwaddons_e2e() 
                     && footer.to_plain_text().contains("test.rustmc.dev")
         )),
         "1.8.9 missing English Duels Lobby TabList"
+    );
+    c1.send_command("swlobby").await?;
+    let swlobby_pkts = c1.collect_for(Duration::from_millis(500), true).await?;
+    assert_eq!(handle.player_world(u1).as_deref(), Some("skywars_lobby"));
+    assert_packets_have_no_cjk("skywars-lobby-1.8.9", &swlobby_pkts);
+    assert!(
+        swlobby_pkts.iter().any(|p| matches!(
+            p,
+            PlayClientbound::PlayerListHeaderAndFooter { header, footer }
+                if header.to_plain_text().contains("SkyWars Lobby")
+                    && footer.to_plain_text().contains("test.rustmc.dev")
+        )),
+        "1.8.9 missing English SkyWars Lobby TabList"
     );
 
     // 5. Built-in commands + KillTitle chat + `/skin` command in English

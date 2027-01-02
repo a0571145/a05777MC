@@ -75,11 +75,12 @@ fn prepare_test_env(include_bedwars: bool) -> anyhow::Result<NpcSkinTestEnv> {
     let plugins_dir = root.join("plugins");
     std::fs::create_dir_all(&plugins_dir)?;
 
-    // Preserve the exact real `config/lobby.toml`, rewriting all 3 lobby `world_dir`s to absolute paths.
+    // Preserve the exact real `config/lobby.toml`, rewriting all 4 lobby `world_dir`s to absolute paths.
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let abs_lobby_world = repo.join("maps/bw_lobby").display().to_string();
     let abs_bw_lobby_world = repo.join("maps/bedwars_lobby").display().to_string();
     let abs_duels_lobby_world = repo.join("maps/duels_lobby").display().to_string();
+    let abs_sw_lobby_world = repo.join("maps/skywars_lobby").display().to_string();
     let rewritten_lobby = lobby_raw
         .replace(
             "world_dir = \"maps/bw_lobby\"",
@@ -92,9 +93,17 @@ fn prepare_test_env(include_bedwars: bool) -> anyhow::Result<NpcSkinTestEnv> {
         .replace(
             "world_dir = \"maps/duels_lobby\"",
             &format!("world_dir = \"{abs_duels_lobby_world}\""),
+        )
+        .replace(
+            "world_dir = \"maps/skywars_lobby\"",
+            &format!("world_dir = \"{abs_sw_lobby_world}\""),
         );
-    if !rewritten_lobby.contains(&abs_lobby_world) {
-        bail!("failed to rewrite world_dir in config/lobby.toml");
+    if !rewritten_lobby.contains(&abs_lobby_world)
+        || !rewritten_lobby.contains(&abs_bw_lobby_world)
+        || !rewritten_lobby.contains(&abs_duels_lobby_world)
+        || !rewritten_lobby.contains(&abs_sw_lobby_world)
+    {
+        bail!("failed to rewrite 4-tier world_dir in config/lobby.toml");
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, rewritten_lobby)?;
@@ -638,13 +647,14 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
     let active_npcs = lobby_rt.active_npcs();
     assert_eq!(
         active_npcs.len(),
-        20,
-        "expected 20 Lobby NPCs across 3-tier config/lobby.toml (2 Main + 8 BedWars + 10 Duels)"
+        27,
+        "expected 27 Lobby NPCs across 4-tier config/lobby.toml (3 Main + 8 BedWars + 10 Duels + 6 SkyWars)"
     );
 
-    const EXPECTED_MAIN_SKINS: [(&str, &ExpectedSkin); 2] = [
+    const EXPECTED_MAIN_SKINS: [(&str, &ExpectedSkin); 3] = [
         ("goto_bedwars", &SKIN_A05777),
         ("goto_duels", &SKIN_IKEV2),
+        ("goto_skywars", &SKIN_KULOMI),
     ];
     const EXPECTED_BW_LOBBY_SKINS: [(&str, &ExpectedSkin); 8] = [
         ("bw_solo", &SKIN_IKEV2),
@@ -668,6 +678,14 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
         ("duels_replays", &SKIN_A057),
         ("goto_main", &SKIN_A05777),
     ];
+    const EXPECTED_SKYWARS_LOBBY_SKINS: [(&str, &ExpectedSkin); 6] = [
+        ("sw_normal", &SKIN_IKEV2),
+        ("sw_insane", &SKIN_A05777),
+        ("sw_kits", &SKIN_A057),
+        ("sw_perks", &SKIN_KULOMI),
+        ("sw_replays", &SKIN_IKEV2),
+        ("goto_main", &SKIN_A05777),
+    ];
 
     let npc_eid_by_world_and_id: HashMap<(String, String), EntityId> = active_npcs
         .iter()
@@ -677,6 +695,7 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
         ("bw_lobby", EXPECTED_MAIN_SKINS.as_slice()),
         ("bedwars_lobby", EXPECTED_BW_LOBBY_SKINS.as_slice()),
         ("duels_lobby", EXPECTED_DUELS_LOBBY_SKINS.as_slice()),
+        ("skywars_lobby", EXPECTED_SKYWARS_LOBBY_SKINS.as_slice()),
     ] {
         for (npc_id, _) in list {
             assert!(
@@ -696,6 +715,10 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
     let duels_eids: HashSet<EntityId> = EXPECTED_DUELS_LOBBY_SKINS
         .iter()
         .map(|(id, _)| npc_eid_by_world_and_id[&("duels_lobby".to_string(), (*id).to_string())])
+        .collect();
+    let sw_eids: HashSet<EntityId> = EXPECTED_SKYWARS_LOBBY_SKINS
+        .iter()
+        .map(|(id, _)| npc_eid_by_world_and_id[&("skywars_lobby".to_string(), (*id).to_string())])
         .collect();
 
     let test_versions = [
@@ -808,6 +831,27 @@ async fn lobby_npcs_deliver_signed_mojang_skins_across_1_8_9_to_26_4_1() -> anyh
                 .await?,
         );
         verify_tier("duels_lobby", &EXPECTED_DUELS_LOBBY_SKINS, &duels_pkts, false);
+
+        // Switch to `skywars_lobby` -> verify all 6 SkyWars Lobby NPCs carry exact signed skins
+        client.send_command("swlobby").await?;
+        let mut seen_sw: HashSet<EntityId> = HashSet::new();
+        let (trigger, mut sw_pkts) = client
+            .recv_until_with_meta(Duration::from_secs(5), true, |d| {
+                if let PlayClientbound::SpawnPlayer { entity_id, .. } = &d.packet {
+                    if sw_eids.contains(entity_id) {
+                        seen_sw.insert(*entity_id);
+                    }
+                }
+                (seen_sw.len() == sw_eids.len()).then(|| d.clone())
+            })
+            .await?;
+        sw_pkts.push(trigger);
+        sw_pkts.extend(
+            client
+                .collect_for_with_meta(Duration::from_millis(120), true)
+                .await?,
+        );
+        verify_tier("skywars_lobby", &EXPECTED_SKYWARS_LOBBY_SKINS, &sw_pkts, false);
 
         client.disconnect().await?;
     }

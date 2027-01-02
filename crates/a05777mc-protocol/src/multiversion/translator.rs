@@ -186,13 +186,27 @@ pub fn translate_channel_inbound(channel: &str) -> String {
     }
 }
 
+/// Parses the payload of a legacy (`< 1.13` / `< 393`) `"MC|ItemName"` plugin message.
+///
+/// Vanilla `1.8.9–1.12.2` clients write a single VarInt-prefixed UTF-8 string via
+/// `PacketBuffer.writeString(s)`. An empty payload clears the anvil text (matching vanilla
+/// `NetHandlerPlayServer`), while truncated or invalid UTF-8 payloads return `None` so they
+/// are ignored safely without disconnecting the client.
+fn parse_legacy_anvil_item_name(data: &[u8]) -> Option<String> {
+    if data.is_empty() {
+        return Some(String::new());
+    }
+    let mut pr = PacketReader::new(data);
+    pr.read_string().ok()
+}
+
 /// Returns `true` if `pkt` can be translated identically for every viewer on the same
 /// [`ProtocolVersion`] without reading or mutating per-connection [`VersionTranslator`] state.
 ///
 /// Stateful packets (`JoinGame`, `Respawn`, `SpawnPosition`, `PlayerPositionAndLook`,
 /// `HeldItemChange`, `SpawnPlayer`, `SpawnObject`, `SpawnMob`, `DestroyEntities`,
 /// `EntityMetadata`, `AttachEntity`, `ChunkData`, `ChunkDataWithBlockEntities`, `MapChunkBulk`,
-/// `OpenWindow`, `CloseWindow`, `SetSlot`, `WindowItems`, `ConfirmTransaction`, `TabComplete`)
+/// `OpenWindow`, `CloseWindow`, `SetSlot`, `WindowItems`, `WindowProperty`, `ConfirmTransaction`, `TabComplete`)
 /// return `false` so per-player translator tracking remains consistent.
 pub const fn is_stateless_play_clientbound(pkt: &PlayClientbound) -> bool {
     matches!(
@@ -466,6 +480,7 @@ pub struct VersionTranslator {
     window_slot_cache: HashMap<u8, HashMap<i16, Option<ItemStack>>>,
     window_top_slots: HashMap<u8, i16>,
     brewing_stand_windows: HashSet<u8>,
+    enchanting_table_windows: HashSet<u8>,
     last_tab_complete_tx: i32,
     last_tab_complete_span: (i32, i32),
     self_entity_id: Option<i32>,
@@ -509,6 +524,7 @@ impl VersionTranslator {
             window_slot_cache: HashMap::new(),
             window_top_slots: HashMap::new(),
             brewing_stand_windows: HashSet::new(),
+            enchanting_table_windows: HashSet::new(),
             last_tab_complete_tx: 0,
             last_tab_complete_span: (0, 0),
             self_entity_id: None,
@@ -646,12 +662,17 @@ impl VersionTranslator {
         self.window_slot_cache.clear();
         self.window_top_slots.clear();
         self.brewing_stand_windows.clear();
+        self.enchanting_table_windows.clear();
         self.pending_teleports.clear();
         self.confirmed_teleports.clear();
         self.legacy_confirmed_locations.clear();
         self.last_use_item_on = None;
         self.last_interact_at = None;
         self.pending_use_item_look = None;
+    }
+
+    fn open_window_is_enchanting(&self, window_id: u8) -> bool {
+        self.enchanting_table_windows.contains(&window_id)
     }
 
     fn mirror_player_slot_to_open_windows(&mut self, window0_slot: i16, item: &Option<ItemStack>) {
@@ -1253,6 +1274,7 @@ impl VersionTranslator {
                     self.window_slot_cache.remove(window_id);
                     self.window_top_slots.remove(window_id);
                     self.brewing_stand_windows.remove(window_id);
+                    self.enchanting_table_windows.remove(window_id);
                 }
                 PlayClientbound::SetSlot {
                     window_id,
@@ -1345,6 +1367,10 @@ impl VersionTranslator {
                         self.window_slot_cache.retain(|&wid, _| wid == 0);
                         self.window_top_slots.clear();
                         self.brewing_stand_windows.clear();
+                        self.enchanting_table_windows.clear();
+                        if window_type == "minecraft:enchanting_table" {
+                            self.enchanting_table_windows.insert(*window_id);
+                        }
                     } else {
                         self.window_slot_cache.remove(window_id);
                     }
@@ -1352,7 +1378,15 @@ impl VersionTranslator {
                     w.write_u8(*window_id);
                     w.write_string(window_type);
                     w.write_string(&window_title.to_json_string_legacy());
-                    w.write_u8(*slot_count);
+                    let wire_slot_count = if matches!(
+                        window_type.as_str(),
+                        "minecraft:crafting_table" | "minecraft:enchanting_table" | "minecraft:anvil"
+                    ) {
+                        0
+                    } else {
+                        *slot_count
+                    };
+                    w.write_u8(wire_slot_count);
                     if window_type == "EntityHorse" {
                         w.write_i32(entity_id.unwrap_or(0));
                     }
@@ -3004,8 +3038,11 @@ impl VersionTranslator {
                     self.window_slot_cache.retain(|&wid, _| wid == 0);
                     self.window_top_slots.clear();
                     self.brewing_stand_windows.clear();
+                    self.enchanting_table_windows.clear();
                     if window_type == "minecraft:brewing_stand" {
                         self.brewing_stand_windows.insert(*window_id);
+                    } else if window_type == "minecraft:enchanting_table" {
+                        self.enchanting_table_windows.insert(*window_id);
                     }
                     let top_slots: i16 = match window_type.as_str() {
                         "minecraft:dispenser" | "minecraft:dropper" => 9,
@@ -3051,7 +3088,15 @@ impl VersionTranslator {
                     w.write_u8(*window_id);
                     w.write_string(window_type);
                     w.write_string(&window_title.to_json_string_legacy());
-                    w.write_u8(*slot_count);
+                    let wire_slot_count = if matches!(
+                        window_type.as_str(),
+                        "minecraft:crafting_table" | "minecraft:enchanting_table" | "minecraft:anvil"
+                    ) {
+                        0
+                    } else {
+                        *slot_count
+                    };
+                    w.write_u8(wire_slot_count);
                     if window_type == "EntityHorse" {
                         w.write_i32(entity_id.unwrap_or(0));
                     }
@@ -3063,6 +3108,7 @@ impl VersionTranslator {
                 self.window_slot_cache.remove(window_id);
                 self.window_top_slots.remove(window_id);
                 self.brewing_stand_windows.remove(window_id);
+                self.enchanting_table_windows.remove(window_id);
                 let mut w = PacketWriter::new();
                 if ver.protocol >= 768 {
                     w.write_varint(*window_id as i32);
@@ -3234,6 +3280,64 @@ impl VersionTranslator {
                     encode_slot(&mut w, &self.carried_item, ver);
                 }
                 out.push((ids.window_items, w.into_inner()));
+            }
+            PlayClientbound::WindowProperty {
+                window_id,
+                property,
+                value,
+            } => {
+                let write_prop = |prop: i16, val: i16| -> (i32, Vec<u8>) {
+                    let mut w = PacketWriter::new();
+                    if ver.protocol >= 768 {
+                        w.write_varint(*window_id as i32);
+                    } else {
+                        w.write_u8(*window_id);
+                    }
+                    w.write_i16(prop);
+                    w.write_i16(val);
+                    (ids.window_property, w.into_inner())
+                };
+                if ver.protocol >= 107
+                    && self.open_window_is_enchanting(*window_id)
+                    && (4..=6).contains(property)
+                {
+                    if *value < 0 {
+                        // Clearing an enchantment clue on 1.9+ must clear both
+                        // `property 4..=6` (enchantment ID) and `7..=9` (clue level).
+                        out.push(write_prop(*property, *value));
+                        out.push(write_prop(property.saturating_add(3), -1));
+                    } else if *value >= 256 {
+                        // Support 1.8.9 bit-packed clues `(legacy_id | (level << 8))` by splitting
+                        // into 1.9+ `property 4..=6` (enchantment ID) and `7..=9` (clue level).
+                        let legacy_id = *value & 0xFF;
+                        let clue_level = *value >> 8;
+                        let wire_id = if ver.protocol >= 393 {
+                            generated::enchantment_id_for_protocol(ver.protocol, legacy_id)
+                                .map(|id| id as i16)
+                                .unwrap_or(-1)
+                        } else if generated::enchantment_legacy_to_name(legacy_id).is_some() {
+                            legacy_id
+                        } else {
+                            -1
+                        };
+                        let wire_level = if wire_id < 0 { -1 } else { clue_level };
+                        out.push(write_prop(*property, wire_id));
+                        out.push(write_prop(property.saturating_add(3), wire_level));
+                    } else {
+                        let wire_value = if ver.protocol >= 393 {
+                            generated::enchantment_id_for_protocol(ver.protocol, *value)
+                                .map(|id| id as i16)
+                                .unwrap_or(-1)
+                        } else if generated::enchantment_legacy_to_name(*value).is_some() {
+                            *value
+                        } else {
+                            -1
+                        };
+                        out.push(write_prop(*property, wire_value));
+                    }
+                } else {
+                    out.push(write_prop(*property, *value));
+                }
             }
             PlayClientbound::ConfirmTransaction {
                 window_id,
@@ -3574,9 +3678,12 @@ impl VersionTranslator {
                 }
                 // 0x11 EnchantItem: window_id i8, enchantment i8
                 0x11 => {
-                    let _window_id = r.read_i8()?;
-                    let _enchantment = r.read_i8()?;
-                    return Ok(None);
+                    let window_id = r.read_i8()? as u8;
+                    let enchantment = r.read_i8()?;
+                    return Ok(Some(PlayServerbound::EnchantItem {
+                        window_id,
+                        enchantment,
+                    }));
                 }
                 // 0x12 UpdateSign: location Position + 4 line strings
                 0x12 => {
@@ -3629,6 +3736,13 @@ impl VersionTranslator {
                             self.window_slot_cache.remove(window_id);
                             self.window_top_slots.remove(window_id);
                             self.brewing_stand_windows.remove(window_id);
+                            self.enchanting_table_windows.remove(window_id);
+                        }
+                        PlayServerbound::PluginMessage { channel, data }
+                            if channel == "MC|ItemName" =>
+                        {
+                            return Ok(parse_legacy_anvil_item_name(data)
+                                .map(|name| PlayServerbound::RenameItem { name }));
                         }
                         _ => {}
                     }
@@ -4265,7 +4379,41 @@ impl VersionTranslator {
             self.window_slot_cache.remove(&window_id);
             self.window_top_slots.remove(&window_id);
             self.brewing_stand_windows.remove(&window_id);
+            self.enchanting_table_windows.remove(&window_id);
             return Ok(Some(PlayServerbound::CloseWindow { window_id }));
+        }
+
+        if ids.enchant_item != NO_PACKET_ID && packet_id == ids.enchant_item {
+            let (window_id, enchantment) = if ver.protocol >= 768 {
+                let raw_window_id = r.read_varint()?;
+                let window_id = u8::try_from(raw_window_id).map_err(|_| {
+                    ProtocolError::InvalidEnumValue {
+                        name: "EnchantItem.window_id",
+                        value: raw_window_id as i64,
+                    }
+                })?;
+                let raw_button_id = r.read_varint()?;
+                let enchantment = i8::try_from(raw_button_id).map_err(|_| {
+                    ProtocolError::InvalidEnumValue {
+                        name: "EnchantItem.enchantment",
+                        value: raw_button_id as i64,
+                    }
+                })?;
+                (window_id, enchantment)
+            } else {
+                let window_id = r.read_i8()? as u8;
+                let enchantment = r.read_i8()?;
+                (window_id, enchantment)
+            };
+            return Ok(Some(PlayServerbound::EnchantItem {
+                window_id,
+                enchantment,
+            }));
+        }
+
+        if ids.rename_item != NO_PACKET_ID && packet_id == ids.rename_item {
+            let name = r.read_string_bounded(256)?;
+            return Ok(Some(PlayServerbound::RenameItem { name }));
         }
 
         if packet_id == ids.click_window {
@@ -4492,6 +4640,10 @@ impl VersionTranslator {
             }
             let channel = translate_channel_inbound(&raw_channel);
             let data = r.read_remaining_vec();
+            if ver.protocol < 393 && channel == "MC|ItemName" {
+                return Ok(parse_legacy_anvil_item_name(&data)
+                    .map(|name| PlayServerbound::RenameItem { name }));
+            }
             return Ok(Some(PlayServerbound::PluginMessage { channel, data }));
         }
 
@@ -5119,6 +5271,7 @@ fn map_1_8_sound_name(sound_name: &str, ver: ProtocolVersion) -> std::borrow::Co
         "game.player.die" | "game.neutral.die" => "minecraft:entity.player.death",
         "game.player.swim" => "minecraft:entity.player.swim",
         "game.player.swim.splash" => "minecraft:entity.player.splash",
+        "game.neutral.swim.splash" => "minecraft:entity.generic.splash",
         "game.hostile.hurt" => "minecraft:entity.hostile.hurt",
         "game.hostile.die" => "minecraft:entity.hostile.death",
         // Fire, liquids, weather, creeper fuse
@@ -8163,7 +8316,13 @@ mod tests {
         {
             let mut tr47 = VersionTranslator::new(ProtocolVersion::V1_8_9);
             assert_eq!(tr47.decode_play_serverbound(0x0F, &[0, 0, 1, 1]).unwrap(), None);
-            assert_eq!(tr47.decode_play_serverbound(0x11, &[1, 2]).unwrap(), None);
+            assert_eq!(
+                tr47.decode_play_serverbound(0x11, &[1, 2]).unwrap(),
+                Some(PlayServerbound::EnchantItem {
+                    window_id: 1,
+                    enchantment: 2,
+                })
+            );
             let mut sign = PacketWriter::new();
             sign.write_position(BlockPos::new(1, 64, 2));
             for _ in 0..4 {
@@ -14373,6 +14532,886 @@ mod tests {
                 } else {
                     assert_eq!(with_nb[0].1, without_nb[0].1, "1.8.9 chunk bytes unchanged");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn water_bucket_sound_and_crafting_table_protocol_across_versions() {
+        use crate::packets::play::clientbound::PlayClientbound;
+        use crate::packets::play::serverbound::PlayServerbound;
+
+        // 1. Water bucket sound mapping (`game.neutral.swim.splash`) across 1.8.9, 1.20.4, 1.21.4, 26.4.1.
+        assert_eq!(
+            map_1_8_sound_name("game.neutral.swim.splash", ProtocolVersion::V1_8_9).as_ref(),
+            "game.neutral.swim.splash"
+        );
+        for ver in [
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            assert_eq!(
+                map_1_8_sound_name("game.neutral.swim.splash", ver).as_ref(),
+                "minecraft:entity.generic.splash",
+                "game.neutral.swim.splash must map to minecraft:entity.generic.splash on {ver}"
+            );
+        }
+
+        // 2. `minecraft:crafting_table` OpenWindow + 46-slot WindowItems + SetSlot + ClickWindow
+        //    across 1.8.9, 1.20.4, 1.21.4, and 26.4.1.
+        let open_pkt = PlayClientbound::OpenWindow {
+            window_id: 52,
+            window_type: "minecraft:crafting_table".to_string(),
+            window_title: ChatComponent::text("Crafting"),
+            slot_count: 0,
+            entity_id: None,
+        };
+        let mut slots_46: Vec<Option<ItemStack>> = vec![None; 46];
+        slots_46[0] = Some(ItemStack::new(276, 1, 0)); // Diamond sword output
+        slots_46[2] = Some(ItemStack::new(264, 1, 0)); // Diamond top
+        slots_46[5] = Some(ItemStack::new(264, 1, 0)); // Diamond mid
+        slots_46[8] = Some(ItemStack::new(280, 1, 0)); // Stick bottom
+        slots_46[10] = Some(ItemStack::new(5, 16, 0)); // Planks in main inv slot 9
+        let items_pkt = PlayClientbound::WindowItems {
+            window_id: 52,
+            slots: slots_46.clone(),
+        };
+        let set_out_pkt = PlayClientbound::SetSlot {
+            window_id: 52,
+            slot: 0,
+            item: Some(ItemStack::new(276, 1, 0)),
+        };
+
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            let mut tr = VersionTranslator::new(ver);
+
+            // OpenWindow
+            let open_frames = tr.encode_play_clientbound(&open_pkt).unwrap();
+            assert_eq!(open_frames.len(), 1);
+            let mut r = PacketReader::new(&open_frames[0].1);
+            if ver == ProtocolVersion::V1_8_9 {
+                assert_eq!(open_frames[0].0, 0x2D);
+                assert_eq!(r.read_u8().unwrap(), 52);
+                assert_eq!(r.read_string().unwrap(), "minecraft:crafting_table");
+                let _title = r.read_string().unwrap();
+                assert_eq!(
+                    r.read_u8().unwrap(),
+                    0,
+                    "1.8.9 crafting table OpenWindow MUST use number_of_slots = 0"
+                );
+            } else {
+                assert_eq!(open_frames[0].0, ver.clientbound_ids_ref().open_window);
+                assert_eq!(r.read_varint().unwrap(), 52);
+                let expected_menu = generated::menu_by_name(ver.protocol, "crafting")
+                    .expect("crafting menu id");
+                assert_eq!(
+                    r.read_varint().unwrap(),
+                    expected_menu,
+                    "crafting menu id mismatch on {ver}"
+                );
+                assert_eq!(tr.window_top_slots.get(&52), Some(&10));
+            }
+
+            // WindowItems (46 slots: 0 output + 1..=9 grid + 10..=45 inv)
+            let items_frames = tr.encode_play_clientbound(&items_pkt).unwrap();
+            assert_eq!(items_frames.len(), 1);
+            let mut ri = PacketReader::new(&items_frames[0].1);
+            if ver == ProtocolVersion::V1_8_9 {
+                assert_eq!(items_frames[0].0, 0x30);
+                assert_eq!(ri.read_u8().unwrap(), 52);
+                assert_eq!(ri.read_i16().unwrap(), 46);
+            } else {
+                assert_eq!(items_frames[0].0, ver.clientbound_ids_ref().window_items);
+                if ver.protocol >= 768 {
+                    assert_eq!(ri.read_varint().unwrap(), 52);
+                } else {
+                    assert_eq!(ri.read_u8().unwrap(), 52);
+                }
+                let _state_id = ri.read_varint().unwrap();
+                assert_eq!(
+                    ri.read_varint().unwrap(),
+                    46,
+                    "WindowItems for crafting table must send all 46 slots on {ver}"
+                );
+            }
+
+            // SetSlot(52, 0, Diamond Sword)
+            let set_frames = tr.encode_play_clientbound(&set_out_pkt).unwrap();
+            assert_eq!(set_frames.len(), 1);
+            if ver.protocol >= 755 {
+                assert_eq!(
+                    tr.window_slot_cache.get(&52).and_then(|m| m.get(&0)),
+                    Some(&Some(ItemStack::new(276, 1, 0))),
+                    "SetSlot(52, 0) must update crafting window cache on {ver}"
+                );
+            }
+
+            // ClickWindow(52, slot=0, mode=0, button=0)
+            let mut cw = PacketWriter::new();
+            if ver == ProtocolVersion::V1_8_9 {
+                cw.write_u8(52);
+                cw.write_i16(0);
+                cw.write_i8(0);
+                cw.write_i16(1);
+                cw.write_i8(0);
+                cw.write_slot(&Some(ItemStack::new(276, 1, 0)));
+            } else {
+                if ver.protocol >= 768 {
+                    cw.write_varint(52);
+                } else {
+                    cw.write_u8(52);
+                }
+                cw.write_varint(1); // state_id
+                cw.write_i16(0); // slot 0 (output)
+                cw.write_i8(0); // button 0
+                cw.write_varint(0); // mode 0
+                cw.write_varint(0); // 0 changed_slots
+                if ver.protocol >= 770 {
+                    cw.write_bool(false); // empty HashedStack carried item
+                } else {
+                    encode_slot(&mut cw, &None, ver);
+                }
+            }
+            let sb_id = if ver == ProtocolVersion::V1_8_9 {
+                0x0E
+            } else {
+                ver.serverbound_ids_ref().click_window
+            };
+            let decoded = tr
+                .decode_play_serverbound(sb_id, cw.as_slice())
+                .expect("decode crafting table ClickWindow");
+            match decoded {
+                Some(PlayServerbound::ClickWindow {
+                    window_id,
+                    slot,
+                    button,
+                    mode,
+                    clicked_item,
+                    ..
+                }) => {
+                    assert_eq!(window_id, 52);
+                    assert_eq!(slot, 0);
+                    assert_eq!(button, 0);
+                    assert_eq!(mode, 0);
+                    assert_eq!(
+                        clicked_item,
+                        Some(ItemStack::new(276, 1, 0)),
+                        "ClickWindow(52, 0) must resolve diamond sword on {ver}"
+                    );
+                }
+                other => panic!("unexpected ClickWindow decode on {ver}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn enchanting_table_and_exp_bottle_protocol_across_versions() {
+        use crate::multiversion::items::decode_slot;
+        use crate::packets::play::clientbound::PlayClientbound;
+        use crate::packets::play::serverbound::PlayServerbound;
+
+        // 1. OpenWindow("minecraft:enchanting_table") + 38-slot WindowItems + WindowProperty
+        //    (enchantment clue remapping including 1.21.4 vs 26.4.1 `lunge` shift) + EnchantItem.
+        let open_pkt = PlayClientbound::OpenWindow {
+            window_id: 60,
+            window_type: "minecraft:enchanting_table".to_string(),
+            window_title: ChatComponent::text("Enchant"),
+            slot_count: 2, // Must be forced to 0 on < 1.14 (1.8.9..=1.13.2)!
+            entity_id: None,
+        };
+        let sword = ItemStack::new(276, 1, 0);
+        let lapis = ItemStack::new(351, 32, 4);
+        let exp_bottle = ItemStack::new(384, 16, 0);
+
+        let mut slots_38: Vec<Option<ItemStack>> = vec![None; 38];
+        slots_38[0] = Some(sword.clone());
+        slots_38[1] = Some(lapis.clone());
+        slots_38[29] = Some(exp_bottle.clone()); // hotbar slot 0 (window 0 slot 36 -> 2 + 27 = 29)
+        let items_pkt = PlayClientbound::WindowItems {
+            window_id: 60,
+            slots: slots_38.clone(),
+        };
+
+        let test_versions = [
+            (ProtocolVersion::V1_8_9, 16i16, 48i16, 61i16, 62i16),
+            (ProtocolVersion::V1_12_2, 16i16, 48i16, 61i16, 62i16),
+            (ProtocolVersion::V1_20_4, 13i16, 24i16, 28i16, 29i16),
+            (ProtocolVersion::V1_20_6, 13i16, 24i16, 28i16, 29i16),
+            (ProtocolVersion::V1_21_4, 32i16, 25i16, 20i16, 21i16),
+            (ProtocolVersion::V26_4_1, 33i16, 26i16, 20i16, 22i16),
+        ];
+
+        for &(ver, exp_sharp, exp_power, exp_lots, exp_lure) in &test_versions {
+            let mut tr = VersionTranslator::new(ver);
+            let cb_ids = ver.clientbound_ids_ref();
+            let sb_ids = ver.serverbound_ids_ref();
+
+            // OpenWindow
+            let open_frames = tr.encode_play_clientbound(&open_pkt).unwrap();
+            assert_eq!(open_frames.len(), 1);
+            assert_eq!(open_frames[0].0, cb_ids.open_window);
+            assert!(tr.open_window_is_enchanting(60));
+            let mut r = PacketReader::new(&open_frames[0].1);
+            if ver.protocol < 477 {
+                assert_eq!(r.read_u8().unwrap(), 60);
+                assert_eq!(r.read_string().unwrap(), "minecraft:enchanting_table");
+                let _title = r.read_string().unwrap();
+                assert_eq!(
+                    r.read_u8().unwrap(),
+                    0,
+                    "OpenWindow for enchanting_table MUST force slot_count = 0 on {ver}"
+                );
+            } else {
+                assert_eq!(r.read_varint().unwrap(), 60);
+                let expected_menu = generated::menu_by_name(ver.protocol, "enchantment")
+                    .expect("enchantment menu id");
+                assert_eq!(
+                    r.read_varint().unwrap(),
+                    expected_menu,
+                    "enchantment menu id mismatch on {ver}"
+                );
+                assert_eq!(tr.window_top_slots.get(&60), Some(&2));
+            }
+
+            // WindowItems: exact 38 slots (2 top + 36 player inv, no offhand padding)
+            let items_frames = tr.encode_play_clientbound(&items_pkt).unwrap();
+            assert_eq!(items_frames.len(), 1);
+            assert_eq!(items_frames[0].0, cb_ids.window_items);
+            let mut ri = PacketReader::new(&items_frames[0].1);
+            if ver.protocol >= 768 {
+                assert_eq!(ri.read_varint().unwrap(), 60);
+            } else {
+                assert_eq!(ri.read_u8().unwrap(), 60);
+            }
+            if ver.protocol >= 756 {
+                let _state_id = ri.read_varint().unwrap();
+                assert_eq!(
+                    ri.read_varint().unwrap(),
+                    38,
+                    "enchanting table WindowItems must send exact 38 slots on {ver}"
+                );
+            } else {
+                assert_eq!(
+                    ri.read_i16().unwrap(),
+                    38,
+                    "enchanting table WindowItems must send exact 38 slots on {ver}"
+                );
+            }
+
+            // Verify SetSlot(0, 36) mirrors into enchanting table slot 29 (top_slots=2 + 27)
+            if ver.protocol >= 755 {
+                let updated_lapis = Some(ItemStack::new(351, 64, 4));
+                tr.encode_play_clientbound(&PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 36,
+                    item: updated_lapis.clone(),
+                })
+                .unwrap();
+                assert_eq!(
+                    tr.window_slot_cache.get(&60).and_then(|m| m.get(&29)),
+                    Some(&updated_lapis),
+                    "SetSlot(0, 36) must mirror to enchanting table slot 29 on {ver}"
+                );
+            }
+
+            // WindowProperty: helper to encode and decode wire (window_id, property, value)
+            let mut check_prop = |prop: i16, val: i16, expected_val: i16| {
+                let frames = tr
+                    .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                        window_id: 60,
+                        property: prop,
+                        value: val,
+                    })
+                    .unwrap();
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].0, cb_ids.window_property, "window_property id on {ver}");
+                let mut pr = PacketReader::new(&frames[0].1);
+                let wid = if ver.protocol >= 768 {
+                    pr.read_varint().unwrap()
+                } else {
+                    pr.read_u8().unwrap() as i32
+                };
+                assert_eq!(wid, 60);
+                assert_eq!(pr.read_i16().unwrap(), prop);
+                assert_eq!(
+                    pr.read_i16().unwrap(),
+                    expected_val,
+                    "WindowProperty({prop}, {val}) wire value mismatch on {ver}"
+                );
+                assert!(pr.is_empty());
+            };
+
+            // Non-clue properties pass through unchanged
+            check_prop(0, 7, 7);
+            check_prop(2, 30, 30);
+            check_prop(3, 0x1230, 0x1230);
+            check_prop(7, 4, 4);
+
+            // Enchantment clue ID translation (`16`=Sharpness, `48`=Power, `61`=Luck of the Sea, `62`=Lure)
+            check_prop(4, 16, exp_sharp);
+            check_prop(5, 48, exp_power);
+            check_prop(6, 61, exp_lots);
+            check_prop(6, 62, exp_lure);
+
+            // Clearing enchantment clues (`property 4..=6`, value `-1`) emits 1 frame on 1.8.9
+            // and 2 frames `[(prop, -1), (prop + 3, -1)]` on 1.9+ (`1.12.2`, `1.20.4`, `1.20.6`, `1.21.4`, `26.4.1`)
+            let decode_prop_frames = |frames: &[(i32, Vec<u8>)]| -> Vec<(i16, i16)> {
+                frames
+                    .iter()
+                    .map(|(id, payload)| {
+                        assert_eq!(*id, cb_ids.window_property, "window_property id on {ver}");
+                        let mut pr = PacketReader::new(payload);
+                        let wid = if ver.protocol >= 768 {
+                            pr.read_varint().unwrap()
+                        } else {
+                            pr.read_u8().unwrap() as i32
+                        };
+                        assert_eq!(wid, 60);
+                        let p = pr.read_i16().unwrap();
+                        let v = pr.read_i16().unwrap();
+                        assert!(pr.is_empty());
+                        (p, v)
+                    })
+                    .collect()
+            };
+            for clue_prop in 4..=6_i16 {
+                let clear_frames = tr
+                    .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                        window_id: 60,
+                        property: clue_prop,
+                        value: -1,
+                    })
+                    .unwrap();
+                let decoded = decode_prop_frames(&clear_frames);
+                if ver == ProtocolVersion::V1_8_9 {
+                    assert_eq!(
+                        decoded,
+                        vec![(clue_prop, -1)],
+                        "WindowProperty(60, {clue_prop}, -1) must emit 1 frame on 1.8.9"
+                    );
+                } else {
+                    assert_eq!(
+                        decoded,
+                        vec![(clue_prop, -1), (clue_prop + 3, -1)],
+                        "WindowProperty(60, {clue_prop}, -1) must clear both clue ID and level on {ver}"
+                    );
+                }
+            }
+
+            // Packed 1.8.9 clue `(16 | (3 << 8))` passes through on 1.8.9 and splits cleanly on 1.9+
+            let packed_frames = tr
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 60,
+                    property: 4,
+                    value: 16 | (3 << 8),
+                })
+                .unwrap();
+            let packed_decoded = decode_prop_frames(&packed_frames);
+            if ver == ProtocolVersion::V1_8_9 {
+                assert_eq!(packed_decoded, vec![(4, 16 | (3 << 8))]);
+            } else {
+                assert_eq!(packed_decoded, vec![(4, exp_sharp), (7, 3)]);
+            }
+
+            // Unmapped packed clue `(99 | (3 << 8))` passes through on 1.8.9 and clears both `(4, -1)` & `(7, -1)` on 1.9+
+            let unmapped_packed_frames = tr
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 60,
+                    property: 4,
+                    value: 99 | (3 << 8),
+                })
+                .unwrap();
+            let unmapped_decoded = decode_prop_frames(&unmapped_packed_frames);
+            if ver == ProtocolVersion::V1_8_9 {
+                assert_eq!(unmapped_decoded, vec![(4, 99 | (3 << 8))]);
+            } else {
+                assert_eq!(
+                    unmapped_decoded,
+                    vec![(4, -1), (7, -1)],
+                    "unmapped packed clue must emit [(4, -1), (7, -1)] on {ver}"
+                );
+            }
+
+            // EnchantItem decoding across all versions
+            let mut ew = PacketWriter::new();
+            if ver.protocol >= 768 {
+                ew.write_varint(60);
+                ew.write_varint(2);
+            } else {
+                ew.write_i8(60);
+                ew.write_i8(2);
+            }
+            let decoded_ench = tr
+                .decode_play_serverbound(sb_ids.enchant_item, ew.as_slice())
+                .expect("decode EnchantItem");
+            assert_eq!(
+                decoded_ench,
+                Some(PlayServerbound::EnchantItem {
+                    window_id: 60,
+                    enchantment: 2,
+                }),
+                "EnchantItem decode mismatch on {ver}"
+            );
+
+            // Multi-byte VarInt window_id (130 >= 128) on 1.21.2+ vs u8 on < 1.21.2
+            if ver.protocol >= 768 {
+                let mut ew_hi = PacketWriter::new();
+                ew_hi.write_varint(130);
+                ew_hi.write_varint(1);
+                assert_eq!(ew_hi.as_slice().len(), 3); // 2-byte VarInt(130) + 1-byte VarInt(1)
+                assert_eq!(
+                    tr.decode_play_serverbound(sb_ids.enchant_item, ew_hi.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::EnchantItem {
+                        window_id: 130,
+                        enchantment: 1,
+                    })
+                );
+
+                // Out-of-range VarInt window_id / button_id rejected cleanly
+                let mut ew_bad_wid = PacketWriter::new();
+                ew_bad_wid.write_varint(300);
+                ew_bad_wid.write_varint(0);
+                assert!(matches!(
+                    tr.decode_play_serverbound(sb_ids.enchant_item, ew_bad_wid.as_slice()),
+                    Err(ProtocolError::InvalidEnumValue {
+                        name: "EnchantItem.window_id",
+                        value: 300
+                    })
+                ));
+
+                let mut ew_bad_btn = PacketWriter::new();
+                ew_bad_btn.write_varint(60);
+                ew_bad_btn.write_varint(200);
+                assert!(matches!(
+                    tr.decode_play_serverbound(sb_ids.enchant_item, ew_bad_btn.as_slice()),
+                    Err(ProtocolError::InvalidEnumValue {
+                        name: "EnchantItem.enchantment",
+                        value: 200
+                    })
+                ));
+
+                // Outbound WindowProperty with window_id = 130 encodes 2-byte VarInt
+                let hi_prop = tr
+                    .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                        window_id: 130,
+                        property: 0,
+                        value: 15,
+                    })
+                    .unwrap();
+                assert_eq!(hi_prop[0].1.len(), 6); // 2-byte VarInt(130) + i16(0) + i16(15)
+                let mut hr = PacketReader::new(&hi_prop[0].1);
+                assert_eq!(hr.read_varint().unwrap(), 130);
+                assert_eq!(hr.read_i16().unwrap(), 0);
+                assert_eq!(hr.read_i16().unwrap(), 15);
+            }
+
+            // CloseWindow clears enchanting_table_windows so subsequent WindowProperty is NOT remapped
+            tr.encode_play_clientbound(&PlayClientbound::CloseWindow { window_id: 60 })
+                .unwrap();
+            assert!(!tr.open_window_is_enchanting(60));
+        }
+
+        // Verify non-enchanting container (Furnace) does NOT remap property 4..=6 on 26.4.1
+        {
+            let mut tr = VersionTranslator::new(ProtocolVersion::V26_4_1);
+            tr.encode_play_clientbound(&PlayClientbound::OpenWindow {
+                window_id: 61,
+                window_type: "minecraft:furnace".to_string(),
+                window_title: ChatComponent::text("Furnace"),
+                slot_count: 3,
+                entity_id: None,
+            })
+            .unwrap();
+            assert!(!tr.open_window_is_enchanting(61));
+            let frames = tr
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 61,
+                    property: 4,
+                    value: 16,
+                })
+                .unwrap();
+            assert_eq!(frames.len(), 1);
+            let mut pr = PacketReader::new(&frames[0].1);
+            assert_eq!(pr.read_varint().unwrap(), 61);
+            assert_eq!(pr.read_i16().unwrap(), 4);
+            assert_eq!(pr.read_i16().unwrap(), 16, "furnace property 4 must not be remapped");
+            let neg_frames = tr
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 61,
+                    property: 4,
+                    value: -1,
+                })
+                .unwrap();
+            assert_eq!(
+                neg_frames.len(),
+                1,
+                "furnace property 4 with -1 must not emit synthetic property 7"
+            );
+        }
+
+        // 2. Verify SpawnObject(75) (`experience_bottle`) across 1.8.9, 1.20.4, 1.21.4, 26.4.1
+        //    and across all modern protocols via `object_type_to_wire`.
+        let exp_spawn = PlayClientbound::SpawnObject {
+            entity_id: EntityId(750),
+            kind: 75,
+            x: 320,
+            y: 2048,
+            z: -320,
+            pitch: 0,
+            yaw: 0,
+            data: 0,
+            velocity: Some((100, 200, -100)),
+        };
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            let mut tr = VersionTranslator::new(ver);
+            let frames = tr.encode_play_clientbound(&exp_spawn).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, ver.clientbound_ids_ref().spawn_object);
+            let mut r = PacketReader::new(&frames[0].1);
+            assert_eq!(r.read_varint().unwrap(), 750);
+            if ver == ProtocolVersion::V1_8_9 {
+                assert_eq!(r.read_i8().unwrap(), 75);
+            } else {
+                let _uuid = r.read_uuid().unwrap();
+                let wire_type = r.read_varint().unwrap();
+                let expected = generated::entity_type_by_name(ver.protocol, "experience_bottle")
+                    .expect("experience_bottle entity type");
+                assert_eq!(
+                    wire_type, expected,
+                    "SpawnObject(75) entity type mismatch on {ver}"
+                );
+            }
+        }
+        for p in 393..=ProtocolVersion::LATEST_KNOWN_PROTOCOL {
+            if ProtocolVersion::is_known_protocol(p) {
+                assert_eq!(
+                    generated::object_type_to_wire(p, 75),
+                    generated::entity_type_by_name(p, "experience_bottle").unwrap(),
+                    "object_type_to_wire(75) mismatch on protocol {p}"
+                );
+            }
+        }
+
+        // 3. Verify ITEM_EXP_BOTTLE (384) & Lapis Lazuli (351:4) round-trip across 1.8.9, 1.20.4, 1.21.4, 26.4.1
+        for ver in [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ] {
+            for item in [&exp_bottle, &lapis] {
+                let slot = Some(item.clone());
+                let mut w = PacketWriter::new();
+                if ver == ProtocolVersion::V1_8_9 {
+                    w.write_slot(&slot);
+                    let mut r = PacketReader::new(w.as_slice());
+                    assert_eq!(r.read_slot().unwrap(), slot, "1.8.9 slot round-trip failed");
+                } else {
+                    encode_slot(&mut w, &slot, ver);
+                    let mut r = PacketReader::new(w.as_slice());
+                    let decoded = decode_slot(&mut r, ver).unwrap();
+                    assert_eq!(
+                        decoded, slot,
+                        "item ({}:{}) round-trip failed on {ver}",
+                        item.item_id, item.damage
+                    );
+                    assert!(r.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anvil_protocol_across_versions() {
+        use crate::packets::play::clientbound::PlayClientbound;
+        use crate::packets::play::serverbound::PlayServerbound;
+        use crate::packets::PacketEncode;
+
+        let open_pkt = PlayClientbound::OpenWindow {
+            window_id: 54,
+            window_type: "minecraft:anvil".to_string(),
+            window_title: ChatComponent::text("Repair & Name"),
+            slot_count: 3, // Must be forced to 0 on < 1.14 (1.8.9..=1.13.2)!
+            entity_id: None,
+        };
+        let sword = ItemStack::new(276, 1, 10);
+        let diamond = ItemStack::new(264, 4, 0);
+        let book = ItemStack::new(403, 1, 0);
+
+        let mut slots_39: Vec<Option<ItemStack>> = vec![None; 39];
+        slots_39[0] = Some(sword.clone());
+        slots_39[1] = Some(diamond.clone());
+        slots_39[30] = Some(book.clone()); // hotbar slot 0 (window 0 slot 36 -> 3 + 27 = 30)
+        let items_pkt = PlayClientbound::WindowItems {
+            window_id: 54,
+            slots: slots_39,
+        };
+
+        // (version, expected_menu_id_if_477_plus)
+        let test_versions = [
+            (ProtocolVersion::V1_8_9, None),
+            (ProtocolVersion::V1_12_2, None),
+            (ProtocolVersion::V1_13_2, None),
+            (ProtocolVersion::V1_14_4, Some(7)),
+            (ProtocolVersion::V1_19_4, Some(7)),
+            (ProtocolVersion::V1_20_2, Some(7)),
+            (ProtocolVersion::V1_20_4, Some(8)),
+            (ProtocolVersion::V1_21_4, Some(8)),
+            (ProtocolVersion::V26_1, Some(8)),
+            (ProtocolVersion::V26_3, Some(8)),
+            (ProtocolVersion::V26_4_1, Some(9)),
+        ];
+
+        for &(ver, expected_menu) in &test_versions {
+            let mut tr = VersionTranslator::new(ver);
+            let cb_ids = ver.clientbound_ids_ref();
+            let sb_ids = ver.serverbound_ids_ref();
+
+            // 1. OpenWindow("minecraft:anvil")
+            let open_frames = tr.encode_play_clientbound(&open_pkt).unwrap();
+            assert_eq!(open_frames.len(), 1);
+            assert_eq!(open_frames[0].0, cb_ids.open_window);
+            assert!(!tr.open_window_is_enchanting(54));
+            let mut r = PacketReader::new(&open_frames[0].1);
+            if ver.protocol < 477 {
+                assert_eq!(r.read_u8().unwrap(), 54);
+                assert_eq!(r.read_string().unwrap(), "minecraft:anvil");
+                let _title = r.read_string().unwrap();
+                assert_eq!(
+                    r.read_u8().unwrap(),
+                    0,
+                    "OpenWindow for minecraft:anvil MUST force slot_count = 0 on {ver}"
+                );
+                assert!(r.is_empty());
+            } else {
+                assert_eq!(r.read_varint().unwrap(), 54);
+                let wire_menu = r.read_varint().unwrap();
+                let reg_menu =
+                    generated::menu_by_name(ver.protocol, "anvil").expect("anvil menu id");
+                assert_eq!(wire_menu, reg_menu, "anvil menu id mismatch on {ver}");
+                assert_eq!(
+                    Some(wire_menu),
+                    expected_menu,
+                    "expected anvil menu id mismatch on {ver}"
+                );
+                assert_eq!(tr.window_top_slots.get(&54), Some(&3));
+            }
+
+            // 2. WindowItems: exact 39 slots (3 top + 36 player inv, no offhand padding)
+            let items_frames = tr.encode_play_clientbound(&items_pkt).unwrap();
+            assert_eq!(items_frames.len(), 1);
+            assert_eq!(items_frames[0].0, cb_ids.window_items);
+            let mut ri = PacketReader::new(&items_frames[0].1);
+            if ver.protocol >= 768 {
+                assert_eq!(ri.read_varint().unwrap(), 54);
+            } else {
+                assert_eq!(ri.read_u8().unwrap(), 54);
+            }
+            if ver.protocol >= 756 {
+                let _state_id = ri.read_varint().unwrap();
+                assert_eq!(
+                    ri.read_varint().unwrap(),
+                    39,
+                    "anvil WindowItems must send exact 39 slots on {ver}"
+                );
+            } else {
+                assert_eq!(
+                    ri.read_i16().unwrap(),
+                    39,
+                    "anvil WindowItems must send exact 39 slots on {ver}"
+                );
+            }
+
+            // Verify bidirectional slot mirroring `3..=38 <-> 9..=44` on 1.17+ (`>= 755`)
+            if ver.protocol >= 755 {
+                assert_eq!(
+                    tr.window_slot_cache.get(&0).and_then(|m| m.get(&36)),
+                    Some(&Some(book.clone())),
+                    "anvil WindowItems slot 30 must mirror into player inventory slot 36 on {ver}"
+                );
+                let updated_diamond = Some(ItemStack::new(264, 16, 0));
+                tr.encode_play_clientbound(&PlayClientbound::SetSlot {
+                    window_id: 0,
+                    slot: 36,
+                    item: updated_diamond.clone(),
+                })
+                .unwrap();
+                assert_eq!(
+                    tr.window_slot_cache.get(&54).and_then(|m| m.get(&30)),
+                    Some(&updated_diamond),
+                    "SetSlot(0, 36) must mirror into anvil slot 30 on {ver}"
+                );
+                let updated_sword = Some(ItemStack::new(276, 1, 0));
+                tr.encode_play_clientbound(&PlayClientbound::SetSlot {
+                    window_id: 54,
+                    slot: 30,
+                    item: updated_sword.clone(),
+                })
+                .unwrap();
+                assert_eq!(
+                    tr.window_slot_cache.get(&0).and_then(|m| m.get(&36)),
+                    Some(&updated_sword),
+                    "SetSlot(54, 30) must mirror back into player inventory slot 36 on {ver}"
+                );
+            }
+
+            // 3. WindowProperty(54, 0, 5): repair cost passes through cleanly on ALL versions
+            //    and non-enchanting anvil window does NOT trigger enchanting clue remapping on 4..=6.
+            for &(prop, val) in &[(0i16, 5i16), (0, 39), (4, 16)] {
+                let prop_frames = tr
+                    .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                        window_id: 54,
+                        property: prop,
+                        value: val,
+                    })
+                    .unwrap();
+                assert_eq!(prop_frames.len(), 1);
+                assert_eq!(prop_frames[0].0, cb_ids.window_property);
+                let mut pr = PacketReader::new(&prop_frames[0].1);
+                let wid = if ver.protocol >= 768 {
+                    pr.read_varint().unwrap()
+                } else {
+                    pr.read_u8().unwrap() as i32
+                };
+                assert_eq!(wid, 54);
+                assert_eq!(pr.read_i16().unwrap(), prop);
+                assert_eq!(
+                    pr.read_i16().unwrap(),
+                    val,
+                    "anvil WindowProperty({prop}, {val}) must pass through unchanged on {ver}"
+                );
+                assert!(pr.is_empty());
+            }
+
+            // 4. PlayServerbound::RenameItem decoding
+            if ver.protocol < 393 {
+                assert_eq!(sb_ids.rename_item, NO_PACKET_ID);
+
+                // Valid VarInt-prefixed MC string in `"MC|ItemName"` PluginMessage
+                let mut pw = PacketWriter::new();
+                pw.write_string("MC|ItemName");
+                pw.write_string("Excalibur");
+                assert_eq!(
+                    tr.decode_play_serverbound(sb_ids.plugin_message, pw.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::RenameItem {
+                        name: "Excalibur".to_string(),
+                    }),
+                    "MC|ItemName decode failed on {ver}"
+                );
+
+                // Empty string (VarInt 0) and 0-byte payload both clear anvil text cleanly
+                let mut pw_empty_str = PacketWriter::new();
+                pw_empty_str.write_string("MC|ItemName");
+                pw_empty_str.write_string("");
+                assert_eq!(
+                    tr.decode_play_serverbound(sb_ids.plugin_message, pw_empty_str.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::RenameItem {
+                        name: String::new(),
+                    }),
+                    "empty MC|ItemName string failed on {ver}"
+                );
+                let mut pw_zero = PacketWriter::new();
+                pw_zero.write_string("MC|ItemName");
+                assert_eq!(
+                    tr.decode_play_serverbound(sb_ids.plugin_message, pw_zero.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::RenameItem {
+                        name: String::new(),
+                    }),
+                    "zero-byte MC|ItemName payload failed on {ver}"
+                );
+
+                // Truncated and invalid UTF-8 `"MC|ItemName"` payloads ignored gracefully
+                for bad_data in [&[0x05u8, b'S', b'w'][..], &[0x02u8, 0xFF, 0xFE][..]] {
+                    let mut pw_bad = PacketWriter::new();
+                    pw_bad.write_string("MC|ItemName");
+                    pw_bad.write_bytes(bad_data);
+                    assert_eq!(
+                        tr.decode_play_serverbound(sb_ids.plugin_message, pw_bad.as_slice())
+                            .unwrap(),
+                        None,
+                        "malformed MC|ItemName payload must return Ok(None) on {ver}"
+                    );
+                }
+
+                // Unrelated plugin message still decodes as PluginMessage
+                let mut pw_brand = PacketWriter::new();
+                pw_brand.write_string("MC|Brand");
+                pw_brand.write_string("vanilla");
+                assert!(matches!(
+                    tr.decode_play_serverbound(sb_ids.plugin_message, pw_brand.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::PluginMessage { channel, .. }) if channel == "MC|Brand"
+                ));
+
+                // 1.8.9 PacketEncode round-trip through VersionTranslator
+                if ver == ProtocolVersion::V1_8_9 {
+                    let rename = PlayServerbound::RenameItem {
+                        name: "Blade of Dawn".to_string(),
+                    };
+                    let raw = rename.encode_payload();
+                    assert_eq!(
+                        tr.decode_play_serverbound(rename.packet_id(), &raw).unwrap(),
+                        Some(rename)
+                    );
+                }
+            } else {
+                assert_ne!(sb_ids.rename_item, NO_PACKET_ID);
+
+                // Dedicated RenameItem packet
+                let mut rw = PacketWriter::new();
+                rw.write_string("Excalibur");
+                assert_eq!(
+                    tr.decode_play_serverbound(sb_ids.rename_item, rw.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::RenameItem {
+                        name: "Excalibur".to_string(),
+                    }),
+                    "RenameItem decode failed on {ver}"
+                );
+
+                let mut rw_empty = PacketWriter::new();
+                rw_empty.write_string("");
+                assert_eq!(
+                    tr.decode_play_serverbound(sb_ids.rename_item, rw_empty.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::RenameItem {
+                        name: String::new(),
+                    }),
+                    "empty RenameItem decode failed on {ver}"
+                );
+
+                // Overlong (> 256 chars) RenameItem rejected cleanly
+                let mut rw_long = PacketWriter::new();
+                rw_long.write_string(&"a".repeat(257));
+                assert!(matches!(
+                    tr.decode_play_serverbound(sb_ids.rename_item, rw_long.as_slice()),
+                    Err(ProtocolError::StringTooLong { len: 257, max: 256 })
+                ));
+
+                // Legacy MC|ItemName PluginMessage must NOT be treated as RenameItem on >= 393
+                let mut pw_legacy = PacketWriter::new();
+                pw_legacy.write_string("MC|ItemName");
+                pw_legacy.write_string("Spoofed");
+                assert!(matches!(
+                    tr.decode_play_serverbound(sb_ids.plugin_message, pw_legacy.as_slice())
+                        .unwrap(),
+                    Some(PlayServerbound::PluginMessage { channel, .. }) if channel == "MC|ItemName"
+                ));
             }
         }
     }

@@ -21,6 +21,7 @@ pub fn kind_label(lang: ServerLanguage, kind: ReplayMatchKind) -> &'static str {
     match kind {
         ReplayMatchKind::Duels => lang.tr("决斗", "Duels"),
         ReplayMatchKind::BedWars => lang.tr("起床战争", "BedWars"),
+        ReplayMatchKind::SkyWars => lang.tr("空岛战争", "SkyWars"),
     }
 }
 

@@ -4224,4 +4224,152 @@ max_accounts_per_ip = 1
             assert_eq!(evs[1], (alice, LobbyKind::Main, false));
         }
     }
+
+    #[test]
+    fn logout_unregister_blocked_in_skywars_and_admin_commands_evict_to_main_lobby() {
+        use a05777mc_plugin::{LobbyApi, LobbyKind, ServiceRegistry, SkywarsApi};
+        use parking_lot::Mutex;
+        use std::collections::HashSet;
+
+        #[derive(Default)]
+        struct MockSkywars {
+            in_skywars: Mutex<HashSet<Uuid>>,
+        }
+        impl SkywarsApi for MockSkywars {
+            fn is_in_skywars(&self, uuid: Uuid) -> bool {
+                self.in_skywars.lock().contains(&uuid)
+            }
+            fn is_in_active_skywars(&self, uuid: Uuid) -> bool {
+                self.in_skywars.lock().contains(&uuid)
+            }
+            fn player_match_world(&self, uuid: Uuid) -> Option<String> {
+                self.is_in_skywars(uuid)
+                    .then(|| "skywars_arena_1".to_string())
+            }
+            fn live_counts(&self) -> (usize, usize) {
+                (self.in_skywars.lock().len(), 0)
+            }
+            fn mode_live_counts(&self, _mode_key: &str) -> usize {
+                self.in_skywars.lock().len()
+            }
+            fn join_mode(
+                &self,
+                _server: &dyn ServerHandle,
+                _services: &ServiceRegistry,
+                _uuid: Uuid,
+                _mode_key: &str,
+            ) -> bool {
+                false
+            }
+            fn open_mode_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+                false
+            }
+            fn open_kit_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+                false
+            }
+            fn open_perk_manager(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+                false
+            }
+            fn player_wins_and_kills(&self, _uuid: Uuid) -> (u32, u32) {
+                (0, 0)
+            }
+        }
+
+        struct MockLobby {
+            auth: Arc<dyn AuthApi>,
+            evictions: Mutex<Vec<(Uuid, LobbyKind, bool)>>,
+        }
+        impl LobbyApi for MockLobby {
+            fn main_lobby_world(&self) -> String {
+                "lobby".to_string()
+            }
+            fn bedwars_lobby_world(&self) -> Option<String> {
+                Some("bw_lobby".to_string())
+            }
+            fn duels_lobby_world(&self) -> Option<String> {
+                Some("duels_lobby".to_string())
+            }
+            fn skywars_lobby_world(&self) -> Option<String> {
+                Some("skywars_lobby".to_string())
+            }
+            fn is_lobby_world(&self, world: &str) -> bool {
+                self.lobby_kind_of(world).is_some()
+            }
+            fn lobby_kind_of(&self, world: &str) -> Option<LobbyKind> {
+                match world {
+                    "lobby" => Some(LobbyKind::Main),
+                    "bw_lobby" => Some(LobbyKind::BedWars),
+                    "duels_lobby" => Some(LobbyKind::Duels),
+                    "skywars_lobby" => Some(LobbyKind::SkyWars),
+                    _ => None,
+                }
+            }
+            fn send_to_lobby(&self, _server: &dyn ServerHandle, uuid: Uuid, kind: LobbyKind) -> bool {
+                // Record whether player was ALREADY locked when eviction ran (must be false!).
+                let was_locked = self.auth.is_locked(uuid);
+                self.evictions.lock().push((uuid, kind, was_locked));
+                true
+            }
+        }
+
+        let h = TestHarness::with_config(AuthConfig::default(), false);
+        let auth_api = h.services.get::<Arc<dyn AuthApi>>().unwrap();
+        let skywars = Arc::new(MockSkywars::default());
+        let lobby = Arc::new(MockLobby {
+            auth: Arc::clone(&auth_api),
+            evictions: Mutex::new(Vec::new()),
+        });
+        h.services
+            .register(Arc::clone(&skywars) as Arc<dyn SkywarsApi>);
+        h.services.register(Arc::clone(&lobby) as Arc<dyn LobbyApi>);
+
+        let alice = Uuid::new_v4();
+        let ip = [10, 0, 2, 1];
+        h.join_player(alice, "Alice", ip, GameMode::Survival, &[]);
+        h.run_player_cmd(alice, "Alice", "/register StrongPass9! StrongPass9!");
+        assert!(auth_api.is_authenticated(alice));
+
+        // 1. Inside SkyWars -> /logout and /unregister MUST be blocked!
+        skywars.in_skywars.lock().insert(alice);
+        h.run_player_cmd(alice, "Alice", "/logout");
+        assert!(
+            auth_api.is_authenticated(alice),
+            "/logout must be blocked while in SkyWars"
+        );
+        h.run_player_cmd(alice, "Alice", "/unregister StrongPass9!");
+        assert!(
+            auth_api.is_authenticated(alice) && auth_api.is_registered("Alice"),
+            "/unregister must be blocked while in SkyWars"
+        );
+
+        // 2. Admin `/auth changepassword` while in SkyWars -> MUST evict to LobbyKind::Main BEFORE lockdown!
+        assert_eq!(
+            h.run_console_cmd("/auth changepassword Alice NewStrongPass9!"),
+            CommandDispatchResult::Executed
+        );
+        assert!(auth_api.is_locked(alice));
+        {
+            let evs = lobby.evictions.lock();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0], (alice, LobbyKind::Main, false));
+        }
+
+        // Re-login after leaving SkyWars, then enter SkyWars again and test admin `/auth unregister`.
+        skywars.in_skywars.lock().remove(&alice);
+        h.run_player_cmd(alice, "Alice", "/login NewStrongPass9!");
+        assert!(auth_api.is_authenticated(alice));
+
+        skywars.in_skywars.lock().insert(alice);
+        assert_eq!(
+            h.run_console_cmd("/auth unregister Alice"),
+            CommandDispatchResult::Executed
+        );
+        assert!(auth_api.is_locked(alice));
+        assert!(!auth_api.is_registered("Alice"));
+        {
+            let evs = lobby.evictions.lock();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(evs[1], (alice, LobbyKind::Main, false));
+        }
+    }
 }

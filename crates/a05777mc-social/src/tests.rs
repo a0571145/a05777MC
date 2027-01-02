@@ -17,7 +17,7 @@ use a05777mc_plugin::{
     InventoryClickEvent, InventoryCloseEvent, LobbyApi, LobbyKind, ModerationApi, MuteSnapshot,
     PermissionProvider, PlayerChatEvent, PlayerJoinEvent, PlayerQuitEvent, PlayerSnapshot,
     PlayerWorldChangeEvent, Plugin, PluginContext, ReplayApi, ReplayMatchKind,
-    ReplayParticipantSeed, ServerHandle, ServiceRegistry, SocialApi, TaskScheduler,
+    ReplayParticipantSeed, ServerHandle, ServiceRegistry, SkywarsApi, SocialApi, TaskScheduler,
 };
 use a05777mc_types::{BlockPos, BlockState, EntityId, Location, ServerLanguage};
 use parking_lot::Mutex;
@@ -93,6 +93,10 @@ impl LobbyApi for MockLobbyApi {
         Some("duels_lobby".to_string())
     }
 
+    fn skywars_lobby_world(&self) -> Option<String> {
+        Some("skywars_lobby".to_string())
+    }
+
     fn is_lobby_world(&self, world: &str) -> bool {
         self.lobby_kind_of(world).is_some()
     }
@@ -102,6 +106,7 @@ impl LobbyApi for MockLobbyApi {
             "lobby" => Some(LobbyKind::Main),
             "bedwars_lobby" => Some(LobbyKind::BedWars),
             "duels_lobby" => Some(LobbyKind::Duels),
+            "skywars_lobby" => Some(LobbyKind::SkyWars),
             _ => None,
         }
     }
@@ -112,8 +117,63 @@ impl LobbyApi for MockLobbyApi {
             LobbyKind::Main => "lobby",
             LobbyKind::BedWars => "bedwars_lobby",
             LobbyKind::Duels => "duels_lobby",
+            LobbyKind::SkyWars => "skywars_lobby",
         };
         server.transfer_player_world(uuid, world, Location::default())
+    }
+}
+
+#[derive(Default)]
+struct MockSkywarsApi {
+    busy: Mutex<HashSet<Uuid>>,
+}
+
+impl SkywarsApi for MockSkywarsApi {
+    fn is_in_skywars(&self, uuid: Uuid) -> bool {
+        self.busy.lock().contains(&uuid)
+    }
+
+    fn is_in_active_skywars(&self, uuid: Uuid) -> bool {
+        self.busy.lock().contains(&uuid)
+    }
+
+    fn player_match_world(&self, uuid: Uuid) -> Option<String> {
+        self.is_in_skywars(uuid)
+            .then(|| "skywars_arena_1".to_string())
+    }
+
+    fn live_counts(&self) -> (usize, usize) {
+        (self.busy.lock().len(), 0)
+    }
+
+    fn mode_live_counts(&self, _mode_key: &str) -> usize {
+        self.busy.lock().len()
+    }
+
+    fn join_mode(
+        &self,
+        _server: &dyn ServerHandle,
+        _services: &ServiceRegistry,
+        _uuid: Uuid,
+        _mode_key: &str,
+    ) -> bool {
+        false
+    }
+
+    fn open_mode_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+        false
+    }
+
+    fn open_kit_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+        false
+    }
+
+    fn open_perk_manager(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+        false
+    }
+
+    fn player_wins_and_kills(&self, _uuid: Uuid) -> (u32, u32) {
+        (0, 0)
     }
 }
 
@@ -381,6 +441,7 @@ struct Harness {
     moderation: Arc<MockModerationApi>,
     lobby: Arc<MockLobbyApi>,
     duels: Arc<MockDuelsApi>,
+    skywars: Arc<MockSkywarsApi>,
     replay: Arc<MockReplayApi>,
     bedwars: Arc<MockBedwarsApi>,
 }
@@ -401,7 +462,13 @@ impl Harness {
         let plugin = SocialPlugin::with_config(config, data_path.clone());
 
         let server = Arc::new(MockServerHandle::with_language(lang));
-        for world in ["lobby", "bedwars_lobby", "duels_lobby", "bw_arena_1"] {
+        for world in [
+            "lobby",
+            "bedwars_lobby",
+            "duels_lobby",
+            "skywars_lobby",
+            "bw_arena_1",
+        ] {
             let _ = server.load_world(world, tmp.path(), "flat");
         }
         let events = Arc::new(EventBus::new());
@@ -419,6 +486,7 @@ impl Harness {
         let moderation = Arc::new(MockModerationApi::default());
         let lobby = Arc::new(MockLobbyApi::default());
         let duels = Arc::new(MockDuelsApi::default());
+        let skywars = Arc::new(MockSkywarsApi::default());
         let replay = Arc::new(MockReplayApi::default());
         let bedwars = Arc::new(MockBedwarsApi::default());
 
@@ -426,6 +494,7 @@ impl Harness {
         services.register(Arc::clone(&moderation) as Arc<dyn ModerationApi>);
         services.register(Arc::clone(&lobby) as Arc<dyn LobbyApi>);
         services.register(Arc::clone(&duels) as Arc<dyn DuelsApi>);
+        services.register(Arc::clone(&skywars) as Arc<dyn SkywarsApi>);
         services.register(Arc::clone(&replay) as Arc<dyn ReplayApi>);
         if register_bedwars_before_enable {
             services.register(Arc::clone(&bedwars) as Arc<dyn BedwarsApi>);
@@ -458,6 +527,7 @@ impl Harness {
             moderation,
             lobby,
             duels,
+            skywars,
             replay,
             bedwars,
         }
@@ -1761,4 +1831,107 @@ fn bilingual_social_command_descriptions_have_no_cjk_leaks_in_english() {
             }
         }
     }
+}
+
+#[test]
+fn lobby_kind_skywars_and_skywars_api_busy_guard_across_follow_warp_and_party_duel() {
+    // 1. Bilingual labels & badges for LobbyKind::SkyWars and PlayerActivityStatus::InSkyWars.
+    assert_eq!(
+        i18n::lobby_kind_label(ServerLanguage::Zh, LobbyKind::SkyWars),
+        "空岛战争大厅"
+    );
+    assert_eq!(
+        i18n::lobby_kind_label(ServerLanguage::En, LobbyKind::SkyWars),
+        "SkyWars Lobby"
+    );
+    assert!(i18n::format_activity_badge(
+        ServerLanguage::Zh,
+        &PlayerActivityStatus::Lobby(LobbyKind::SkyWars)
+    )
+    .contains("空岛战争大厅"));
+    assert!(i18n::format_activity_badge(
+        ServerLanguage::En,
+        &PlayerActivityStatus::Lobby(LobbyKind::SkyWars)
+    )
+    .contains("SkyWars Lobby"));
+    assert!(i18n::format_activity_badge(ServerLanguage::Zh, &PlayerActivityStatus::InSkyWars)
+        .contains("空岛战争中"));
+    assert!(i18n::format_activity_badge(ServerLanguage::En, &PlayerActivityStatus::InSkyWars)
+        .contains("In SkyWars"));
+
+    let h = Harness::new(SocialConfig::default(), ServerLanguage::En);
+    let leader = h.add_player(1, "Leader", "lobby");
+    let idle = h.add_player(2, "IdleMate", "lobby");
+    let sw_mate = h.add_player(3, "SkyMate", "lobby");
+
+    h.dispatch(leader, "Leader", "/p invite IdleMate");
+    h.dispatch(idle, "IdleMate", "/p accept");
+    h.dispatch(leader, "Leader", "/p invite SkyMate");
+    h.dispatch(sw_mate, "SkyMate", "/p accept");
+
+    // Mark SkyMate as actively inside a SkyWars match.
+    h.skywars.busy.lock().insert(sw_mate);
+    assert!(SocialRuntime::is_player_busy(&h.services, sw_mate));
+    assert_eq!(
+        h.plugin
+            .runtime()
+            .player_activity_status(h.server.as_ref(), Some(&h.services), sw_mate),
+        PlayerActivityStatus::InSkyWars
+    );
+
+    // 2. Party auto-follow to `skywars_lobby` -> warps IdleMate via LobbyKind::SkyWars,
+    //    SKIPS SkyMate who is busy in SkyWars!
+    h.lobby.sent.lock().clear();
+    h.server.clear_recorded();
+    h.server
+        .transfer_player_world(leader, "skywars_lobby", Location::default());
+    assert_eq!(*h.lobby.sent.lock(), vec![(idle, LobbyKind::SkyWars)]);
+    assert_eq!(h.server.player_world(idle).as_deref(), Some("skywars_lobby"));
+    assert_eq!(h.server.player_world(sw_mate).as_deref(), Some("lobby"));
+    assert_eq!(
+        h.plugin
+            .runtime()
+            .player_activity_status(h.server.as_ref(), Some(&h.services), leader),
+        PlayerActivityStatus::Lobby(LobbyKind::SkyWars)
+    );
+    let idle_msgs: Vec<String> = h
+        .server
+        .sent_messages()
+        .into_iter()
+        .filter(|(u, _)| *u == idle)
+        .map(|(_, c)| c.to_plain_text())
+        .collect();
+    assert!(
+        idle_msgs.iter().any(|m| m.contains("SkyWars Lobby")),
+        "auto-follow message must mention SkyWars Lobby: {idle_msgs:?}"
+    );
+
+    // 3. `/p warp` from `skywars_lobby` -> warps idle lobby member, SKIPS SkyWars member!
+    h.server
+        .transfer_player_world(idle, "lobby", Location::default());
+    h.lobby.sent.lock().clear();
+    h.server.clear_recorded();
+    h.dispatch(leader, "Leader", "/p warp");
+    assert_eq!(*h.lobby.sent.lock(), vec![(idle, LobbyKind::SkyWars)]);
+    assert_eq!(h.server.player_world(sw_mate).as_deref(), Some("lobby"));
+
+    // 4. `/p duel`: SkyWars member is skipped (only Leader + IdleMate participate);
+    //    if Leader is in SkyWars, `/p duel` is blocked completely!
+    h.duels.party_duel_calls.lock().clear();
+    h.dispatch(leader, "Leader", "/p duel classic");
+    {
+        let calls = h.duels.party_duel_calls.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, leader);
+        assert_eq!(calls[0].1, vec![leader]);
+        assert_eq!(calls[0].2, vec![idle]);
+    }
+
+    h.duels.party_duel_calls.lock().clear();
+    h.skywars.busy.lock().insert(leader);
+    h.dispatch(leader, "Leader", "/p duel classic");
+    assert!(
+        h.duels.party_duel_calls.lock().is_empty(),
+        "party leader in SkyWars must not be able to start a party duel"
+    );
 }

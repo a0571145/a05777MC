@@ -56,7 +56,7 @@
     └─ 入站: 目标版本帧 ────────────────────► decode_play_serverbound() ──► Option<PlayServerbound (1.8.9)>
           │
           ▼
-  a05777mc-server 核心逻辑 (World / Anticheat / Plugin EventBus / BedWars / Lobby)
+  a05777mc-server 核心逻辑 (World / Anticheat / Plugin EventBus / BedWars / SkyWars / Duels / Lobby)
 ```
 
 每条连接持有独立的 `VersionTranslator`。1.8.9 连接直接走原生编解码分支，几乎不引入额外分配。对于 1.9 及以上版本，翻译器在连接内维护待确认传送队列和窗口状态 ID，并处理一对多拆包——比如在 1.17+ 把单个 `Title` 拆成 `SetTitleText`、`SetSubtitleText` 和 `SetTitleTimes`。
@@ -129,6 +129,15 @@ sequenceDiagram
 
 - **出站挂载**：1.8.9 直接发 `0x1B AttachEntity`；1.9+ 将非拴绳挂载翻译为目标版本的 `SetPassengers`（绑定时发单乘客列表，解绑时按缓存记录发空乘客列表）。各纪元的 `SetPassengers` 数据包 ID 完整对照见 [packet_ids.rs](../../crates/a05777mc-protocol/src/multiversion/packet_ids.rs)。
 - **入站下马**：1.8.9–1.21.1 直接解码 `SteerVehicle` 中的方向浮点与标志位；1.21.2+（Protocol `>= 768`）则解析单字节位掩码格式的新 `PlayerInput` 包，将移动、跳跃和潜行位（`0x20`）还原成 `PlayServerbound::SteerVehicle` 并触发 `EntityDismountEvent`。
+
+### 4.6 原生跨版本工作台与局内机制
+
+服务端在统一 1.8.9 内部核心上跨 `1.8.9`–`26.4.1` 原生处理以下交互机制：
+
+- **2×2 背包合成与 3×3 工作台（`58`，`window_id = 52`）**：支持跨版本配方匹配、合成、Shift 批量合成与关闭窗口自动返还材料。
+- **附魔台（`116`，`window_id = 53`）与可投掷附魔之瓶（`384`）**：扫描 `5×2×5` 书架计算附魔等级，跨版本下发附魔线索属性（`WindowProperty`），消耗青金石（`351:4`）与玩家等级，并支持投掷附魔之瓶获取经验。
+- **铁砧（`145`，`window_id = 54`）**：支持附魔合并与升级、附魔书融合、材料修复以及跨版本过滤后的物品重命名。
+- **雪球（`332`）、鸡蛋（`344`）与快捷栏护甲穿戴**：可投掷雪球与鸡蛋附带虚空击杀归属与反作弊击退同步；快捷栏右键护甲可在全版本直接穿戴空槽，并在 `1.19.4+` 支持与已穿戴护甲直接互换。
 
 ## 5. 配置与插件查询
 

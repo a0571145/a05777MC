@@ -609,6 +609,25 @@ pub fn encode_play_serverbound(
             }
             Ok((ids.close_window, w.into_inner()))
         }
+        PlayServerbound::EnchantItem {
+            window_id,
+            enchantment,
+        } => {
+            if ids.enchant_item == NO_PACKET_ID {
+                bail!(
+                    "PlayServerbound::EnchantItem is unsupported on {version} (protocol {})",
+                    version.protocol
+                );
+            }
+            if version.protocol >= 768 {
+                w.write_varint(i32::from(*window_id));
+                w.write_varint(i32::from(*enchantment));
+            } else {
+                w.write_i8(*window_id as i8);
+                w.write_i8(*enchantment);
+            }
+            Ok((ids.enchant_item, w.into_inner()))
+        }
         PlayServerbound::ClickWindow {
             window_id,
             slot,
@@ -757,6 +776,22 @@ pub fn encode_play_serverbound(
                 );
             }
             Ok((ids.client_tick_end, Vec::new()))
+        }
+        PlayServerbound::RenameItem { name } => {
+            if version.protocol < 393 {
+                w.write_string("MC|ItemName");
+                w.write_string(name);
+                Ok((ids.plugin_message, w.into_inner()))
+            } else {
+                if ids.rename_item == NO_PACKET_ID {
+                    bail!(
+                        "PlayServerbound::RenameItem is unsupported on {version} (protocol {})",
+                        version.protocol
+                    );
+                }
+                w.write_string(name);
+                Ok((ids.rename_item, w.into_inner()))
+            }
         }
     }
 }
@@ -1976,10 +2011,22 @@ fn decode_play_clientbound_inner(
                 r.remaining()
             );
         }
-        let slot_count = ((type_id + 1).clamp(1, 6) * 9) as u8;
+        let (window_type, slot_count) =
+            if generated::menu_by_name(version.protocol, "crafting") == Some(type_id) {
+                ("minecraft:crafting_table".to_string(), 10)
+            } else if generated::menu_by_name(version.protocol, "enchantment") == Some(type_id) {
+                ("minecraft:enchanting_table".to_string(), 2)
+            } else if generated::menu_by_name(version.protocol, "anvil") == Some(type_id) {
+                ("minecraft:anvil".to_string(), 3)
+            } else {
+                (
+                    "minecraft:chest".to_string(),
+                    ((type_id + 1).clamp(1, 6) * 9) as u8,
+                )
+            };
         return Ok(DecodedClientbound::plain(PlayClientbound::OpenWindow {
             window_id,
-            window_type: "minecraft:chest".to_string(),
+            window_type,
             window_title,
             slot_count,
             entity_id: None,
@@ -2099,6 +2146,27 @@ fn decode_play_clientbound_inner(
         return Ok(DecodedClientbound::plain(PlayClientbound::WindowItems {
             window_id,
             slots,
+        }));
+    }
+
+    if packet_id == ids.window_property && ids.window_property != NO_PACKET_ID {
+        let window_id = if version.protocol >= 768 {
+            r.read_varint()? as u8
+        } else {
+            r.read_u8()?
+        };
+        let property = r.read_i16()?;
+        let value = r.read_i16()?;
+        if !r.is_empty() {
+            bail!(
+                "trailing {} bytes in WindowProperty for {version}",
+                r.remaining()
+            );
+        }
+        return Ok(DecodedClientbound::plain(PlayClientbound::WindowProperty {
+            window_id,
+            property,
+            value,
         }));
     }
 
@@ -5523,6 +5591,13 @@ mod tests {
                     action: UseEntityAction::Attack,
                 },
                 PlayServerbound::CloseWindow { window_id: 130 },
+                PlayServerbound::EnchantItem {
+                    window_id: 53,
+                    enchantment: 1,
+                },
+                PlayServerbound::RenameItem {
+                    name: "Sky Blade".to_string(),
+                },
                 PlayServerbound::ClickWindow {
                     window_id: 2,
                     slot: 10,
@@ -5675,6 +5750,27 @@ mod tests {
                         "CloseWindow window_id={window_id} mismatch on {ver:?}"
                     );
                 }
+                if let PlayServerbound::EnchantItem {
+                    window_id,
+                    enchantment,
+                } = sb
+                {
+                    assert_eq!(
+                        back,
+                        Some(PlayServerbound::EnchantItem {
+                            window_id: *window_id,
+                            enchantment: *enchantment,
+                        }),
+                        "EnchantItem ({window_id}, {enchantment}) mismatch on {ver:?}"
+                    );
+                }
+                if let PlayServerbound::RenameItem { name } = sb {
+                    assert_eq!(
+                        back,
+                        Some(PlayServerbound::RenameItem { name: name.clone() }),
+                        "RenameItem ({name:?}) mismatch on {ver:?}"
+                    );
+                }
                 if let PlayServerbound::CreativeInventoryAction {
                     slot,
                     clicked_item: Some(orig),
@@ -5801,6 +5897,11 @@ mod tests {
             PlayClientbound::WindowItems {
                 window_id: 1,
                 slots: vec![Some(ItemStack::new(160, 1, 7).with_display_name("§8 ")); 27],
+            },
+            PlayClientbound::WindowProperty {
+                window_id: 53,
+                property: 0,
+                value: 7,
             },
             PlayClientbound::EntityEquipment {
                 entity_id: EntityId(5),
@@ -6094,6 +6195,242 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn enchanting_table_open_window_property_and_enchant_item_codec_round_trip() {
+        let versions = [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_14_4,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ];
+        for ver in versions {
+            let mut vt = VersionTranslator::new(ver);
+
+            // 1. OpenWindow("minecraft:enchanting_table") decodes cleanly on all versions
+            let open_pkt = PlayClientbound::OpenWindow {
+                window_id: 53,
+                window_type: "minecraft:enchanting_table".to_string(),
+                window_title: ChatComponent::text("Enchant"),
+                slot_count: 0,
+                entity_id: None,
+            };
+            let open_frames = vt.encode_play_clientbound(&open_pkt).unwrap();
+            assert_eq!(open_frames.len(), 1);
+            let dec_open =
+                decode_play_clientbound(ver, open_frames[0].0, &open_frames[0].1).unwrap();
+            match dec_open.packet {
+                PlayClientbound::OpenWindow {
+                    window_id,
+                    window_type,
+                    slot_count,
+                    ..
+                } => {
+                    assert_eq!(window_id, 53, "window_id mismatch on {ver}");
+                    assert_eq!(
+                        window_type, "minecraft:enchanting_table",
+                        "window_type mismatch on {ver}"
+                    );
+                    if ver.protocol >= 477 {
+                        assert_eq!(slot_count, 2, "enchantment slot_count on {ver}");
+                    }
+                }
+                other => panic!("expected OpenWindow on {ver}, got {other:?}"),
+            }
+
+            // 2. WindowProperty cost (property 0) & bit-packed clue (property 4 -> split 4 & 7 on >= 107)
+            let cost_frames = vt
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 53,
+                    property: 0,
+                    value: 6,
+                })
+                .unwrap();
+            assert_eq!(cost_frames.len(), 1);
+            let dec_cost =
+                decode_play_clientbound(ver, cost_frames[0].0, &cost_frames[0].1).unwrap();
+            assert_eq!(
+                dec_cost.packet,
+                PlayClientbound::WindowProperty {
+                    window_id: 53,
+                    property: 0,
+                    value: 6,
+                }
+            );
+
+            // Sharpness (16) level 2 bit-packed as 16 | (2 << 8)
+            let clue_frames = vt
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 53,
+                    property: 4,
+                    value: 16 | (2 << 8),
+                })
+                .unwrap();
+            if ver == ProtocolVersion::V1_8_9 {
+                assert_eq!(clue_frames.len(), 1);
+                let dec =
+                    decode_play_clientbound(ver, clue_frames[0].0, &clue_frames[0].1).unwrap();
+                assert_eq!(
+                    dec.packet,
+                    PlayClientbound::WindowProperty {
+                        window_id: 53,
+                        property: 4,
+                        value: 16 | (2 << 8),
+                    }
+                );
+            } else {
+                assert_eq!(clue_frames.len(), 2);
+                let dec_id =
+                    decode_play_clientbound(ver, clue_frames[0].0, &clue_frames[0].1).unwrap();
+                let dec_lvl =
+                    decode_play_clientbound(ver, clue_frames[1].0, &clue_frames[1].1).unwrap();
+                let expected_ench_id = if ver.protocol >= 393 {
+                    generated::enchantment_id_for_protocol(ver.protocol, 16).unwrap() as i16
+                } else {
+                    16
+                };
+                assert_eq!(
+                    dec_id.packet,
+                    PlayClientbound::WindowProperty {
+                        window_id: 53,
+                        property: 4,
+                        value: expected_ench_id,
+                    }
+                );
+                assert_eq!(
+                    dec_lvl.packet,
+                    PlayClientbound::WindowProperty {
+                        window_id: 53,
+                        property: 7,
+                        value: 2,
+                    }
+                );
+            }
+
+            // 3. PlayServerbound::EnchantItem round-trip (including high window_id 130 on >= 768)
+            for (wid, btn) in [(53u8, 0i8), (130u8, 2i8)] {
+                let (sb_id, sb_payload) = encode_play_serverbound(
+                    ver,
+                    &PlayServerbound::EnchantItem {
+                        window_id: wid,
+                        enchantment: btn,
+                    },
+                    1,
+                )
+                .unwrap();
+                assert_eq!(
+                    vt.decode_play_serverbound(sb_id, &sb_payload).unwrap(),
+                    Some(PlayServerbound::EnchantItem {
+                        window_id: wid,
+                        enchantment: btn,
+                    }),
+                    "EnchantItem({wid}, {btn}) round-trip mismatch on {ver}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anvil_open_window_and_rename_item_codec_round_trip() {
+        let versions = [
+            ProtocolVersion::V1_8_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_14_4,
+            ProtocolVersion::V1_20_4,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        ];
+        for ver in versions {
+            let mut vt = VersionTranslator::new(ver);
+
+            // 1. OpenWindow("minecraft:anvil") decodes cleanly on all versions (`slot_count == 3` on >= 477)
+            let open_pkt = PlayClientbound::OpenWindow {
+                window_id: 54,
+                window_type: "minecraft:anvil".to_string(),
+                window_title: ChatComponent::text("Repair & Name"),
+                slot_count: 0,
+                entity_id: None,
+            };
+            let open_frames = vt.encode_play_clientbound(&open_pkt).unwrap();
+            assert_eq!(open_frames.len(), 1);
+            let dec_open =
+                decode_play_clientbound(ver, open_frames[0].0, &open_frames[0].1).unwrap();
+            match dec_open.packet {
+                PlayClientbound::OpenWindow {
+                    window_id,
+                    window_type,
+                    slot_count,
+                    ..
+                } => {
+                    assert_eq!(window_id, 54, "anvil window_id mismatch on {ver}");
+                    assert_eq!(
+                        window_type, "minecraft:anvil",
+                        "anvil window_type mismatch on {ver}"
+                    );
+                    if ver.protocol >= 477 {
+                        assert_eq!(slot_count, 3, "anvil slot_count on {ver}");
+                    } else {
+                        assert_eq!(slot_count, 0, "legacy anvil slot_count on {ver}");
+                    }
+                }
+                other => panic!("expected OpenWindow on {ver}, got {other:?}"),
+            }
+
+            // 2. WindowProperty(54, 0, cost) round-trips cleanly
+            let cost_frames = vt
+                .encode_play_clientbound(&PlayClientbound::WindowProperty {
+                    window_id: 54,
+                    property: 0,
+                    value: 3,
+                })
+                .unwrap();
+            assert_eq!(cost_frames.len(), 1);
+            let dec_cost =
+                decode_play_clientbound(ver, cost_frames[0].0, &cost_frames[0].1).unwrap();
+            assert_eq!(
+                dec_cost.packet,
+                PlayClientbound::WindowProperty {
+                    window_id: 54,
+                    property: 0,
+                    value: 3,
+                }
+            );
+
+            // 3. PlayServerbound::RenameItem round-trips via `"MC|ItemName"` (< 393) and `rename_item` (>= 393)
+            let ids = ver.serverbound_ids();
+            for sample in ["§cSky Blade", "Reforged Sword", ""] {
+                let (sb_id, sb_payload) = encode_play_serverbound(
+                    ver,
+                    &PlayServerbound::RenameItem {
+                        name: sample.to_string(),
+                    },
+                    1,
+                )
+                .unwrap();
+                if ver.protocol < 393 {
+                    assert_eq!(
+                        sb_id, ids.plugin_message,
+                        "RenameItem must use plugin_message on {ver}"
+                    );
+                } else {
+                    assert_eq!(
+                        sb_id, ids.rename_item,
+                        "RenameItem must use dedicated rename_item packet on {ver}"
+                    );
+                }
+                assert_eq!(
+                    vt.decode_play_serverbound(sb_id, &sb_payload).unwrap(),
+                    Some(PlayServerbound::RenameItem {
+                        name: sample.to_string(),
+                    }),
+                    "RenameItem({sample:?}) round-trip mismatch on {ver}"
+                );
+            }
         }
     }
 }

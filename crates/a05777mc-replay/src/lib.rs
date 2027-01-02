@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
-/// 20 Hz Duels & BedWars Match Recorder and Live NPC Playback plugin for a05777MC.
+/// 20 Hz Duels, BedWars, and SkyWars Match Recorder and Live NPC Playback plugin for a05777MC.
 pub struct ReplayPlugin {
     runtime: Arc<ReplayRuntime>,
     allow_data_dir_fallback: bool,
@@ -113,7 +113,7 @@ impl Plugin for ReplayPlugin {
             version: env!("CARGO_PKG_VERSION").to_string(),
             authors: vec!["a05777MC Contributors".to_string()],
             description:
-                "20 Hz Duels and BedWars match recorder with Gzip delta storage, report locking, and live NPC playback"
+                "20 Hz Duels, BedWars, and SkyWars match recorder with Gzip delta storage, report locking, and live NPC playback"
                     .to_string(),
             dependencies: Vec::new(),
             api_version: PLUGIN_API_VERSION,
@@ -167,6 +167,10 @@ impl Plugin for ReplayPlugin {
             info!("a05777mc-replay disabled via config");
             return Ok(());
         }
+
+        // Pre-warm the dedicated FIFO background replay writer thread so match-ending saves
+        // on the 20 Hz tick thread never pay thread-spawn latency.
+        self.runtime.storage.ensure_worker_started();
 
         *self.runtime.services.write() = Some(Arc::clone(&ctx.services));
         *self.runtime.permissions.write() = Some(Arc::clone(&ctx.permissions));
@@ -347,8 +351,8 @@ impl Plugin for ReplayPlugin {
     }
 
     fn on_disable(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-        self.runtime.shutdown_all(ctx.server.as_ref());
         ctx.services.remove::<Arc<dyn ReplayApi>>();
+        self.runtime.shutdown_all(ctx.server.as_ref());
         *self.runtime.services.write() = None;
         *self.runtime.permissions.write() = None;
         info!("a05777mc-replay disabled");

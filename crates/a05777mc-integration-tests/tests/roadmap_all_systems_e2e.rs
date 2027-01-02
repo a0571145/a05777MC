@@ -4,12 +4,12 @@
 //!
 //! Covers:
 //! 1. `three_tier_lobbies_navigation_npcs_and_switcher_e2e`:
-//!    Real `maps/bw_lobby`, `maps/bedwars_lobby`, `maps/duels_lobby` + `BedwarsPlugin` +
-//!    `DuelsPlugin` + `SocialPlugin` + `ReplayPlugin`. Verifies 2 gateway NPCs in `bw_lobby`
+//!    Real `maps/bw_lobby`, `maps/bedwars_lobby`, `maps/duels_lobby`, `maps/skywars_lobby` + `BedwarsPlugin` +
+//!    `DuelsPlugin` + `SocialPlugin` + `ReplayPlugin`. Verifies 3 gateway NPCs in `bw_lobby`
 //!    (and zero legacy `duels_npc`), clicking `goto_duels` -> `duels_lobby` (10 NPCs, Duels
 //!    hotbar, zero ELO text), clicking `goto_main` -> `bw_lobby`, `/bwlobby` -> `bedwars_lobby`
-//!    (8 NPCs, BW hotbar), Lobby Switcher GUI (`window_id = 41`) slot `15` -> `duels_lobby`, and
-//!    void rescue in ALL 3 lobbies with **0 AC FP**.
+//!    (8 NPCs, BW hotbar), Lobby Switcher GUI (`window_id = 41`) slot `14` -> `duels_lobby`, and
+//!    void rescue across lobbies with **0 AC FP**.
 //! 2. `moderation_mute_tempban_report_and_replay_lock_e2e`:
 //!    `/mute <target> 10m spam` blocks public chat, `/msg`, and `/pc` with remaining duration;
 //!    `/unmute` restores chat; `/tempban <target> 1h griefing` kicks immediately and rejects
@@ -150,13 +150,20 @@ fn prepare_roadmap_env(
     let maps_main = repo.join("maps/bw_lobby");
     let maps_bw_lobby = repo.join("maps/bedwars_lobby");
     let maps_duels_lobby = repo.join("maps/duels_lobby");
+    let maps_skywars_lobby = repo.join("maps/skywars_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
 
-    for dir in [&maps_main, &maps_bw_lobby, &maps_duels_lobby, &maps_sunspire] {
+    for dir in [
+        &maps_main,
+        &maps_bw_lobby,
+        &maps_duels_lobby,
+        &maps_skywars_lobby,
+        &maps_sunspire,
+    ] {
         assert!(dir.is_dir(), "missing map directory at {}", dir.display());
     }
 
-    // 1. 3-Tier lobby.toml pointing to all 3 real on-disk maps
+    // 1. 4-Tier lobby.toml pointing to all 4 real on-disk maps
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_main.display().to_string();
@@ -165,6 +172,9 @@ fn prepare_roadmap_env(
     }
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = maps_duels_lobby.display().to_string();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = maps_skywars_lobby.display().to_string();
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
@@ -1204,7 +1214,7 @@ async fn three_tier_lobbies_navigation_npcs_and_switcher_e2e() -> anyhow::Result
     let addr = server.local_addr();
     let handle = server.server_handle();
 
-    // 1. Verify all 3 lobby worlds loaded and NPC counts match exact 3-tier specification
+    // 1. Verify all 4 lobby worlds loaded and NPC counts match exact 4-tier specification
     let npcs_in = |world: &str| {
         lobby_rt
             .active_npcs()
@@ -1212,12 +1222,13 @@ async fn three_tier_lobbies_navigation_npcs_and_switcher_e2e() -> anyhow::Result
             .filter(|n| n.world == world)
             .collect::<Vec<_>>()
     };
-    assert_eq!(npcs_in("bw_lobby").len(), 2);
+    assert_eq!(npcs_in("bw_lobby").len(), 3);
     assert_eq!(npcs_in("bedwars_lobby").len(), 8);
     assert_eq!(npcs_in("duels_lobby").len(), 10);
+    assert_eq!(npcs_in("skywars_lobby").len(), 6);
     assert!(
         duels_rt.lobby_npc.read().is_none(),
-        "Legacy standalone duels_npc MUST NOT spawn in bw_lobby when 3-tier duels_lobby is enabled"
+        "Legacy standalone duels_npc MUST NOT spawn in bw_lobby when 4-tier duels_lobby is enabled"
     );
 
     // 2. Connect 3 clients across 1.8.9, 1.21.4, and 26.4.1 into bw_lobby
@@ -1232,22 +1243,27 @@ async fn three_tier_lobbies_navigation_npcs_and_switcher_e2e() -> anyhow::Result
     assert_eq!(handle.player_world(c1214.uuid).as_deref(), Some("bw_lobby"));
     assert_eq!(handle.player_world(c2641.uuid).as_deref(), Some("bw_lobby"));
 
-    // Verify 1.8.9 client observes both Main Lobby gateway NPCs (`goto_bedwars`, `goto_duels`)
+    // Verify 1.8.9 client observes all 3 Main Lobby gateway NPCs (`goto_bedwars`, `goto_duels`, `goto_skywars`)
     let goto_bw_eid = c189
-        .find_npc_near(-1.5, 66.0, -13.5, 1.0)
-        .expect("bw_lobby must spawn goto_bedwars NPC at (-1.5, 66.0, -13.5)");
+        .find_npc_near(-5.5, 66.0, -12.5, 1.0)
+        .expect("bw_lobby must spawn goto_bedwars NPC at (-5.5, 66.0, -12.5)");
     let goto_duels_eid = c189
-        .find_npc_near(2.5, 66.0, -13.5, 1.0)
-        .expect("bw_lobby must spawn goto_duels NPC at (2.5, 66.0, -13.5)");
+        .find_npc_near(6.5, 66.0, -12.5, 1.0)
+        .expect("bw_lobby must spawn goto_duels NPC at (6.5, 66.0, -12.5)");
+    let goto_sw_eid = c189
+        .find_npc_near(0.5, 65.0, -5.5, 1.0)
+        .expect("bw_lobby must spawn goto_skywars NPC at (0.5, 65.0, -5.5)");
     assert_ne!(goto_bw_eid, goto_duels_eid);
+    assert_ne!(goto_bw_eid, goto_sw_eid);
+    assert_ne!(goto_duels_eid, goto_sw_eid);
     assert!(
         c189.find_npc_near(6.5, 65.0, -5.5, 1.0).is_none(),
         "Legacy standalone duels_npc must not exist in Main Lobby (bw_lobby)"
     );
 
     // 3. Walk c189 legitimately toward goto_duels (within 6.5 reach, staying on y=65 floor), click it
-    walk_single_to(&mut c189, (2.5, -8.5), 0.7, 80).await?;
-    let (nyaw, npitch) = yaw_pitch_to((c189.x, c189.y, c189.z), (2.5, 66.0, -13.5));
+    walk_single_to(&mut c189, (5.5, -8.5), 0.7, 80).await?;
+    let (nyaw, npitch) = yaw_pitch_to((c189.x, c189.y, c189.z), (6.5, 66.0, -12.5));
     c189.step_tick(false, Some(nyaw), Some(npitch)).await?;
     c189.visible_texts.clear();
     c189.spawned_players.clear();
@@ -1331,7 +1347,7 @@ async fn three_tier_lobbies_navigation_npcs_and_switcher_e2e() -> anyhow::Result
         Some(ITEM_EMERALD)
     );
 
-    // 6. Open Lobby Switcher GUI (window_id = 41) via hotbar slot 2 (Eye of Ender) -> click slot 15 -> duels_lobby
+    // 6. Open Lobby Switcher GUI (window_id = 41) via hotbar slot 2 (Eye of Ender) -> click slot 14 -> duels_lobby
     c189.clear_history();
     c189.select_hotbar(2).await?;
     c189.step_tick(false, None, None).await?;
@@ -1358,7 +1374,7 @@ async fn three_tier_lobbies_navigation_npcs_and_switcher_e2e() -> anyhow::Result
         "Right-clicking Eye of Ender must open Lobby Switcher GUI (window_id = 41)"
     );
     c189.inner
-        .send_click_window(LOBBY_SWITCHER_WINDOW_ID, 15, 0, 1, 0, None)
+        .send_click_window(LOBBY_SWITCHER_WINDOW_ID, 14, 0, 1, 0, None)
         .await?;
     wait_for_world_single(&handle, &mut c189, "duels_lobby", 40).await?;
 

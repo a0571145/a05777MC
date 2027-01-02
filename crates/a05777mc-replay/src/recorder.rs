@@ -1,4 +1,4 @@
-//! 20 Hz delta-compressed match recorder supporting both Duels and BedWars arenas.
+//! 20 Hz delta-compressed match recorder supporting Duels, BedWars, and SkyWars arenas.
 
 use crate::config::ReplayConfig;
 use crate::format::{
@@ -135,12 +135,13 @@ impl RecorderManager {
         }
     }
 
-    /// Generates a unique short readable replay ID such as `D-20270101-0001-A3F2` or
-    /// `BW-20270101-0002-9C1E`.
+    /// Generates a unique short readable replay ID such as `D-20270101-0001-A3F2`,
+    /// `BW-20270101-0002-9C1E`, or `S-20270101-0003-4F0B`.
     fn generate_replay_id(&self, kind: ReplayMatchKind) -> String {
         let prefix = match kind {
             ReplayMatchKind::Duels => "D",
             ReplayMatchKind::BedWars => "BW",
+            ReplayMatchKind::SkyWars => "S",
         };
         let now = Utc::now();
         let date = now.format("%Y%m%d");
@@ -164,10 +165,13 @@ impl RecorderManager {
         if !config.enabled {
             return None;
         }
-        match kind {
-            ReplayMatchKind::Duels if !config.record_duels => return None,
-            ReplayMatchKind::BedWars if !config.record_bedwars => return None,
-            _ => {}
+        let enabled_for_kind = match kind {
+            ReplayMatchKind::Duels => config.record_duels,
+            ReplayMatchKind::BedWars => config.record_bedwars,
+            ReplayMatchKind::SkyWars => config.record_skywars,
+        };
+        if !enabled_for_kind {
+            return None;
         }
         if arena_world.trim().is_empty() {
             return None;

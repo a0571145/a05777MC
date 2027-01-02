@@ -17,15 +17,15 @@ use a05777mc_plugin::{
     PlayerDamageEvent, PlayerDeathEvent, PlayerDropItemEvent, PlayerInteractEntityEvent,
     PlayerInteractEvent, PlayerPickupItemEvent, PlayerQuitEvent, PlayerShootBowEvent,
     PlayerSnapshot, PlayerWorldChangeEvent, Plugin, PluginContext, ReplayApi, ReplayMatchKind,
-    ReplayParticipantSeed, ServerHandle, ServiceRegistry, TaskScheduler,
+    ReplayParticipantSeed, ServerHandle, ServiceRegistry, SkywarsApi, TaskScheduler,
 };
 use a05777mc_replay::{
-    load_replay_file, ReplayConfig, ReplayPlugin, ReplayStorage, HOTBAR_SLOT_EXIT,
-    HOTBAR_SLOT_FASTER, HOTBAR_SLOT_FORWARD, HOTBAR_SLOT_PAUSE, HOTBAR_SLOT_REWIND,
-    HOTBAR_SLOT_SLOWER, HOTBAR_SLOT_TELEPORT, ITEM_ARROW, ITEM_BED, ITEM_BLAZE_POWDER,
-    ITEM_COMPASS, ITEM_EMERALD, ITEM_GLOWSTONE_DUST, ITEM_REDSTONE_BLOCK, ITEM_SUGAR, PERM_ADMIN,
-    PERM_MODERATION_STAFF, PERM_STAFF, REPLAY_BROWSER_WINDOW_ID, SLOT_CLOSE, SLOT_NEXT_PAGE,
-    SLOT_PREV_PAGE,
+    i18n as replay_i18n, load_replay_file, ReplayConfig, ReplayPlugin, ReplayRuntime,
+    ReplayStorage, HOTBAR_SLOT_EXIT, HOTBAR_SLOT_FASTER, HOTBAR_SLOT_FORWARD, HOTBAR_SLOT_PAUSE,
+    HOTBAR_SLOT_REWIND, HOTBAR_SLOT_SLOWER, HOTBAR_SLOT_TELEPORT, ITEM_ARROW, ITEM_BED,
+    ITEM_BLAZE_POWDER, ITEM_COMPASS, ITEM_EMERALD, ITEM_GLOWSTONE_DUST, ITEM_REDSTONE_BLOCK,
+    ITEM_SUGAR, PERM_ADMIN, PERM_MODERATION_STAFF, PERM_STAFF, REPLAY_BROWSER_WINDOW_ID,
+    SLOT_CLOSE, SLOT_NEXT_PAGE, SLOT_PREV_PAGE,
 };
 use a05777mc_types::{
     BlockPos, BlockState, EntityId, GameMode, ItemStack, Location, ServerLanguage,
@@ -232,6 +232,10 @@ impl LobbyApi for MockLobby {
         Some("duels_lobby".to_string())
     }
 
+    fn skywars_lobby_world(&self) -> Option<String> {
+        Some("skywars_lobby".to_string())
+    }
+
     fn is_lobby_world(&self, world: &str) -> bool {
         self.lobby_kind_of(world).is_some()
     }
@@ -241,6 +245,7 @@ impl LobbyApi for MockLobby {
             "lobby" => Some(LobbyKind::Main),
             "bw_lobby" => Some(LobbyKind::BedWars),
             "duels_lobby" => Some(LobbyKind::Duels),
+            "skywars_lobby" => Some(LobbyKind::SkyWars),
             _ => None,
         }
     }
@@ -251,8 +256,63 @@ impl LobbyApi for MockLobby {
             LobbyKind::Main => "lobby",
             LobbyKind::BedWars => "bw_lobby",
             LobbyKind::Duels => "duels_lobby",
+            LobbyKind::SkyWars => "skywars_lobby",
         };
         server.transfer_player_world(uuid, world, Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true))
+    }
+}
+
+#[derive(Default)]
+struct MockSkywars {
+    in_skywars: Mutex<HashSet<Uuid>>,
+}
+
+impl SkywarsApi for MockSkywars {
+    fn is_in_skywars(&self, uuid: Uuid) -> bool {
+        self.in_skywars.lock().contains(&uuid)
+    }
+
+    fn is_in_active_skywars(&self, uuid: Uuid) -> bool {
+        self.in_skywars.lock().contains(&uuid)
+    }
+
+    fn player_match_world(&self, uuid: Uuid) -> Option<String> {
+        self.is_in_skywars(uuid)
+            .then(|| "skywars_arena_1".to_string())
+    }
+
+    fn live_counts(&self) -> (usize, usize) {
+        (self.in_skywars.lock().len(), 0)
+    }
+
+    fn mode_live_counts(&self, _mode_key: &str) -> usize {
+        self.in_skywars.lock().len()
+    }
+
+    fn join_mode(
+        &self,
+        _server: &dyn ServerHandle,
+        _services: &ServiceRegistry,
+        _uuid: Uuid,
+        _mode_key: &str,
+    ) -> bool {
+        false
+    }
+
+    fn open_mode_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+        false
+    }
+
+    fn open_kit_selector(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+        false
+    }
+
+    fn open_perk_manager(&self, _server: &dyn ServerHandle, _uuid: Uuid) -> bool {
+        false
+    }
+
+    fn player_wins_and_kills(&self, _uuid: Uuid) -> (u32, u32) {
+        (0, 0)
     }
 }
 
@@ -286,6 +346,11 @@ impl TestHarness {
         let _ = server.load_world(
             "duels_lobby",
             std::path::Path::new("maps/duels_lobby"),
+            "empty",
+        );
+        let _ = server.load_world(
+            "skywars_lobby",
+            std::path::Path::new("maps/skywars_lobby"),
             "empty",
         );
 
@@ -516,7 +581,8 @@ fn duels_and_bedwars_20hz_delta_recording_gzip_round_trip_and_cap() {
     assert_eq!(api.latest_replay_for_player(alice).as_deref(), Some(duel_id.as_str()));
     assert_eq!(api.latest_replay_for_player(bob).as_deref(), Some(duel_id.as_str()));
 
-    // Verify gzip file on disk & reload from scratch.
+    // Verify gzip file on disk & reload from scratch after draining background writes.
+    h.plugin.runtime().storage.flush_sync();
     let gz_path = h.plugin.runtime().storage.replay_file_path(&duel_id);
     assert!(gz_path.is_file());
     let loaded = load_replay_file(&gz_path).expect("gzip replay must load");
@@ -673,6 +739,7 @@ fn report_locking_works_on_active_and_finished_replays_and_survives_retention_pr
     }
 
     let storage = &h.plugin.runtime().storage;
+    storage.flush_sync();
     // Both locked replays MUST survive!
     assert!(storage.get_entry(&active_locked_id).is_some());
     assert!(storage.replay_file_path(&active_locked_id).is_file());
@@ -2166,6 +2233,7 @@ fn eliminated_bedwars_player_can_watch_replay_and_stops_recording_ghost_actions(
 
     // Finish the BedWars recording and confirm NO ghost lobby position/actions were recorded for Alice!
     api.finish_recording("bw_arena_1", "Blue").unwrap();
+    h.plugin.runtime().storage.flush_sync();
     let gz_path = h.plugin.runtime().storage.replay_file_path(&bw_rid);
     let loaded = load_replay_file(&gz_path).expect("bw replay must load");
     for frame in loaded.frames.iter().filter(|f| f.tick >= 1) {
@@ -2348,5 +2416,445 @@ fn replay_browser_click_guards_auth_lock_and_logout_blocking_and_bilingual_spec(
         assert!(api.is_watching_replay(alice));
         auth.locked.lock().remove(&alice);
     }
+}
+
+#[test]
+fn skywars_replay_recording_id_browser_gui_and_busy_guard() {
+    let mut h = TestHarness::new(ServerLanguage::En, ReplayConfig::default());
+    let api = h.replay_api();
+
+    let mock_lobby = Arc::new(MockLobby {
+        sent: Mutex::new(Vec::new()),
+    });
+    let mock_skywars = Arc::new(MockSkywars::default());
+    h.services
+        .register(Arc::clone(&mock_lobby) as Arc<dyn LobbyApi>);
+    h.services
+        .register(Arc::clone(&mock_skywars) as Arc<dyn SkywarsApi>);
+
+    // 1. Bilingual kind label verification for ReplayMatchKind::SkyWars.
+    assert_eq!(
+        replay_i18n::kind_label(ServerLanguage::Zh, ReplayMatchKind::SkyWars),
+        "空岛战争"
+    );
+    assert_eq!(
+        replay_i18n::kind_label(ServerLanguage::En, ReplayMatchKind::SkyWars),
+        "SkyWars"
+    );
+
+    // 2. Record a SkyWars match -> verify `"S-"` ID prefix and persistence.
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+    let _ = h.server.load_world(
+        "skywars_arena_1",
+        std::path::Path::new("maps/skywars/shire"),
+        "empty",
+    );
+    h.server.add_player(make_player(
+        1,
+        alice,
+        "Alice",
+        "skywars_arena_1",
+        Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+    ));
+    h.server.add_player(make_player(
+        2,
+        bob,
+        "Bob",
+        "skywars_arena_1",
+        Location::new(12.5, 65.0, 0.5, 180.0, 0.0, true),
+    ));
+
+    let sw_replay_id = api
+        .start_recording(
+            ReplayMatchKind::SkyWars,
+            "insane",
+            "skywars_arena_1",
+            "maps/skywars/shire",
+            "Shire",
+            vec![
+                ReplayParticipantSeed {
+                    uuid: alice,
+                    username: "Alice".to_string(),
+                    team: None,
+                    skin_value: None,
+                    skin_signature: None,
+                },
+                ReplayParticipantSeed {
+                    uuid: bob,
+                    username: "Bob".to_string(),
+                    team: None,
+                    skin_value: None,
+                    skin_signature: None,
+                },
+            ],
+        )
+        .expect("SkyWars replay recording must start");
+    assert!(
+        sw_replay_id.starts_with("S-"),
+        "SkyWars replay ID must start with S-, got {sw_replay_id}"
+    );
+    h.tick(3);
+    let saved_id = api
+        .finish_recording("skywars_arena_1", "Alice")
+        .expect("SkyWars replay must save");
+    assert_eq!(saved_id, sw_replay_id);
+
+    h.plugin.runtime().storage.flush_sync();
+    let loaded = load_replay_file(&h.plugin.runtime().storage.replay_file_path(&sw_replay_id))
+        .expect("SkyWars replay file must load");
+    assert_eq!(loaded.header.kind, ReplayMatchKind::SkyWars);
+    assert_eq!(loaded.header.mode, "insane");
+    assert_eq!(loaded.header.map_name, "Shire");
+
+    // 3. `record_skywars = false` disables SkyWars recording cleanly.
+    h.plugin.runtime().config.write().record_skywars = false;
+    assert!(
+        api.start_recording(
+            ReplayMatchKind::SkyWars,
+            "normal",
+            "skywars_disabled",
+            "maps/skywars/shire",
+            "Shire",
+            vec![],
+        )
+        .is_none(),
+        "record_skywars = false must suppress SkyWars recording"
+    );
+    h.plugin.runtime().config.write().record_skywars = true;
+
+    // 4. Replay Browser GUI (`window_id = 85`) displays Eye of Ender (`381`) icon & SkyWars label.
+    h.server.transfer_player_world(
+        alice,
+        "skywars_lobby",
+        Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+    );
+    h.server.clear_recorded();
+    assert!(api.open_replay_browser(h.server.as_ref(), alice));
+    let gui = h
+        .server
+        .opened_guis()
+        .into_iter()
+        .find(|g| g.uuid == alice && g.window_id == REPLAY_BROWSER_WINDOW_ID)
+        .expect("Replay browser GUI must open");
+    let (_, sw_item) = gui
+        .items
+        .iter()
+        .find(|(slot, _)| *slot == 0)
+        .expect("SkyWars replay item must be in slot 0");
+    assert_eq!(
+        sw_item.item_id, 381,
+        "SkyWars replay browser icon must be Eye of Ender (381)"
+    );
+    assert!(sw_item.display_name().unwrap().contains(&sw_replay_id));
+    assert!(sw_item.lore().iter().any(|l| l.contains("SkyWars")));
+
+    // 5. SkywarsApi busy guard: active SkyWars player is blocked from watching replays.
+    mock_skywars.in_skywars.lock().insert(alice);
+    let err = api
+        .start_watching_replay(h.server.as_ref(), alice, &sw_replay_id)
+        .expect_err("SkyWars player must be blocked from watching replay");
+    assert!(!err.is_empty());
+    assert!(!api.is_watching_replay(alice));
+
+    // 6. Eliminated SkyWars player who returned to `skywars_lobby` (even while another SkyWars match
+    //    listing them as participant is still recording!) can watch immediately, and leaving returns
+    //    them to `LobbyKind::SkyWars`!
+    let _ongoing = api
+        .start_recording(
+            ReplayMatchKind::SkyWars,
+            "normal",
+            "skywars_ongoing",
+            "maps/skywars/shire",
+            "Shire",
+            vec![ReplayParticipantSeed {
+                uuid: alice,
+                username: "Alice".to_string(),
+                team: None,
+                skin_value: None,
+                skin_signature: None,
+            }],
+        )
+        .unwrap();
+    mock_skywars.in_skywars.lock().remove(&alice);
+    // Alice is in `skywars_lobby` (not `skywars_ongoing`) and `is_in_skywars(alice) == false`.
+    api.start_watching_replay(h.server.as_ref(), alice, &sw_replay_id)
+        .expect("eliminated SkyWars player returned to skywars_lobby must be able to watch replay");
+    assert!(api.is_watching_replay(alice));
+
+    // Exit playback -> returns to `LobbyKind::SkyWars`!
+    assert!(h.plugin.runtime().stop_watching_with_services(
+        h.server.as_ref(),
+        Some(&h.services),
+        alice,
+        true,
+        true
+    ));
+    assert!(!api.is_watching_replay(alice));
+    assert_eq!(
+        *mock_lobby.sent.lock(),
+        vec![(alice, LobbyKind::SkyWars)]
+    );
+    api.abort_recording("skywars_ongoing");
+}
+
+#[test]
+fn async_finish_recording_is_immediately_visible_lockable_loadable_and_persists_on_flush_and_disable() {
+    let mut h = TestHarness::new(ServerLanguage::En, ReplayConfig::default());
+    let api = h.replay_api();
+    let alice = Uuid::new_v4();
+
+    let seed = || {
+        vec![ReplayParticipantSeed {
+            uuid: alice,
+            username: "Alice".to_string(),
+            team: None,
+            skin_value: None,
+            skin_signature: None,
+        }]
+    };
+
+    // 1. Record and finish Match #1 -> immediately visible via list/get/latest/load AND lockable!
+    h.server.add_player(make_player(
+        1,
+        alice,
+        "Alice",
+        "arena_async_1",
+        Location::new(1.0, 65.0, 1.0, 0.0, 0.0, true),
+    ));
+    let rid1 = api
+        .start_recording(
+            ReplayMatchKind::Duels,
+            "classic_1v1",
+            "arena_async_1",
+            "maps/duels/colosseum",
+            "Colosseum",
+            seed(),
+        )
+        .unwrap();
+    h.tick(3);
+    api.record_custom_event("arena_async_1", "kill", Some(alice), None, "sword");
+    let finished1 = api
+        .finish_recording("arena_async_1", "Alice")
+        .expect("finish_recording must return immediately");
+    assert_eq!(finished1, rid1);
+
+    let storage = h.plugin.runtime().storage.clone();
+    // Immediately visible in memory WITHOUT calling flush_sync()!
+    let listed1 = storage.list_entries(Some(alice), false);
+    assert!(listed1.iter().any(|e| e.replay_id == rid1));
+    assert!(storage.get_entry(&rid1).is_some());
+    assert_eq!(
+        api.latest_replay_for_player(alice).as_deref(),
+        Some(rid1.as_str())
+    );
+    let loaded1 = storage
+        .load_replay(&rid1)
+        .expect("load_replay must succeed immediately after finish_recording");
+    assert_eq!(loaded1.header.replay_id, rid1);
+    assert_eq!(loaded1.custom_events.len(), 1);
+
+    // Lock immediately via ReplayApi::lock_replay (as `/report` does) -> drains & persists on disk!
+    assert!(api.lock_replay(&rid1, "Report #async-1"));
+    assert!(storage.get_entry(&rid1).unwrap().locked);
+    assert!(storage.load_replay(&rid1).unwrap().header.locked);
+    assert!(storage.replay_file_path(&rid1).is_file());
+
+    // 2. Record and finish Match #2 -> flush_sync() persists `.rplay.gz` and `index.json` cleanly!
+    h.server.add_player(make_player(
+        1,
+        alice,
+        "Alice",
+        "arena_async_2",
+        Location::new(2.0, 65.0, 2.0, 0.0, 0.0, true),
+    ));
+    let rid2 = api
+        .start_recording(
+            ReplayMatchKind::BedWars,
+            "solo",
+            "arena_async_2",
+            "maps/bedwars/lighthouse",
+            "Lighthouse",
+            seed(),
+        )
+        .unwrap();
+    h.tick(2);
+    assert_eq!(
+        api.finish_recording("arena_async_2", "Red").as_deref(),
+        Some(rid2.as_str())
+    );
+    assert!(storage
+        .list_entries(Some(alice), false)
+        .iter()
+        .any(|e| e.replay_id == rid2));
+    assert_eq!(storage.load_replay(&rid2).unwrap().header.replay_id, rid2);
+
+    storage.flush_sync();
+    assert_eq!(storage.pending_write_count(), 0);
+    let gz2 = storage.replay_file_path(&rid2);
+    assert!(gz2.is_file());
+    assert_eq!(load_replay_file(&gz2).unwrap().header.replay_id, rid2);
+    assert!(storage.get_entry(&rid2).unwrap().file_size_bytes > 0);
+
+    // 3. Record and finish Match #3 -> `on_disable` drains & persists cleanly without manual flush!
+    h.server.add_player(make_player(
+        1,
+        alice,
+        "Alice",
+        "arena_async_3",
+        Location::new(3.0, 65.0, 3.0, 0.0, 0.0, true),
+    ));
+    let rid3 = api
+        .start_recording(
+            ReplayMatchKind::SkyWars,
+            "normal",
+            "arena_async_3",
+            "maps/skywars/shire",
+            "Shire",
+            seed(),
+        )
+        .unwrap();
+    h.tick(2);
+    assert_eq!(
+        api.finish_recording("arena_async_3", "Alice").as_deref(),
+        Some(rid3.as_str())
+    );
+
+    h.plugin.on_disable(&h.ctx).unwrap();
+    assert_eq!(storage.pending_write_count(), 0);
+    let gz3 = storage.replay_file_path(&rid3);
+    assert!(
+        gz3.is_file(),
+        "on_disable must flush queued replay writes to disk"
+    );
+    assert_eq!(load_replay_file(&gz3).unwrap().header.replay_id, rid3);
+
+    // Reload `index.json` into a brand-new ReplayStorage and confirm all 3 replays persisted cleanly.
+    let fresh = ReplayStorage::new(storage.data_dir());
+    fresh.load_index().unwrap();
+    assert_eq!(fresh.entry_count(), 3);
+    assert!(fresh.get_entry(&rid1).unwrap().locked);
+    assert!(fresh.get_entry(&rid2).is_some());
+    assert!(fresh.get_entry(&rid3).is_some());
+}
+
+#[test]
+fn auth_guard_blocks_unauthenticated_player_even_when_not_locked() {
+    struct UnauthenticatedOnlyAuth {
+        unauthenticated: Mutex<HashSet<Uuid>>,
+    }
+
+    impl AuthApi for UnauthenticatedOnlyAuth {
+        fn is_authenticated(&self, uuid: Uuid) -> bool {
+            !self.unauthenticated.lock().contains(&uuid)
+        }
+
+        fn is_locked(&self, _uuid: Uuid) -> bool {
+            // Deliberately false to verify `!is_authenticated(uuid) || is_locked(uuid)` guard!
+            false
+        }
+
+        fn is_registered(&self, _username: &str) -> bool {
+            true
+        }
+    }
+
+    let mut h = TestHarness::new(ServerLanguage::En, ReplayConfig::default());
+    let auth = Arc::new(UnauthenticatedOnlyAuth {
+        unauthenticated: Mutex::new(HashSet::new()),
+    });
+    h.services.register(Arc::clone(&auth) as Arc<dyn AuthApi>);
+
+    let alice = Uuid::new_v4();
+    h.server.add_player(make_player(
+        1,
+        alice,
+        "Alice",
+        "duels_1",
+        Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+    ));
+
+    let api = h.replay_api();
+    let rid = api
+        .start_recording(
+            ReplayMatchKind::Duels,
+            "classic_1v1",
+            "duels_1",
+            "maps/duels/colosseum",
+            "Colosseum",
+            vec![ReplayParticipantSeed {
+                uuid: alice,
+                username: "Alice".to_string(),
+                team: None,
+                skin_value: None,
+                skin_signature: None,
+            }],
+        )
+        .unwrap();
+    h.tick(2);
+    api.finish_recording("duels_1", "Alice").unwrap();
+
+    h.server.add_player(make_player(
+        1,
+        alice,
+        "Alice",
+        "lobby",
+        Location::new(0.5, 65.0, 0.5, 0.0, 0.0, true),
+    ));
+
+    // Authenticated & unlocked -> allowed.
+    assert!(!ReplayRuntime::is_auth_locked(&h.services, alice));
+    assert!(api.open_replay_browser(h.server.as_ref(), alice));
+
+    // Unauthenticated with `is_locked == false` -> MUST be blocked everywhere!
+    auth.unauthenticated.lock().insert(alice);
+    assert!(ReplayRuntime::is_auth_locked(&h.services, alice));
+
+    // Browser GUI click must be rejected & closed.
+    let mut click = InventoryClickEvent {
+        uuid: alice,
+        window_id: REPLAY_BROWSER_WINDOW_ID,
+        slot: 0,
+        button: 0,
+        mode: 0,
+        clicked_item: None,
+        cancelled: false,
+    };
+    h.events.fire(&mut click);
+    assert!(click.cancelled);
+    assert!(!api.is_watching_replay(alice));
+
+    // `start_watching_replay`, `open_replay_browser`, and `/replay` command all blocked.
+    assert!(api.start_watching_replay(h.server.as_ref(), alice, &rid).is_err());
+    h.server.clear_recorded();
+    assert!(!api.open_replay_browser(h.server.as_ref(), alice));
+    h.dispatch_cmd(
+        CommandSender::Player {
+            uuid: alice,
+            name: "Alice".to_string(),
+        },
+        "/replay",
+    );
+    assert!(h.server.opened_guis().is_empty());
+
+    // Once authenticated, watching works; if session becomes unauthenticated mid-playback,
+    // hotbar exit-bed interact is blocked cleanly.
+    auth.unauthenticated.lock().remove(&alice);
+    api.start_watching_replay(h.server.as_ref(), alice, &rid)
+        .unwrap();
+    assert!(api.is_watching_replay(alice));
+
+    auth.unauthenticated.lock().insert(alice);
+    let mut exit_interact = PlayerInteractEvent {
+        uuid: alice,
+        item: Some(ItemStack::new(ITEM_BED, 1, 0)),
+        clicked_block: None,
+        face: None,
+        is_right_click: true,
+        cancelled: false,
+    };
+    h.events.fire(&mut exit_interact);
+    assert!(exit_interact.cancelled);
+    assert!(api.is_watching_replay(alice));
 }
 

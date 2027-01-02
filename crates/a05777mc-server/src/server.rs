@@ -8,9 +8,9 @@ use crate::chunk_pool::ChunkLoadPool;
 use crate::combat::{self, HurtFrameDecision, HurtFrameState};
 use crate::commands;
 use crate::entities::{
-    velocity_to_proto, ActiveFishingBobber, ActiveSplashPotion, ArrowEntry, DroppedItemEntry,
-    HologramLineEntry, MobEntry, NpcEntry, ObjectEntityEntry, HOLOGRAM_LINE_SPACING,
-    NPC_HIDE_NAMETAG_TEAM,
+    velocity_to_proto, ActiveExpBottle, ActiveFishingBobber, ActiveSplashPotion, ActiveThrowable,
+    ArrowEntry, DroppedItemEntry, HologramLineEntry, MobEntry, NpcEntry, ObjectEntityEntry,
+    HOLOGRAM_LINE_SPACING, NPC_HIDE_NAMETAG_TEAM,
 };
 use crate::network::connection::{self, build_player_metadata_full_with_fire};
 use crate::persistence::{self, PersistedBanEntry, PersistedOpEntry, PersistedPermissions};
@@ -572,9 +572,74 @@ pub struct SidebarState {
 /// Number of slots in a standard 3-row chest / ender-chest container.
 pub const CONTAINER_CHEST_SLOTS: usize = 27;
 
-/// Window IDs used for native World Chest (`50`) and Ender Chest (`51`) GUIs.
+/// Window IDs used for native World Chest (`50`), Ender Chest (`51`), Crafting Table (`52`),
+/// Enchanting Table (`53`), and Anvil (`54`) GUIs.
 pub const WINDOW_ID_WORLD_CHEST: u8 = 50;
 pub const WINDOW_ID_ENDER_CHEST: u8 = 51;
+pub const WINDOW_ID_CRAFTING_TABLE: u8 = 52;
+pub const WINDOW_ID_ENCHANTING_TABLE: u8 = 53;
+pub const WINDOW_ID_ANVIL: u8 = 54;
+
+/// Returns vanilla Minecraft experience points required to advance from `level` to `level + 1`.
+#[inline]
+pub(crate) fn xp_to_next_level(level: i32) -> i64 {
+    let l = i64::from(level.max(0));
+    if l < 16 {
+        2 * l + 7
+    } else if l <= 30 {
+        5 * l - 38
+    } else {
+        9 * l - 158
+    }
+}
+
+/// Returns vanilla Minecraft cumulative experience points required to reach `level` from level `0`.
+#[inline]
+pub(crate) fn total_xp_for_level(level: i32) -> i64 {
+    let l = i128::from(level.max(0));
+    let total = if l <= 16 {
+        l * l + 6 * l
+    } else if l <= 31 {
+        (5 * l * l - 81 * l + 720) / 2
+    } else {
+        (9 * l * l - 325 * l + 4440) / 2
+    };
+    total.clamp(0, i128::from(i64::MAX)) as i64
+}
+
+/// Sends all 7 canonical `WindowProperty` updates (`0..=2` costs, `3` seed, `4..=6` bit-packed
+/// clues or `-1`) for an open Enchanting Table window.
+pub(crate) fn send_enchanting_window_properties(
+    player: &ConnectedPlayer,
+    window_id: u8,
+    xp_seed: i32,
+    offers: &[Option<crate::enchanting::EnchantOffer>; 3],
+) {
+    for (idx, offer) in offers.iter().enumerate() {
+        let cost = offer.as_ref().map_or(0, |o| o.cost);
+        player.send(PlayClientbound::WindowProperty {
+            window_id,
+            property: idx as i16,
+            value: cost,
+        });
+    }
+    player.send(PlayClientbound::WindowProperty {
+        window_id,
+        property: 3,
+        value: (xp_seed & !0xF) as i16,
+    });
+    for (idx, offer) in offers.iter().enumerate() {
+        let clue = offer
+            .as_ref()
+            .and_then(|o| o.enchants.first().copied())
+            .map_or(-1, |(id, lvl)| crate::enchanting::packed_clue(id, lvl));
+        player.send(PlayClientbound::WindowProperty {
+            window_id,
+            property: (4 + idx) as i16,
+            value: clue,
+        });
+    }
+}
 
 /// Delay in ticks (~1.0s at 20 TPS) before removing `NPC_*` entries from legacy `< 1.19.3`
 /// (`protocol < 761`) clients' Tablists so their skin/entity finishes loading first.
@@ -762,6 +827,31 @@ pub enum OpenContainer {
         owner: Uuid,
         block_pos: Option<(String, BlockPos)>,
     },
+    CraftingTable {
+        window_id: u8,
+        pos: BlockPos,
+        world: String,
+        grid: Box<[Slot; 9]>,
+    },
+    EnchantingTable {
+        window_id: u8,
+        pos: BlockPos,
+        world: String,
+        item: Slot,
+        lapis: Slot,
+        offers: [Option<crate::enchanting::EnchantOffer>; 3],
+    },
+    Anvil {
+        window_id: u8,
+        pos: BlockPos,
+        world: String,
+        left: Slot,
+        right: Slot,
+        rename_text: String,
+        output: Slot,
+        xp_cost: i16,
+        right_consumed: u8,
+    },
 }
 
 /// Kind of active held-item right-click use (`0x10` metadata flag).
@@ -814,6 +904,7 @@ pub struct ConnectedPlayer {
     pub armor_durability_damage: AtomicBool,
     pub absorption: Mutex<f32>,
     pub fire_ticks: AtomicI32,
+    pub xp_seed: AtomicI32,
     pub food_exhaustion: Mutex<f32>,
     pub hunger_drain_enabled: AtomicBool,
     pub active_item_use: Mutex<Option<ActiveItemUse>>,
@@ -901,6 +992,7 @@ impl ConnectedPlayer {
             force_teleport: false,
         };
         let is_spectator = state.gamemode == GameMode::Spectator;
+        let initial_xp_seed = Self::initial_xp_seed(profile.uuid);
         let player = Self {
             entity_id,
             profile,
@@ -931,6 +1023,7 @@ impl ConnectedPlayer {
             armor_durability_damage: AtomicBool::new(false),
             absorption: Mutex::new(0.0),
             fire_ticks: AtomicI32::new(0),
+            xp_seed: AtomicI32::new(initial_xp_seed),
             food_exhaustion: Mutex::new(0.0),
             hunger_drain_enabled: AtomicBool::new(false),
             active_item_use: Mutex::new(None),
@@ -991,6 +1084,52 @@ impl ConnectedPlayer {
             keepalive_written_at: Mutex::new(VecDeque::with_capacity(8)),
         };
         (player, rx)
+    }
+
+    /// Computes a deterministic non-zero initial enchanting seed from a player's UUID.
+    pub(crate) fn initial_xp_seed(uuid: Uuid) -> i32 {
+        let bytes = uuid.as_bytes();
+        let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap_or([0; 8]));
+        let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+        let mut z = lo ^ hi.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let seed = (z as i32) & !0xF;
+        if seed == 0 || ((seed as i16) & !0xF) == 0 {
+            0x1357_2460
+        } else {
+            seed
+        }
+    }
+
+    /// Rotates the player's enchanting `xp_seed` to a fresh non-zero value after enchanting.
+    pub(crate) fn rotate_xp_seed(&self) -> i32 {
+        loop {
+            let cur = self.xp_seed.load(Ordering::Relaxed);
+            let mut z = (cur as u32 as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let mut next = (z as i32) & !0xF;
+            if next == 0
+                || next == cur
+                || ((next as i16) & !0xF) == 0
+                || ((next as i16) & !0xF) == ((cur as i16) & !0xF)
+            {
+                next = cur.wrapping_add(0x1350) & !0xF;
+                if next == 0 || ((next as i16) & !0xF) == 0 {
+                    next = 0x2460;
+                }
+            }
+            if self
+                .xp_seed
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 
     /// Records the outbound enqueue timestamp (`sent_ms`) for each chunk sent to this player.
@@ -1655,6 +1794,8 @@ pub struct ServerInner {
     pub fishing_bobbers: DashMap<Uuid, ActiveFishingBobber>,
     pub fishing_bobber_owners: DashMap<EntityId, Uuid>,
     pub splash_potions: DashMap<EntityId, ActiveSplashPotion>,
+    pub throwables: DashMap<EntityId, ActiveThrowable>,
+    pub exp_bottles: DashMap<EntityId, ActiveExpBottle>,
     pub chunk_wire_cache: Arc<ChunkWireCache>,
     pub(crate) chunk_load_pool: Arc<ChunkLoadPool>,
     pub(crate) pending_chunk_stream_count: AtomicUsize,
@@ -3294,6 +3435,8 @@ impl ServerInner {
             || self.arrows.contains_key(&entity_id)
             || self.fishing_bobber_owners.contains_key(&entity_id)
             || self.splash_potions.contains_key(&entity_id)
+            || self.throwables.contains_key(&entity_id)
+            || self.exp_bottles.contains_key(&entity_id)
     }
 
     /// Delivers a player-targeted `packet` to `recipients`, partitioning cooperative teammates/self
@@ -4096,6 +4239,24 @@ impl ServerInner {
                 }
             }
         }
+        for th in self.throwables.iter() {
+            let v = th.value();
+            if v.world_name == world && loaded_chunks.contains(&v.location().chunk_pos()) {
+                desired_ids.insert(v.entity_id);
+                if !tracked_snapshot.contains(&v.entity_id) {
+                    new_arrows.push(v.spawn_packets());
+                }
+            }
+        }
+        for bottle in self.exp_bottles.iter() {
+            let v = bottle.value();
+            if v.world_name == world && loaded_chunks.contains(&v.location().chunk_pos()) {
+                desired_ids.insert(v.entity_id);
+                if !tracked_snapshot.contains(&v.entity_id) {
+                    new_arrows.push(v.spawn_packets());
+                }
+            }
+        }
 
         let stale_ids: Vec<EntityId> = {
             let mut tracked = viewer.tracked_world_entities.lock();
@@ -4300,6 +4461,12 @@ impl ServerInner {
                 }
             } else if let Some(pot) = self.splash_potions.get(&eid) {
                 let v = pot.value();
+                v.world_name != world || unloading_chunks.contains(&v.location().chunk_pos())
+            } else if let Some(th) = self.throwables.get(&eid) {
+                let v = th.value();
+                v.world_name != world || unloading_chunks.contains(&v.location().chunk_pos())
+            } else if let Some(bottle) = self.exp_bottles.get(&eid) {
+                let v = bottle.value();
                 v.world_name != world || unloading_chunks.contains(&v.location().chunk_pos())
             } else {
                 true
@@ -5134,7 +5301,10 @@ impl ServerInner {
             .lobby_world
             .as_deref()
             .is_some_and(|lw| lw == world_name)
-            || matches!(world_name, "bw_lobby" | "bedwars_lobby" | "duels_lobby")
+            || matches!(
+                world_name,
+                "bw_lobby" | "bedwars_lobby" | "duels_lobby" | "skywars_lobby"
+            )
             || self.extra_lobby_worlds.contains(world_name)
     }
 
@@ -5437,13 +5607,18 @@ impl ServerInner {
             } => Some((world.clone(), *pos)),
             OpenContainer::EnderChest {
                 block_pos: None, ..
-            } => None,
+            }
+            | OpenContainer::CraftingTable { .. }
+            | OpenContainer::EnchantingTable { .. }
+            | OpenContainer::Anvil { .. } => None,
         }
     }
 
-    /// Updates `player.open_container` to `next` and broadcasts `BlockAction(1, viewer_count, block_id)`
-    /// plus `"random.chestopen"` / `"random.chestclosed"` on `0 <-> 1` viewer transitions for any
-    /// opened or closed world chest (`54`/`146`) or ender chest (`130`).
+    /// Updates `player.open_container` to `next`, returning any remaining items in a previously
+    /// open `CraftingTable` grid, `EnchantingTable` slots, or `Anvil` input slots (`left`/`right`
+    /// only, never virtual `output`) back to `player` (or dropping overflow into the world), and
+    /// broadcasts `BlockAction(1, viewer_count, block_id)` plus `"random.chestopen"` /
+    /// `"random.chestclosed"` on `0 <-> 1` viewer transitions for chests and ender chests.
     pub(crate) fn set_player_open_container(
         &self,
         player: &ConnectedPlayer,
@@ -5455,6 +5630,41 @@ impl ServerInner {
         };
         if prev.as_ref() == next.as_ref() {
             return;
+        }
+        if let Some(OpenContainer::CraftingTable { ref grid, .. }) = prev {
+            let items: Vec<ItemStack> = grid
+                .iter()
+                .filter_map(|s| s.as_ref().filter(|it| !it.is_empty()).cloned())
+                .collect();
+            self.return_items_to_player_or_drop(player, items);
+        } else if let Some(OpenContainer::EnchantingTable {
+            ref item,
+            ref lapis,
+            ..
+        }) = prev
+        {
+            let mut items = Vec::with_capacity(2);
+            if let Some(it) = item.as_ref().filter(|it| !it.is_empty()) {
+                items.push(it.clone());
+            }
+            if let Some(lp) = lapis.as_ref().filter(|it| !it.is_empty()) {
+                items.push(lp.clone());
+            }
+            self.return_items_to_player_or_drop(player, items);
+        } else if let Some(OpenContainer::Anvil {
+            ref left,
+            ref right,
+            ..
+        }) = prev
+        {
+            let mut items = Vec::with_capacity(2);
+            if let Some(l) = left.as_ref().filter(|it| !it.is_empty()) {
+                items.push(l.clone());
+            }
+            if let Some(r) = right.as_ref().filter(|it| !it.is_empty()) {
+                items.push(r.clone());
+            }
+            self.return_items_to_player_or_drop(player, items);
         }
         let old_key = prev.as_ref().and_then(Self::open_container_block_key);
         let new_key = next.as_ref().and_then(Self::open_container_block_key);
@@ -5654,6 +5864,7 @@ impl ServerInner {
         }
         self.clear_active_item_use(&player);
         self.return_cursor_item(&player);
+        self.return_player_crafting_grid(&player);
         let is_persistent_container = target_container.is_some();
         *player.gui_window_slots.lock() = if is_persistent_container {
             None
@@ -5707,6 +5918,407 @@ impl ServerInner {
         )
     }
 
+    /// Opens a native 3×3 `CRAFTING_TABLE (58)` GUI (`WINDOW_ID_CRAFTING_TABLE = 52`) for
+    /// `player_uuid` and sends the initial 46-slot `WindowItems` snapshot.
+    pub(crate) fn open_crafting_table(
+        &self,
+        player_uuid: Uuid,
+        world: &str,
+        pos: BlockPos,
+    ) -> bool {
+        let Some(player) = self.player(player_uuid) else {
+            return false;
+        };
+        self.clear_active_item_use(&player);
+        self.return_cursor_item(&player);
+        self.return_player_crafting_grid(&player);
+        *player.gui_window_slots.lock() = None;
+        player.gui_seq.fetch_add(1, Ordering::Release);
+        player
+            .open_window_id
+            .store(WINDOW_ID_CRAFTING_TABLE, Ordering::Release);
+        self.set_player_open_container(
+            &player,
+            Some(OpenContainer::CraftingTable {
+                window_id: WINDOW_ID_CRAFTING_TABLE,
+                pos,
+                world: world.to_string(),
+                grid: Box::new(std::array::from_fn(|_| None)),
+            }),
+        );
+        let mut slots: Vec<Slot> = Vec::with_capacity(46);
+        slots.resize(10, None);
+        {
+            let st = player.state.read();
+            for inv_idx in 9..45 {
+                slots.push(st.inventory.get_slot(inv_idx).clone());
+            }
+        }
+        player.send(PlayClientbound::OpenWindow {
+            window_id: WINDOW_ID_CRAFTING_TABLE,
+            window_type: "minecraft:crafting_table".to_string(),
+            window_title: ChatComponent::text(self.config.language.tr("工作台", "Crafting")),
+            slot_count: 0,
+            entity_id: None,
+        });
+        player.send(PlayClientbound::WindowItems {
+            window_id: WINDOW_ID_CRAFTING_TABLE,
+            slots,
+        });
+        true
+    }
+
+    /// Opens a native `ENCHANTING_TABLE (116)` GUI (`WINDOW_ID_ENCHANTING_TABLE = 53`) for
+    /// `player_uuid`, sending the 38-slot `WindowItems` snapshot and initial `WindowProperty` set.
+    pub(crate) fn open_enchanting_table(
+        &self,
+        player_uuid: Uuid,
+        world: &str,
+        pos: BlockPos,
+    ) -> bool {
+        let Some(player) = self.player(player_uuid) else {
+            return false;
+        };
+        self.clear_active_item_use(&player);
+        self.return_cursor_item(&player);
+        self.return_player_crafting_grid(&player);
+        *player.gui_window_slots.lock() = None;
+        player.gui_seq.fetch_add(1, Ordering::Release);
+        player
+            .open_window_id
+            .store(WINDOW_ID_ENCHANTING_TABLE, Ordering::Release);
+        let offers: [Option<crate::enchanting::EnchantOffer>; 3] = [None, None, None];
+        self.set_player_open_container(
+            &player,
+            Some(OpenContainer::EnchantingTable {
+                window_id: WINDOW_ID_ENCHANTING_TABLE,
+                pos,
+                world: world.to_string(),
+                item: None,
+                lapis: None,
+                offers: offers.clone(),
+            }),
+        );
+        let mut slots: Vec<Slot> = Vec::with_capacity(38);
+        slots.push(None);
+        slots.push(None);
+        {
+            let st = player.state.read();
+            for inv_idx in 9..45 {
+                slots.push(st.inventory.get_slot(inv_idx).clone());
+            }
+        }
+        player.send(PlayClientbound::OpenWindow {
+            window_id: WINDOW_ID_ENCHANTING_TABLE,
+            window_type: "minecraft:enchanting_table".to_string(),
+            window_title: ChatComponent::text(self.config.language.tr("附魔", "Enchant")),
+            slot_count: 0,
+            entity_id: None,
+        });
+        player.send(PlayClientbound::WindowItems {
+            window_id: WINDOW_ID_ENCHANTING_TABLE,
+            slots,
+        });
+        let xp_seed = player.xp_seed.load(Ordering::Relaxed);
+        send_enchanting_window_properties(&player, WINDOW_ID_ENCHANTING_TABLE, xp_seed, &offers);
+        true
+    }
+
+    /// Opens a native `ANVIL (145)` GUI (`WINDOW_ID_ANVIL = 54`) for `player_uuid`,
+    /// sending the 39-slot `WindowItems` snapshot and initial `WindowProperty(54, 0, 0)`.
+    pub(crate) fn open_anvil(&self, player_uuid: Uuid, world: &str, pos: BlockPos) -> bool {
+        let Some(player) = self.player(player_uuid) else {
+            return false;
+        };
+        self.clear_active_item_use(&player);
+        self.return_cursor_item(&player);
+        self.return_player_crafting_grid(&player);
+        *player.gui_window_slots.lock() = None;
+        player.gui_seq.fetch_add(1, Ordering::Release);
+        player
+            .open_window_id
+            .store(WINDOW_ID_ANVIL, Ordering::Release);
+        self.set_player_open_container(
+            &player,
+            Some(OpenContainer::Anvil {
+                window_id: WINDOW_ID_ANVIL,
+                pos,
+                world: world.to_string(),
+                left: None,
+                right: None,
+                rename_text: String::new(),
+                output: None,
+                xp_cost: 0,
+                right_consumed: 0,
+            }),
+        );
+        let mut slots: Vec<Slot> = Vec::with_capacity(39);
+        slots.push(None);
+        slots.push(None);
+        slots.push(None);
+        {
+            let st = player.state.read();
+            for inv_idx in 9..45 {
+                slots.push(st.inventory.get_slot(inv_idx).clone());
+            }
+        }
+        player.send(PlayClientbound::OpenWindow {
+            window_id: WINDOW_ID_ANVIL,
+            window_type: "minecraft:anvil".to_string(),
+            window_title: ChatComponent::text(
+                self.config.language.tr("修复与命名", "Repair & Name"),
+            ),
+            slot_count: 0,
+            entity_id: None,
+        });
+        player.send(PlayClientbound::WindowItems {
+            window_id: WINDOW_ID_ANVIL,
+            slots,
+        });
+        player.send(PlayClientbound::WindowProperty {
+            window_id: WINDOW_ID_ANVIL,
+            property: 0,
+            value: 0,
+        });
+        true
+    }
+
+    /// Grants `points` experience points (ignoring `points <= 0`) to `uuid` using exact vanilla
+    /// level thresholds (`round()` progress recovery), syncing `SetExperience` and playing
+    /// `"random.levelup"` whenever `xp_level` increases.
+    pub fn add_experience(&self, uuid: Uuid, points: i32) {
+        if points <= 0 {
+            return;
+        }
+        let Some(player) = self.player(uuid) else {
+            return;
+        };
+        let (new_bar, new_level, new_total, leveled_up, loc) = {
+            let mut st = player.state.write();
+            let clamped_bar = if st.xp_bar.is_finite() {
+                st.xp_bar.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let old_level = st.xp_level.max(0);
+            let mut level = old_level;
+            let total_xp = st.total_xp.max(0).saturating_add(points);
+
+            let mut cap = xp_to_next_level(level);
+            let mut progress_xp =
+                ((f64::from(clamped_bar) * (cap as f64)).round() as i64) + i64::from(points);
+            while level < i32::MAX && progress_xp >= cap {
+                progress_xp -= cap;
+                level += 1;
+                cap = xp_to_next_level(level);
+            }
+            let new_bar = if cap > 0 {
+                ((progress_xp as f64) / (cap as f64)) as f32
+            } else {
+                0.0
+            }
+            .clamp(0.0, 1.0);
+            st.xp_bar = new_bar;
+            st.xp_level = level;
+            st.total_xp = total_xp;
+            (new_bar, level, total_xp, level > old_level, st.location)
+        };
+        player.send(PlayClientbound::SetExperience {
+            experience_bar: new_bar,
+            level: new_level,
+            total_experience: new_total,
+        });
+        if leveled_up {
+            self.play_sound(uuid, "random.levelup", loc, 0.75, 1.0);
+        }
+    }
+
+    /// Deducts `levels` experience levels from `uuid` (ignoring `levels <= 0`), preserving
+    /// `xp_bar`, recomputing `total_xp` from the vanilla cumulative formula, and syncing
+    /// `SetExperience`.
+    pub(crate) fn deduct_experience_levels(&self, uuid: Uuid, levels: i32) {
+        if levels <= 0 {
+            return;
+        }
+        let Some(player) = self.player(uuid) else {
+            return;
+        };
+        let (bar, new_level, new_total) = {
+            let mut st = player.state.write();
+            let clamped_bar = if st.xp_bar.is_finite() {
+                st.xp_bar.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let new_level = st.xp_level.max(0).saturating_sub(levels);
+            let cap = xp_to_next_level(new_level);
+            let progress = (f64::from(clamped_bar) * (cap as f64)).round() as i64;
+            let new_total = total_xp_for_level(new_level)
+                .saturating_add(progress)
+                .clamp(0, i64::from(i32::MAX)) as i32;
+            st.xp_bar = clamped_bar;
+            st.xp_level = new_level;
+            st.total_xp = new_total;
+            (clamped_bar, new_level, new_total)
+        };
+        player.send(PlayClientbound::SetExperience {
+            experience_bar: bar,
+            level: new_level,
+            total_experience: new_total,
+        });
+    }
+
+    /// Deposits `items` into `player`'s inventory (`9..45`), syncing `WindowItems(0)` and held
+    /// `EntityEquipment(0)` if changed, and drops any overflow into the world instead of deleting it.
+    pub(crate) fn return_items_to_player_or_drop(
+        &self,
+        player: &ConnectedPlayer,
+        items: Vec<ItemStack>,
+    ) {
+        let items: Vec<ItemStack> = items.into_iter().filter(|it| !it.is_empty()).collect();
+        if items.is_empty() {
+            return;
+        }
+        let (slots, overflow, held_update, loc, sneaking) = {
+            let mut st = player.state.write();
+            let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+            let held_before = st.inventory.get_slot(held_idx).clone();
+            let mut overflow = Vec::new();
+            for item in items {
+                let (_, rem) = st.inventory.give_item_detailed(item);
+                if let Some(rem_item) = rem {
+                    if !rem_item.is_empty() {
+                        overflow.push(rem_item);
+                    }
+                }
+            }
+            let held_after = st.inventory.get_slot(held_idx).clone();
+            let held_update = (held_after != held_before).then_some(held_after);
+            (
+                st.inventory.slots().to_vec(),
+                overflow,
+                held_update,
+                st.location,
+                st.sneaking,
+            )
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots,
+        });
+        let world_name = player.world.read().clone();
+        if let Some(held_now) = held_update {
+            self.record_player_equipment_change(player, &world_name, 0, held_now);
+        }
+        self.drop_returned_overflow_items(player, &world_name, loc, sneaking, overflow);
+    }
+
+    fn drop_returned_overflow_items(
+        &self,
+        player: &ConnectedPlayer,
+        world_name: &str,
+        loc: Location,
+        sneaking: bool,
+        overflow: Vec<ItemStack>,
+    ) {
+        for rem_item in overflow {
+            if !rem_item.is_empty() && self.can_player_drop_item(player, world_name) {
+                let mut drop_ev = PlayerDropItemEvent {
+                    uuid: player.profile.uuid,
+                    slot: 0,
+                    item: rem_item,
+                    cancelled: false,
+                };
+                self.events.fire(&mut drop_ev);
+                if !drop_ev.cancelled && !drop_ev.item.is_empty() {
+                    let eye_h = if sneaking {
+                        if player.protocol_version >= 477 {
+                            1.27
+                        } else {
+                            1.54
+                        }
+                    } else {
+                        1.62
+                    };
+                    let drop_loc =
+                        Location::new(loc.x, loc.y + eye_h - 0.3, loc.z, 0.0, 0.0, false);
+                    let yaw_rad = (loc.yaw as f64).to_radians();
+                    let pitch_rad = (loc.pitch as f64).to_radians();
+                    let throw_vel = (
+                        -yaw_rad.sin() * pitch_rad.cos() * 0.3,
+                        -pitch_rad.sin() * 0.3 + 0.1,
+                        yaw_rad.cos() * pitch_rad.cos() * 0.3,
+                    );
+                    self.spawn_dropped_item_with_delay(
+                        world_name,
+                        drop_loc,
+                        drop_ev.item,
+                        20,
+                        throw_vel,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns any remaining items in `player`'s 2×2 inventory crafting grid (`slots 1..=4`) back
+    /// into `9..45` (dropping overflow into the world instead of deleting it) and clears `0..=4`.
+    /// Emits zero packets when `slots 0..=4` are already empty.
+    pub fn return_player_crafting_grid(&self, player: &ConnectedPlayer) -> bool {
+        let maybe_res = {
+            let mut st = player.state.write();
+            let any_present = (0..=4).any(|idx| st.inventory.get_slot(idx).is_some());
+            if !any_present {
+                None
+            } else {
+                let mut extracted = Vec::new();
+                for idx in 1..=4 {
+                    if let Some(item) = st.inventory.get_slot(idx).clone() {
+                        if !item.is_empty() {
+                            extracted.push(item);
+                        }
+                    }
+                }
+                for idx in 0..=4 {
+                    st.inventory.set_slot(idx, None);
+                }
+                let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
+                let held_before = st.inventory.get_slot(held_idx).clone();
+                let mut overflow = Vec::new();
+                for item in extracted {
+                    let (_, rem) = st.inventory.give_item_detailed(item);
+                    if let Some(rem_item) = rem {
+                        if !rem_item.is_empty() {
+                            overflow.push(rem_item);
+                        }
+                    }
+                }
+                let held_after = st.inventory.get_slot(held_idx).clone();
+                let held_update = (held_after != held_before).then_some(held_after);
+                Some((
+                    st.inventory.slots().to_vec(),
+                    overflow,
+                    held_update,
+                    st.location,
+                    st.sneaking,
+                ))
+            }
+        };
+        let Some((slots, overflow, held_update, loc, sneaking)) = maybe_res else {
+            return false;
+        };
+        player.send(PlayClientbound::WindowItems {
+            window_id: 0,
+            slots,
+        });
+        let world_name = player.world.read().clone();
+        if let Some(held_now) = held_update {
+            self.record_player_equipment_change(player, &world_name, 0, held_now);
+        }
+        self.drop_returned_overflow_items(player, &world_name, loc, sneaking, overflow);
+        true
+    }
+
     /// Returns any item held on `player`'s open cursor back to their inventory on window close,
     /// dropping any overflow remainder into the world instead of deleting it and broadcasting
     /// held `EntityEquipment(slot=0)` if the active hotbar slot changed.
@@ -5714,67 +6326,7 @@ impl ServerInner {
         let held = player.cursor_item.lock().take();
         if let Some(item) = held {
             if !item.is_empty() {
-                let (slots, remainder, held_update, loc, sneaking) = {
-                    let mut st = player.state.write();
-                    let held_idx = HOTBAR_START + (st.inventory.held_slot() as usize);
-                    let held_before = st.inventory.get_slot(held_idx).clone();
-                    let (_, rem) = st.inventory.give_item_detailed(item);
-                    let held_after = st.inventory.get_slot(held_idx).clone();
-                    let held_update = (held_after != held_before).then_some(held_after);
-                    (
-                        st.inventory.slots().to_vec(),
-                        rem,
-                        held_update,
-                        st.location,
-                        st.sneaking,
-                    )
-                };
-                player.send(PlayClientbound::WindowItems {
-                    window_id: 0,
-                    slots,
-                });
-                let world_name = player.world.read().clone();
-                if let Some(held_now) = held_update {
-                    self.record_player_equipment_change(player, &world_name, 0, held_now);
-                }
-                if let Some(rem_item) = remainder {
-                    if !rem_item.is_empty() && self.can_player_drop_item(player, &world_name) {
-                        let mut drop_ev = PlayerDropItemEvent {
-                            uuid: player.profile.uuid,
-                            slot: 0,
-                            item: rem_item,
-                            cancelled: false,
-                        };
-                        self.events.fire(&mut drop_ev);
-                        if !drop_ev.cancelled && !drop_ev.item.is_empty() {
-                            let eye_h = if sneaking {
-                                if player.protocol_version >= 477 {
-                                    1.27
-                                } else {
-                                    1.54
-                                }
-                            } else {
-                                1.62
-                            };
-                            let drop_loc =
-                                Location::new(loc.x, loc.y + eye_h - 0.3, loc.z, 0.0, 0.0, false);
-                            let yaw_rad = (loc.yaw as f64).to_radians();
-                            let pitch_rad = (loc.pitch as f64).to_radians();
-                            let throw_vel = (
-                                -yaw_rad.sin() * pitch_rad.cos() * 0.3,
-                                -pitch_rad.sin() * 0.3 + 0.1,
-                                yaw_rad.cos() * pitch_rad.cos() * 0.3,
-                            );
-                            self.spawn_dropped_item_with_delay(
-                                &world_name,
-                                drop_loc,
-                                drop_ev.item,
-                                20,
-                                throw_vel,
-                            );
-                        }
-                    }
-                }
+                self.return_items_to_player_or_drop(player, vec![item]);
             }
             player.send(PlayClientbound::SetSlot {
                 window_id: -1,
@@ -5976,7 +6528,70 @@ impl ServerInner {
         }
     }
 
-    /// Closes any open `WorldChest` container windows in `world`.
+    /// Closes any open `CraftingTable` windows referencing `(world, pos)` and returns their grid items.
+    pub(crate) fn close_viewers_of_crafting_table(&self, world: &str, pos: BlockPos) {
+        for viewer in self.players_in_world(world) {
+            let wid = {
+                let open = viewer.open_container.lock();
+                match &*open {
+                    Some(OpenContainer::CraftingTable {
+                        window_id,
+                        world: w,
+                        pos: p,
+                        ..
+                    }) if w == world && *p == pos => Some(*window_id),
+                    _ => None,
+                }
+            };
+            if let Some(wid) = wid {
+                self.close_window(viewer.profile.uuid, wid);
+            }
+        }
+    }
+
+    /// Closes any open `EnchantingTable` windows referencing `(world, pos)` and returns their item & lapis.
+    pub(crate) fn close_viewers_of_enchanting_table(&self, world: &str, pos: BlockPos) {
+        for viewer in self.players_in_world(world) {
+            let wid = {
+                let open = viewer.open_container.lock();
+                match &*open {
+                    Some(OpenContainer::EnchantingTable {
+                        window_id,
+                        world: w,
+                        pos: p,
+                        ..
+                    }) if w == world && *p == pos => Some(*window_id),
+                    _ => None,
+                }
+            };
+            if let Some(wid) = wid {
+                self.close_window(viewer.profile.uuid, wid);
+            }
+        }
+    }
+
+    /// Closes any open `Anvil` windows referencing `(world, pos)` and returns their `left`/`right` inputs.
+    pub(crate) fn close_viewers_of_anvil(&self, world: &str, pos: BlockPos) {
+        for viewer in self.players_in_world(world) {
+            let wid = {
+                let open = viewer.open_container.lock();
+                match &*open {
+                    Some(OpenContainer::Anvil {
+                        window_id,
+                        world: w,
+                        pos: p,
+                        ..
+                    }) if w == world && *p == pos => Some(*window_id),
+                    _ => None,
+                }
+            };
+            if let Some(wid) = wid {
+                self.close_window(viewer.profile.uuid, wid);
+            }
+        }
+    }
+
+    /// Closes any open `WorldChest`, `CraftingTable`, `EnchantingTable`, or `Anvil` container windows in `world`.
     pub(crate) fn close_viewers_of_world_containers(&self, world: &str) {
         let viewer_ids: Vec<Uuid> = self
             .open_chest_viewers
@@ -6003,6 +6618,32 @@ impl ServerInner {
                 self.close_window(viewer_uuid, wid);
             }
         }
+        for viewer in self.players_in_world(world) {
+            let wid = {
+                let open = viewer.open_container.lock();
+                match &*open {
+                    Some(OpenContainer::CraftingTable {
+                        window_id,
+                        world: w,
+                        ..
+                    })
+                    | Some(OpenContainer::EnchantingTable {
+                        window_id,
+                        world: w,
+                        ..
+                    })
+                    | Some(OpenContainer::Anvil {
+                        window_id,
+                        world: w,
+                        ..
+                    }) if w == world => Some(*window_id),
+                    _ => None,
+                }
+            };
+            if let Some(wid) = wid {
+                self.close_window(viewer.profile.uuid, wid);
+            }
+        }
     }
 
     /// Closes any open `EnderChest` container windows belonging to `owner`.
@@ -6026,8 +6667,8 @@ impl ServerInner {
         }
     }
 
-    /// Evicts persisted chest contents and closes open viewers when a chest or ender-chest block
-    /// is replaced by a different block type.
+    /// Evicts persisted chest contents and closes open viewers when a chest, ender chest,
+    /// crafting table, enchanting table, or anvil block is replaced by a different block type.
     pub(crate) fn evict_replaced_chest(
         &self,
         world: &str,
@@ -6048,6 +6689,18 @@ impl ServerInner {
             && next.block_id() != a05777mc_world::block::ENDER_CHEST
         {
             self.close_viewers_of_world_chest(world, pos);
+        } else if prev.block_id() == a05777mc_world::block::CRAFTING_TABLE
+            && next.block_id() != a05777mc_world::block::CRAFTING_TABLE
+        {
+            self.close_viewers_of_crafting_table(world, pos);
+        } else if prev.block_id() == a05777mc_world::block::ENCHANTING_TABLE
+            && next.block_id() != a05777mc_world::block::ENCHANTING_TABLE
+        {
+            self.close_viewers_of_enchanting_table(world, pos);
+        } else if prev.block_id() == a05777mc_world::block::ANVIL
+            && next.block_id() != a05777mc_world::block::ANVIL
+        {
+            self.close_viewers_of_anvil(world, pos);
         }
     }
 
@@ -6593,6 +7246,7 @@ impl ServerInner {
                 });
             }
             self.set_player_open_container(player, None);
+            self.return_player_crafting_grid(player);
             *player.gui_window_slots.lock() = None;
             player.gui_seq.fetch_add(1, Ordering::Release);
             let _ = player.active_item_use.lock().take();
@@ -6844,6 +7498,7 @@ impl ServerInner {
         *player.gui_window_slots.lock() = None;
         player.gui_seq.fetch_add(1, Ordering::Release);
         self.return_cursor_item(&player);
+        self.return_player_crafting_grid(&player);
 
         // 1. Pre-build immediate target chunks (sync-encoding only `dest_chunk` at index 0 when
         //    `max_chunks_per_tick > 0`, probing `1..budget` non-blockingly from `ChunkWireCache`,
@@ -7321,6 +7976,7 @@ impl ServerInner {
         *player.gui_window_slots.lock() = None;
         player.gui_seq.fetch_add(1, Ordering::Release);
         self.return_cursor_item(&player);
+        self.return_player_crafting_grid(&player);
 
         // Pre-build view-distance chunks before acquiring `chunk_stream_lock`.
         let (pre_world_name, pre_chunk, pre_view_distance) = {
@@ -7936,6 +8592,7 @@ impl ServerHandle for ServerInner {
             *player.gui_window_slots.lock() = None;
             player.gui_seq.fetch_add(1, Ordering::Release);
             self.return_cursor_item(&player);
+            self.return_player_crafting_grid(&player);
         }
         self.anticheat
             .set_player_flight(uuid, abilities.allow_flying, abilities.flying);
@@ -8184,6 +8841,8 @@ impl ServerHandle for ServerInner {
             }
         });
         self.splash_potions.retain(|_, v| v.world_name != name);
+        self.throwables.retain(|_, v| v.world_name != name);
+        self.exp_bottles.retain(|_, v| v.world_name != name);
         self.world_chests.retain(|(w, _), _| w != name);
         self.open_chest_viewers.retain(|(w, _), _| w != name);
         true
@@ -8919,10 +9578,15 @@ impl ServerHandle for ServerInner {
             }
             let had_cursor = player.cursor_item.lock().is_some();
             self.return_cursor_item(&player);
+            let had_crafting_grid = if window_id == 0 {
+                self.return_player_crafting_grid(&player)
+            } else {
+                false
+            };
             if window_id == 0 {
                 if cur != 0 {
                     player.send(PlayClientbound::CloseWindow { window_id: cur });
-                } else if had_cursor {
+                } else if had_cursor || had_crafting_grid {
                     player.send(PlayClientbound::CloseWindow { window_id: 0 });
                 }
             } else {
@@ -9093,6 +9757,10 @@ impl ServerHandle for ServerInner {
             level: clamped_level,
             total_experience: clamped_total,
         });
+    }
+
+    fn add_experience(&self, uuid: Uuid, points: i32) {
+        ServerInner::add_experience(self, uuid, points);
     }
 
     fn get_player_absorption(&self, uuid: Uuid) -> f32 {
@@ -10171,6 +10839,35 @@ impl ServerHandle for ServerInner {
         )
     }
 
+    fn set_world_chest_contents(&self, world: &str, pos: BlockPos, slots: Vec<Slot>) {
+        let mut normalized: [Slot; CONTAINER_CHEST_SLOTS] = std::array::from_fn(|_| None);
+        for (dst, src) in normalized.iter_mut().zip(slots) {
+            *dst = src.filter(|it| !it.is_empty());
+        }
+        let container = self.chest_container_arc(world, pos);
+        {
+            let mut guard = container.lock();
+            *guard = normalized.clone();
+        }
+        self.send_chest_snapshot_to_viewers(world, pos, &normalized, None);
+    }
+
+    fn take_world_chest_contents(&self, world: &str, pos: BlockPos) -> Vec<Slot> {
+        let removed = self.world_chests.remove(&(world.to_string(), pos));
+        self.close_viewers_of_world_chest(world, pos);
+        let Some((_, container)) = removed else {
+            return Vec::new();
+        };
+        let drained = {
+            let mut guard = container.lock();
+            std::mem::replace(&mut *guard, std::array::from_fn(|_| None))
+        };
+        drained
+            .into_iter()
+            .filter(|slot| slot.as_ref().is_some_and(|it| !it.is_empty()))
+            .collect()
+    }
+
     fn open_ender_chest(&self, player_uuid: Uuid) -> bool {
         self.open_ender_chest_at(player_uuid, None)
     }
@@ -10586,18 +11283,71 @@ impl ServerHandle for ServerInner {
     }
 
     fn despawn_world_arrows(&self, world: &str) {
-        let eids: Vec<EntityId> = self
+        let mut removed: Vec<EntityId> = Vec::new();
+
+        let arrow_eids: Vec<EntityId> = self
             .arrows
             .iter()
             .filter(|e| e.value().world == world)
             .map(|e| *e.key())
             .collect();
-        let mut removed = Vec::with_capacity(eids.len());
-        for eid in eids {
+        for eid in arrow_eids {
             if self.arrows.remove(&eid).is_some() {
                 removed.push(eid);
             }
         }
+
+        let throwable_eids: Vec<EntityId> = self
+            .throwables
+            .iter()
+            .filter(|e| e.value().world_name == world)
+            .map(|e| *e.key())
+            .collect();
+        for eid in throwable_eids {
+            if self.throwables.remove(&eid).is_some() {
+                removed.push(eid);
+            }
+        }
+
+        let potion_eids: Vec<EntityId> = self
+            .splash_potions
+            .iter()
+            .filter(|e| e.value().world_name == world)
+            .map(|e| *e.key())
+            .collect();
+        for eid in potion_eids {
+            if self.splash_potions.remove(&eid).is_some() {
+                removed.push(eid);
+            }
+        }
+
+        let exp_bottle_eids: Vec<EntityId> = self
+            .exp_bottles
+            .iter()
+            .filter(|e| e.value().world_name == world)
+            .map(|e| *e.key())
+            .collect();
+        for eid in exp_bottle_eids {
+            if self.exp_bottles.remove(&eid).is_some() {
+                removed.push(eid);
+            }
+        }
+
+        let bobber_owners: Vec<(Uuid, EntityId)> = self
+            .fishing_bobbers
+            .iter()
+            .filter(|e| e.value().world_name == world)
+            .map(|e| (*e.key(), e.value().entity_id))
+            .collect();
+        for (owner_uuid, expected_eid) in bobber_owners {
+            if let Some((_, bobber)) = self.fishing_bobbers.remove_if(&owner_uuid, |_, b| {
+                b.entity_id == expected_eid && b.world_name == world
+            }) {
+                self.fishing_bobber_owners.remove(&bobber.entity_id);
+                removed.push(bobber.entity_id);
+            }
+        }
+
         if !removed.is_empty() {
             self.broadcast_despawn_world_entities(world, &removed);
         }
@@ -10652,6 +11402,16 @@ impl ServerHandle for ServerInner {
             })
             .or_else(|| {
                 self.splash_potions
+                    .remove(&entity_id)
+                    .map(|(_, e)| e.world_name)
+            })
+            .or_else(|| {
+                self.throwables
+                    .remove(&entity_id)
+                    .map(|(_, e)| e.world_name)
+            })
+            .or_else(|| {
+                self.exp_bottles
                     .remove(&entity_id)
                     .map(|(_, e)| e.world_name)
             });
@@ -11512,6 +12272,8 @@ impl ServerBuilder {
             fishing_bobbers: DashMap::new(),
             fishing_bobber_owners: DashMap::new(),
             splash_potions: DashMap::new(),
+            throwables: DashMap::new(),
+            exp_bottles: DashMap::new(),
             chunk_wire_cache: Arc::new(ChunkWireCache::new(DEFAULT_CHUNK_WIRE_CACHE_CAP)),
             chunk_load_pool,
             pending_chunk_stream_count: AtomicUsize::new(0),
@@ -11570,6 +12332,11 @@ impl Server {
     /// Returns a [`ServerHandle`] to this server before or during execution.
     pub fn handle(&self) -> Arc<dyn ServerHandle> {
         Arc::clone(&self.inner) as Arc<dyn ServerHandle>
+    }
+
+    #[cfg(test)]
+    pub(crate) fn server_inner_for_test(&self) -> Arc<ServerInner> {
+        Arc::clone(&self.inner)
     }
 
     /// Binds the TCP listener and starts the accept loop and 20 TPS game loop.
@@ -11985,11 +12752,16 @@ async fn run_tick_loop(server: Arc<ServerInner>) {
 
                 // 1a. Tick player vitals (i-frames, potion effects & expiry, natural regen, active item use).
                 tick_player_vitals_with_snapshot(&server, tick_count, &tick_players);
+                tick_open_crafting_tables_with_snapshot(&server, &tick_players);
+                tick_open_enchanting_tables_with_snapshot(&server, &tick_players);
+                tick_open_anvils_with_snapshot(&server, &tick_players);
 
-                // 1b. Tick server-simulated arrows, fishing bobbers, and splash potions at 20 Hz.
+                // 1b. Tick server-simulated arrows, fishing bobbers, splash potions, throwables, and exp bottles at 20 Hz.
                 tick_arrows_with_snapshot(&server, &tick_players);
                 tick_fishing_bobbers_with_snapshot(&server, &tick_players);
                 tick_splash_potions_with_snapshot(&server, &tick_players);
+                tick_throwables_with_snapshot(&server, &tick_players);
+                tick_exp_bottles_with_snapshot(&server, &tick_players);
 
                 // 1c. Tick dropped items at full 20 Hz (spatial chunk buckets + throttled rest/merge checks).
                 tick_dropped_items_with_snapshot(&server, tick_count, &tick_players);
@@ -13204,6 +13976,236 @@ fn apply_consumed_item_effect(
                     food_saturation: sat,
                 });
             }
+        }
+    }
+}
+
+/// Auto-closes any open 3×3 `CraftingTable` container if the viewer moved > 8 blocks away,
+/// changed worlds, or the `CRAFTING_TABLE (58)` block was broken/replaced, returning all grid items.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tick_open_crafting_tables(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_open_crafting_tables_with_snapshot(server, &players);
+}
+
+fn tick_open_crafting_tables_with_snapshot(
+    server: &Arc<ServerInner>,
+    players: &[Arc<ConnectedPlayer>],
+) {
+    for player in players {
+        if player.open_window_id.load(Ordering::Relaxed) != WINDOW_ID_CRAFTING_TABLE {
+            continue;
+        }
+        let ct_info = {
+            let open = player.open_container.lock();
+            match &*open {
+                Some(OpenContainer::CraftingTable {
+                    window_id,
+                    pos,
+                    world,
+                    ..
+                }) => Some((*window_id, *pos, world.clone())),
+                _ => None,
+            }
+        };
+        let Some((wid, pos, world)) = ct_info else {
+            continue;
+        };
+        let should_close = if player.is_dead.load(Ordering::Acquire)
+            || *player.world.read() != world
+        {
+            true
+        } else {
+            let still_table = server
+                .worlds
+                .get_world(&world)
+                .and_then(|w| w.get_block_if_loaded(pos))
+                .is_some_and(|s| s.block_id() == a05777mc_world::block::CRAFTING_TABLE);
+            if !still_table {
+                true
+            } else {
+                let (loc, sneaking, gamemode, abilities) = {
+                    let st = player.state.read();
+                    (st.location, st.sneaking, st.gamemode, st.abilities)
+                };
+                let invisible = player.invisible.load(Ordering::Relaxed);
+                if !matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                    || (gamemode != GameMode::Creative
+                        && is_soft_spectator(gamemode, abilities, invisible))
+                {
+                    true
+                } else {
+                    let eye_h = if sneaking {
+                        if player.protocol_version >= 477 {
+                            1.27
+                        } else {
+                            1.54
+                        }
+                    } else {
+                        1.62
+                    };
+                    let dx = loc.x - (pos.x as f64 + 0.5);
+                    let dy = (loc.y + eye_h) - (pos.y as f64 + 0.5);
+                    let dz = loc.z - (pos.z as f64 + 0.5);
+                    dx * dx + dy * dy + dz * dz > 8.0 * 8.0
+                }
+            }
+        };
+        if should_close {
+            server.close_window(player.profile.uuid, wid);
+        }
+    }
+}
+
+/// Auto-closes any open `EnchantingTable` container if the viewer moved > 8 blocks away,
+/// changed worlds, switched to an ineligible gamemode/soft-spectator, or the `ENCHANTING_TABLE (116)`
+/// block was broken/replaced, returning both item & lapis losslessly.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tick_open_enchanting_tables(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_open_enchanting_tables_with_snapshot(server, &players);
+}
+
+fn tick_open_enchanting_tables_with_snapshot(
+    server: &Arc<ServerInner>,
+    players: &[Arc<ConnectedPlayer>],
+) {
+    for player in players {
+        if player.open_window_id.load(Ordering::Relaxed) != WINDOW_ID_ENCHANTING_TABLE {
+            continue;
+        }
+        let et_info = {
+            let open = player.open_container.lock();
+            match &*open {
+                Some(OpenContainer::EnchantingTable {
+                    window_id,
+                    pos,
+                    world,
+                    ..
+                }) => Some((*window_id, *pos, world.clone())),
+                _ => None,
+            }
+        };
+        let Some((wid, pos, world)) = et_info else {
+            continue;
+        };
+        let should_close = if player.is_dead.load(Ordering::Acquire)
+            || *player.world.read() != world
+        {
+            true
+        } else {
+            let still_table = server
+                .worlds
+                .get_world(&world)
+                .and_then(|w| w.get_block_if_loaded(pos))
+                .is_some_and(|s| s.block_id() == a05777mc_world::block::ENCHANTING_TABLE);
+            if !still_table {
+                true
+            } else {
+                let (loc, sneaking, gamemode, abilities) = {
+                    let st = player.state.read();
+                    (st.location, st.sneaking, st.gamemode, st.abilities)
+                };
+                let invisible = player.invisible.load(Ordering::Relaxed);
+                if !matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                    || (gamemode != GameMode::Creative
+                        && is_soft_spectator(gamemode, abilities, invisible))
+                {
+                    true
+                } else {
+                    let eye_h = if sneaking {
+                        if player.protocol_version >= 477 {
+                            1.27
+                        } else {
+                            1.54
+                        }
+                    } else {
+                        1.62
+                    };
+                    let dx = loc.x - (pos.x as f64 + 0.5);
+                    let dy = (loc.y + eye_h) - (pos.y as f64 + 0.5);
+                    let dz = loc.z - (pos.z as f64 + 0.5);
+                    dx * dx + dy * dy + dz * dz > 8.0 * 8.0
+                }
+            }
+        };
+        if should_close {
+            server.close_window(player.profile.uuid, wid);
+        }
+    }
+}
+
+/// Auto-closes any open `Anvil` container if the viewer moved > 8 blocks away,
+/// changed worlds, switched to an ineligible gamemode/soft-spectator, or the `ANVIL (145)`
+/// block was broken/replaced, returning `left`/`right` inputs losslessly (never virtual `output`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tick_open_anvils(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_open_anvils_with_snapshot(server, &players);
+}
+
+fn tick_open_anvils_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<ConnectedPlayer>]) {
+    for player in players {
+        if player.open_window_id.load(Ordering::Relaxed) != WINDOW_ID_ANVIL {
+            continue;
+        }
+        let anvil_info = {
+            let open = player.open_container.lock();
+            match &*open {
+                Some(OpenContainer::Anvil {
+                    window_id,
+                    pos,
+                    world,
+                    ..
+                }) => Some((*window_id, *pos, world.clone())),
+                _ => None,
+            }
+        };
+        let Some((wid, pos, world)) = anvil_info else {
+            continue;
+        };
+        let should_close = if player.is_dead.load(Ordering::Acquire)
+            || *player.world.read() != world
+        {
+            true
+        } else {
+            let still_anvil = server
+                .worlds
+                .get_world(&world)
+                .and_then(|w| w.get_block_if_loaded(pos))
+                .is_some_and(|s| s.block_id() == a05777mc_world::block::ANVIL);
+            if !still_anvil {
+                true
+            } else {
+                let (loc, sneaking, gamemode, abilities) = {
+                    let st = player.state.read();
+                    (st.location, st.sneaking, st.gamemode, st.abilities)
+                };
+                let invisible = player.invisible.load(Ordering::Relaxed);
+                if !matches!(gamemode, GameMode::Survival | GameMode::Creative)
+                    || (gamemode != GameMode::Creative
+                        && is_soft_spectator(gamemode, abilities, invisible))
+                {
+                    true
+                } else {
+                    let eye_h = if sneaking {
+                        if player.protocol_version >= 477 {
+                            1.27
+                        } else {
+                            1.54
+                        }
+                    } else {
+                        1.62
+                    };
+                    let dx = loc.x - (pos.x as f64 + 0.5);
+                    let dy = (loc.y + eye_h) - (pos.y as f64 + 0.5);
+                    let dz = loc.z - (pos.z as f64 + 0.5);
+                    dx * dx + dy * dy + dz * dz > 8.0 * 8.0
+                }
+            }
+        };
+        if should_close {
+            server.close_window(player.profile.uuid, wid);
         }
     }
 }
@@ -14493,6 +15495,716 @@ fn tick_splash_potions_with_snapshot(
             } => {
                 if from.chunk_pos() != to.chunk_pos() {
                     if let Some(entry) = server.splash_potions.get(&eid) {
+                        let pkts = entry.value().spawn_packets();
+                        drop(entry);
+                        server.sync_world_entity_trackers_on_move(
+                            &world_name,
+                            eid,
+                            to.chunk_pos(),
+                            &pkts,
+                        );
+                    }
+                }
+                let (old_fx, old_fy, old_fz) = from.fixed_point_xyz();
+                let (new_fx, new_fy, new_fz) = to.fixed_point_xyz();
+                let dx = i64::from(new_fx) - i64::from(old_fx);
+                let dy = i64::from(new_fy) - i64::from(old_fy);
+                let dz = i64::from(new_fz) - i64::from(old_fz);
+                if (-128..=127).contains(&dx)
+                    && (-128..=127).contains(&dy)
+                    && (-128..=127).contains(&dz)
+                {
+                    server.broadcast_world(
+                        &world_name,
+                        PlayClientbound::EntityLookAndRelativeMove {
+                            entity_id: eid,
+                            delta_x: dx as i8,
+                            delta_y: dy as i8,
+                            delta_z: dz as i8,
+                            yaw: to.yaw_byte(),
+                            pitch: to.pitch_byte(),
+                            on_ground: false,
+                        },
+                    );
+                } else {
+                    server.broadcast_world(
+                        &world_name,
+                        PlayClientbound::EntityTeleport {
+                            entity_id: eid,
+                            x: new_fx,
+                            y: new_fy,
+                            z: new_fz,
+                            yaw: to.yaw_byte(),
+                            pitch: to.pitch_byte(),
+                            on_ground: false,
+                        },
+                    );
+                }
+                server.broadcast_world(
+                    &world_name,
+                    PlayClientbound::EntityVelocity {
+                        entity_id: eid,
+                        velocity_x: velocity_to_proto(vx),
+                        velocity_y: velocity_to_proto(vy),
+                        velocity_z: velocity_to_proto(vz),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Runs 20 Hz simulation for tracked [`ActiveThrowable`] projectiles (Snowball `61` & Egg `62`):
+/// drag `0.99`, gravity `-0.03`, substepped solid-block and live-player AABB collisions (skipping
+/// soft spectators, `hidden_players`, and shooter for `ticks_lived < 3`), and 0.0-damage vanilla
+/// knockback via `PlayerDamageEvent(DamageCause::Projectile)` + `apply_velocity`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tick_throwables(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_throwables_with_snapshot(server, &players);
+}
+
+fn tick_throwables_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<ConnectedPlayer>]) {
+    if server.throwables.is_empty() {
+        return;
+    }
+
+    let mut throwable_ids: Vec<EntityId> = server.throwables.iter().map(|e| *e.key()).collect();
+    throwable_ids.sort_by_key(|e| e.0);
+
+    let has_hidden = !server.hidden_players.is_empty();
+    let mut targets: Vec<(&Arc<ConnectedPlayer>, String, Location)> =
+        Vec::with_capacity(players.len());
+    for p in players {
+        if p.is_dead.load(Ordering::Acquire) {
+            continue;
+        }
+        let invisible = p.invisible.load(Ordering::Relaxed);
+        let st = p.state.read();
+        if is_soft_spectator(st.gamemode, st.abilities, invisible) {
+            continue;
+        }
+        let loc = st.location;
+        drop(st);
+        let w = p.world.read().clone();
+        targets.push((p, w, loc));
+    }
+
+    enum ThrowableStepOutcome {
+        Despawn(String),
+        HitPlayer {
+            world_name: String,
+            shooter_uuid: Uuid,
+            victim_uuid: Uuid,
+            victim_loc: Location,
+            proj_x: f64,
+            proj_z: f64,
+            proj_vx: f64,
+            proj_vz: f64,
+        },
+        Moved {
+            world_name: String,
+            from: Location,
+            to: Location,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+        },
+    }
+
+    for eid in throwable_ids {
+        let Some(mut local) = server.throwables.get(&eid).map(|e| e.value().clone()) else {
+            continue;
+        };
+
+        let prev_ticks = local.ticks_lived;
+        local.ticks_lived = local.ticks_lived.saturating_add(1);
+        let outcome = if local.ticks_lived > 200 || local.y < -32.0 {
+            ThrowableStepOutcome::Despawn(local.world_name.clone())
+        } else {
+            let world_name = local.world_name.clone();
+            let from = local.location();
+            let vx = local.vx;
+            let vy = local.vy;
+            let vz = local.vz;
+            let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+            let steps = ((speed / 0.25).ceil() as usize).clamp(1, 16);
+            let step_x = vx / steps as f64;
+            let step_y = vy / steps as f64;
+            let step_z = vz / steps as f64;
+
+            let world_opt = server.worlds.get_world(&world_name);
+            let mut cx = local.x;
+            let mut cy = local.y;
+            let mut cz = local.z;
+            let mut step_outcome: Option<ThrowableStepOutcome> = None;
+
+            'substeps: for _ in 0..steps {
+                cx += step_x;
+                cy += step_y;
+                cz += step_z;
+
+                if let Some(ref world) = world_opt {
+                    let bpos = BlockPos::new(
+                        cx.floor() as i32,
+                        cy.floor() as i32,
+                        cz.floor() as i32,
+                    );
+                    if (0..256).contains(&bpos.y)
+                        && world
+                            .get_block_if_loaded(bpos)
+                            .is_some_and(|s| a05777mc_world::block::is_solid(s.block_id()))
+                    {
+                        step_outcome = Some(ThrowableStepOutcome::Despawn(world_name.clone()));
+                        break 'substeps;
+                    }
+                }
+
+                for (target, tworld, tloc) in &targets {
+                    if *tworld != world_name || target.is_dead.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if prev_ticks < 3 && target.profile.uuid == local.shooter_uuid {
+                        continue;
+                    }
+                    if has_hidden
+                        && target.profile.uuid != local.shooter_uuid
+                        && server
+                            .hidden_players
+                            .contains(&(local.shooter_uuid, target.profile.uuid))
+                    {
+                        continue;
+                    }
+                    if cx >= tloc.x - 0.6
+                        && cx <= tloc.x + 0.6
+                        && cy >= tloc.y - 0.3
+                        && cy <= tloc.y + 2.1
+                        && cz >= tloc.z - 0.6
+                        && cz <= tloc.z + 0.6
+                    {
+                        step_outcome = Some(ThrowableStepOutcome::HitPlayer {
+                            world_name: world_name.clone(),
+                            shooter_uuid: local.shooter_uuid,
+                            victim_uuid: target.profile.uuid,
+                            victim_loc: *tloc,
+                            proj_x: cx,
+                            proj_z: cz,
+                            proj_vx: vx,
+                            proj_vz: vz,
+                        });
+                        break 'substeps;
+                    }
+                }
+            }
+
+            if let Some(hit) = step_outcome {
+                hit
+            } else if cy < -32.0 {
+                ThrowableStepOutcome::Despawn(world_name)
+            } else {
+                let nvx = vx * 0.99;
+                let nvy = vy * 0.99 - 0.03;
+                let nvz = vz * 0.99;
+                local.x = cx;
+                local.y = cy;
+                local.z = cz;
+                local.vx = nvx;
+                local.vy = nvy;
+                local.vz = nvz;
+                let to = local.location();
+                ThrowableStepOutcome::Moved {
+                    world_name,
+                    from,
+                    to,
+                    vx: nvx,
+                    vy: nvy,
+                    vz: nvz,
+                }
+            }
+        };
+
+        if let ThrowableStepOutcome::Moved { .. } = outcome {
+            if let Some(mut entry) = server.throwables.get_mut(&eid) {
+                entry.x = local.x;
+                entry.y = local.y;
+                entry.z = local.z;
+                entry.vx = local.vx;
+                entry.vy = local.vy;
+                entry.vz = local.vz;
+                entry.ticks_lived = local.ticks_lived;
+            }
+        }
+
+        match outcome {
+            ThrowableStepOutcome::Despawn(world_name) => {
+                if server.throwables.remove(&eid).is_some() {
+                    server.broadcast_despawn_world_entities(&world_name, &[eid]);
+                }
+            }
+            ThrowableStepOutcome::HitPlayer {
+                world_name,
+                shooter_uuid,
+                victim_uuid,
+                victim_loc,
+                proj_x,
+                proj_z,
+                proj_vx,
+                proj_vz,
+            } => {
+                if server.throwables.remove(&eid).is_some() {
+                    server.broadcast_despawn_world_entities(&world_name, &[eid]);
+                }
+                if !server.runtime_config.read().world.pvp {
+                    continue;
+                }
+                let Some(victim) = server.player(victim_uuid).filter(|p| {
+                    if p.is_dead.load(Ordering::Acquire) || *p.world.read() != world_name {
+                        return false;
+                    }
+                    let invisible = p.invisible.load(Ordering::Relaxed);
+                    let st = p.state.read();
+                    !matches!(st.gamemode, GameMode::Spectator | GameMode::Creative)
+                        && !st.abilities.invulnerable
+                        && !is_soft_spectator(st.gamemode, st.abilities, invisible)
+                }) else {
+                    continue;
+                };
+
+                // Configurable i-frame gate (`hurt_resistant_ticks <= max_no_damage_ticks / 2`).
+                {
+                    let half = (victim.max_no_damage_ticks() / 2) as u8;
+                    if victim.hurt_state.lock().hurt_resistant_ticks > half {
+                        continue;
+                    }
+                }
+
+                let tp_before = victim.teleport_seq.load(Ordering::Acquire);
+                let vel_before = victim.velocity_seq.load(Ordering::Acquire);
+                let mut dmg_ev = PlayerDamageEvent {
+                    uuid: victim_uuid,
+                    attacker: Some(shooter_uuid),
+                    damage: 0.0,
+                    cause: DamageCause::Projectile,
+                    cancelled: false,
+                };
+                server.events.fire(&mut dmg_ev);
+                if dmg_ev.cancelled
+                    || victim.is_dead.load(Ordering::Acquire)
+                    || *victim.world.read() != world_name
+                {
+                    continue;
+                }
+                {
+                    let invisible = victim.invisible.load(Ordering::Relaxed);
+                    let vst = victim.state.read();
+                    if matches!(vst.gamemode, GameMode::Spectator | GameMode::Creative)
+                        || vst.abilities.invulnerable
+                        || is_soft_spectator(vst.gamemode, vst.abilities, invisible)
+                    {
+                        continue;
+                    }
+                }
+
+                let accepted = {
+                    let max_ticks = victim.max_no_damage_ticks() as u8;
+                    let half = max_ticks / 2;
+                    let mut hurt = victim.hurt_state.lock();
+                    if hurt.hurt_resistant_ticks <= half {
+                        hurt.hurt_resistant_ticks = max_ticks;
+                        hurt.last_damage = 0.0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !accepted {
+                    continue;
+                }
+
+                server.broadcast_world(
+                    &world_name,
+                    PlayClientbound::EntityStatus {
+                        entity_id: victim.entity_id,
+                        status: 2,
+                    },
+                );
+                let hurt_pitch = rand::thread_rng().gen_range(0.85_f32..=1.15_f32);
+                server.play_sound_world(
+                    &world_name,
+                    "game.player.hurt",
+                    victim_loc,
+                    1.0,
+                    hurt_pitch,
+                );
+
+                if !victim.is_dead.load(Ordering::Acquire)
+                    && *victim.world.read() == world_name
+                    && victim.teleport_seq.load(Ordering::Acquire) == tp_before
+                    && victim.velocity_seq.load(Ordering::Acquire) == vel_before
+                {
+                    let horiz_len = (proj_vx * proj_vx + proj_vz * proj_vz).sqrt();
+                    let (dir_x, dir_z) = if horiz_len >= 1e-4 {
+                        (proj_vx / horiz_len, proj_vz / horiz_len)
+                    } else {
+                        let dx = victim_loc.x - proj_x;
+                        let dz = victim_loc.z - proj_z;
+                        let dist = (dx * dx + dz * dz).sqrt();
+                        if dist >= 1e-4 {
+                            (dx / dist, dz / dist)
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    };
+                    let kx = dir_x * 0.40;
+                    let ky = 0.36;
+                    let kz = dir_z * 0.40;
+                    server.apply_velocity(victim_uuid, kx, ky, kz);
+                }
+            }
+            ThrowableStepOutcome::Moved {
+                world_name,
+                from,
+                to,
+                vx,
+                vy,
+                vz,
+            } => {
+                if from.chunk_pos() != to.chunk_pos() {
+                    if let Some(entry) = server.throwables.get(&eid) {
+                        let pkts = entry.value().spawn_packets();
+                        drop(entry);
+                        server.sync_world_entity_trackers_on_move(
+                            &world_name,
+                            eid,
+                            to.chunk_pos(),
+                            &pkts,
+                        );
+                    }
+                }
+                let (old_fx, old_fy, old_fz) = from.fixed_point_xyz();
+                let (new_fx, new_fy, new_fz) = to.fixed_point_xyz();
+                let dx = i64::from(new_fx) - i64::from(old_fx);
+                let dy = i64::from(new_fy) - i64::from(old_fy);
+                let dz = i64::from(new_fz) - i64::from(old_fz);
+                if (-128..=127).contains(&dx)
+                    && (-128..=127).contains(&dy)
+                    && (-128..=127).contains(&dz)
+                {
+                    server.broadcast_world(
+                        &world_name,
+                        PlayClientbound::EntityLookAndRelativeMove {
+                            entity_id: eid,
+                            delta_x: dx as i8,
+                            delta_y: dy as i8,
+                            delta_z: dz as i8,
+                            yaw: to.yaw_byte(),
+                            pitch: to.pitch_byte(),
+                            on_ground: false,
+                        },
+                    );
+                } else {
+                    server.broadcast_world(
+                        &world_name,
+                        PlayClientbound::EntityTeleport {
+                            entity_id: eid,
+                            x: new_fx,
+                            y: new_fy,
+                            z: new_fz,
+                            yaw: to.yaw_byte(),
+                            pitch: to.pitch_byte(),
+                            on_ground: false,
+                        },
+                    );
+                }
+                server.broadcast_world(
+                    &world_name,
+                    PlayClientbound::EntityVelocity {
+                        entity_id: eid,
+                        velocity_x: velocity_to_proto(vx),
+                        velocity_y: velocity_to_proto(vy),
+                        velocity_z: velocity_to_proto(vz),
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Runs 20 Hz simulation for tracked [`ActiveExpBottle`] projectiles (`SpawnObject kind=75`):
+/// drag `0.99`, gravity `-0.07`, substepped solid-block and player AABB collisions (skipping
+/// soft spectators, `hidden_players`, and owner for `ticks_lived < 3`), broadcasting
+/// `DestroyEntities` + `Effect(2002)` + `"random.orb"` and granting `6..=11` XP to the thrower.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn tick_exp_bottles(server: &Arc<ServerInner>) {
+    let players = server.all_players();
+    tick_exp_bottles_with_snapshot(server, &players);
+}
+
+fn tick_exp_bottles_with_snapshot(server: &Arc<ServerInner>, players: &[Arc<ConnectedPlayer>]) {
+    if server.exp_bottles.is_empty() {
+        return;
+    }
+
+    let mut bottle_ids: Vec<EntityId> = server.exp_bottles.iter().map(|e| *e.key()).collect();
+    bottle_ids.sort_by_key(|e| e.0);
+
+    let has_hidden = !server.hidden_players.is_empty();
+    let mut targets: Vec<(&Arc<ConnectedPlayer>, String, Location)> =
+        Vec::with_capacity(players.len());
+    for p in players {
+        if p.is_dead.load(Ordering::Acquire) {
+            continue;
+        }
+        let invisible = p.invisible.load(Ordering::Relaxed);
+        let st = p.state.read();
+        if is_soft_spectator(st.gamemode, st.abilities, invisible) {
+            continue;
+        }
+        let loc = st.location;
+        drop(st);
+        let w = p.world.read().clone();
+        targets.push((p, w, loc));
+    }
+
+    enum ExpBottleStepOutcome {
+        Despawn(String),
+        Impact {
+            world_name: String,
+            owner_uuid: Uuid,
+            ix: f64,
+            iy: f64,
+            iz: f64,
+            effect_block: BlockPos,
+        },
+        Moved {
+            world_name: String,
+            from: Location,
+            to: Location,
+            vx: f64,
+            vy: f64,
+            vz: f64,
+        },
+    }
+
+    for eid in bottle_ids {
+        let Some(mut local) = server.exp_bottles.get(&eid).map(|e| e.value().clone()) else {
+            continue;
+        };
+
+        let prev_ticks = local.ticks_lived;
+        local.ticks_lived = local.ticks_lived.saturating_add(1);
+        let outcome = if local.ticks_lived > 400 || local.y < -64.0 {
+            ExpBottleStepOutcome::Despawn(local.world_name.clone())
+        } else {
+            let world_name = local.world_name.clone();
+            let from = local.location();
+            let vx = local.vx;
+            let vy = local.vy;
+            let vz = local.vz;
+            let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+            let steps = ((speed / 0.25).ceil() as usize).clamp(1, 16);
+            let step_x = vx / steps as f64;
+            let step_y = vy / steps as f64;
+            let step_z = vz / steps as f64;
+
+            let world_opt = server.worlds.get_world(&world_name);
+            let mut cx = local.x;
+            let mut cy = local.y;
+            let mut cz = local.z;
+            let mut impact: Option<(f64, f64, f64, BlockPos)> = None;
+
+            'substeps: for _ in 0..steps {
+                let prev_x = cx;
+                let prev_y = cy;
+                let prev_z = cz;
+                cx += step_x;
+                cy += step_y;
+                cz += step_z;
+
+                if let Some(ref world) = world_opt {
+                    let bpos = BlockPos::new(
+                        cx.floor() as i32,
+                        cy.floor() as i32,
+                        cz.floor() as i32,
+                    );
+                    if (0..256).contains(&bpos.y)
+                        && world
+                            .get_block_if_loaded(bpos)
+                            .is_some_and(|s| a05777mc_world::block::is_solid(s.block_id()))
+                    {
+                        let px_i = prev_x.floor() as i32;
+                        let py_i = prev_y.floor() as i32;
+                        let pz_i = prev_z.floor() as i32;
+                        let mut hit_t = 1.0_f64;
+                        if bpos.x != px_i && (cx - prev_x).abs() > 1e-9 {
+                            let plane = if bpos.x > px_i {
+                                bpos.x as f64
+                            } else {
+                                px_i as f64
+                            };
+                            hit_t = hit_t.min(((plane - prev_x) / (cx - prev_x)).clamp(0.0, 1.0));
+                        }
+                        if bpos.y != py_i && (cy - prev_y).abs() > 1e-9 {
+                            let plane = if bpos.y > py_i {
+                                bpos.y as f64
+                            } else {
+                                py_i as f64
+                            };
+                            hit_t = hit_t.min(((plane - prev_y) / (cy - prev_y)).clamp(0.0, 1.0));
+                        }
+                        if bpos.z != pz_i && (cz - prev_z).abs() > 1e-9 {
+                            let plane = if bpos.z > pz_i {
+                                bpos.z as f64
+                            } else {
+                                pz_i as f64
+                            };
+                            hit_t = hit_t.min(((plane - prev_z) / (cz - prev_z)).clamp(0.0, 1.0));
+                        }
+                        let ix = prev_x + (cx - prev_x) * hit_t;
+                        let iy = prev_y + (cy - prev_y) * hit_t;
+                        let iz = prev_z + (cz - prev_z) * hit_t;
+                        let effect_block = BlockPos::new(px_i, py_i, pz_i);
+                        impact = Some((ix, iy, iz, effect_block));
+                        break 'substeps;
+                    }
+                }
+
+                for (target, tworld, tloc) in &targets {
+                    if *tworld != world_name || target.is_dead.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if prev_ticks < 3 && target.profile.uuid == local.owner_uuid {
+                        continue;
+                    }
+                    if has_hidden
+                        && target.profile.uuid != local.owner_uuid
+                        && server
+                            .hidden_players
+                            .contains(&(local.owner_uuid, target.profile.uuid))
+                    {
+                        continue;
+                    }
+                    if cx >= tloc.x - 0.55
+                        && cx <= tloc.x + 0.55
+                        && cy >= tloc.y - 0.25
+                        && cy <= tloc.y + 2.05
+                        && cz >= tloc.z - 0.55
+                        && cz <= tloc.z + 0.55
+                    {
+                        let effect_block = BlockPos::new(
+                            cx.floor() as i32,
+                            cy.floor() as i32,
+                            cz.floor() as i32,
+                        );
+                        impact = Some((cx, cy, cz, effect_block));
+                        break 'substeps;
+                    }
+                }
+            }
+
+            if let Some((ix, iy, iz, effect_block)) = impact {
+                ExpBottleStepOutcome::Impact {
+                    world_name,
+                    owner_uuid: local.owner_uuid,
+                    ix,
+                    iy,
+                    iz,
+                    effect_block,
+                }
+            } else if cy < -64.0 {
+                ExpBottleStepOutcome::Despawn(world_name)
+            } else {
+                let nvx = vx * 0.99;
+                let nvy = vy * 0.99 - 0.07;
+                let nvz = vz * 0.99;
+                local.x = cx;
+                local.y = cy;
+                local.z = cz;
+                local.vx = nvx;
+                local.vy = nvy;
+                local.vz = nvz;
+                let to = local.location();
+                ExpBottleStepOutcome::Moved {
+                    world_name,
+                    from,
+                    to,
+                    vx: nvx,
+                    vy: nvy,
+                    vz: nvz,
+                }
+            }
+        };
+
+        if let ExpBottleStepOutcome::Moved { .. } = outcome {
+            if let Some(mut entry) = server.exp_bottles.get_mut(&eid) {
+                entry.x = local.x;
+                entry.y = local.y;
+                entry.z = local.z;
+                entry.vx = local.vx;
+                entry.vy = local.vy;
+                entry.vz = local.vz;
+                entry.ticks_lived = local.ticks_lived;
+            }
+        }
+
+        match outcome {
+            ExpBottleStepOutcome::Despawn(world_name) => {
+                if server.exp_bottles.remove(&eid).is_some() {
+                    server.broadcast_despawn_world_entities(&world_name, &[eid]);
+                }
+            }
+            ExpBottleStepOutcome::Impact {
+                world_name,
+                owner_uuid,
+                ix,
+                iy,
+                iz,
+                effect_block,
+            } => {
+                if server.exp_bottles.remove(&eid).is_some() {
+                    server.broadcast_despawn_world_entities(&world_name, &[eid]);
+                    server.send_world_effect(&world_name, 2002, effect_block, 0, false);
+                    let orb_pitch = rand::thread_rng().gen_range(0.55_f32..=1.25_f32);
+                    server.play_sound_world(
+                        &world_name,
+                        "random.orb",
+                        Location::new(ix, iy, iz, 0.0, 0.0, false),
+                        0.5,
+                        orb_pitch,
+                    );
+                    let xp = rand::thread_rng().gen_range(6..=11);
+                    if let Some(owner) = server.player(owner_uuid) {
+                        if !owner.is_dead.load(Ordering::Acquire)
+                            && *owner.world.read() == world_name
+                        {
+                            let invisible = owner.invisible.load(Ordering::Relaxed);
+                            let can_gain_xp = {
+                                let st = owner.state.read();
+                                matches!(st.gamemode, GameMode::Survival | GameMode::Creative)
+                                    && (st.gamemode == GameMode::Creative
+                                        || !is_soft_spectator(
+                                            st.gamemode,
+                                            st.abilities,
+                                            invisible,
+                                        ))
+                            };
+                            if can_gain_xp {
+                                server.add_experience(owner_uuid, xp);
+                            }
+                        }
+                    }
+                }
+            }
+            ExpBottleStepOutcome::Moved {
+                world_name,
+                from,
+                to,
+                vx,
+                vy,
+                vz,
+            } => {
+                if from.chunk_pos() != to.chunk_pos() {
+                    if let Some(entry) = server.exp_bottles.get(&eid) {
                         let pkts = entry.value().spawn_packets();
                         drop(entry);
                         server.sync_world_entity_trackers_on_move(
@@ -27595,10 +29307,11 @@ mod tests {
         let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
         let world_name = inner.default_world_name.clone();
 
-        // 1. Multi-lobby world awareness (`bw_lobby`, `bedwars_lobby`, `duels_lobby`, `register_lobby_world`).
+        // 1. Multi-lobby world awareness (`bw_lobby`, `bedwars_lobby`, `duels_lobby`, `skywars_lobby`, `register_lobby_world`).
         assert!(inner.is_lobby_world("bw_lobby"));
         assert!(inner.is_lobby_world("bedwars_lobby"));
         assert!(inner.is_lobby_world("duels_lobby"));
+        assert!(inner.is_lobby_world("skywars_lobby"));
         assert!(!inner.is_lobby_world("custom_hub"));
         handle.register_lobby_world("custom_hub");
         assert!(inner.is_lobby_world("custom_hub"));
@@ -29175,6 +30888,858 @@ mod tests {
         assert!(
             inner.anticheat.has_pending_teleport(profile.uuid),
             "long-distance teleport_player must NOT clobber 20-tick pending_teleport grace down to 10 ticks"
+        );
+    }
+
+    #[tokio::test]
+    async fn world_chest_set_and_take_contents_roundtrip_and_live_viewer_sync() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+        let loc = Location::new(0.0, 4.0, 0.0, 0.0, 0.0, true);
+        let (viewer, mut rx) = insert_test_player(&inner, "SwLooter", loc, GameMode::Survival);
+        let chest_pos = BlockPos::new(10, 65, 10);
+
+        // 1. Short Vec<Slot> (< 27) with an empty ItemStack pads to 27 and strips empty entries.
+        let sword = ItemStack::new(276, 1, 0);
+        let snowballs = ItemStack::new(332, 16, 0);
+        let empty_item = ItemStack::new(1, 0, 0);
+        handle.set_world_chest_contents(
+            &world_name,
+            chest_pos,
+            vec![Some(sword.clone()), Some(empty_item), Some(snowballs.clone())],
+        );
+        {
+            let arc = inner
+                .world_chests
+                .get(&(world_name.clone(), chest_pos))
+                .expect("chest must be stored")
+                .value()
+                .clone();
+            let slots = arc.lock();
+            assert_eq!(slots.len(), CONTAINER_CHEST_SLOTS);
+            assert_eq!(slots[0], Some(sword.clone()));
+            assert_eq!(slots[1], None, "empty item must normalize to None");
+            assert_eq!(slots[2], Some(snowballs.clone()));
+            assert!(slots[3..].iter().all(|s| s.is_none()));
+        }
+
+        // 2. Oversized Vec<Slot> (> 27) truncates cleanly to 27 entries.
+        let mut oversized: Vec<Slot> = vec![None; 35];
+        let gapple = ItemStack::new(322, 2, 0);
+        let pearl = ItemStack::new(368, 1, 0);
+        oversized[0] = Some(gapple.clone());
+        oversized[26] = Some(pearl.clone());
+        oversized[30] = Some(ItemStack::new(264, 64, 0)); // past index 26 -> truncated
+        handle.set_world_chest_contents(&world_name, chest_pos, oversized);
+        {
+            let arc = inner
+                .world_chests
+                .get(&(world_name.clone(), chest_pos))
+                .unwrap()
+                .value()
+                .clone();
+            let slots = arc.lock();
+            assert_eq!(slots[0], Some(gapple.clone()));
+            assert_eq!(slots[26], Some(pearl.clone()));
+            assert!(slots[1..26].iter().all(|s| s.is_none()));
+        }
+
+        // 3. Live open viewer on WINDOW_ID_WORLD_CHEST receives real-time WindowItems on refill.
+        assert!(handle.open_world_chest(viewer.profile.uuid, &world_name, chest_pos));
+        while rx.try_recv().is_ok() {}
+        let refill_plate = ItemStack::new(311, 1, 0);
+        let mut refill_slots: Vec<Slot> = vec![None; 27];
+        refill_slots[4] = Some(refill_plate.clone());
+        refill_slots[13] = Some(pearl.clone());
+        handle.set_world_chest_contents(&world_name, chest_pos, refill_slots);
+
+        let mut saw_refill_window_items = false;
+        while let Ok(pkt) = rx.try_recv() {
+            if let PlayClientbound::WindowItems { window_id, slots } = pkt {
+                if window_id == WINDOW_ID_WORLD_CHEST
+                    && slots.len() == 27
+                    && slots[4] == Some(refill_plate.clone())
+                    && slots[13] == Some(pearl.clone())
+                {
+                    saw_refill_window_items = true;
+                }
+            }
+        }
+        assert!(
+            saw_refill_window_items,
+            "live viewer must receive immediate WindowItems on set_world_chest_contents refill"
+        );
+
+        // 4. take_world_chest_contents removes chest, closes open viewer, and returns only non-empty Some(item) slots.
+        let taken = handle.take_world_chest_contents(&world_name, chest_pos);
+        assert_eq!(taken, vec![Some(refill_plate), Some(pearl)]);
+        assert!(
+            !inner.world_chests.contains_key(&(world_name.clone(), chest_pos)),
+            "take_world_chest_contents must remove chest entry"
+        );
+        assert!(
+            viewer.open_container.lock().is_none(),
+            "take_world_chest_contents must clear live viewer's open_container"
+        );
+        let mut saw_close = false;
+        while let Ok(pkt) = rx.try_recv() {
+            if matches!(
+                pkt,
+                PlayClientbound::CloseWindow {
+                    window_id: WINDOW_ID_WORLD_CHEST
+                }
+            ) {
+                saw_close = true;
+            }
+        }
+        assert!(
+            saw_close,
+            "take_world_chest_contents must send CloseWindow(WINDOW_ID_WORLD_CHEST) to live viewer"
+        );
+
+        // Second take returns empty Vec cleanly.
+        assert!(handle.take_world_chest_contents(&world_name, chest_pos).is_empty());
+    }
+
+    #[tokio::test]
+    async fn throwables_hit_survival_player_with_zero_damage_knockback_and_skip_soft_spectator() {
+        use crate::entities::{ActiveThrowable, ThrowableKind};
+        use a05777mc_plugin::EventPriority;
+        use a05777mc_protocol::packets::play::clientbound::object_type;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        cfg.world.level_type = "flat".to_string();
+        cfg.world.pvp = true;
+        cfg.anticheat.enabled = true;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .unwrap();
+        let inner = Arc::clone(&server.inner);
+        let handle: Arc<dyn ServerHandle> = Arc::clone(&inner) as Arc<dyn ServerHandle>;
+        let world_name = inner.default_world_name.clone();
+
+        let (shooter, _rx_shooter) = insert_test_player(
+            &inner,
+            "SwShooter",
+            Location::new(0.5, 4.0, 4.5, -90.0, 0.0, true),
+            GameMode::Survival,
+        );
+        let (soft_spec, mut rx_spec) = insert_test_player(
+            &inner,
+            "SwSoftSpec",
+            Location::new(3.0, 4.0, 4.5, 0.0, 0.0, true),
+            GameMode::Adventure,
+        );
+        {
+            let mut st = soft_spec.state.write();
+            st.abilities.allow_flying = true;
+            st.abilities.flying = true;
+            st.abilities.invulnerable = false;
+        }
+        soft_spec.invisible.store(true, Ordering::Relaxed);
+
+        let (hidden_p, mut rx_hidden) = insert_test_player(
+            &inner,
+            "SwHidden",
+            Location::new(4.5, 4.0, 4.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        inner
+            .hidden_players
+            .insert((shooter.profile.uuid, hidden_p.profile.uuid));
+
+        let (victim, mut rx_victim) = insert_test_player(
+            &inner,
+            "SwVictim",
+            Location::new(6.5, 4.0, 4.5, 0.0, 0.0, true),
+            GameMode::Survival,
+        );
+        while rx_spec.try_recv().is_ok() {}
+        while rx_hidden.try_recv().is_ok() {}
+        while rx_victim.try_recv().is_ok() {}
+
+        type DamageRecord = (Uuid, Option<Uuid>, DamageCause, f32);
+        let recorded_events: Arc<Mutex<Vec<DamageRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel_damage = Arc::new(AtomicBool::new(false));
+        let rec_cb = Arc::clone(&recorded_events);
+        let cancel_cb = Arc::clone(&cancel_damage);
+        inner.events.register::<PlayerDamageEvent, _>(
+            "throwable_dmg_recorder",
+            EventPriority::Normal,
+            move |ev| {
+                rec_cb
+                    .lock()
+                    .push((ev.uuid, ev.attacker, ev.cause, ev.damage));
+                if cancel_cb.load(Ordering::Relaxed) {
+                    ev.cancelled = true;
+                }
+            },
+        );
+
+        // 1. Snowball starts inside shooter's AABB (ticks_lived = 0 < 3), passes straight through
+        //    shooter, soft-spectator (x=3.0), and hidden player (x=4.5), and hits live Survival victim (x=6.5)!
+        let snow_eid = inner.allocate_entity_id();
+        let snowball = ActiveThrowable {
+            entity_id: snow_eid,
+            kind: ThrowableKind::Snowball,
+            shooter_uuid: shooter.profile.uuid,
+            world_name: world_name.clone(),
+            x: 0.5,
+            y: 5.2,
+            z: 4.5,
+            vx: 1.5,
+            vy: 0.0,
+            vz: 0.0,
+            ticks_lived: 0,
+        };
+        let spawn_pkts = snowball.spawn_packets();
+        assert!(matches!(
+            spawn_pkts[0],
+            PlayClientbound::SpawnObject {
+                kind: object_type::SNOWBALL,
+                data: 0,
+                velocity: Some(_),
+                ..
+            }
+        ));
+        inner.throwables.insert(snow_eid, snowball);
+
+        for _ in 0..10 {
+            tick_throwables(&inner);
+            if !inner.throwables.contains_key(&snow_eid) {
+                break;
+            }
+        }
+        assert!(
+            !inner.throwables.contains_key(&snow_eid),
+            "snowball must despawn upon hitting live Survival victim"
+        );
+        assert_eq!(
+            *recorded_events.lock(),
+            vec![(
+                victim.profile.uuid,
+                Some(shooter.profile.uuid),
+                DamageCause::Projectile,
+                0.0
+            )],
+            "snowball must skip shooter (<3 ticks), soft spectator, and hidden player and fire 0.0 Projectile event on victim"
+        );
+        assert_eq!(
+            victim.state.read().health,
+            20.0,
+            "snowball hit must deal 0.0 damage (health unchanged)"
+        );
+        assert_eq!(soft_spec.state.read().health, 20.0);
+        assert_eq!(hidden_p.state.read().health, 20.0);
+
+        let mut saw_hurt_status = false;
+        let mut saw_knockback_vel = false;
+        while let Ok(pkt) = rx_victim.try_recv() {
+            match pkt {
+                PlayClientbound::EntityStatus { entity_id, status: 2 }
+                    if entity_id == victim.entity_id =>
+                {
+                    saw_hurt_status = true;
+                }
+                PlayClientbound::EntityVelocity {
+                    entity_id,
+                    velocity_x,
+                    velocity_y,
+                    velocity_z,
+                } if entity_id == victim.entity_id => {
+                    assert_eq!(velocity_x, velocity_to_proto(0.40));
+                    assert_eq!(velocity_y, velocity_to_proto(0.36));
+                    assert_eq!(velocity_z, 0);
+                    saw_knockback_vel = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_hurt_status, "victim must receive EntityStatus(2) hurt flash");
+        assert!(
+            saw_knockback_vel,
+            "victim must receive vanilla horizontal=0.40, vy=0.36 knockback via apply_velocity"
+        );
+
+        // Soft spectator and hidden player must NOT receive hurt flash or knockback.
+        while let Ok(pkt) = rx_spec.try_recv() {
+            assert!(
+                !matches!(
+                    pkt,
+                    PlayClientbound::EntityVelocity { entity_id, .. } if entity_id == soft_spec.entity_id
+                ),
+                "soft spectator must never receive throwable knockback"
+            );
+        }
+        while let Ok(pkt) = rx_hidden.try_recv() {
+            assert!(
+                !matches!(
+                    pkt,
+                    PlayClientbound::EntityVelocity { entity_id, .. } if entity_id == hidden_p.entity_id
+                ),
+                "hidden player must never receive throwable knockback"
+            );
+        }
+
+        // 2. Cancelled PlayerDamageEvent suppresses hurt flash and knockback on Egg hit.
+        victim.reset_hurt_frames();
+        recorded_events.lock().clear();
+        cancel_damage.store(true, Ordering::Relaxed);
+        while rx_victim.try_recv().is_ok() {}
+        let egg_eid = inner.allocate_entity_id();
+        let egg = ActiveThrowable {
+            entity_id: egg_eid,
+            kind: ThrowableKind::Egg,
+            shooter_uuid: shooter.profile.uuid,
+            world_name: world_name.clone(),
+            x: 5.5,
+            y: 5.0,
+            z: 4.5,
+            vx: 1.5,
+            vy: 0.0,
+            vz: 0.0,
+            ticks_lived: 3,
+        };
+        assert!(matches!(
+            egg.spawn_packets()[0],
+            PlayClientbound::SpawnObject {
+                kind: object_type::EGG,
+                data: 0,
+                velocity: Some(_),
+                ..
+            }
+        ));
+        inner.throwables.insert(egg_eid, egg);
+        tick_throwables(&inner);
+        assert!(!inner.throwables.contains_key(&egg_eid));
+        assert_eq!(recorded_events.lock().len(), 1);
+        while let Ok(pkt) = rx_victim.try_recv() {
+            assert!(
+                !matches!(
+                    pkt,
+                    PlayClientbound::EntityVelocity { entity_id, .. } if entity_id == victim.entity_id
+                ),
+                "cancelled PlayerDamageEvent must suppress knockback"
+            );
+            assert!(
+                !matches!(
+                    pkt,
+                    PlayClientbound::EntityStatus { entity_id, status: 2 } if entity_id == victim.entity_id
+                ),
+                "cancelled PlayerDamageEvent must suppress hurt flash"
+            );
+        }
+        cancel_damage.store(false, Ordering::Relaxed);
+
+        // 3. Solid block collision despawns projectile cleanly.
+        let wall_pos = BlockPos::new(12, 6, 4);
+        assert!(handle.set_block_in(&world_name, wall_pos, BlockState::new(1, 0)));
+        let block_eid = inner.allocate_entity_id();
+        inner.throwables.insert(
+            block_eid,
+            ActiveThrowable {
+                entity_id: block_eid,
+                kind: ThrowableKind::Snowball,
+                shooter_uuid: shooter.profile.uuid,
+                world_name: world_name.clone(),
+                x: 11.2,
+                y: 6.5,
+                z: 4.5,
+                vx: 1.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        tick_throwables(&inner);
+        assert!(
+            !inner.throwables.contains_key(&block_eid),
+            "throwable hitting a solid stone block must despawn cleanly"
+        );
+
+        // 4. unload_world cleans up throwables belonging to that unloaded world.
+        inner.worlds.register_world(
+            "sw_throwable_arena",
+            Arc::new(World::new(
+                "sw_throwable_arena",
+                Arc::new(EmptyGenerator::new()),
+                None,
+                a05777mc_types::Difficulty::Normal,
+                Dimension::Overworld,
+            )),
+        );
+        let arena_eid = inner.allocate_entity_id();
+        inner.throwables.insert(
+            arena_eid,
+            ActiveThrowable {
+                entity_id: arena_eid,
+                kind: ThrowableKind::Egg,
+                shooter_uuid: shooter.profile.uuid,
+                world_name: "sw_throwable_arena".to_string(),
+                x: 0.5,
+                y: 70.0,
+                z: 0.5,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 1.5,
+                ticks_lived: 0,
+            },
+        );
+        assert!(handle.unload_world("sw_throwable_arena"));
+        assert!(
+            !inner.throwables.contains_key(&arena_eid),
+            "unload_world must remove all throwables belonging to the unloaded world"
+        );
+    }
+
+    #[tokio::test]
+    async fn despawn_world_arrows_cleans_all_projectiles_and_crafting_grids_return_on_death_and_transfer() {
+        use crate::entities::ThrowableKind;
+
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = inner.clone();
+
+        for wname in ["proj_cleanup_arena", "proj_keep_arena"] {
+            inner.worlds.register_world(
+                wname,
+                Arc::new(World::new(
+                    wname,
+                    Arc::new(EmptyGenerator::new()),
+                    None,
+                    a05777mc_types::Difficulty::Normal,
+                    Dimension::Overworld,
+                )),
+            );
+        }
+
+        let loc = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+        let (viewer, mut rx_viewer) =
+            insert_test_player(&inner, "ProjViewer", loc, GameMode::Survival);
+        let (other_p, _rx_other) =
+            insert_test_player(&inner, "ProjOther", loc, GameMode::Survival);
+        assert!(inner.transfer_player_world_internal(
+            viewer.profile.uuid,
+            "proj_cleanup_arena",
+            loc,
+            false
+        ));
+        assert!(inner.transfer_player_world_internal(
+            other_p.profile.uuid,
+            "proj_keep_arena",
+            loc,
+            false
+        ));
+
+        // Spawn arrow, snowball, egg, splash potion, and fishing bobber in BOTH worlds.
+        let a1 = inner.allocate_entity_id();
+        let s1 = inner.allocate_entity_id();
+        let e1 = inner.allocate_entity_id();
+        let p1 = inner.allocate_entity_id();
+        let b1 = inner.allocate_entity_id();
+        let a2 = inner.allocate_entity_id();
+        let s2 = inner.allocate_entity_id();
+        let p2 = inner.allocate_entity_id();
+        let b2 = inner.allocate_entity_id();
+
+        inner.arrows.insert(
+            a1,
+            ArrowEntry {
+                entity_id: a1,
+                world: "proj_cleanup_arena".to_string(),
+                shooter_uuid: viewer.profile.uuid,
+                shooter_entity_id: viewer.entity_id,
+                location: Location::new(0.5, 66.0, 0.5, 0.0, 0.0, false),
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                is_crit: false,
+                power_level: 0,
+                punch_level: 0,
+                flame: false,
+                in_ground: false,
+                in_ground_block: None,
+                age_ticks: 0,
+                in_ground_ticks: 0,
+            },
+        );
+        inner.throwables.insert(
+            s1,
+            ActiveThrowable {
+                entity_id: s1,
+                kind: ThrowableKind::Snowball,
+                shooter_uuid: viewer.profile.uuid,
+                world_name: "proj_cleanup_arena".to_string(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        inner.throwables.insert(
+            e1,
+            ActiveThrowable {
+                entity_id: e1,
+                kind: ThrowableKind::Egg,
+                shooter_uuid: viewer.profile.uuid,
+                world_name: "proj_cleanup_arena".to_string(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        inner.splash_potions.insert(
+            p1,
+            ActiveSplashPotion {
+                entity_id: p1,
+                thrower_uuid: viewer.profile.uuid,
+                world_name: "proj_cleanup_arena".to_string(),
+                potion_damage: 16421,
+                custom_effects: Vec::new(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        inner.fishing_bobbers.insert(
+            viewer.profile.uuid,
+            ActiveFishingBobber {
+                entity_id: b1,
+                owner_uuid: viewer.profile.uuid,
+                owner_eid: viewer.entity_id,
+                world_name: "proj_cleanup_arena".to_string(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+                stuck_in_ground: false,
+            },
+        );
+        inner.fishing_bobber_owners.insert(b1, viewer.profile.uuid);
+
+        // Keep-world projectiles
+        inner.arrows.insert(
+            a2,
+            ArrowEntry {
+                entity_id: a2,
+                world: "proj_keep_arena".to_string(),
+                shooter_uuid: other_p.profile.uuid,
+                shooter_entity_id: other_p.entity_id,
+                location: Location::new(0.5, 66.0, 0.5, 0.0, 0.0, false),
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                is_crit: false,
+                power_level: 0,
+                punch_level: 0,
+                flame: false,
+                in_ground: false,
+                in_ground_block: None,
+                age_ticks: 0,
+                in_ground_ticks: 0,
+            },
+        );
+        inner.throwables.insert(
+            s2,
+            ActiveThrowable {
+                entity_id: s2,
+                kind: ThrowableKind::Snowball,
+                shooter_uuid: other_p.profile.uuid,
+                world_name: "proj_keep_arena".to_string(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        inner.splash_potions.insert(
+            p2,
+            ActiveSplashPotion {
+                entity_id: p2,
+                thrower_uuid: other_p.profile.uuid,
+                world_name: "proj_keep_arena".to_string(),
+                potion_damage: 16421,
+                custom_effects: Vec::new(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        inner.fishing_bobbers.insert(
+            other_p.profile.uuid,
+            ActiveFishingBobber {
+                entity_id: b2,
+                owner_uuid: other_p.profile.uuid,
+                owner_eid: other_p.entity_id,
+                world_name: "proj_keep_arena".to_string(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.5,
+                vy: 0.0,
+                vz: 0.0,
+                ticks_lived: 0,
+                stuck_in_ground: false,
+            },
+        );
+        inner.fishing_bobber_owners.insert(b2, other_p.profile.uuid);
+
+        // Ensure viewer tracks all 5 arena entities so broadcast_despawn_world_entities emits DestroyEntities.
+        {
+            let mut tracked = viewer.tracked_world_entities.lock();
+            for eid in [a1, s1, e1, p1, b1] {
+                tracked.insert(eid);
+            }
+        }
+        while rx_viewer.try_recv().is_ok() {}
+
+        handle.despawn_world_arrows("proj_cleanup_arena");
+
+        // All 5 cleanup-arena projectiles removed; all keep-arena projectiles untouched.
+        assert!(!inner.arrows.contains_key(&a1));
+        assert!(!inner.throwables.contains_key(&s1));
+        assert!(!inner.throwables.contains_key(&e1));
+        assert!(!inner.splash_potions.contains_key(&p1));
+        assert!(!inner.fishing_bobbers.contains_key(&viewer.profile.uuid));
+        assert!(!inner.fishing_bobber_owners.contains_key(&b1));
+
+        assert!(inner.arrows.contains_key(&a2));
+        assert!(inner.throwables.contains_key(&s2));
+        assert!(inner.splash_potions.contains_key(&p2));
+        assert!(inner.fishing_bobbers.contains_key(&other_p.profile.uuid));
+        assert!(inner.fishing_bobber_owners.contains_key(&b2));
+
+        let mut destroyed: Vec<EntityId> = Vec::new();
+        while let Ok(pkt) = rx_viewer.try_recv() {
+            if let PlayClientbound::DestroyEntities { entity_ids } = pkt {
+                destroyed.extend(entity_ids);
+            }
+        }
+        for eid in [a1, s1, e1, p1, b1] {
+            assert!(
+                destroyed.contains(&eid),
+                "despawn_world_arrows must broadcast DestroyEntities for {eid:?}, got {destroyed:?}"
+            );
+        }
+
+        // 2. Crafting grids (2×2 and 3×3) must return items on world transfer and keep_inventory death.
+        viewer
+            .state
+            .write()
+            .inventory
+            .set_slot(1, Some(ItemStack::new(264, 4, 0)));
+        inner.set_player_open_container(
+            &viewer,
+            Some(OpenContainer::CraftingTable {
+                window_id: WINDOW_ID_CRAFTING_TABLE,
+                pos: BlockPos::new(0, 64, 0),
+                world: "proj_cleanup_arena".to_string(),
+                grid: Box::new([
+                    Some(ItemStack::new(265, 3, 0)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
+            }),
+        );
+        assert!(inner.transfer_player_world_internal(
+            viewer.profile.uuid,
+            "proj_keep_arena",
+            loc,
+            false
+        ));
+        assert!(viewer.open_container.lock().is_none());
+        assert_eq!(viewer.state.read().inventory.get_slot(1), &None);
+        let diamonds: i32 = (9..45)
+            .filter_map(|i| viewer.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 264)
+            .map(|it| i32::from(it.count))
+            .sum();
+        let iron: i32 = (9..45)
+            .filter_map(|i| viewer.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 265)
+            .map(|it| i32::from(it.count))
+            .sum();
+        assert_eq!(diamonds, 4, "world transfer must return 2×2 crafting grid items");
+        assert_eq!(iron, 3, "world transfer must return 3×3 crafting table items");
+
+        // Death with keep_inventory = true returns 2×2 and 3×3 crafting items!
+        let vuuid = viewer.profile.uuid;
+        inner.events.register::<PlayerDeathEvent, _>(
+            "keep_inv_crafting_test",
+            a05777mc_plugin::EventPriority::Normal,
+            move |ev| {
+                if ev.uuid == vuuid {
+                    ev.keep_inventory = true;
+                }
+            },
+        );
+        viewer
+            .state
+            .write()
+            .inventory
+            .set_slot(2, Some(ItemStack::new(266, 2, 0)));
+        inner.damage_player_internal(viewer.profile.uuid, 40.0, None, DamageCause::Void, true);
+        assert_eq!(viewer.state.read().inventory.get_slot(2), &None);
+        let gold: i32 = (9..45)
+            .filter_map(|i| viewer.state.read().inventory.get_slot(i).clone())
+            .filter(|it| it.item_id == 266)
+            .map(|it| i32::from(it.count))
+            .sum();
+        assert_eq!(gold, 2, "keep_inventory death must return 2×2 crafting grid items");
+    }
+
+    #[tokio::test]
+    async fn server_handle_add_experience_thresholds_deduct_levels_and_unload_exp_bottles() {
+        let mut cfg = ServerConfig::default();
+        cfg.network.bind_address = "127.0.0.1:0".to_string();
+        cfg.plugins.enabled = false;
+        let server = ServerBuilder::new(cfg)
+            .without_disk_persistence()
+            .without_dynamic_plugins()
+            .build()
+            .expect("build server");
+        let inner = server.server_inner_for_test();
+        let handle: Arc<dyn ServerHandle> = inner.clone();
+
+        let loc = Location::new(0.5, 64.0, 0.5, 0.0, 0.0, true);
+        let (p, mut rx) = insert_test_player(&inner, "XpTester", loc, GameMode::Survival);
+        let u = p.profile.uuid;
+        while rx.try_recv().is_ok() {}
+
+        // Non-positive XP grants are ignored and emit no packets.
+        handle.add_experience(u, 0);
+        handle.add_experience(u, -10);
+        assert!(rx.try_recv().is_err());
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (0, 0));
+
+        // Tier 1 (< 16): 7 XP -> level 1 + random.levelup sound.
+        handle.add_experience(u, 3);
+        assert_eq!(p.state.read().xp_level, 0);
+        assert!((p.state.read().xp_bar - (3.0 / 7.0)).abs() < 1e-6);
+        let mut saw_levelup = false;
+        while let Ok(pkt) = rx.try_recv() {
+            if matches!(pkt, PlayClientbound::SoundEffect { ref sound_name, .. } if sound_name == "random.levelup") {
+                saw_levelup = true;
+            }
+        }
+        assert!(!saw_levelup, "partial progress must not play random.levelup");
+
+        handle.add_experience(u, 4);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (1, 7));
+        assert!((p.state.read().xp_bar - 0.0).abs() < 1e-6);
+        while let Ok(pkt) = rx.try_recv() {
+            if matches!(pkt, PlayClientbound::SoundEffect { ref sound_name, .. } if sound_name == "random.levelup") {
+                saw_levelup = true;
+            }
+        }
+        assert!(saw_levelup, "leveling up must play random.levelup");
+
+        // All three vanilla thresholds: 352 -> L16, +42 -> L17, +1001 -> L30, +112 -> L31, +121 -> L32.
+        handle.set_experience(u, 0.0, 0, 0);
+        handle.add_experience(u, 352);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (16, 352));
+        handle.add_experience(u, 42);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (17, 394));
+        handle.add_experience(u, 1001);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (30, 1395));
+        handle.add_experience(u, 112);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (31, 1507));
+        handle.add_experience(u, 121);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (32, 1628));
+        handle.add_experience(u, 65); // 0.5 through level 32 (cap 130)
+        assert!((p.state.read().xp_bar - 0.5).abs() < 1e-6);
+
+        // deduct_experience_levels preserves xp_bar and recomputes cumulative total_xp cleanly.
+        inner.deduct_experience_levels(u, 2); // 32 -> 30, bar = 0.5, cap(30) = 112 -> 1395 + 56 = 1451
+        assert_eq!(p.state.read().xp_level, 30);
+        assert!((p.state.read().xp_bar - 0.5).abs() < 1e-6);
+        assert_eq!(p.state.read().total_xp, 1451);
+
+        // Rounding stability on cap = 25 (level 9).
+        handle.set_experience(u, 0.0, 9, 135);
+        handle.add_experience(u, 1);
+        handle.add_experience(u, 24);
+        assert_eq!((p.state.read().xp_level, p.state.read().total_xp), (10, 160));
+        assert!((p.state.read().xp_bar - 0.0).abs() < 1e-6);
+
+        // unload_world cleans up exp_bottles belonging to that unloaded world.
+        inner.worlds.register_world(
+            "exp_unload_arena",
+            Arc::new(World::new(
+                "exp_unload_arena",
+                Arc::new(EmptyGenerator::new()),
+                None,
+                a05777mc_types::Difficulty::Normal,
+                Dimension::Overworld,
+            )),
+        );
+        let eid = inner.allocate_entity_id();
+        inner.exp_bottles.insert(
+            eid,
+            ActiveExpBottle {
+                entity_id: eid,
+                owner_uuid: u,
+                world_name: "exp_unload_arena".to_string(),
+                x: 0.5,
+                y: 66.0,
+                z: 0.5,
+                vx: 0.0,
+                vy: -0.1,
+                vz: 0.0,
+                ticks_lived: 0,
+            },
+        );
+        assert!(handle.unload_world("exp_unload_arena"));
+        assert!(
+            !inner.exp_bottles.contains_key(&eid),
+            "unload_world must clean up exp_bottles belonging to the unloaded world"
         );
     }
 }

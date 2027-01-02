@@ -105,6 +105,9 @@ fn prepare_full_env(arenas: &[(&str, &str)]) -> anyhow::Result<FullTestEnv> {
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
     }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").display().to_string();
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 
@@ -1325,13 +1328,13 @@ async fn placement_ladders_instant_break_tnt_chests_dedup_potions_and_lobby_e2e(
     // RemovePlayer within ~1.5s; `1.21.4` receives `listed == false` and NO RemovePlayer!)
     // -----------------------------------------------------------------------
     let active_npcs = lobby_rt.active_npcs();
-    assert_eq!(active_npcs.len(), 20, "expected 20 total 3-tier Lobby NPCs");
+    assert_eq!(active_npcs.len(), 27, "expected 27 total 4-tier Lobby NPCs");
     let npc_profile_names: HashSet<String> = active_npcs
         .iter()
         .filter(|n| n.world == "bw_lobby")
         .map(|n| format!("NPC_{}", n.entity_id.0))
         .collect();
-    assert_eq!(npc_profile_names.len(), 2, "expected 2 MainHub NPCs in bw_lobby");
+    assert_eq!(npc_profile_names.len(), 3, "expected 3 MainHub NPCs in bw_lobby");
 
     let mut c_legacy_npc =
         MockMcClient::connect_and_login_version(addr, ProtocolVersion::V1_8_9, "NpcTab189")

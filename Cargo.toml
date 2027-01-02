@@ -22,6 +22,7 @@ members = [
     "crates/a05777mc-moderation",
     "crates/a05777mc-social",
     "crates/a05777mc-replay",
+    "crates/a05777mc-skywars",
 ]
 
 [workspace.package]
@@ -85,3 +86,4 @@ a05777mc-duels = { path = "crates/a05777mc-duels" }
 a05777mc-moderation = { path = "crates/a05777mc-moderation" }
 a05777mc-social = { path = "crates/a05777mc-social" }
 a05777mc-replay = { path = "crates/a05777mc-replay" }
+a05777mc-skywars = { path = "crates/a05777mc-skywars" }

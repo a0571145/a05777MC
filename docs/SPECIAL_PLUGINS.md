@@ -2,7 +2,7 @@
 
 **English** | [简体中文](zh-CN/SPECIAL_PLUGINS.md)
 
-Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) (`Lobby`) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs) (`BedWars`), the workspace includes nine standalone default-enabled plugins (plus opt-in [`a05777mc-example-plugin`](../crates/a05777mc-example-plugin/src/lib.rs) `ExamplePlugin`, for 12 built-in plugins total). `a05777mc-server` registers them as built-in fallbacks by default, and all declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
+Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) (`Lobby`) and [`a05777mc-bedwars`](../crates/a05777mc-bedwars/src/lib.rs) (`BedWars`), the workspace includes ten standalone default-enabled plugins (plus opt-in [`a05777mc-example-plugin`](../crates/a05777mc-example-plugin/src/lib.rs) `ExamplePlugin`, for 13 built-in plugins total). `a05777mc-server` registers them as built-in fallbacks by default, and all declare `crate-type = ["rlib", "cdylib"]` with `declare_plugin!` so compiled `.so` / `.dylib` / `.dll` libraries placed in `plugins/` override the built-ins:
 
 1. [`a05777mc-bwaddons`](../crates/a05777mc-bwaddons/src/lib.rs) (`id = "a05777mc-bwaddons"`, `BedWarsAddons`) — Quick Deposit and Rush BedWars mode.
 2. [`a05777mc-killtitle`](../crates/a05777mc-killtitle/src/lib.rs) (`id = "a05777mc-killtitle"`, `KillTitle`) — Persistent 4-tier kill titles, chat prefixes, Tablist sorting, and promotion broadcasts.
@@ -10,9 +10,10 @@ Alongside [`a05777mc-lobby`](../crates/a05777mc-lobby/src/lib.rs) (`Lobby`) and 
 4. [`a05777mc-skins`](../crates/a05777mc-skins/src/lib.rs) (`id = "a05777mc-skins"`, `Skins`) — SkinsRestorer-style offline skin restoration and live `/skin` switching using pure-Rust TLS.
 5. [`a05777mc-auth`](../crates/a05777mc-auth/src/lib.rs) (`id = "a05777mc-auth"`, `Auth`) — AuthMe-style offline-mode account registration, PBKDF2-HMAC-SHA256 login, same-IP session resume, and pre-login lockdown.
 6. [`a05777mc-duels`](../crates/a05777mc-duels/src/lib.rs) (`id = "a05777mc-duels"`, `Duels`) — 7-mode `1v1`/`2v2` Duels (`Classic`, `NoDebuff`, `BuildUHC`, `Boxing`, `Bow`, `OP`, `Combo`) with Kit Layout Editor, queues, challenges, spectator teleporter, stats/leaderboards, and 5 scenic `48×48` arenas.
-7. [`a05777mc-social`](../crates/a05777mc-social/src/lib.rs) (`id = "a05777mc-social"`, `Social`) — Friends, private messaging, and Party system (`/f`, `/p`, `/pc`, `/msg`, `/r`, `/p warp`, `/p duel`, lobby auto-follow, BedWars party grouping, GUIs).
-8. [`a05777mc-replay`](../crates/a05777mc-replay/src/lib.rs) (`id = "a05777mc-replay"`, `Replay`) — 20 Hz delta `.rplay.gz` match recording and live read-only NPC playback for Duels & BedWars with rewind/speed hotbar, browser GUI, and report auto-locking.
-9. [`a05777mc-moderation`](../crates/a05777mc-moderation/src/lib.rs) (`id = "a05777mc-moderation"`, `Moderation`) — Staff moderation and player reports (`/mute`, `/tempban`, `/history`, unified `/unban` sync, `/report` GUI with auto replay lock, `/reports`).
+7. [`a05777mc-skywars`](../crates/a05777mc-skywars/src/lib.rs) (`id = "a05777mc-skywars"`, `SkyWars`) — Solo SkyWars (`SoloNormal` & `SoloInsane`, 2–12 players) across 4 original 12-island maps with 8 classic free Kits, 6 progression-unlocked Perks, `3×4×3` glass cages, tiered island & Mid chests with Refills/Doom, ore auto-smelt, soft spectator mode, and Replay `S-` integration.
+8. [`a05777mc-social`](../crates/a05777mc-social/src/lib.rs) (`id = "a05777mc-social"`, `Social`) — Friends, private messaging, and Party system (`/f`, `/p`, `/pc`, `/msg`, `/r`, `/p warp`, `/p duel`, lobby auto-follow, BedWars party grouping, `InSkyWars` activity tracking, GUIs).
+9. [`a05777mc-replay`](../crates/a05777mc-replay/src/lib.rs) (`id = "a05777mc-replay"`, `Replay`) — 20 Hz delta `.rplay.gz` match recording (async background storage) and live read-only NPC playback for Duels, BedWars & SkyWars (`S-`) with rewind/speed hotbar, browser GUI, and report auto-locking.
+10. [`a05777mc-moderation`](../crates/a05777mc-moderation/src/lib.rs) (`id = "a05777mc-moderation"`, `Moderation`) — Staff moderation and player reports (`/mute`, `/tempban`, `/history`, unified `/unban` sync, `/report` GUI with auto replay lock, `/reports`).
 
 > **Why `a05777mc-bwaddons` omits QQ bot notifications**: Unlike traditional Java `bwaddons` ports, this crate keeps only in-match mechanics and intentionally drops QQ group webhooks. Keeping external IM protocols and blocking HTTP callbacks out of the game server avoids stall risks; run an external log consumer if you want group notifications.
 
@@ -129,7 +130,7 @@ Implemented in [crates/a05777mc-auth/src/lib.rs](../crates/a05777mc-auth/src/lib
 
 - `a05777mc-owner-announcer` defers owner join banners until `PlayerAuthSuccessEvent` fires (preventing offline username spoofing).
 - `a05777mc-skins` defers live skin refresh for locked players until `PlayerAuthSuccessEvent`.
-- `a05777mc-lobby`, `a05777mc-bedwars`, and `a05777mc-bwaddons` check `AuthApi::is_locked` before running lobby/arena actions.
+- `a05777mc-lobby`, `a05777mc-bedwars`, `a05777mc-duels`, `a05777mc-skywars`, and `a05777mc-bwaddons` check `AuthApi::is_locked` before running lobby/arena actions; `a05777mc-auth` also blocks `/logout` and supports admin eviction while a player is inside an active SkyWars match.
 
 ### 5.4 Auth Commands
 
@@ -156,15 +157,26 @@ Implemented in [crates/a05777mc-duels/src/lib.rs](../crates/a05777mc-duels/src/l
   - **Combo**: Rapid hit invulnerability frames (i-frames), Enchanted Golden Apples, and armor durability tracking.
 - **5 Scenic Arenas & Pool**: Runs across 5 procedurally generated `48×48` arenas (`colosseum`, `courtyard`, `temple`, `oasis`, `glacier`) with pooled concurrent instances, instant block rollback, and automatic idle cleanup.
 - **Kit Layout Editor, Queue UX & Spectator Teleporter**: Customize per-mode hotbar layouts via `/duel kit` (or the `duels_kit_editor` NPC in `duels_lobby`). Queued players receive a slot-8 Red Bed cancel item, clickable chat cancel button, live ActionBar queue timer, NPC/GUI toggle-cancel, and `/duel cancel|exit|unqueue` (plus `/duel leave`). Spectators get an interactive spectator teleporter.
-- **Cross-Plugin Integration**: Registers `DuelsApi`, integrates with `duels_lobby` (7 mode NPCs + Kit Editor + Replays), supports party duels via `/p duel <mode>`, records matches via `ReplayApi`, and isolates unauthenticated or active BedWars players via `AuthApi` and `BedwarsApi`.
+- **Cross-Plugin Integration**: Registers `DuelsApi`, integrates with `duels_lobby` (7 mode NPCs + Kit Editor + Replays), supports party duels via `/p duel <mode>`, records matches via `ReplayApi`, enforces arena workstation guards, and isolates unauthenticated, active BedWars, or active SkyWars players via `AuthApi`, `BedwarsApi`, and `SkywarsApi`.
 - **`/duel` Command** (aliases `/duels`, `/1v1`): Run `/duel` with no arguments to open the selector menu, or use `queue <classic|nodebuff|builduhc|boxing|bow|op|combo> [1v1|2v2]`, `kit [mode]`, `leave` / `cancel` / `exit` / `unqueue`, `<player> [mode]`, `accept [player]`, `decline [player]`, `spectate <player>`, `stats [player]`, `top [mode]`, and `help`.
 
-## 7. Friends & Party (`a05777mc-social`)
+## 7. Solo SkyWars (`a05777mc-skywars`)
+
+Implemented in [crates/a05777mc-skywars/src/lib.rs](../crates/a05777mc-skywars/src/lib.rs). Reads [config/skywars.toml](../config/skywars.toml) (or [config/skywars.en.toml](../config/skywars.en.toml) in English mode) and persists player stats, kit selections, and perk toggles asynchronously to `data/skywars.json`. Exposes `SkywarsApi` in `ServiceRegistry`.
+
+- **Two Solo Modes & 4 Original 12-Island Arenas**: Supports `SoloNormal` and `SoloInsane` (`2–12` players) across 4 pooled procedural arenas (`aether`, `frostpeak`, `sakura`, `oasis`, 32 chunks each, 12 spawn islands + 4 semi-mids + mid island with Enchanting Table & Anvil, 42 chests total). Players wait in `3×4×3` glass cages above their islands with a 10s standard countdown and 5s fast countdown at 8+ players.
+- **8 Classic Free Kits**: Every player can pick from `Default`, `Knight`, `Armorer`, `Scout`, `Ecologist`, `Archer`, `Pyro`, and `Farmer` via `/sw kit` or the Kit Selector GUI (`window_id = 91`).
+- **6 Classic Perks**: Unlocked progressively by completed SkyWars match count (`Nourishment` at `3`, `ArrowRecovery` at `5`, `Juggernaut` at `10`, `BlazingArrows` at `20`, `EnderMastery` at `30`, `Bulldozer` at `50`; thresholds configurable under `[perk_unlock_games]`). Unlocked perks default OFF and are toggled manually via `/sw perks` or the Perk Manager GUI (`window_id = 92`).
+- **Chests, Refills, Ores & Multi-Version Workstations**: Populates 36 tiered island chests (3 per island) and 6 Mid chests with Bottles o' Enchanting (`384`) and Lapis Lazuli (`351:4`), running Refill 1 (`180s`), Refill 2 (`300s`), and Doom (`420s`). Breaking chests drops their remaining contents. Includes pickaxe-tiered ore auto-smelt + XP grants, Ender Pearls, auto-primed TNT, throwable Snowballs & Eggs with void-kill credit and anticheat knockback sync, hotbar right-click armor equip/swap, and native `1.8.9–26.4.1` 2×2/3×3 Crafting Table (`52`), Enchanting Table (`53`), and Anvil (`54`) workstations.
+- **Soft Spectator Mode & Cross-Plugin Integration**: Eliminated players enter soft spectator mode with Teleporter Compass (slot `36`, GUI `window_id = 93`), Play Again Paper (slot `43`), and Leave Bed (slot `44`). Integrates with `skywars_lobby`, records replays via `ReplayApi` (`S-` prefix), reports `InSkyWars` activity to `a05777mc-social`, blocks `/logout` in `a05777mc-auth`, and enforces mutual exclusion with `BedWars` and `Duels`.
+- **`/sw` Command** (alias `/skywars`): Run `/sw` with no arguments to open the Mode Selector GUI (`window_id = 90`), or use `join`/`play [normal|insane]`, `leave`, `kit [name]`, `perks [toggle <perk>]`, `spectate <player>`, `stats [player]`, `top`, and (with `a05777mc.skywars.admin`) `forcestart` / `forcestop`.
+
+## 8. Friends & Party (`a05777mc-social`)
 
 Implemented in [crates/a05777mc-social/src/lib.rs](../crates/a05777mc-social/src/lib.rs). Reads [config/social.toml](../config/social.toml) (or [config/social.en.toml](../config/social.en.toml) in English mode) and persists mutual friends lists to `data/social.json`. Exposes `SocialApi` in `ServiceRegistry`.
 
 - **Friends & Direct Messaging**: Mutual friend requests with expiry timers, online/offline join/quit notifications, paginated list, interactive Friends GUI (`/f` / `/f gui`), and mute-aware `/msg` (`/tell`, `/w`, `/whisper`) + `/r` (`/reply`) private messaging.
-- **Parties & Cross-Plugin Grouping**: Party invitations, leader promotion, `/pc` party chat, interactive Party GUI (`/p` / `/p gui`), `/p warp`, `/p duel <mode>` private party duels, automatic lobby follow (`party_auto_follow_lobby`) when the leader switches lobbies, and BedWars party warp & same-team grouping.
+- **Parties & Cross-Plugin Grouping**: Party invitations, leader promotion, `/pc` party chat, interactive Party GUI (`/p` / `/p gui`), `/p warp`, `/p duel <mode>` private party duels, automatic lobby follow (`party_auto_follow_lobby`) when the leader switches lobbies, BedWars party warp & same-team grouping, and `InSkyWars` activity display & busy guards.
 
 | Command | Aliases | Permission | Description |
 | :--- | :--- | :--- | :--- |
@@ -174,15 +186,15 @@ Implemented in [crates/a05777mc-social/src/lib.rs](../crates/a05777mc-social/src
 | `/msg <player> <message>` | `tell`, `w`, `whisper` | none | Send a private message (enforces `ModerationApi` mutes). |
 | `/r <message>` | `reply` | none | Reply to the last private message sender/recipient. |
 
-## 8. Match Replay (`a05777mc-replay`)
+## 9. Match Replay (`a05777mc-replay`)
 
-Implemented in [crates/a05777mc-replay/src/lib.rs](../crates/a05777mc-replay/src/lib.rs). Reads [config/replay.toml](../config/replay.toml) (or [config/replay.en.toml](../config/replay.en.toml) in English mode) and stores compressed 20 Hz delta recordings (`.rplay.gz`) and index metadata under `data/replays/`. Exposes `ReplayApi` in `ServiceRegistry`.
+Implemented in [crates/a05777mc-replay/src/lib.rs](../crates/a05777mc-replay/src/lib.rs). Reads [config/replay.toml](../config/replay.toml) (or [config/replay.en.toml](../config/replay.en.toml) in English mode) and stores compressed 20 Hz delta recordings (`.rplay.gz`) and index metadata asynchronously in the background under `data/replays/`. Exposes `ReplayApi` in `ServiceRegistry`.
 
-- **Automatic Recording**: Records Duels and BedWars matches at 20 Hz with position/rotation delta compression, combat/equipment updates, and block edits, pruning unlocked replays by count (`max_unlocked_replays`) and age (`max_age_days`) while preserving locked replays permanently.
+- **Automatic Recording**: Records Duels, BedWars, and SkyWars (`ReplayMatchKind::SkyWars`, `S-` IDs) matches at 20 Hz with position/rotation delta compression, combat/equipment updates, and block edits, pruning unlocked replays by count (`max_unlocked_replays`) and age (`max_age_days`) while preserving locked replays permanently.
 - **Live Read-Only NPC Playback**: Reconstructs matches in an isolated read-only world with animated player NPCs and floating nametags. Viewers control playback via an interactive hotbar: Teleport compass (slot `36`), `-10s` Rewind with block rollback (slot `38`), Slower speed (slot `39`), Pause/Resume (slot `40`), Faster speed (slot `41`, `0.25x`–`4x`), `+10s` Fast-Forward (slot `42`), and Exit bed (slot `44`), paired with a live ActionBar progress bar.
-- **Browser GUI & Report Auto-Lock**: Browse recent replays via `/replay` (aliases `/replays`, `/rp`) or the `duels_replays` NPC. When a player files a `/report`, `a05777mc-moderation` calls `ReplayApi::lock_replay` so staff can review the match via `/reports watch <id>` or `/replay watch <id>` (`a05777mc.replay.staff` / `a05777mc.replay.admin`).
+- **Browser GUI & Report Auto-Lock**: Browse recent replays via `/replay` (aliases `/replays`, `/rp`), the `duels_replays` NPC, or the `sw_replays` NPC. When a player files a `/report`, `a05777mc-moderation` calls `ReplayApi::lock_replay` so staff can review the match via `/reports watch <id>` or `/replay watch <id>` (`a05777mc.replay.staff` / `a05777mc.replay.admin`).
 
-## 9. Staff Moderation & Player Reports (`a05777mc-moderation`)
+## 10. Staff Moderation & Player Reports (`a05777mc-moderation`)
 
 Implemented in [crates/a05777mc-moderation/src/lib.rs](../crates/a05777mc-moderation/src/lib.rs). Reads [config/moderation.toml](../config/moderation.toml) (or [config/moderation.en.toml](../config/moderation.en.toml) in English mode) and persists mutes, tempbans, punishment history, and reports to `data/moderation.json`. Exposes `ModerationApi` in `ServiceRegistry`.
 
@@ -201,16 +213,16 @@ Implemented in [crates/a05777mc-moderation/src/lib.rs](../crates/a05777mc-modera
 | `/report <player> [reason...]` | — | none | Open the Report GUI or submit a report directly (auto-locks match replay). |
 | `/reports [open\|all\|claim <id>\|close <id> [note]\|watch <id>]` | — | `a05777mc.moderation.staff` | Inspect, claim, close, or watch replays attached to player reports. |
 
-## 10. CLI Flags and Standalone Dynamic Libraries
+## 11. CLI Flags and Standalone Dynamic Libraries
 
-All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`, `--no-duels`, `--no-social`, `--no-replay`, `--no-moderation`) and config/data path flags (`--auth-config`, `--duels-config`, `--social-config`, `--replay-config`, `--moderation-config`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
+All CLI disable flags (`--no-bwaddons`, `--no-killtitle`, `--no-owner-announcer`, `--no-skins`, `--no-auth`, `--no-duels`, `--no-skywars`, `--no-social`, `--no-replay`, `--no-moderation`) and config/data path flags (`--auth-config`, `--duels-config`, `--skywars-config`, `--skywars-data`, `--social-config`, `--replay-config`, `--moderation-config`, etc.) are listed in [CONFIGURATION.md](./CONFIGURATION.md#3-cli-flags).
 
-To build these nine standalone plugins as shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
+To build these ten standalone plugins as shared libraries (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) and override the built-in fallbacks:
 
 ```bash
-cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels -p a05777mc-social -p a05777mc-replay -p a05777mc-moderation
+cargo build --release --lib -p a05777mc-bwaddons -p a05777mc-killtitle -p a05777mc-owner-announcer -p a05777mc-skins -p a05777mc-auth -p a05777mc-duels -p a05777mc-skywars -p a05777mc-social -p a05777mc-replay -p a05777mc-moderation
 mkdir -p plugins
-cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels,social,replay,moderation}.so plugins/
+cp target/release/liba05777mc_{bwaddons,killtitle,owner_announcer,skins,auth,duels,skywars,social,replay,moderation}.so plugins/
 ```
 
 Shared libraries use the same default relative paths (`config/*.toml`, `data/*.json`, `data/replays`) and must be built with the exact same `rustc` toolchain, build profile, and SDK as `a05777mc-server`. See [PLUGIN_DEVELOPMENT.md](./PLUGIN_DEVELOPMENT.md#8-dynamic-plugin-abi-safety).

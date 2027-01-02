@@ -1,9 +1,19 @@
 //! Real asset & TOML configuration integrity verification tests for a05777MC's BedWars
 //! main lobby and ALL 70+ configured Hypixel & custom arenas.
 
-use a05777mc_types::{BlockPos, Difficulty, Dimension};
+use a05777mc_types::{BlockPos, ChunkPos, Difficulty, Dimension};
+use a05777mc_world::anvil::AnvilStorage;
 use a05777mc_world::block;
 use a05777mc_world::map_builder::inspect_world_stats;
+use a05777mc_world::original_maps::primitives::{is_full_standable_solid, MapCanvas};
+use a05777mc_world::skywars_lobby_builder::{
+    find_unguarded_interior_1x1_void_holes, SKYWARS_LOBBY_DECK_Y, SKYWARS_LOBBY_NPC_SPOTS,
+    SKYWARS_LOBBY_SPAWN,
+};
+use a05777mc_world::skywars_maps::{
+    skywars_map_metadata, SKYWARS_ISLAND_DECK_Y, SKYWARS_MAP_IDS, SKYWARS_TOTAL_ISLAND_CHESTS,
+    SKYWARS_TOTAL_MID_CHESTS,
+};
 use a05777mc_world::{EmptyGenerator, World, WorldManager};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -79,6 +89,7 @@ struct LobbyConfig {
     npcs: Vec<LobbyNpcCfg>,
     bedwars_lobby: Option<SubLobbyConfig>,
     duels_lobby: Option<SubLobbyConfig>,
+    skywars_lobby: Option<SubLobbyConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +182,9 @@ fn assert_no_forbidden_player_text(context: &str, text: &str) {
 fn verify_bw_lobby_world_and_config() {
     let root = repo_root();
 
-    let expected_main_ids: HashSet<&str> = ["goto_bedwars", "goto_duels"].into_iter().collect();
+    let expected_main_ids: HashSet<&str> = ["goto_bedwars", "goto_duels", "goto_skywars"]
+        .into_iter()
+        .collect();
     let expected_bw_ids: HashSet<&str> = [
         "bw_solo",
         "bw_doubles",
@@ -198,13 +211,24 @@ fn verify_bw_lobby_world_and_config() {
     ]
     .into_iter()
     .collect();
+    let expected_skywars_ids: HashSet<&str> = [
+        "sw_normal",
+        "sw_insane",
+        "sw_kits",
+        "sw_perks",
+        "sw_replays",
+        "goto_main",
+    ]
+    .into_iter()
+    .collect();
 
-    // Load all 3 real on-disk lobby .mca maps once and verify chunk/block richness.
+    // Load all 4 real on-disk lobby .mca maps once and verify chunk/block richness.
     let mut loaded_worlds: HashMap<&str, Arc<World>> = HashMap::new();
     for (world_name, rel_dir) in [
         ("bw_lobby", "maps/bw_lobby"),
         ("bedwars_lobby", "maps/bedwars_lobby"),
         ("duels_lobby", "maps/duels_lobby"),
+        ("skywars_lobby", "maps/skywars_lobby"),
     ] {
         let world_path = root.join(rel_dir);
         let (chunk_count, unique_ids) = inspect_world_stats(&world_path)
@@ -233,25 +257,27 @@ fn verify_bw_lobby_world_and_config() {
         loaded_worlds.insert(world_name, world);
     }
 
-    for (rel_path, exp_main_title, exp_bw_title, exp_duels_title) in [
+    for (rel_path, exp_main_title, exp_bw_title, exp_duels_title, exp_sw_title) in [
         (
             "config/lobby.toml",
             "§6§l主大厅",
             "§e§l起床战争大厅",
             "§c§l决斗竞技大厅",
+            "§b§l空岛战争大厅",
         ),
         (
             "config/lobby.en.toml",
             "§6§lMain Lobby",
             "§e§lBedWars Lobby",
             "§c§lDuels Lobby",
+            "§b§lSkyWars Lobby",
         ),
     ] {
         let cfg_str = fs::read_to_string(root.join(rel_path)).unwrap();
         let cfg: LobbyConfig = toml::from_str(&cfg_str)
             .unwrap_or_else(|e| panic!("failed to parse {rel_path}: {e}"));
 
-        // 1. Main Lobby (`bw_lobby`, 2 Gateway NPCs)
+        // 1. Main Lobby (`bw_lobby`, 3 Gateway NPCs)
         assert_eq!(cfg.world_name, "bw_lobby", "{rel_path} main world_name");
         assert_eq!(cfg.world_dir, "maps/bw_lobby", "{rel_path} main world_dir");
         assert_eq!(
@@ -264,8 +290,8 @@ fn verify_bw_lobby_world_and_config() {
         assert!(cfg.void_y < cfg.spawn.y);
         assert_eq!(
             cfg.npcs.len(),
-            2,
-            "{rel_path} Main Lobby must define exactly 2 gateway NPCs"
+            3,
+            "{rel_path} Main Lobby must define exactly 3 gateway NPCs"
         );
 
         let main_world = loaded_worlds.get("bw_lobby").unwrap();
@@ -391,6 +417,51 @@ fn verify_bw_lobby_world_and_config() {
             );
         }
         assert_eq!(seen_duels, expected_duels_ids, "{rel_path} Duels NPC IDs");
+
+        // 4. SkyWars Exclusive Lobby (`skywars_lobby`, 6 NPCs)
+        let sw = cfg
+            .skywars_lobby
+            .as_ref()
+            .unwrap_or_else(|| panic!("{rel_path} missing [skywars_lobby] section"));
+        assert!(sw.enabled, "{rel_path} skywars_lobby must be enabled");
+        assert_eq!(sw.world_name, "skywars_lobby");
+        assert_eq!(sw.world_dir, "maps/skywars_lobby");
+        assert_eq!(sw.scoreboard_title, exp_sw_title);
+        assert_no_forbidden_player_text(&format!("{rel_path} sw title"), &sw.scoreboard_title);
+        assert!(sw.void_y < sw.spawn.y);
+        assert_eq!(
+            sw.npcs.len(),
+            6,
+            "{rel_path} SkyWars Lobby must define exactly 6 NPCs"
+        );
+
+        let sw_world = loaded_worlds.get("skywars_lobby").unwrap();
+        assert_standable(
+            sw_world,
+            &format!("{rel_path} skywars_lobby spawn"),
+            sw.spawn.x,
+            sw.spawn.y,
+            sw.spawn.z,
+        );
+        let mut seen_sw = HashSet::new();
+        for npc in &sw.npcs {
+            assert!(!npc.name.is_empty());
+            assert!(!npc.hologram_lines.is_empty());
+            assert!(!npc.action.is_empty());
+            assert_no_forbidden_player_text(&format!("{rel_path} sw {}", npc.id), &npc.name);
+            for line in &npc.hologram_lines {
+                assert_no_forbidden_player_text(&format!("{rel_path} sw {} holo", npc.id), line);
+            }
+            seen_sw.insert(npc.id.as_str());
+            assert_standable(
+                sw_world,
+                &format!("{rel_path} skywars_lobby NPC {}", npc.id),
+                npc.x,
+                npc.y,
+                npc.z,
+            );
+        }
+        assert_eq!(seen_sw, expected_skywars_ids, "{rel_path} SkyWars NPC IDs");
     }
 }
 
@@ -755,5 +826,392 @@ fn verify_special_plugin_configs_integrity() {
             .get(key)
             .unwrap_or_else(|| panic!("missing owner announcer entry '{key}'"));
         assert!(!lines.is_empty());
+    }
+}
+
+/// Loads all non-air blocks from an on-disk Anvil `.mca` directory into a [`MapCanvas`] for
+/// exhaustive whole-world void-hole, block-ID, and chest audits.
+fn load_anvil_dir_into_canvas(world_dir: &std::path::Path) -> (usize, MapCanvas) {
+    let storage = AnvilStorage::new(world_dir);
+    let chunk_positions = storage
+        .list_existing_chunks()
+        .unwrap_or_else(|e| panic!("list_existing_chunks failed for {world_dir:?}: {e}"));
+    let mut canvas = MapCanvas::new(1);
+    for cpos in &chunk_positions {
+        let chunk = storage
+            .load_chunk(*cpos)
+            .unwrap_or_else(|e| panic!("load_chunk({cpos:?}) failed: {e}"))
+            .unwrap_or_else(|| panic!("expected chunk {cpos:?} on disk"));
+        for (sy, maybe_sec) in chunk.sections.iter().enumerate() {
+            let Some(sec) = maybe_sec else { continue };
+            for ly in 0..16usize {
+                let wy = (sy * 16 + ly) as i32;
+                for lz in 0..16usize {
+                    let wz = cpos.z * 16 + lz as i32;
+                    for lx in 0..16usize {
+                        let raw = sec.blocks[(ly << 8) | (lz << 4) | lx];
+                        if raw != 0 {
+                            let wx = cpos.x * 16 + lx as i32;
+                            canvas.set(wx, wy, wz, a05777mc_types::BlockState(raw));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (chunk_positions.len(), canvas)
+}
+
+#[test]
+fn verify_skywars_lobby_on_disk_assets() {
+    let root = repo_root();
+    let world_dir = root.join("maps/skywars_lobby");
+    assert!(
+        world_dir.join("region").is_dir(),
+        "missing generated maps/skywars_lobby/region directory"
+    );
+
+    const EXPECTED_SKYWARS_LOBBY_CHUNKS: usize = 34;
+
+    let (chunk_count, unique_ids) = inspect_world_stats(&world_dir)
+        .unwrap_or_else(|e| panic!("inspect_world_stats failed for maps/skywars_lobby: {e}"));
+    assert_eq!(
+        chunk_count, EXPECTED_SKYWARS_LOBBY_CHUNKS,
+        "maps/skywars_lobby exact expected chunk count mismatch"
+    );
+    assert!(
+        unique_ids.len() >= 50,
+        "maps/skywars_lobby block variety too low: {}",
+        unique_ids.len()
+    );
+    for &id in &unique_ids {
+        assert!(
+            id <= 197 && block::block_name(id).is_some(),
+            "maps/skywars_lobby contains unmapped non-1.8.9 block id={id}"
+        );
+    }
+
+    let ro_world = World::new_readonly(
+        "disk_skywars_lobby",
+        Arc::new(EmptyGenerator::new()),
+        Some(AnvilStorage::new(&world_dir)),
+        Difficulty::Peaceful,
+        Dimension::Overworld,
+    );
+    let prewarmed = ro_world.prewarm_existing_chunks().unwrap();
+    assert_eq!(prewarmed, EXPECTED_SKYWARS_LOBBY_CHUNKS);
+
+    // Verify spawn + all 6 SkyWars Lobby NPCs stand cleanly on solid blocks with >= 4 open air above.
+    let (sx, sy, sz, _, _) = SKYWARS_LOBBY_SPAWN;
+    assert_standable(&ro_world, "skywars_lobby spawn", sx, sy, sz);
+    for dy in 0..4 {
+        let pos = BlockPos::new(sx.floor() as i32, sy.floor() as i32 + dy, sz.floor() as i32);
+        assert!(
+            ro_world.get_block(pos).is_air(),
+            "skywars_lobby spawn headroom obstructed at {pos:?}"
+        );
+    }
+    for &(npc_id, nx, ny, nz, _) in SKYWARS_LOBBY_NPC_SPOTS {
+        assert_standable(&ro_world, &format!("skywars_lobby NPC {npc_id}"), nx, ny, nz);
+        for dy in 0..4 {
+            let pos = BlockPos::new(nx.floor() as i32, ny.floor() as i32 + dy, nz.floor() as i32);
+            assert!(
+                ro_world.get_block(pos).is_air(),
+                "skywars_lobby NPC {npc_id} headroom obstructed at {pos:?}"
+            );
+        }
+    }
+
+    // Load exact on-disk blocks for whole-world chest, leaf, architecture, and void-hole checks.
+    let (loaded_chunks, canvas) = load_anvil_dir_into_canvas(&world_dir);
+    assert_eq!(loaded_chunks, EXPECTED_SKYWARS_LOBBY_CHUNKS);
+
+    let mut chest_count = 0usize;
+    for (&pos, &st) in &canvas.blocks {
+        let id = st.block_id();
+        let meta = st.metadata();
+        assert!(id <= 197 && meta <= 15);
+        if matches!(id, block::LEAVES | block::LEAVES2) {
+            assert_ne!(
+                meta & 4,
+                0,
+                "maps/skywars_lobby decayable leaf at {pos:?} (meta={meta})"
+            );
+        }
+        if id == block::CHEST {
+            chest_count += 1;
+            assert!(
+                (2..=5).contains(&meta),
+                "maps/skywars_lobby chest invalid facing meta={meta} at {pos:?}"
+            );
+            assert!(
+                is_full_standable_solid(canvas.get(pos.x, pos.y - 1, pos.z).block_id()),
+                "maps/skywars_lobby chest missing solid floor at {pos:?}"
+            );
+            assert!(
+                canvas.get(pos.x, pos.y + 1, pos.z).is_air(),
+                "maps/skywars_lobby chest obstructed above at {pos:?}"
+            );
+        }
+    }
+    assert!(
+        chest_count >= 7,
+        "maps/skywars_lobby expected >= 7 Relic/Islet chests (54), found {chest_count}"
+    );
+
+    // Confirm Spawn Gazebo dome symmetry, Observatory dome seating & North Arch springers on disk.
+    assert!(!ro_world.get_block(BlockPos::new(0, 73, 16)).is_air());
+    assert!(!ro_world.get_block(BlockPos::new(0, 74, 17)).is_air());
+    assert!(!ro_world.get_block(BlockPos::new(-21, 72, 5)).is_air());
+    assert!(!ro_world.get_block(BlockPos::new(-8, 82, -15)).is_air());
+    assert!(!ro_world.get_block(BlockPos::new(8, 82, -15)).is_air());
+
+    // Zero unguarded interior 1×1 void holes on disk!
+    let void_holes = find_unguarded_interior_1x1_void_holes(&canvas);
+    assert!(
+        void_holes.is_empty(),
+        "maps/skywars_lobby on-disk unguarded 1×1 void holes: {void_holes:?}"
+    );
+
+    // Zero dark walkable plaza tiles on disk!
+    for x in -24i32..=24 {
+        for z in -24i32..=23 {
+            let floor = ro_world
+                .get_block(BlockPos::new(x, SKYWARS_LOBBY_DECK_Y, z))
+                .block_id();
+            let above = ro_world.get_block(BlockPos::new(x, SKYWARS_LOBBY_DECK_Y + 1, z));
+            if is_full_standable_solid(floor) && above.is_air() {
+                let (sky, blk) =
+                    ro_world.get_light_levels(BlockPos::new(x, SKYWARS_LOBBY_DECK_Y + 1, z));
+                assert!(
+                    sky.max(blk) >= 10,
+                    "maps/skywars_lobby dark plaza tile at ({x}, {}, {z}): sky={sky}, blk={blk}",
+                    SKYWARS_LOBBY_DECK_Y + 1
+                );
+            }
+        }
+    }
+
+    let (mask, payload) = ro_world.get_or_load_chunk_payload_1_8_9(ChunkPos::new(0, 0), true);
+    assert_ne!(mask, 0);
+    assert!(!payload.is_empty());
+}
+
+#[test]
+fn verify_all_skywars_arenas_on_disk_assets() {
+    let root = repo_root();
+    const EXPECTED_SKYWARS_ARENA_CHUNKS: usize = 32;
+
+    for map_id in SKYWARS_MAP_IDS {
+        let world_dir = root.join(format!("maps/skywars/{map_id}"));
+        assert!(
+            world_dir.join("region").is_dir(),
+            "missing generated SkyWars arena directory: {}",
+            world_dir.display()
+        );
+
+        let meta = skywars_map_metadata(map_id)
+            .unwrap_or_else(|| panic!("missing deterministic metadata for {map_id}"));
+        assert_eq!(meta.spawns.len(), 12);
+        assert_eq!(meta.island_chests.len(), SKYWARS_TOTAL_ISLAND_CHESTS);
+        assert_eq!(meta.mid_chests.len(), SKYWARS_TOTAL_MID_CHESTS);
+
+        let (chunk_count, unique_ids) = inspect_world_stats(&world_dir)
+            .unwrap_or_else(|e| panic!("inspect_world_stats failed for skywars/{map_id}: {e}"));
+        assert_eq!(
+            chunk_count, EXPECTED_SKYWARS_ARENA_CHUNKS,
+            "maps/skywars/{map_id} exact expected chunk count mismatch"
+        );
+        assert!(
+            unique_ids.len() >= 20,
+            "maps/skywars/{map_id} block variety too low: {}",
+            unique_ids.len()
+        );
+        for &id in &unique_ids {
+            assert!(
+                id <= 197 && block::block_name(id).is_some(),
+                "maps/skywars/{map_id} contains unmapped non-1.8.9 block id={id}"
+            );
+        }
+
+        let ro_world = World::new_readonly(
+            format!("disk_skywars_{map_id}"),
+            Arc::new(EmptyGenerator::new()),
+            Some(AnvilStorage::new(&world_dir)),
+            Difficulty::Normal,
+            Dimension::Overworld,
+        );
+        let prewarmed = ro_world.prewarm_existing_chunks().unwrap();
+        assert_eq!(prewarmed, EXPECTED_SKYWARS_ARENA_CHUNKS);
+
+        // 1. Verify all 12 spawns: non-slippery solid 3×3 landing pad, clear 3×11×3 drop shaft,
+        //    clear 5×8×5 cage envelope, and bright spawn landing light (>= 14).
+        for (i, &(sx, _, sz, _)) in meta.spawns.iter().enumerate() {
+            let ix = sx.floor() as i32;
+            let iz = sz.floor() as i32;
+            for dx in -1i32..=1 {
+                for dz in -1i32..=1 {
+                    let ground = ro_world
+                        .get_block(BlockPos::new(ix + dx, SKYWARS_ISLAND_DECK_Y, iz + dz))
+                        .block_id();
+                    assert!(
+                        is_full_standable_solid(ground)
+                            && !matches!(
+                                ground,
+                                block::ICE
+                                    | block::PACKED_ICE
+                                    | block::SLIME_BLOCK
+                                    | block::BARRIER
+                            ),
+                        "skywars/{map_id} spawn[{i}] invalid/slippery landing block id={ground} at ({}, {SKYWARS_ISLAND_DECK_Y}, {})",
+                        ix + dx,
+                        iz + dz
+                    );
+                    for y in (SKYWARS_ISLAND_DECK_Y + 1)..=76 {
+                        assert!(
+                            ro_world
+                                .get_block(BlockPos::new(ix + dx, y, iz + dz))
+                                .is_air(),
+                            "skywars/{map_id} spawn[{i}] drop shaft obstructed at ({}, {y}, {})",
+                            ix + dx,
+                            iz + dz
+                        );
+                    }
+                }
+            }
+            for dx in -2i32..=2 {
+                for dy in 74i32..=81 {
+                    for dz in -2i32..=2 {
+                        assert!(
+                            ro_world
+                                .get_block(BlockPos::new(ix + dx, dy, iz + dz))
+                                .is_air(),
+                            "skywars/{map_id} spawn[{i}] cage envelope obstructed at ({}, {dy}, {})",
+                            ix + dx,
+                            iz + dz
+                        );
+                    }
+                }
+            }
+            let (sky, blk) =
+                ro_world.get_light_levels(BlockPos::new(ix, SKYWARS_ISLAND_DECK_Y + 1, iz));
+            assert!(
+                sky.max(blk) >= 14,
+                "skywars/{map_id} spawn[{i}] dim landing pad light: sky={sky}, blk={blk}"
+            );
+        }
+
+        // 2. Verify all 42 indexed chests (36 island + 6 mid) are exact CHEST (54) with AIR above,
+        //    valid facing 2..=5, solid floor below, passable front face, and bright light (>= 10).
+        let mut expected_chests: HashSet<BlockPos> = HashSet::with_capacity(42);
+        for &cpos in meta.island_chests.iter().chain(meta.mid_chests.iter()) {
+            assert!(expected_chests.insert(cpos));
+            let st = ro_world.get_block(cpos);
+            assert_eq!(
+                st.block_id(),
+                block::CHEST,
+                "skywars/{map_id} chest at {cpos:?} is not CHEST (54), found {st:?}"
+            );
+            assert!(
+                (2..=5).contains(&st.metadata()),
+                "skywars/{map_id} chest at {cpos:?} invalid facing meta={}",
+                st.metadata()
+            );
+            assert!(
+                is_full_standable_solid(
+                    ro_world
+                        .get_block(BlockPos::new(cpos.x, cpos.y - 1, cpos.z))
+                        .block_id()
+                ),
+                "skywars/{map_id} chest at {cpos:?} missing solid floor below"
+            );
+            assert!(
+                ro_world
+                    .get_block(BlockPos::new(cpos.x, cpos.y + 1, cpos.z))
+                    .is_air(),
+                "skywars/{map_id} chest at {cpos:?} obstructed directly above"
+            );
+            let (fdx, fdz) = match st.metadata() {
+                2 => (0, -1),
+                3 => (0, 1),
+                4 => (-1, 0),
+                _ => (1, 0),
+            };
+            assert!(
+                !block::is_solid(
+                    ro_world
+                        .get_block(BlockPos::new(cpos.x + fdx, cpos.y, cpos.z + fdz))
+                        .block_id()
+                ),
+                "skywars/{map_id} chest at {cpos:?} front face obstructed"
+            );
+            let (sky, blk) = ro_world.get_light_levels(BlockPos::new(cpos.x, cpos.y + 1, cpos.z));
+            assert!(
+                sky.max(blk) >= 10,
+                "skywars/{map_id} chest at {cpos:?} dim light: sky={sky}, blk={blk}"
+            );
+        }
+
+        // 3. Whole-world on-disk scan: exact chest set (42), non-decayable leaves, zero dark
+        //    walkable tiles, and ZERO unguarded interior 1×1 void holes!
+        let (loaded_chunks, canvas) = load_anvil_dir_into_canvas(&world_dir);
+        assert_eq!(loaded_chunks, EXPECTED_SKYWARS_ARENA_CHUNKS);
+
+        let mut disk_chests = HashSet::new();
+        for (&pos, &st) in &canvas.blocks {
+            let id = st.block_id();
+            let bmeta = st.metadata();
+            assert!(id <= 197 && bmeta <= 15);
+            if matches!(id, block::LEAVES | block::LEAVES2) {
+                assert_ne!(
+                    bmeta & 4,
+                    0,
+                    "skywars/{map_id} decayable leaf at {pos:?} (meta={bmeta})"
+                );
+            }
+            if id == block::CHEST {
+                disk_chests.insert(pos);
+            }
+            if pos.y >= 58 && is_full_standable_solid(id) {
+                let a1 = canvas.get(pos.x, pos.y + 1, pos.z).block_id();
+                let a2 = canvas.get(pos.x, pos.y + 2, pos.z).block_id();
+                if !block::is_solid(a1) && !block::is_solid(a2) {
+                    let (sky, blk) =
+                        ro_world.get_light_levels(BlockPos::new(pos.x, pos.y + 1, pos.z));
+                    assert!(
+                        sky.max(blk) >= 10,
+                        "skywars/{map_id} dark walkable tile at ({}, {}, {}): sky={sky}, blk={blk}",
+                        pos.x,
+                        pos.y + 1,
+                        pos.z
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            disk_chests, expected_chests,
+            "skywars/{map_id} on-disk CHEST (54) set diverged from deterministic 42-chest metadata"
+        );
+
+        let void_holes = find_unguarded_interior_1x1_void_holes(&canvas);
+        assert!(
+            void_holes.is_empty(),
+            "skywars/{map_id} on-disk unguarded 1×1 void holes: {void_holes:?}"
+        );
+
+        // 4. Verify overhead spectator airspace & 1.8.9 chunk wire encoding on Mid chunk (0, 0).
+        for x in -3i32..=3 {
+            for y in 89i32..=95 {
+                for z in -3i32..=3 {
+                    assert!(
+                        ro_world.get_block(BlockPos::new(x, y, z)).is_air(),
+                        "skywars/{map_id} spectator airspace obstructed at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+        let (mask, payload) = ro_world.get_or_load_chunk_payload_1_8_9(ChunkPos::new(0, 0), true);
+        assert_ne!(mask, 0);
+        assert!(!payload.is_empty());
     }
 }

@@ -1,11 +1,12 @@
-//! Lobby plugin commands: `/lobby` (`/hub`), `/bwlobby`, `/duellobby`, `/npc`, and `/setlobby`.
+//! Lobby plugin commands: `/lobby` (`/hub`), `/bwlobby`, `/duellobby`, `/swlobby`, `/npc`, and
+//! `/setlobby`.
 
 use crate::config::{LobbyConfig, LobbySpawnConfig};
 use crate::state::LobbyRuntime;
 use a05777mc_bedwars_api::BedwarsApi;
 use a05777mc_plugin::{
     AuthApi, CommandContext, CommandHandler, CommandSender, CommandSpec, DuelsApi, LobbyKind,
-    ReplayApi, ServerHandle,
+    ReplayApi, ServerHandle, SkywarsApi,
 };
 use a05777mc_types::{ChatColor, ChatComponent};
 use std::path::Path;
@@ -17,6 +18,7 @@ fn parse_lobby_target(raw: &str) -> Option<LobbyKind> {
         "main" | "hub" => Some(LobbyKind::Main),
         "bw" | "bedwars" => Some(LobbyKind::BedWars),
         "duels" | "duel" => Some(LobbyKind::Duels),
+        "sw" | "skywars" => Some(LobbyKind::SkyWars),
         _ => None,
     }
 }
@@ -27,7 +29,7 @@ fn lobby_target_tab_complete(args: &[String]) -> Vec<String> {
             .first()
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        return ["main", "bw", "bedwars", "duels"]
+        return ["main", "bw", "bedwars", "duels", "sw", "skywars"]
             .into_iter()
             .filter(|s| s.starts_with(&prefix))
             .map(str::to_string)
@@ -55,7 +57,7 @@ fn execute_lobby_transfer(
     if ctx
         .services
         .get::<Arc<dyn AuthApi>>()
-        .is_some_and(|a| a.is_locked(uuid))
+        .is_some_and(|a| !a.is_authenticated(uuid) || a.is_locked(uuid))
     {
         return Ok(());
     }
@@ -74,6 +76,10 @@ fn execute_lobby_transfer(
                 "决斗竞技大厅当前未启用。",
                 "Duels Lobby is currently unavailable.",
             ),
+            LobbyKind::SkyWars => lang.tr(
+                "空岛战争大厅当前未启用。",
+                "SkyWars Lobby is currently unavailable.",
+            ),
         };
         ctx.reply(ChatComponent::text(msg).color(ChatColor::Red));
         return Ok(());
@@ -84,15 +90,25 @@ fn execute_lobby_transfer(
     let mut left_arena_to_target = false;
     let mut handled_by_event = false;
 
+    // Note: Players inside Duels, SkyWars (`SkywarsApi::is_in_skywars`), or Replay worlds depart
+    // cleanly via a single direct `transfer_player_world` call below, which triggers their
+    // `EventPriority::Low` `PlayerWorldChangeEvent` cleanup before `LobbyPlugin`
+    // (`EventPriority::High`) equips the target lobby state.
+    let _in_skywars = ctx
+        .services
+        .get::<Arc<dyn SkywarsApi>>()
+        .is_some_and(|sw| sw.is_in_skywars(uuid));
+
     if let Some(bw_api) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
         if bw_api.player_arena(uuid).is_some() {
-            // In three-tier lobby mode (`has_sub_lobbies()`), `bw_api.leave_arena(uuid)` sends
-            // players to `bedwars_lobby`. When targeting `Main` (`/hub`, `/lobby`) or `Duels`
-            // (`/duellobby`), calling `leave_arena` first would cause a double world transfer
-            // (`arena -> bedwars_lobby -> target_lobby`). Instead, skip `leave_arena` and transfer
-            // directly to `target_kind`: `BedwarsManager::on_player_world_change` (`EventPriority::Low`)
-            // executes full clean arena departure (`leave_player_without_transfer`) before
-            // `LobbyPlugin` (`EventPriority::High`) equips the target lobby state.
+            // In multi-tier lobby mode (`has_sub_lobbies()`), `bw_api.leave_arena(uuid)` sends
+            // players to `bedwars_lobby`. When targeting `Main` (`/hub`, `/lobby`), `Duels`
+            // (`/duellobby`), or `SkyWars` (`/swlobby`), calling `leave_arena` first would cause a
+            // double world transfer (`arena -> bedwars_lobby -> target_lobby`). Instead, skip
+            // `leave_arena` and transfer directly to `target_kind`:
+            // `BedwarsManager::on_player_world_change` (`EventPriority::Low`) executes full clean
+            // arena departure (`leave_player_without_transfer`) before `LobbyPlugin`
+            // (`EventPriority::High`) equips the target lobby state.
             let leave_targets_this_lobby =
                 !runtime.has_sub_lobbies() || target_kind == LobbyKind::BedWars;
             if leave_targets_this_lobby || was_in_target_world {
@@ -166,13 +182,18 @@ fn execute_lobby_transfer(
             "已传送至决斗竞技大厅！",
             "Teleported to the Duels Lobby!",
         ),
+        LobbyKind::SkyWars => lang.tr(
+            "已传送至空岛战争大厅！",
+            "Teleported to the SkyWars Lobby!",
+        ),
     };
     ctx.reply(ChatComponent::text(reply).color(ChatColor::Green));
     Ok(())
 }
 
-/// `/lobby [main|bw|bedwars|duels]`: leaves any active BedWars arena and returns to the chosen
-/// lobby tier (defaulting to Main Lobby). Never claims `/l` (reserved for `a05777mc-auth` `/login`).
+/// `/lobby [main|bw|bedwars|duels|sw|skywars]`: leaves any active minigame/replay cleanly and
+/// returns to the chosen lobby tier (defaulting to Main Lobby). Never claims `/l` (reserved for
+/// `a05777mc-auth` `/login`).
 pub struct LobbyCommand {
     pub runtime: Arc<LobbyRuntime>,
 }
@@ -188,12 +209,12 @@ impl LobbyCommand {
                     ctx.reply(
                         ChatComponent::text(if lang.is_en() {
                             format!(
-                                "Unknown lobby target '{arg}'. Usage: /{} [main|bw|bedwars|duels]",
+                                "Unknown lobby target '{arg}'. Usage: /{} [main|bw|bedwars|duels|sw|skywars]",
                                 ctx.label
                             )
                         } else {
                             format!(
-                                "未知大厅目标 '{arg}'。用法: /{} [main|bw|bedwars|duels]",
+                                "未知大厅目标 '{arg}'。用法: /{} [main|bw|bedwars|duels|sw|skywars]",
                                 ctx.label
                             )
                         })
@@ -215,11 +236,11 @@ impl CommandHandler for LobbyCommand {
             aliases: Vec::new(),
             description: lang
                 .tr(
-                    "返回主大厅或切换至起床/决斗专属大厅",
-                    "Return to the Main Lobby or switch to BedWars/Duels Lobby",
+                    "返回主大厅或切换至起床/决斗/空岛专属大厅",
+                    "Return to the Main Lobby or switch to BedWars/Duels/SkyWars Lobby",
                 )
                 .to_string(),
-            usage: "/lobby [main|bw|bedwars|duels]".to_string(),
+            usage: "/lobby [main|bw|bedwars|duels|sw|skywars]".to_string(),
             permission: None,
         }
     }
@@ -233,8 +254,8 @@ impl CommandHandler for LobbyCommand {
     }
 }
 
-/// Primary `/hub [main|bw|bedwars|duels]` handler registered alongside `/lobby` so LobbyPlugin
-/// takes precedence over `a05777mc-example-plugin`'s `/hub` regardless of plugin load order.
+/// Primary `/hub [main|bw|bedwars|duels|sw|skywars]` handler registered alongside `/lobby` so
+/// LobbyPlugin takes precedence over `a05777mc-example-plugin`'s `/hub` regardless of load order.
 pub struct LobbyHubCommand {
     pub runtime: Arc<LobbyRuntime>,
 }
@@ -247,11 +268,11 @@ impl CommandHandler for LobbyHubCommand {
             aliases: Vec::new(),
             description: lang
                 .tr(
-                    "返回主大厅或切换至起床/决斗专属大厅",
-                    "Return to the Main Lobby or switch to BedWars/Duels Lobby",
+                    "返回主大厅或切换至起床/决斗/空岛专属大厅",
+                    "Return to the Main Lobby or switch to BedWars/Duels/SkyWars Lobby",
                 )
                 .to_string(),
-            usage: "/hub [main|bw|bedwars|duels]".to_string(),
+            usage: "/hub [main|bw|bedwars|duels|sw|skywars]".to_string(),
             permission: None,
         }
     }
@@ -313,6 +334,31 @@ impl CommandHandler for DuelLobbyCommand {
 
     fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
         execute_lobby_transfer(&self.runtime, ctx, LobbyKind::Duels)
+    }
+}
+
+/// `/swlobby` (`/skywarslobby`): shortcut directly to the SkyWars Exclusive Lobby
+/// (`LobbyKind::SkyWars`).
+pub struct SwLobbyCommand {
+    pub runtime: Arc<LobbyRuntime>,
+}
+
+impl CommandHandler for SwLobbyCommand {
+    fn spec(&self) -> CommandSpec {
+        let lang = self.runtime.language();
+        CommandSpec {
+            name: "swlobby".to_string(),
+            aliases: vec!["skywarslobby".to_string()],
+            description: lang
+                .tr("前往空岛战争专属大厅", "Teleport to the SkyWars Lobby")
+                .to_string(),
+            usage: "/swlobby".to_string(),
+            permission: None,
+        }
+    }
+
+    fn execute(&self, ctx: &CommandContext) -> anyhow::Result<()> {
+        execute_lobby_transfer(&self.runtime, ctx, LobbyKind::SkyWars)
     }
 }
 
@@ -542,8 +588,8 @@ impl CommandHandler for NpcCommand {
     }
 }
 
-/// `/setlobby [main|bw|bedwars|duels]`: updates the spawn point (and world when needed) of the
-/// specified lobby tier, or the lobby world the admin is currently standing in.
+/// `/setlobby [main|bw|bedwars|duels|sw|skywars]`: updates the spawn point (and world when needed)
+/// of the specified lobby tier, or the lobby world the admin is currently standing in.
 pub struct SetLobbyCommand {
     pub runtime: Arc<LobbyRuntime>,
 }
@@ -556,11 +602,11 @@ impl CommandHandler for SetLobbyCommand {
             aliases: Vec::new(),
             description: lang
                 .tr(
-                    "将大厅出生点设置为当前位置（支持主大厅/起床/决斗）",
-                    "Set a lobby spawn to your current location (main/bw/duels)",
+                    "将大厅出生点设置为当前位置（支持主大厅/起床/决斗/空岛）",
+                    "Set a lobby spawn to your current location (main/bw/duels/sw)",
                 )
                 .to_string(),
-            usage: "/setlobby [main|bw|bedwars|duels]".to_string(),
+            usage: "/setlobby [main|bw|bedwars|duels|sw|skywars]".to_string(),
             permission: Some("a05777mc.lobby.admin".to_string()),
         }
     }
@@ -588,10 +634,10 @@ impl CommandHandler for SetLobbyCommand {
                     ctx.reply(
                         ChatComponent::text(if lang.is_en() {
                             format!(
-                                "Unknown lobby target '{arg}'. Usage: /setlobby [main|bw|bedwars|duels]"
+                                "Unknown lobby target '{arg}'. Usage: /setlobby [main|bw|bedwars|duels|sw|skywars]"
                             )
                         } else {
-                            format!("未知大厅目标 '{arg}'。用法: /setlobby [main|bw|bedwars|duels]")
+                            format!("未知大厅目标 '{arg}'。用法: /setlobby [main|bw|bedwars|duels|sw|skywars]")
                         })
                         .color(ChatColor::Red),
                     );
@@ -601,6 +647,7 @@ impl CommandHandler for SetLobbyCommand {
             None => match self.runtime.lobby_kind_of(&player.world) {
                 Some(LobbyKind::BedWars) => LobbyKind::BedWars,
                 Some(LobbyKind::Duels) => LobbyKind::Duels,
+                Some(LobbyKind::SkyWars) => LobbyKind::SkyWars,
                 _ => LobbyKind::Main,
             },
         };
@@ -638,6 +685,25 @@ impl CommandHandler for SetLobbyCommand {
                     } else {
                         format!(
                             "不能将决斗竞技场世界 '{}' 设置为大厅出生点！",
+                            player.world
+                        )
+                    })
+                    .color(ChatColor::Red),
+                );
+                return Ok(());
+            }
+        }
+        if let Some(sw_api) = ctx.services.get::<Arc<dyn SkywarsApi>>() {
+            if sw_api.player_match_world(uuid).as_deref() == Some(player.world.as_str()) {
+                ctx.reply(
+                    ChatComponent::text(if lang.is_en() {
+                        format!(
+                            "Cannot set SkyWars arena world '{}' as a lobby spawn!",
+                            player.world
+                        )
+                    } else {
+                        format!(
+                            "不能将空岛战争地图世界 '{}' 设置为大厅出生点！",
                             player.world
                         )
                     })
@@ -693,6 +759,19 @@ impl CommandHandler for SetLobbyCommand {
                             ChatComponent::text(lang.tr(
                                 "决斗竞技专属大厅未启用，无法设置出生点。",
                                 "Duels Lobby is not enabled in lobby config.",
+                            ))
+                            .color(ChatColor::Red),
+                        );
+                        return Ok(());
+                    }
+                },
+                LobbyKind::SkyWars => match cfg.active_skywars_lobby() {
+                    Some(sub) => sub.void_y,
+                    None => {
+                        ctx.reply(
+                            ChatComponent::text(lang.tr(
+                                "空岛战争专属大厅未启用，无法设置出生点。",
+                                "SkyWars Lobby is not enabled in lobby config.",
                             ))
                             .color(ChatColor::Red),
                         );
@@ -772,6 +851,30 @@ impl CommandHandler for SetLobbyCommand {
                     }
                     LobbyKind::Duels => {
                         let Some(sub) = next_cfg.duels_lobby.as_mut() else {
+                            return Ok(());
+                        };
+                        let prev_world_name = sub.world_name.clone();
+                        let prev_world_dir = sub.world_dir.clone();
+                        let world_changed = prev_world_name != player.world;
+                        let mut cleared = false;
+
+                        sub.world_name = player.world.clone();
+                        sub.spawn = LobbySpawnConfig::from_location(player.location);
+
+                        if world_changed && !prev_world_dir.trim().is_empty() {
+                            let dir_leaf_matches = Path::new(&prev_world_dir)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|leaf| leaf == player.world);
+                            if !dir_leaf_matches {
+                                sub.world_dir.clear();
+                                cleared = true;
+                            }
+                        }
+                        (prev_world_name, prev_world_dir, world_changed, cleared)
+                    }
+                    LobbyKind::SkyWars => {
+                        let Some(sub) = next_cfg.skywars_lobby.as_mut() else {
                             return Ok(());
                         };
                         let prev_world_name = sub.world_name.clone();
@@ -919,12 +1022,13 @@ mod tests {
     use uuid::Uuid;
 
     struct ToggleAuthApi {
+        authenticated: AtomicBool,
         locked: AtomicBool,
     }
 
     impl AuthApi for ToggleAuthApi {
         fn is_authenticated(&self, _uuid: Uuid) -> bool {
-            !self.locked.load(Ordering::SeqCst)
+            self.authenticated.load(Ordering::SeqCst)
         }
 
         fn is_locked(&self, _uuid: Uuid) -> bool {
@@ -953,6 +1057,7 @@ mod tests {
             .unwrap();
 
         let auth = Arc::new(ToggleAuthApi {
+            authenticated: AtomicBool::new(false),
             locked: AtomicBool::new(true),
         });
         manager
@@ -986,33 +1091,57 @@ mod tests {
             CommandDispatchResult::UnknownCommand("l".to_string())
         );
 
-        // `/lobby`, `/hub`, `/bwlobby`, `/duellobby` must silently no-op while AuthApi::is_locked == true.
-        server.clear_recorded();
-        for cmd in ["/lobby", "/hub", "/lobby bw", "/lobby duels", "/bwlobby", "/duellobby"] {
-            assert_eq!(
-                manager.commands().dispatch_with_services(
-                    sender.clone(),
-                    cmd,
-                    Arc::clone(&srv_dyn),
-                    Arc::clone(&perms),
-                    bungee.clone(),
-                    Arc::clone(manager.services()),
-                ),
-                CommandDispatchResult::Executed
-            );
-            assert_eq!(server.get_player(uuid).unwrap().location, start_loc);
-            assert!(server.get_player_slot(uuid, crate::SLOT_GAME_SELECTOR).is_none());
-            assert!(server.sent_messages().is_empty());
+        // `/lobby`, `/hub`, `/bwlobby`, `/duellobby`, `/swlobby`, `/skywarslobby` must silently
+        // no-op while AuthApi::is_locked == true OR AuthApi::is_authenticated == false.
+        let guarded_cmds = [
+            "/lobby",
+            "/hub",
+            "/lobby bw",
+            "/lobby duels",
+            "/lobby sw",
+            "/lobby skywars",
+            "/bwlobby",
+            "/duellobby",
+            "/swlobby",
+            "/skywarslobby",
+        ];
+        for (authed, locked) in [(false, true), (false, false), (true, true)] {
+            auth.authenticated.store(authed, Ordering::SeqCst);
+            auth.locked.store(locked, Ordering::SeqCst);
+            server.clear_recorded();
+            for cmd in guarded_cmds {
+                assert_eq!(
+                    manager.commands().dispatch_with_services(
+                        sender.clone(),
+                        cmd,
+                        Arc::clone(&srv_dyn),
+                        Arc::clone(&perms),
+                        bungee.clone(),
+                        Arc::clone(manager.services()),
+                    ),
+                    CommandDispatchResult::Executed
+                );
+                assert_eq!(server.get_player(uuid).unwrap().location, start_loc);
+                assert!(server.get_player_slot(uuid, crate::SLOT_GAME_SELECTOR).is_none());
+                assert!(server.sent_messages().is_empty());
+            }
         }
 
-        // Once unlocked, `/lobby`, `/lobby bw`, `/bwlobby`, `/lobby duels`, `/duellobby`, and `/hub` route cleanly.
+        // Once authenticated AND unlocked, `/lobby`, `/lobby bw`, `/bwlobby`, `/lobby duels`,
+        // `/duellobby`, `/lobby sw`, `/lobby skywars`, `/swlobby`, `/skywarslobby`, and `/hub`
+        // route cleanly.
+        auth.authenticated.store(true, Ordering::SeqCst);
         auth.locked.store(false, Ordering::SeqCst);
         for (cmd, expected_world, expected_slot36) in [
             ("/lobby", "bw_lobby", crate::ITEM_COMPASS),
             ("/lobby bw", "bedwars_lobby", crate::ITEM_COMPASS),
             ("/lobby duels", "duels_lobby", crate::ITEM_DIAMOND_SWORD),
+            ("/lobby sw", "skywars_lobby", crate::ITEM_FEATHER),
+            ("/lobby skywars", "skywars_lobby", crate::ITEM_FEATHER),
             ("/bwlobby", "bedwars_lobby", crate::ITEM_COMPASS),
             ("/duellobby", "duels_lobby", crate::ITEM_DIAMOND_SWORD),
+            ("/swlobby", "skywars_lobby", crate::ITEM_FEATHER),
+            ("/skywarslobby", "skywars_lobby", crate::ITEM_FEATHER),
             ("/hub main", "bw_lobby", crate::ITEM_COMPASS),
         ] {
             assert_eq!(

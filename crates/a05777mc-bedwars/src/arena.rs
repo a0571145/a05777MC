@@ -52,6 +52,18 @@ use uuid::Uuid;
 /// Potion effect IDs used by BedWars items, upgrades, traps, and addons that must be cleared on
 /// death, arena leave, join, and reset (also explicitly removed for `MockServerHandle` tests).
 const BEDWARS_POTION_EFFECT_IDS: [i8; 9] = [1, 2, 3, 4, 8, 10, 14, 15, 22];
+/// Server window ID for native 3×3 Crafting Table windows (`a05777mc_server::WINDOW_ID_CRAFTING_TABLE`).
+const WINDOW_ID_CRAFTING_TABLE: u8 = 52;
+/// Server window ID for native Enchanting Table windows (`a05777mc_server::WINDOW_ID_ENCHANTING_TABLE`).
+const WINDOW_ID_ENCHANTING_TABLE: u8 = 53;
+/// Server window ID for native Anvil windows (`a05777mc_server::WINDOW_ID_ANVIL`).
+const WINDOW_ID_ANVIL: u8 = 54;
+/// Vanilla block ID for Crafting Table (`minecraft:crafting_table`).
+const BLOCK_CRAFTING_TABLE: u16 = 58;
+/// Vanilla block ID for Enchanting Table (`minecraft:enchanting_table`).
+const BLOCK_ENCHANTING_TABLE: u16 = 116;
+/// Vanilla block ID for Anvil (`minecraft:anvil`).
+const BLOCK_ANVIL: u16 = 145;
 
 fn clear_player_potion_effects(server: &dyn ServerHandle, uuid: Uuid) {
     server.clear_potion_effects(uuid);
@@ -6271,6 +6283,21 @@ impl ArenaRuntime {
         )
     }
 
+    /// Returns `true` if the block at `pos` in this arena is a Crafting Table (`58`).
+    pub fn is_crafting_table_block(&self, pos: BlockPos, server: &dyn ServerHandle) -> bool {
+        server.get_block_in(&self.config.world_name, pos).block_id() == BLOCK_CRAFTING_TABLE
+    }
+
+    /// Returns `true` if the block at `pos` in this arena is an Enchanting Table (`116`).
+    pub fn is_enchanting_table_block(&self, pos: BlockPos, server: &dyn ServerHandle) -> bool {
+        server.get_block_in(&self.config.world_name, pos).block_id() == BLOCK_ENCHANTING_TABLE
+    }
+
+    /// Returns `true` if the block at `pos` in this arena is an Anvil (`145`).
+    pub fn is_anvil_block(&self, pos: BlockPos, server: &dyn ServerHandle) -> bool {
+        server.get_block_in(&self.config.world_name, pos).block_id() == BLOCK_ANVIL
+    }
+
     /// Validates right-clicking a chest (`54`/`146`) or ender chest (`130`) inside this arena.
     /// Returns `true` if the interaction must be cancelled (non-playing/spectator/dead players,
     /// or enemy players attempting to open an alive team's base chest within 16 blocks of spawn/forge
@@ -6988,6 +7015,9 @@ impl ArenaRuntime {
     }
 
     /// Inspects an inventory/chest GUI click with `(button, mode, clicked_item)` under arena lock:
+    /// - Blocks 2×2 crafting grid/output slots `0..=4` on `window_id == 0`, 3×3 Crafting Table
+    ///   windows (`window_id == 52`), Enchanting Table windows (`window_id == 53`), and Anvil
+    ///   windows (`window_id == 54`) for all BedWars arena players.
     /// - Locks armor slots `5..=8` on `window_id == 0` during active matches.
     /// - Blocks moving/depositing locked permanent BedWars items into world chests / ender chests
     ///   across all click sources (`clicked_item`, cursor item, `mode == 2` hotbar swap, `slot >= 27`).
@@ -7008,6 +7038,9 @@ impl ArenaRuntime {
     ) -> InventoryClickPlan {
         if window_id == 0 {
             if self.is_spectator(player_uuid) {
+                return InventoryClickPlan::Handled(true);
+            }
+            if (0..=4).contains(&slot) && self.contains_player(player_uuid) {
                 return InventoryClickPlan::Handled(true);
             }
             if self.state == ArenaState::Playing
@@ -7046,7 +7079,8 @@ impl ArenaRuntime {
         // Only treat the click as a BedWars shop/upgrade/quick-buy GUI when `window_id` matches
         // the player's currently tracked BedWars GUI. World chests (50), Ender chests (51), and any
         // non-matching container window MUST ALWAYS run locked-gear protection (even if `open_guis`
-        // holds a stale entry!).
+        // holds a stale entry!), and Crafting Table (52) / Enchanting Table (53) / Anvil (54) are
+        // unconditionally blocked inside arenas.
         let matched_gui_view = self.open_guis.get(&player_uuid).cloned().filter(|view| {
             matches!(
                 (window_id, view),
@@ -7056,6 +7090,12 @@ impl ArenaRuntime {
             )
         });
         let Some(view) = matched_gui_view else {
+            if matches!(
+                window_id,
+                WINDOW_ID_CRAFTING_TABLE | WINDOW_ID_ENCHANTING_TABLE | WINDOW_ID_ANVIL
+            ) {
+                return InventoryClickPlan::Handled(self.contains_player(player_uuid));
+            }
             if !matches!(window_id, 50 | 51) {
                 return InventoryClickPlan::Handled(false);
             }

@@ -1,5 +1,5 @@
-# a05777MC 三层大厅架构配置（主大厅 + 起床战争专属大厅 + 决斗竞技专属大厅）
-# 全部坐标已与 maps/bw_lobby、maps/bedwars_lobby、maps/duels_lobby 的 .mca 地图严格校验
+# a05777MC 四层大厅架构配置（主大厅 + 起床战争专属大厅 + 决斗竞技专属大厅 + 空岛战争专属大厅）
+# 全部坐标已与 maps/bw_lobby、maps/bedwars_lobby、maps/duels_lobby、maps/skywars_lobby 的 .mca 地图严格校验
 
 world_name = "bw_lobby"
 world_dir = "maps/bw_lobby"
@@ -19,10 +19,10 @@ pitch = 0.0
 [[npcs]]
 id = "goto_bedwars"
 name = "§e§l起床战争大厅"
-x = -1.5
+x = -5.5
 y = 66.0
-z = -13.5
-yaw = -8.0
+z = -12.5
+yaw = -23.0
 pitch = 0.0
 action = "goto_bedwars"
 look_at_players = true
@@ -36,10 +36,10 @@ hologram_lines = [
 [[npcs]]
 id = "goto_duels"
 name = "§c§l决斗竞技大厅"
-x = 2.5
+x = 6.5
 y = 66.0
-z = -13.5
-yaw = 8.0
+z = -12.5
+yaw = 23.0
 pitch = 0.0
 action = "goto_duels"
 look_at_players = true
@@ -48,6 +48,23 @@ hologram_lines = [
   "§c§l决斗竞技场",
   "§77 大经典 1v1 / 2v2 PvP 玩法",
   "§e▸ 点击进入决斗大厅",
+]
+
+[[npcs]]
+id = "goto_skywars"
+name = "§b§l空岛战争大厅"
+x = 0.5
+y = 65.0
+z = -5.5
+yaw = 0.0
+pitch = 0.0
+action = "lobby_skywars"
+look_at_players = true
+skin_name = "Kulomi_"
+hologram_lines = [
+  "§b§l空岛战争",
+  "§7普通单人 • 疯狂单人 • 职业与天赋",
+  "§e▸ 点击进入空岛大厅",
 ]
 
 [bedwars_lobby]
@@ -376,6 +393,122 @@ z = 11.5
 yaw = 145.0
 pitch = 0.0
 action = "goto_main"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§6§l返回主大厅",
+  "§7切换至其他游戏大厅",
+  "§e▸ 点击返回主大厅",
+]
+
+[skywars_lobby]
+enabled = true
+world_name = "skywars_lobby"
+world_dir = "maps/skywars_lobby"
+void_y = 60.5
+scoreboard_title = "§b§l空岛战争大厅"
+
+[skywars_lobby.spawn]
+x = 0.5
+y = 65.0
+z = 12.5
+yaw = 180.0
+pitch = 0.0
+
+[[skywars_lobby.npcs]]
+id = "sw_normal"
+name = "§a§l空岛战争 · 普通单人"
+x = -5.5
+y = 66.0
+z = -9.5
+yaw = -20.0
+pitch = 0.0
+action = "skywars_normal"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§a§l空岛战争 普通单人",
+  "§712 人孤岛混战 • 经典宝箱装备",
+  "§e▸ 点击加入游戏！",
+]
+
+[[skywars_lobby.npcs]]
+id = "sw_insane"
+name = "§c§l空岛战争 · 疯狂单人"
+x = 6.5
+y = 66.0
+z = -9.5
+yaw = 20.0
+pitch = 0.0
+action = "skywars_insane"
+look_at_players = true
+skin_name = "a05777"
+hologram_lines = [
+  "§c§l空岛战争 疯狂单人",
+  "§712 人高能对决 • 附魔神装与珍珠",
+  "§e▸ 点击加入游戏！",
+]
+
+[[skywars_lobby.npcs]]
+id = "sw_kits"
+name = "§e§l职业选择与配置"
+x = -11.5
+y = 66.0
+z = -4.5
+yaw = -55.0
+pitch = 0.0
+action = "skywars_kits"
+look_at_players = true
+skin_name = "a057"
+hologram_lines = [
+  "§e§l空岛职业选择",
+  "§7挑选开局武器、护甲与实用道具",
+  "§e▸ 点击选择职业！",
+]
+
+[[skywars_lobby.npcs]]
+id = "sw_perks"
+name = "§d§l天赋技能管理"
+x = 12.5
+y = 66.0
+z = -4.5
+yaw = 55.0
+pitch = 0.0
+action = "skywars_perks"
+look_at_players = true
+skin_name = "Kulomi_"
+hologram_lines = [
+  "§d§l空岛天赋技能",
+  "§7累计对局解锁 6 项经典天赋",
+  "§e▸ 点击查看进度与开关",
+]
+
+[[skywars_lobby.npcs]]
+id = "sw_replays"
+name = "§b§l对局录像回放"
+x = -11.5
+y = 66.0
+z = 4.5
+yaw = -70.0
+pitch = 0.0
+action = "replays"
+look_at_players = true
+skin_name = "IKEv2"
+hologram_lines = [
+  "§b§l对局录像回放",
+  "§7重温近期精彩空岛战争录像",
+  "§e▸ 点击浏览录像",
+]
+
+[[skywars_lobby.npcs]]
+id = "goto_main"
+name = "§6§l返回主大厅"
+x = 0.5
+y = 65.0
+z = 20.5
+yaw = 180.0
+pitch = 0.0
+action = "lobby_main"
 look_at_players = true
 skin_name = "a05777"
 hologram_lines = [

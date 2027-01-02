@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub enum ReplayMatchKind {
     Duels,
     BedWars,
+    SkyWars,
 }
 
 /// Participant identity and visual metadata captured when starting a match replay.
@@ -275,6 +276,20 @@ mod tests {
             .is_err());
 
         fetched.abort_recording("duels_1");
+
+        let sw_id = fetched
+            .start_recording(
+                ReplayMatchKind::SkyWars,
+                "insane",
+                "skywars_1",
+                "templates/skywars/shire",
+                "Shire",
+                Vec::new(),
+            )
+            .expect("SkyWars replay recording must return id");
+        assert!(sw_id.starts_with("SkyWars:"));
+        fetched.abort_recording("skywars_1");
+
         assert!(services.remove::<Arc<dyn ReplayApi>>());
         assert!(services.get::<Arc<dyn ReplayApi>>().is_none());
     }

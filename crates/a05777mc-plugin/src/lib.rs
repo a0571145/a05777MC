@@ -16,6 +16,7 @@ pub mod replay_api;
 pub mod scheduler;
 pub mod server_api;
 pub mod services;
+pub mod skywars_api;
 pub mod social_api;
 
 pub use auth_api::{AuthApi, AUTH_API_SCHEMA_ID};
@@ -53,6 +54,7 @@ pub use replay_api::{ReplayApi, ReplayMatchKind, ReplayParticipantSeed, REPLAY_A
 pub use scheduler::{TaskId, TaskScheduler};
 pub use server_api::{testing, PlayerSnapshot, ServerHandle};
 pub use services::{CrossDsoService, ServiceRegistry};
+pub use skywars_api::{SkywarsApi, SKYWARS_API_SCHEMA_ID};
 pub use social_api::{PartySnapshot, SocialApi, SOCIAL_API_SCHEMA_ID};
 pub use uuid::Uuid;
 
@@ -300,7 +302,7 @@ mod tests {
         use std::collections::HashSet;
         use std::sync::Arc;
 
-        let ids: [u128; 12] = [
+        let ids: [u128; 14] = [
             <dyn AuthApi as CrossDsoService>::SCHEMA_ID,
             <Arc<dyn AuthApi> as CrossDsoService>::SCHEMA_ID,
             <dyn LobbyApi as CrossDsoService>::SCHEMA_ID,
@@ -313,6 +315,8 @@ mod tests {
             <Arc<dyn ReplayApi> as CrossDsoService>::SCHEMA_ID,
             <dyn DuelsApi as CrossDsoService>::SCHEMA_ID,
             <Arc<dyn DuelsApi> as CrossDsoService>::SCHEMA_ID,
+            <dyn SkywarsApi as CrossDsoService>::SCHEMA_ID,
+            <Arc<dyn SkywarsApi> as CrossDsoService>::SCHEMA_ID,
         ];
         let mut seen = HashSet::new();
         for id in ids {

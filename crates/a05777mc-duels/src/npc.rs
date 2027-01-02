@@ -204,6 +204,14 @@ impl DuelsRuntime {
             let _ = server.send_message(ev.uuid, i18n::err_in_bedwars(lang));
             return;
         }
+        if Self::is_in_skywars(services, ev.uuid) {
+            let _ = server.send_message(ev.uuid, i18n::err_in_skywars(lang));
+            return;
+        }
+        if Self::is_watching_replay(services, ev.uuid) {
+            let _ = server.send_message(ev.uuid, i18n::err_watching_replay(lang));
+            return;
+        }
 
         self.open_selector_gui(server, ev.uuid);
     }

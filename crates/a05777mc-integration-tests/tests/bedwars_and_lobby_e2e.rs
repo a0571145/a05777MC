@@ -54,10 +54,11 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     let maps_lobby = repo.join("maps/bw_lobby");
     let maps_bw_lobby = repo.join("maps/bedwars_lobby");
     let maps_duels_lobby = repo.join("maps/duels_lobby");
+    let maps_skywars_lobby = repo.join("maps/skywars_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
     let maps_invasion = repo.join("maps/arenas/invasion");
 
-    // 1. Rewritten lobby.toml pointing to real repo maps (bw_lobby, bedwars_lobby, duels_lobby)
+    // 1. Rewritten lobby.toml pointing to real repo maps (bw_lobby, bedwars_lobby, duels_lobby, skywars_lobby)
     let lobby_raw = std::fs::read_to_string(repo.join("config/lobby.toml"))?;
     let mut lobby_cfg: LobbyConfig = toml::from_str(&lobby_raw)?;
     lobby_cfg.world_dir = maps_lobby.display().to_string();
@@ -66,6 +67,9 @@ fn prepare_test_configs(fast_countdown_secs: u64) -> anyhow::Result<TestConfigs>
     }
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = maps_duels_lobby.display().to_string();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = maps_skywars_lobby.display().to_string();
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
@@ -188,7 +192,7 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
     assert_eq!(handle.player_world(modern_uuid).as_deref(), Some("bw_lobby"));
 
     // 1. Verify MainHub (`bw_lobby`) hotbar items, Chinese sidebar scoreboard ("主大厅"),
-    //    20 total 3-tier NPCs (2 in bw_lobby, 8 in bedwars_lobby, 10 in duels_lobby), and holograms
+    //    27 total 4-tier NPCs (3 in bw_lobby, 8 in bedwars_lobby, 10 in duels_lobby, 6 in skywars_lobby), and holograms
     for (label, pkts) in [("1.8.9", &legacy_pkts), ("1.21.4", &modern_pkts)] {
         let has_scoreboard = pkts.iter().any(|p| {
             matches!(
@@ -285,13 +289,13 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         );
     }
 
-    // Verify all 20 3-tier Lobby NPCs spawned across bw_lobby (2), bedwars_lobby (8), duels_lobby (10)
+    // Verify all 27 4-tier Lobby NPCs spawned across bw_lobby (3), bedwars_lobby (8), duels_lobby (10), skywars_lobby (6)
     let npcs = lobby_rt.active_npcs();
-    assert_eq!(npcs.len(), 20, "expected 20 total 3-tier Lobby NPCs");
+    assert_eq!(npcs.len(), 27, "expected 27 total 4-tier Lobby NPCs");
     assert_eq!(
         npcs.iter().filter(|n| n.world == "bw_lobby").count(),
-        2,
-        "expected 2 MainHub NPCs in bw_lobby"
+        3,
+        "expected 3 MainHub NPCs in bw_lobby"
     );
     assert_eq!(
         npcs.iter().filter(|n| n.world == "bedwars_lobby").count(),
@@ -303,9 +307,15 @@ async fn bw_lobby_spawn_npcs_protection_void_and_selector_e2e() -> anyhow::Resul
         10,
         "expected 10 Duels Lobby NPCs in duels_lobby"
     );
+    assert_eq!(
+        npcs.iter().filter(|n| n.world == "skywars_lobby").count(),
+        6,
+        "expected 6 SkyWars Lobby NPCs in skywars_lobby"
+    );
     for expected_name in [
         "起床战争大厅",
         "决斗竞技大厅",
+        "空岛战争大厅",
         "起床战争 · 单人",
         "起床战争 · 双人",
         "起床战争 · 四人",

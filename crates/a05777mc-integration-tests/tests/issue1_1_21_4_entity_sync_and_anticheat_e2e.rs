@@ -543,6 +543,7 @@ fn prepare_test_configs(countdown_secs: u64) -> anyhow::Result<TestConfigs> {
     let maps_lobby = repo.join("maps/bw_lobby");
     let maps_bw_lobby = repo.join("maps/bedwars_lobby");
     let maps_duels_lobby = repo.join("maps/duels_lobby");
+    let maps_skywars_lobby = repo.join("maps/skywars_lobby");
     let maps_sunspire = repo.join("maps/arenas/sunspire");
     let maps_invasion = repo.join("maps/arenas/invasion");
 
@@ -554,6 +555,9 @@ fn prepare_test_configs(countdown_secs: u64) -> anyhow::Result<TestConfigs> {
     }
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = maps_duels_lobby.display().to_string();
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = maps_skywars_lobby.display().to_string();
     }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;

@@ -27,6 +27,7 @@ const ITEM_DIAMOND_SWORD: i16 = 276;
 const ITEM_PAPER: i16 = 339;
 const ITEM_BOOK: i16 = 340;
 const ITEM_BED: i16 = 355;
+const ITEM_EYE_OF_ENDER: i16 = 381;
 
 /// Per-viewer state while the Replay Browser GUI (`window_id = 85`) is open.
 #[derive(Clone, Debug)]
@@ -66,8 +67,8 @@ pub fn open_browser_gui(
             .with_display(
                 lang.tr("§e暂无回放记录", "§eNo Replays Found"),
                 [lang.tr(
-                    "§7完成决斗或起床战争对局后将自动保存回放。",
-                    "§7Completed Duels and BedWars matches are recorded automatically.",
+                    "§7完成决斗、起床战争或空岛战争对局后将自动保存回放。",
+                    "§7Completed Duels, BedWars, and SkyWars matches are recorded automatically.",
                 )],
             )
             .with_hide_flags(hide_flags::ALL);
@@ -178,6 +179,7 @@ fn build_replay_item(
     let icon_id = match entry.kind {
         ReplayMatchKind::Duels => ITEM_DIAMOND_SWORD,
         ReplayMatchKind::BedWars => ITEM_BED,
+        ReplayMatchKind::SkyWars => ITEM_EYE_OF_ENDER,
     };
     let kind_str = i18n::kind_label(lang, entry.kind);
     let dur = i18n::format_duration(entry.duration_ticks);

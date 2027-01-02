@@ -1,12 +1,16 @@
 //! Deterministic CLI tool to generate and verify a05777MC's 100% original `.mca` world assets
-//! (`maps/bw_lobby`, `maps/bedwars_lobby`, `maps/duels_lobby`, all 18 original themed BedWars
-//! arenas, and all 3 PvP Duels arenas) plus all 36 BedWars arena TOML configs under
-//! `config/bedwars/arenas/`.
+//! (`maps/bw_lobby`, `maps/bedwars_lobby`, `maps/duels_lobby`, `maps/skywars_lobby`, all 18
+//! original themed BedWars arenas, all 5 PvP Duels arenas, and all 4 12-Island Solo SkyWars
+//! arenas) plus all 36 BedWars arena TOML configs under `config/bedwars/arenas/`.
 
 use a05777mc_world::duels_maps::build_all_duels_maps;
 use a05777mc_world::map_builder::{
     build_all_maps_with_configs, build_bedwars_lobby, build_bw_lobby, build_duels_lobby,
-    inspect_world_stats,
+    build_skywars_lobby, inspect_world_stats,
+};
+use a05777mc_world::skywars_lobby_builder::build_skywars_lobby_world;
+use a05777mc_world::skywars_maps::{
+    build_all_skywars_maps, build_skywars_arena_data, verify_skywars_arena_invariants,
 };
 use std::path::PathBuf;
 
@@ -15,6 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lobby_only = args.iter().any(|a| a == "--lobby-only");
     let sub_lobbies_only = args.iter().any(|a| a == "--sub-lobbies-only");
     let bedwars_lobby_only = args.iter().any(|a| a == "--bedwars-lobby-only");
+    let skywars_lobby_only = args.iter().any(|a| a == "--skywars-lobby-only");
+    let skywars_maps_only = args.iter().any(|a| a == "--skywars-maps-only");
     let duels_only = args.iter().any(|a| a == "--duels-only");
     let no_configs = args.iter().any(|a| a == "--no-configs");
     let maps_root = args
@@ -43,6 +49,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if skywars_lobby_only {
+        let sw_lobby_dir = maps_root.join("skywars_lobby");
+        let stats = build_skywars_lobby_world(&sw_lobby_dir)?;
+        println!(
+            "Generated skywars_lobby: {} chunks, {} unique non-air block IDs, {} blocks, {} tile entities, y={}..={}",
+            stats.chunk_count,
+            stats.unique_block_ids,
+            stats.total_blocks,
+            stats.tile_entities,
+            stats.min_y,
+            stats.max_y,
+        );
+        return Ok(());
+    }
+
+    if skywars_maps_only {
+        let skywars_root = maps_root.join("skywars");
+        let metas = build_all_skywars_maps(&skywars_root)?;
+        for meta in &metas {
+            let built = build_skywars_arena_data(meta.id)?;
+            let r = verify_skywars_arena_invariants(&built)?;
+            println!(
+                "Generated skywars/{:<10}: {:>2} ch | {:>2} IDs | {:>5} blocks | Chests:{:>2} | Ores:{:>2} | L(c>={},p>={}) | midY={:<2}",
+                r.map_id,
+                r.chunk_count,
+                r.unique_block_ids,
+                r.total_blocks,
+                meta.island_chests.len() + meta.mid_chests.len(),
+                r.total_ores,
+                r.min_chest_light,
+                r.min_landing_light,
+                r.max_mid_y,
+            );
+        }
+        println!(
+            "Total: {} original 12-Island Solo SkyWars arenas generated & validated!",
+            metas.len()
+        );
+        return Ok(());
+    }
+
     if bedwars_lobby_only {
         let bw_sub_dir = maps_root.join("bedwars_lobby");
         build_bedwars_lobby(&bw_sub_dir)?;
@@ -55,21 +102,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if sub_lobbies_only {
-        let bw_sub_dir = maps_root.join("bedwars_lobby");
-        build_bedwars_lobby(&bw_sub_dir)?;
-        let (bw_chunks, bw_blocks) = inspect_world_stats(&bw_sub_dir)?;
-        println!(
-            "Generated bedwars_lobby: {bw_chunks} chunks, {} unique non-air block IDs",
-            bw_blocks.len()
-        );
-
-        let duels_sub_dir = maps_root.join("duels_lobby");
-        build_duels_lobby(&duels_sub_dir)?;
-        let (duels_chunks, duels_blocks) = inspect_world_stats(&duels_sub_dir)?;
-        println!(
-            "Generated duels_lobby: {duels_chunks} chunks, {} unique non-air block IDs",
-            duels_blocks.len()
-        );
+        for (name, dir, res) in [
+            (
+                "bedwars_lobby",
+                maps_root.join("bedwars_lobby"),
+                build_bedwars_lobby(maps_root.join("bedwars_lobby")),
+            ),
+            (
+                "duels_lobby",
+                maps_root.join("duels_lobby"),
+                build_duels_lobby(maps_root.join("duels_lobby")),
+            ),
+            (
+                "skywars_lobby",
+                maps_root.join("skywars_lobby"),
+                build_skywars_lobby(maps_root.join("skywars_lobby")),
+            ),
+        ] {
+            res?;
+            let (chunks, blocks) = inspect_world_stats(&dir)?;
+            println!(
+                "Generated {name}: {chunks} chunks, {} unique non-air block IDs",
+                blocks.len()
+            );
+        }
         return Ok(());
     }
 
@@ -90,6 +146,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 maps_root.join("duels_lobby"),
                 build_duels_lobby(maps_root.join("duels_lobby")),
             ),
+            (
+                "skywars_lobby",
+                maps_root.join("skywars_lobby"),
+                build_skywars_lobby(maps_root.join("skywars_lobby")),
+            ),
         ] {
             res?;
             let (chunks, blocks) = inspect_world_stats(&dir)?;
@@ -109,7 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let reports = build_all_maps_with_configs(&maps_root, configs_dir.as_deref())?;
 
-    for name in ["bw_lobby", "bedwars_lobby", "duels_lobby"] {
+    for name in ["bw_lobby", "bedwars_lobby", "duels_lobby", "skywars_lobby"] {
         let lobby_dir = maps_root.join(name);
         let (lobby_chunks, lobby_blocks) = inspect_world_stats(&lobby_dir)?;
         println!(
@@ -159,10 +220,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let skywars_metas = build_all_skywars_maps(maps_root.join("skywars"))?;
+    for meta in &skywars_metas {
+        let built = build_skywars_arena_data(meta.id)?;
+        let r = verify_skywars_arena_invariants(&built)?;
+        println!(
+            "Generated skywars/{:<10}: {:>2} ch | {:>2} IDs | {:>5} blocks | Chests:{:>2} | Ores:{:>2} | L(c>={},p>={}) | midY={:<2}",
+            r.map_id,
+            r.chunk_count,
+            r.unique_block_ids,
+            r.total_blocks,
+            meta.island_chests.len() + meta.mid_chests.len(),
+            r.total_ores,
+            r.min_chest_light,
+            r.min_landing_light,
+            r.max_mid_y,
+        );
+    }
+
     println!(
-        "Total: {} original BedWars worlds ({total_configs} arena configs) + {} PvP Duels arenas generated & validated!",
+        "Total: {} original BedWars worlds ({total_configs} arena configs) + {} PvP Duels arenas + {} SkyWars arenas generated & validated!",
         reports.len(),
-        duels_reports.len()
+        duels_reports.len(),
+        skywars_metas.len(),
     );
     Ok(())
 }

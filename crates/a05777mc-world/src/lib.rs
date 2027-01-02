@@ -15,6 +15,8 @@ pub mod manager;
 pub mod map_builder;
 pub mod original_maps;
 pub mod schematic;
+pub mod skywars_lobby_builder;
+pub mod skywars_maps;
 pub mod world;
 
 pub use anvil::{chunk_from_nbt, chunk_to_nbt, AnvilError, AnvilStorage};

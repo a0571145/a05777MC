@@ -6755,6 +6755,9 @@ fn stage2_three_tier_sub_lobby_return_and_fallback() {
         fn duels_lobby_world(&self) -> Option<String> {
             Some("duels_lobby".to_string())
         }
+        fn skywars_lobby_world(&self) -> Option<String> {
+            Some("skywars_lobby".to_string())
+        }
         fn is_lobby_world(&self, world: &str) -> bool {
             self.lobby_kind_of(world).is_some()
         }
@@ -6763,6 +6766,7 @@ fn stage2_three_tier_sub_lobby_return_and_fallback() {
                 "lobby" => Some(LobbyKind::Main),
                 "bedwars_lobby" => Some(LobbyKind::BedWars),
                 "duels_lobby" => Some(LobbyKind::Duels),
+                "skywars_lobby" => Some(LobbyKind::SkyWars),
                 _ => None,
             }
         }
@@ -6771,6 +6775,7 @@ fn stage2_three_tier_sub_lobby_return_and_fallback() {
             let target = match kind {
                 LobbyKind::BedWars => self.bedwars_lobby_world().unwrap_or_else(|| "bw_lobby".into()),
                 LobbyKind::Duels => "duels_lobby".into(),
+                LobbyKind::SkyWars => "skywars_lobby".into(),
                 LobbyKind::Main => self.main_lobby_world(),
             };
             server.transfer_player_world(uuid, &target, Location::new(0.5, 65.0, 0.5, 180.0, 0.0, true))
@@ -8134,6 +8139,423 @@ fn harden_p2_6_bedwars_join_guards_block_duels_queued_and_spectators() {
     duels.queued_or_spectating.write().remove(&alice);
     bw.join_arena(alice, "p26_duel_q")
         .expect("player must join BedWars once no longer in Duels queue/spectate");
+
+    pm.disable_all();
+}
+
+#[test]
+fn skywars_api_mutual_exclusion_blocks_all_bedwars_entry_points() {
+    use a05777mc_plugin::{ServiceRegistry, SkywarsApi};
+
+    #[derive(Default)]
+    struct MockSkywars {
+        in_skywars: parking_lot::RwLock<std::collections::HashSet<Uuid>>,
+    }
+    impl SkywarsApi for MockSkywars {
+        fn is_in_skywars(&self, uuid: Uuid) -> bool {
+            self.in_skywars.read().contains(&uuid)
+        }
+        fn is_in_active_skywars(&self, uuid: Uuid) -> bool {
+            self.in_skywars.read().contains(&uuid)
+        }
+        fn player_match_world(&self, uuid: Uuid) -> Option<String> {
+            self.is_in_skywars(uuid)
+                .then(|| "skywars_arena_1".to_string())
+        }
+        fn live_counts(&self) -> (usize, usize) {
+            (self.in_skywars.read().len(), 0)
+        }
+        fn mode_live_counts(&self, _: &str) -> usize {
+            self.in_skywars.read().len()
+        }
+        fn join_mode(&self, _: &dyn ServerHandle, _: &ServiceRegistry, _: Uuid, _: &str) -> bool {
+            false
+        }
+        fn open_mode_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_kit_selector(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_perk_manager(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn player_wins_and_kills(&self, _: Uuid) -> (u32, u32) {
+            (0, 0)
+        }
+    }
+
+    struct MockParty {
+        leader: Uuid,
+        members: Vec<Uuid>,
+    }
+    impl SocialApi for MockParty {
+        fn are_friends(&self, _: Uuid, _: Uuid) -> bool {
+            false
+        }
+        fn friends_of(&self, _: Uuid) -> Vec<Uuid> {
+            Vec::new()
+        }
+        fn online_friends_count(&self, _: &dyn ServerHandle, _: Uuid) -> usize {
+            0
+        }
+        fn party_of(&self, uuid: Uuid) -> Option<PartySnapshot> {
+            self.members.contains(&uuid).then(|| PartySnapshot {
+                id: 1,
+                leader: self.leader,
+                members: self.members.clone(),
+            })
+        }
+        fn party_leader(&self, uuid: Uuid) -> Option<Uuid> {
+            self.members.contains(&uuid).then_some(self.leader)
+        }
+        fn party_members_or_self(&self, uuid: Uuid) -> Vec<Uuid> {
+            if self.members.contains(&uuid) {
+                self.members.clone()
+            } else {
+                vec![uuid]
+            }
+        }
+        fn open_friends_gui(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+        fn open_party_gui(&self, _: &dyn ServerHandle, _: Uuid) -> bool {
+            false
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let mut wait_cfg = test_arena_config("sw_excl_wait");
+    wait_cfg.mode = BedwarsMode::Doubles;
+    wait_cfg.max_players = 4;
+    seed_arena_world(&mock, &wait_cfg);
+    bw.register_arena(wait_cfg).unwrap();
+
+    let play_cfg = test_arena_config("sw_excl_play");
+    seed_arena_world(&mock, &play_cfg);
+    bw.register_arena(play_cfg).unwrap();
+
+    let skywars = Arc::new(MockSkywars::default());
+    pm.services()
+        .register(Arc::clone(&skywars) as Arc<dyn SkywarsApi>);
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let carol = add_test_player(&mock, 3, "Carol");
+    let dave = add_test_player(&mock, 4, "Dave");
+
+    // Start an active BedWars match with Carol & Dave, disconnect Dave for rejoin check.
+    bw.join_arena(carol, "sw_excl_play").unwrap();
+    bw.join_arena(dave, "sw_excl_play").unwrap();
+    bw.force_start("sw_excl_play").unwrap();
+    let mut quit_dave = PlayerQuitEvent {
+        uuid: dave,
+        username: "Dave".to_string(),
+        quit_message: None,
+    };
+    pm.events().fire(&mut quit_dave);
+
+    // 1. Solo player in SkyWars -> blocked from all BedWars join/rejoin/spectate/quickbuy paths!
+    skywars.in_skywars.write().insert(alice);
+    assert!(bw.join_arena(alice, "sw_excl_wait").is_err());
+    assert!(bw.join_mode(alice, BedwarsMode::Doubles).is_err());
+    assert!(bw.quick_join(alice).is_err());
+    assert!(bw.join_by_prefix(alice, "sw_excl").is_err());
+    assert!(bw.spectate_arena(alice, "sw_excl_play").is_err());
+    assert!(bw.open_quick_buy_editor(alice).is_err());
+    skywars.in_skywars.write().remove(&alice);
+
+    skywars.in_skywars.write().insert(dave);
+    assert!(bw.rejoin_arena(dave).is_err());
+    skywars.in_skywars.write().remove(&dave);
+
+    // 2. Party member in SkyWars -> party BedWars join blocked atomically!
+    pm.services().register(Arc::new(MockParty {
+        leader: alice,
+        members: vec![alice, bob],
+    }) as Arc<dyn SocialApi>);
+    skywars.in_skywars.write().insert(bob);
+    assert!(bw.join_arena(alice, "sw_excl_wait").is_err());
+    assert!(bw.quick_join(alice).is_err());
+    assert_eq!(bw.player_arena(alice), None);
+    assert_eq!(bw.player_arena(bob), None);
+
+    // Once Bob leaves SkyWars, party join succeeds!
+    skywars.in_skywars.write().remove(&bob);
+    bw.join_arena(alice, "sw_excl_wait").unwrap();
+    assert_eq!(bw.player_arena(alice).as_deref(), Some("sw_excl_wait"));
+    assert_eq!(bw.player_arena(bob).as_deref(), Some("sw_excl_wait"));
+
+    pm.disable_all();
+}
+
+#[test]
+fn p0_1_blocks_crafting_and_hotbar_armor_equip_in_bedwars_arena() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pm, mock, _server, bw) = setup_plugin(dir.path());
+    let cfg = test_arena_config("p0_1_craft_armor");
+    seed_arena_world(&mock, &cfg);
+    let craft_pos = BlockPos::new(1, 65, 0);
+    let enchant_pos = BlockPos::new(2, 65, 0);
+    let anvil_pos = BlockPos::new(3, 65, 0);
+    let stone_pos = BlockPos::new(0, 64, 0);
+    mock.set_block_in(&cfg.world_name, craft_pos, BlockState::new(58, 0));
+    mock.set_block_in(&cfg.world_name, enchant_pos, BlockState::new(116, 0));
+    mock.set_block_in(&cfg.world_name, anvil_pos, BlockState::new(145, 0));
+    bw.register_arena(cfg).unwrap();
+
+    let alice = add_test_player(&mock, 1, "Alice");
+    let bob = add_test_player(&mock, 2, "Bob");
+    let outsider = add_test_player(&mock, 3, "Outsider");
+
+    bw.join_arena(alice, "p0_1_craft_armor").unwrap();
+    bw.join_arena(bob, "p0_1_craft_armor").unwrap();
+    bw.force_start("p0_1_craft_armor").unwrap();
+
+    // 1. InventoryClickEvent on window_id = 0, slots 0..=4 (2×2 crafting output & grid) MUST be cancelled.
+    for slot in 0..=4_i16 {
+        let mut click = InventoryClickEvent {
+            uuid: alice,
+            window_id: 0,
+            slot,
+            button: 0,
+            mode: 0,
+            clicked_item: Some(ItemStack::new(265, 2, 0)),
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            click.is_cancelled(),
+            "2x2 crafting slot {slot} on window_id=0 must be cancelled inside BedWars arena"
+        );
+    }
+
+    // Control: normal inventory / hotbar slots (e.g. 9, 36) remain allowed for active players.
+    for slot in [9_i16, 36] {
+        let mut click = InventoryClickEvent {
+            uuid: alice,
+            window_id: 0,
+            slot,
+            button: 0,
+            mode: 0,
+            clicked_item: Some(ItemStack::new(35, 16, 0)),
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            !click.is_cancelled(),
+            "normal inventory slot {slot} on window_id=0 must remain allowed"
+        );
+    }
+
+    // 2. InventoryClickEvent on window_id = 52 (WINDOW_ID_CRAFTING_TABLE), window_id = 53
+    //    (WINDOW_ID_ENCHANTING_TABLE), and window_id = 54 (WINDOW_ID_ANVIL) MUST be cancelled
+    //    across all slots (even for non-locked items).
+    for slot in [0_i16, 1, 5, 9, 10, 37] {
+        let mut click = InventoryClickEvent {
+            uuid: alice,
+            window_id: 52,
+            slot,
+            button: 0,
+            mode: 0,
+            clicked_item: Some(ItemStack::new(264, 2, 0)),
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            click.is_cancelled(),
+            "3x3 crafting table click (window_id=52, slot={slot}) must be cancelled inside BedWars arena"
+        );
+    }
+    for slot in [0_i16, 1, 2, 20, 37] {
+        let mut click = InventoryClickEvent {
+            uuid: alice,
+            window_id: 53,
+            slot,
+            button: 0,
+            mode: 0,
+            clicked_item: Some(ItemStack::new(276, 1, 0)),
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            click.is_cancelled(),
+            "enchanting table click (window_id=53, slot={slot}) must be cancelled inside BedWars arena"
+        );
+    }
+    for slot in [0_i16, 1, 2, 3, 20, 38] {
+        let mut click = InventoryClickEvent {
+            uuid: alice,
+            window_id: 54,
+            slot,
+            button: 0,
+            mode: 0,
+            clicked_item: Some(ItemStack::new(276, 1, 0)),
+            cancelled: false,
+        };
+        pm.events().fire(&mut click);
+        assert!(
+            click.is_cancelled(),
+            "anvil click (window_id=54, slot={slot}) must be cancelled inside BedWars arena"
+        );
+    }
+
+    // 3. Non-sneaking PlayerInteractEvent on CRAFTING_TABLE (58), ENCHANTING_TABLE (116),
+    //    and ANVIL (145) MUST be cancelled.
+    mock.set_player_sneaking(alice, false);
+    for (label, pos) in [
+        ("CRAFTING_TABLE (58)", craft_pos),
+        ("ENCHANTING_TABLE (116)", enchant_pos),
+        ("ANVIL (145)", anvil_pos),
+    ] {
+        for held in [None, Some(ItemStack::new(35, 16, 0))] {
+            let mut interact = PlayerInteractEvent {
+                uuid: alice,
+                item: held,
+                clicked_block: Some(pos),
+                face: Some(Direction::Up),
+                is_right_click: true,
+                cancelled: false,
+            };
+            pm.events().fire(&mut interact);
+            assert!(
+                interact.is_cancelled(),
+                "non-sneaking right-click on {label} must be cancelled inside BedWars arena"
+            );
+        }
+    }
+
+    // Control: sneaking while holding a normal block against CRAFTING_TABLE (58),
+    // ENCHANTING_TABLE (116), or ANVIL (145) remains allowed for block placement, while sneaking
+    // with wearable armor is still cancelled!
+    mock.set_player_sneaking(alice, true);
+    for (label, pos) in [
+        ("CRAFTING_TABLE (58)", craft_pos),
+        ("ENCHANTING_TABLE (116)", enchant_pos),
+        ("ANVIL (145)", anvil_pos),
+    ] {
+        let mut sneak_wool = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(35, 16, 0)),
+            clicked_block: Some(pos),
+            face: Some(Direction::Up),
+            is_right_click: true,
+            cancelled: false,
+        };
+        pm.events().fire(&mut sneak_wool);
+        assert!(
+            !sneak_wool.is_cancelled(),
+            "sneaking with wool against {label} should allow block placement"
+        );
+
+        let mut sneak_armor = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(310, 1, 0)),
+            clicked_block: Some(pos),
+            face: Some(Direction::Up),
+            is_right_click: true,
+            cancelled: false,
+        };
+        pm.events().fire(&mut sneak_armor);
+        assert!(
+            sneak_armor.is_cancelled(),
+            "sneaking while holding wearable armor on {label} must still be cancelled"
+        );
+    }
+    mock.set_player_sneaking(alice, false);
+
+    // 4. PlayerInteractEvent holding wearable armor (298..=317, e.g. 310 Diamond Helmet)
+    //    MUST be cancelled on both air and block right-clicks.
+    for armor_id in [298_i16, 310, 317] {
+        let mut interact_air = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(armor_id, 1, 0)),
+            clicked_block: None,
+            face: None,
+            is_right_click: true,
+            cancelled: false,
+        };
+        pm.events().fire(&mut interact_air);
+        assert!(
+            interact_air.is_cancelled(),
+            "air right-click holding armor item {armor_id} must be cancelled inside BedWars arena"
+        );
+
+        let mut interact_block = PlayerInteractEvent {
+            uuid: alice,
+            item: Some(ItemStack::new(armor_id, 1, 0)),
+            clicked_block: Some(stone_pos),
+            face: Some(Direction::Up),
+            is_right_click: true,
+            cancelled: false,
+        };
+        pm.events().fire(&mut interact_block);
+        assert!(
+            interact_block.is_cancelled(),
+            "block right-click holding armor item {armor_id} must be cancelled inside BedWars arena"
+        );
+    }
+
+    // Control: players outside any BedWars arena are unaffected by BedWars guards.
+    let mut outsider_2x2 = InventoryClickEvent {
+        uuid: outsider,
+        window_id: 0,
+        slot: 1,
+        button: 0,
+        mode: 0,
+        clicked_item: None,
+        cancelled: false,
+    };
+    pm.events().fire(&mut outsider_2x2);
+    assert!(!outsider_2x2.is_cancelled());
+
+    for win_id in [52_u8, 53, 54] {
+        let mut outsider_table_click = InventoryClickEvent {
+            uuid: outsider,
+            window_id: win_id,
+            slot: 0,
+            button: 0,
+            mode: 0,
+            clicked_item: None,
+            cancelled: false,
+        };
+        pm.events().fire(&mut outsider_table_click);
+        assert!(
+            !outsider_table_click.is_cancelled(),
+            "outsider clicking window_id={win_id} must remain unaffected"
+        );
+    }
+
+    for (label, pos) in [
+        ("ENCHANTING_TABLE (116)", enchant_pos),
+        ("ANVIL (145)", anvil_pos),
+    ] {
+        let mut outsider_interact = PlayerInteractEvent {
+            uuid: outsider,
+            item: None,
+            clicked_block: Some(pos),
+            face: Some(Direction::Up),
+            is_right_click: true,
+            cancelled: false,
+        };
+        pm.events().fire(&mut outsider_interact);
+        assert!(
+            !outsider_interact.is_cancelled(),
+            "outsider interacting with {label} must remain unaffected"
+        );
+    }
+
+    let mut outsider_armor = PlayerInteractEvent {
+        uuid: outsider,
+        item: Some(ItemStack::new(310, 1, 0)),
+        clicked_block: None,
+        face: None,
+        is_right_click: true,
+        cancelled: false,
+    };
+    pm.events().fire(&mut outsider_armor);
+    assert!(!outsider_armor.is_cancelled());
 
     pm.disable_all();
 }

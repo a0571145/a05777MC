@@ -54,6 +54,8 @@ pub struct ReplayConfig {
     pub record_duels: bool,
     #[serde(default = "default_true")]
     pub record_bedwars: bool,
+    #[serde(default = "default_true")]
+    pub record_skywars: bool,
     #[serde(default = "default_max_record_ticks")]
     pub max_record_ticks: u32,
     #[serde(default = "default_max_unlocked_replays")]
@@ -130,6 +132,7 @@ impl ReplayConfig {
             enabled: default_true(),
             record_duels: default_true(),
             record_bedwars: default_true(),
+            record_skywars: default_true(),
             max_record_ticks: default_max_record_ticks(),
             max_unlocked_replays: default_max_unlocked_replays(),
             max_age_days: default_max_age_days(),
@@ -197,11 +200,18 @@ mod tests {
         assert_eq!(parsed_en.max_record_ticks, 24_000);
         assert_eq!(parsed_zh.max_unlocked_replays, 100);
         assert_eq!(parsed_en.max_age_days, 7);
+        assert!(parsed_zh.record_skywars);
+        assert!(parsed_en.record_skywars);
+        assert!(ReplayConfig::default().record_skywars);
         assert_eq!(parsed_zh.fallback_lobby_world, "bw_lobby");
         assert_eq!(parsed_en.fallback_lobby_world, "bw_lobby");
         assert_eq!(ReplayConfig::default().fallback_lobby_world, "bw_lobby");
         assert!(!zh.to_ascii_lowercase().contains("elo"));
         assert!(!en.to_ascii_lowercase().contains("elo"));
         assert!(!zh.contains("匹配机制"));
+        assert!(
+            !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "config/replay.en.toml must contain zero CJK characters"
+        );
     }
 }

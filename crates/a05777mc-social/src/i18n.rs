@@ -106,6 +106,7 @@ pub fn lobby_kind_label(lang: ServerLanguage, kind: LobbyKind) -> &'static str {
         LobbyKind::Main => lang.tr("主大厅", "Main Lobby"),
         LobbyKind::BedWars => lang.tr("起床战争大厅", "BedWars Lobby"),
         LobbyKind::Duels => lang.tr("决斗大厅", "Duels Lobby"),
+        LobbyKind::SkyWars => lang.tr("空岛战争大厅", "SkyWars Lobby"),
     }
 }
 
@@ -115,6 +116,7 @@ pub fn format_activity_badge(lang: ServerLanguage, status: &PlayerActivityStatus
             lang.tr("§c起床战争中", "§cIn BedWars").to_string()
         }
         PlayerActivityStatus::InDuels => lang.tr("§6决斗中", "§6In Duels").to_string(),
+        PlayerActivityStatus::InSkyWars => lang.tr("§3空岛战争中", "§3In SkyWars").to_string(),
         PlayerActivityStatus::WatchingReplay => {
             lang.tr("§d回放观战", "§dWatching Replay").to_string()
         }
@@ -122,6 +124,7 @@ pub fn format_activity_badge(lang: ServerLanguage, status: &PlayerActivityStatus
             LobbyKind::Main => format!("§a{}", lobby_kind_label(lang, *kind)),
             LobbyKind::BedWars => format!("§e{}", lobby_kind_label(lang, *kind)),
             LobbyKind::Duels => format!("§b{}", lobby_kind_label(lang, *kind)),
+            LobbyKind::SkyWars => format!("§3{}", lobby_kind_label(lang, *kind)),
         },
         PlayerActivityStatus::OtherWorld(world) => format!("§7{world}"),
         PlayerActivityStatus::Offline => lang.tr("§8离线", "§8Offline").to_string(),

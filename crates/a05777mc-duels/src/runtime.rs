@@ -31,7 +31,7 @@ use a05777mc_plugin::{
     LobbyApi, PlayerDamageEvent, PlayerDeathEvent, PlayerDropItemEvent, PlayerInteractEntityEvent,
     PlayerInteractEvent, PlayerItemConsumeEvent, PlayerMoveEvent, PlayerPickupItemEvent,
     PlayerRespawnEvent, PlayerShootBowEvent, ReplayApi, ReplayMatchKind, ReplayParticipantSeed,
-    ServerHandle, ServiceRegistry, SocialApi,
+    ServerHandle, ServiceRegistry, SkywarsApi, SocialApi,
 };
 use a05777mc_types::{
     BlockPos, BlockState, ChatComponent, EntityId, GameMode, Location, ServerLanguage,
@@ -201,6 +201,13 @@ impl DuelsRuntime {
         services
             .get::<Arc<dyn BedwarsApi>>()
             .is_some_and(|bw| bw.player_arena(uuid).is_some())
+    }
+
+    /// Returns `true` if `SkywarsApi` reports `uuid` as currently in a SkyWars match.
+    pub fn is_in_skywars(services: &ServiceRegistry, uuid: Uuid) -> bool {
+        services
+            .get::<Arc<dyn SkywarsApi>>()
+            .is_some_and(|sw| sw.is_in_skywars(uuid))
     }
 
     /// Returns `true` if `ReplayApi` reports `uuid` as currently watching a replay playback session.
@@ -516,6 +523,7 @@ impl DuelsRuntime {
             || self.is_in_duel_or_spectating(uuid)
             || Self::is_auth_locked(services, uuid)
             || Self::is_in_bedwars(services, uuid)
+            || Self::is_in_skywars(services, uuid)
             || Self::is_watching_replay(services, uuid)
         {
             return false;
@@ -639,6 +647,10 @@ impl DuelsRuntime {
             let _ = server.send_message(uuid, i18n::err_in_bedwars(lang));
             return false;
         }
+        if Self::is_in_skywars(services, uuid) {
+            let _ = server.send_message(uuid, i18n::err_in_skywars(lang));
+            return false;
+        }
         if Self::is_watching_replay(services, uuid) {
             let _ = server.send_message(uuid, i18n::err_watching_replay(lang));
             return false;
@@ -705,6 +717,13 @@ impl DuelsRuntime {
                             let _ = server.send_message(
                                 uuid,
                                 i18n::err_target_in_bedwars(lang, &snap.username),
+                            );
+                            return false;
+                        }
+                        if Self::is_in_skywars(services, member_id) {
+                            let _ = server.send_message(
+                                uuid,
+                                i18n::err_target_in_skywars(lang, &snap.username),
                             );
                             return false;
                         }
@@ -844,6 +863,7 @@ impl DuelsRuntime {
                                 server.get_player(*pid).is_some()
                                     && !Self::is_auth_locked(services, *pid)
                                     && !Self::is_in_bedwars(services, *pid)
+                                    && !Self::is_in_skywars(services, *pid)
                                     && !Self::is_watching_replay(services, *pid)
                                     && !st.player_match.contains_key(pid)
                             });
@@ -1073,6 +1093,13 @@ impl DuelsRuntime {
                         format!("{} is currently in BedWars.", snap.username)
                     } else {
                         format!("{} 当前正在起床战争对局中。", snap.username)
+                    });
+                }
+                if Self::is_in_skywars(services, uid) {
+                    return Err(if lang.is_en() {
+                        format!("{} is currently in SkyWars.", snap.username)
+                    } else {
+                        format!("{} 当前正在空岛战争对局中。", snap.username)
                     });
                 }
                 if Self::is_watching_replay(services, uid) {
@@ -1314,6 +1341,10 @@ impl DuelsRuntime {
             let _ = server.send_message(sender_uuid, i18n::err_in_bedwars(lang));
             return;
         }
+        if Self::is_in_skywars(services, sender_uuid) {
+            let _ = server.send_message(sender_uuid, i18n::err_in_skywars(lang));
+            return;
+        }
         if Self::is_watching_replay(services, sender_uuid) {
             let _ = server.send_message(sender_uuid, i18n::err_watching_replay(lang));
             return;
@@ -1363,6 +1394,13 @@ impl DuelsRuntime {
             let _ = server.send_message(
                 sender_uuid,
                 i18n::err_target_in_bedwars(lang, &target.username),
+            );
+            return;
+        }
+        if Self::is_in_skywars(services, target.uuid) {
+            let _ = server.send_message(
+                sender_uuid,
+                i18n::err_target_in_skywars(lang, &target.username),
             );
             return;
         }
@@ -1431,6 +1469,10 @@ impl DuelsRuntime {
             let _ = server.send_message(target_uuid, i18n::err_in_bedwars(lang));
             return;
         }
+        if Self::is_in_skywars(services, target_uuid) {
+            let _ = server.send_message(target_uuid, i18n::err_in_skywars(lang));
+            return;
+        }
         if Self::is_watching_replay(services, target_uuid) {
             let _ = server.send_message(target_uuid, i18n::err_watching_replay(lang));
             return;
@@ -1488,6 +1530,7 @@ impl DuelsRuntime {
             };
             if Self::is_auth_locked(services, challenge.challenger)
                 || Self::is_in_bedwars(services, challenge.challenger)
+                || Self::is_in_skywars(services, challenge.challenger)
                 || Self::is_watching_replay(services, challenge.challenger)
                 || st.player_match.contains_key(&challenge.challenger)
             {
@@ -1641,6 +1684,10 @@ impl DuelsRuntime {
         }
         if Self::is_in_bedwars(services, viewer_uuid) {
             let _ = server.send_message(viewer_uuid, i18n::err_in_bedwars(lang));
+            return;
+        }
+        if Self::is_in_skywars(services, viewer_uuid) {
+            let _ = server.send_message(viewer_uuid, i18n::err_in_skywars(lang));
             return;
         }
         if Self::is_watching_replay(services, viewer_uuid) {
@@ -2737,6 +2784,7 @@ impl DuelsRuntime {
                 if let Some(ref svc) = services {
                     if Self::is_auth_locked(svc, queued_uuid)
                         || Self::is_in_bedwars(svc, queued_uuid)
+                        || Self::is_in_skywars(svc, queued_uuid)
                         || Self::is_watching_replay(svc, queued_uuid)
                     {
                         continue;
@@ -4004,6 +4052,7 @@ impl DuelsRuntime {
                 && !self.is_in_duel_or_spectating(uuid)
                 && !Self::is_auth_locked(services, uuid)
                 && !Self::is_in_bedwars(services, uuid)
+                && !Self::is_in_skywars(services, uuid)
                 && !Self::is_watching_replay(services, uuid))
         {
             let _ = server.send_action_bar(

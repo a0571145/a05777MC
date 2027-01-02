@@ -62,7 +62,7 @@ pub trait Plugin: Send + Sync {
 | `scheduler` | `Arc<TaskScheduler>` | 在 20 TPS 主循环中安排延迟或周期任务。 |
 | `permissions` | `Arc<dyn PermissionProvider>` | 查询玩家权限节点与 OP 状态。 |
 | `bungee` | `BungeeApi` | 向 BungeeCord/Waterfall 代理发送跨服与查询消息。 |
-| `services` | `Arc<ServiceRegistry>` | 向其他静态或 `cdylib` 插件暴露和查找共享服务（`BedwarsApi`、`AuthApi`、`LobbyApi`、`DuelsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`）。 |
+| `services` | `Arc<ServiceRegistry>` | 向其他静态或 `cdylib` 插件暴露和查找共享服务（`BedwarsApi`、`AuthApi`、`LobbyApi`、`DuelsApi`、`SkywarsApi`、`SocialApi`、`ModerationApi`、`ReplayApi`）。 |
 
 上下文另提供四个常用快捷方法：`ctx.register_listener`、`ctx.register_command`、`ctx.schedule_later` 和 `ctx.schedule_timer`，会自动绑定当前 `plugin_id` 以便卸载时自动清理。
 
@@ -139,7 +139,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-仓库内置的全部 12 个官方插件（`a05777mc-auth`、`a05777mc-bedwars`、`a05777mc-bwaddons`、`a05777mc-duels`、`a05777mc-example-plugin`、`a05777mc-killtitle`、`a05777mc-lobby`、`a05777mc-moderation`、`a05777mc-owner-announcer`、`a05777mc-replay`、`a05777mc-skins`、`a05777mc-social`，中英统一短名称 `Auth`、`BedWars`、`BedWarsAddons`、`Duels`、`ExamplePlugin`、`KillTitle`、`Lobby`、`Moderation`、`OwnerAnnouncer`、`Replay`、`Skins`、`Social`）均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-12-个动态插件)。
+仓库内置的全部 13 个官方插件（`a05777mc-auth`、`a05777mc-bedwars`、`a05777mc-bwaddons`、`a05777mc-duels`、`a05777mc-example-plugin`、`a05777mc-killtitle`、`a05777mc-lobby`、`a05777mc-moderation`、`a05777mc-owner-announcer`、`a05777mc-replay`、`a05777mc-skins`、`a05777mc-skywars`、`a05777mc-social`，中英统一短名称 `Auth`、`BedWars`、`BedWarsAddons`、`Duels`、`ExamplePlugin`、`KillTitle`、`Lobby`、`Moderation`、`OwnerAnnouncer`、`Replay`、`Skins`、`SkyWars`、`Social`）均采用同一套 `rlib` + `cdylib` 双模式构建，打包命令见 [README.zh-CN.md](../../README.zh-CN.md#2-编译并加载全部-13-个动态插件)。
 
 ### 2.2 静态插件
 
@@ -282,8 +282,8 @@ ctx.scheduler.cancel(once_id);
 | :--- | :--- |
 | 玩家查询与基础控制 | 读取 `PlayerSnapshot`、发聊天/动作栏/标题、全服广播、踢出、传送、切换模式：`online_players`、`get_player`、`send_title`、`teleport_player`、`kick_player` |
 | 多世界与方块操作 | 加载/只读加载世界、跨世界传送、单块与批量增量修改：`load_world_readonly`、`transfer_player_world`、`get_block_in`、`set_blocks_batch` |
-| 背包与箱子 GUI | 读写槽位、原子扣除物品、打开/刷新/关闭箱子菜单：`give_item`、`consume_items_atomic`、`open_chest_gui`、`update_chest_gui` |
-| 持久容器与实体骑乘 | 写入或打开世界箱子与个人末影箱、跨版本玩家骑乘与下马：`deposit_to_chest`、`open_ender_chest`、`set_passenger`、`eject_passenger` |
+| 背包、经验与箱子 GUI | 读写槽位、原子扣除物品、经验增减、打开/刷新/关闭箱子菜单：`give_item`、`consume_items_atomic`、`set_experience`、`add_experience`、`open_chest_gui`、`update_chest_gui` |
+| 持久容器与实体骑乘 | 写入、读写内容或打开世界箱子与个人末影箱、跨版本玩家骑乘与下马：`deposit_to_chest`、`set_world_chest_contents`、`take_world_chest_contents`、`open_ender_chest`、`set_passenger`、`eject_passenger` |
 | 战斗、药水与视听特效 | 血量与伤害、速度击退、隐身、药水、音效、粒子与爆炸：`damage_player`、`apply_velocity`、`add_potion_effect`、`play_sound_world`、`spawn_explosion` |
 | 计分板与 Tablist | 侧边栏更新、Tab 队伍排序前缀与移除、页眉页脚：`set_sidebar_scoreboard`、`set_tablist_team`、`remove_tablist_team_entry`、`set_tablist_header_footer` |
 | 实时皮肤刷新 | 全版本 1.8.9–26.4.1+ 同步刷新观察者与本人皮肤，不触发重进或切世界事件：`set_player_skin`、`clear_player_skin`、`get_player_skin` |

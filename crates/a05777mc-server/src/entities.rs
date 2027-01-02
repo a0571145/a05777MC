@@ -574,6 +574,159 @@ impl ActiveSplashPotion {
     }
 }
 
+/// Legacy 1.8.9 item ID for Snowball.
+pub const ITEM_SNOWBALL: i16 = 332;
+/// Legacy 1.8.9 item ID for Egg.
+pub const ITEM_EGG: i16 = 344;
+/// Legacy 1.8.9 item ID for Bottle o' Enchanting (`experience_bottle`).
+pub const ITEM_EXP_BOTTLE: i16 = 384;
+/// Legacy 1.8.9 `SpawnObject` entity kind for thrown Bottle o' Enchanting (`experience_bottle`).
+pub const OBJECT_TYPE_EXP_BOTTLE: i8 = 75;
+
+/// Native throwable projectile type backed by `SpawnObject` (`61` = Snowball, `62` = Egg).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThrowableKind {
+    /// Snowball (`ITEM_SNOWBALL = 332`, `SpawnObject kind = 61`).
+    Snowball,
+    /// Egg (`ITEM_EGG = 344`, `SpawnObject kind = 62`).
+    Egg,
+}
+
+impl ThrowableKind {
+    /// Maps a legacy 1.8.9 item ID (`332` or `344`) to its [`ThrowableKind`].
+    #[inline]
+    pub const fn from_item_id(item_id: i16) -> Option<Self> {
+        match item_id {
+            ITEM_SNOWBALL => Some(Self::Snowball),
+            ITEM_EGG => Some(Self::Egg),
+            _ => None,
+        }
+    }
+
+    /// Returns the legacy 1.8.9 `SpawnObject` object kind (`61` = Snowball, `62` = Egg).
+    #[inline]
+    pub const fn object_kind(self) -> i8 {
+        match self {
+            Self::Snowball => a05777mc_protocol::packets::play::clientbound::object_type::SNOWBALL,
+            Self::Egg => a05777mc_protocol::packets::play::clientbound::object_type::EGG,
+        }
+    }
+}
+
+/// Live server-simulated Snowball (`SpawnObject kind=61`) or Egg (`SpawnObject kind=62`)
+/// tracked at 20 Hz.
+#[derive(Clone, Debug)]
+pub struct ActiveThrowable {
+    pub entity_id: EntityId,
+    pub kind: ThrowableKind,
+    pub shooter_uuid: Uuid,
+    pub world_name: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub ticks_lived: u32,
+}
+
+impl ActiveThrowable {
+    /// Returns the throwable's current world [`Location`] with velocity-aligned yaw/pitch.
+    pub fn location(&self) -> Location {
+        let horiz = (self.vx * self.vx + self.vz * self.vz).sqrt();
+        let yaw = ((-self.vx).atan2(self.vz).to_degrees()) as f32;
+        let pitch = ((-self.vy).atan2(horiz).to_degrees()) as f32;
+        Location::new(self.x, self.y, self.z, yaw, pitch, false)
+    }
+
+    /// Builds `SpawnObject(kind=61|62, data=0, velocity=Some(...))` plus a follow-up
+    /// `EntityVelocity` for Protocol 47 (where `data == 0` omits inline velocity on the wire).
+    pub fn spawn_packets(&self) -> Vec<PlayClientbound> {
+        let loc = self.location();
+        let (fx, fy, fz) = loc.fixed_point_xyz();
+        let vx = velocity_to_proto(self.vx);
+        let vy = velocity_to_proto(self.vy);
+        let vz = velocity_to_proto(self.vz);
+        let mut pkts = Vec::with_capacity(2);
+        pkts.push(PlayClientbound::SpawnObject {
+            entity_id: self.entity_id,
+            kind: self.kind.object_kind(),
+            x: fx,
+            y: fy,
+            z: fz,
+            pitch: loc.pitch_byte(),
+            yaw: loc.yaw_byte(),
+            data: 0,
+            velocity: Some((vx, vy, vz)),
+        });
+        if vx != 0 || vy != 0 || vz != 0 {
+            pkts.push(PlayClientbound::EntityVelocity {
+                entity_id: self.entity_id,
+                velocity_x: vx,
+                velocity_y: vy,
+                velocity_z: vz,
+            });
+        }
+        pkts
+    }
+}
+
+/// Live server-simulated thrown Bottle o' Enchanting (`SpawnObject kind=75`) tracked at 20 Hz.
+#[derive(Clone, Debug)]
+pub struct ActiveExpBottle {
+    pub entity_id: EntityId,
+    pub owner_uuid: Uuid,
+    pub world_name: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub ticks_lived: u32,
+}
+
+impl ActiveExpBottle {
+    /// Returns the bottle's current world [`Location`] with velocity-aligned yaw/pitch.
+    pub fn location(&self) -> Location {
+        let horiz = (self.vx * self.vx + self.vz * self.vz).sqrt();
+        let yaw = ((-self.vx).atan2(self.vz).to_degrees()) as f32;
+        let pitch = ((-self.vy).atan2(horiz).to_degrees()) as f32;
+        Location::new(self.x, self.y, self.z, yaw, pitch, false)
+    }
+
+    /// Builds `SpawnObject(kind=75, data=0, velocity=Some(...))` plus a follow-up `EntityVelocity`
+    /// for Protocol 47 (where `data == 0` omits inline velocity on the wire).
+    pub fn spawn_packets(&self) -> Vec<PlayClientbound> {
+        let loc = self.location();
+        let (fx, fy, fz) = loc.fixed_point_xyz();
+        let vx = velocity_to_proto(self.vx);
+        let vy = velocity_to_proto(self.vy);
+        let vz = velocity_to_proto(self.vz);
+        let mut pkts = Vec::with_capacity(2);
+        pkts.push(PlayClientbound::SpawnObject {
+            entity_id: self.entity_id,
+            kind: OBJECT_TYPE_EXP_BOTTLE,
+            x: fx,
+            y: fy,
+            z: fz,
+            pitch: loc.pitch_byte(),
+            yaw: loc.yaw_byte(),
+            data: 0,
+            velocity: Some((vx, vy, vz)),
+        });
+        if vx != 0 || vy != 0 || vz != 0 {
+            pkts.push(PlayClientbound::EntityVelocity {
+                entity_id: self.entity_id,
+                velocity_x: vx,
+                velocity_y: vy,
+                velocity_z: vz,
+            });
+        }
+        pkts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

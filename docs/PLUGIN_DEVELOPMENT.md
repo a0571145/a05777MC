@@ -68,7 +68,7 @@ if let Some(bw) = ctx.services.get::<Arc<dyn BedwarsApi>>() {
 }
 ```
 
-`ServiceRegistry` exposes `register`, `register_scoped` (auto-unregistered on disable), `get`, `remove`, `contains`, and `unregister_plugin`. Built-in plugins share cross-DSO traits through it (`BedwarsApi`, `AuthApi`, `LobbyApi`, `DuelsApi`, `SocialApi`, `ModerationApi`, and `ReplayApi`). See [BEDWARS_API.md](./BEDWARS_API.md) for a full addon example.
+`ServiceRegistry` exposes `register`, `register_scoped` (auto-unregistered on disable), `get`, `remove`, `contains`, and `unregister_plugin`. Built-in plugins share cross-DSO traits through it (`BedwarsApi`, `AuthApi`, `LobbyApi`, `DuelsApi`, `SkywarsApi`, `SocialApi`, `ModerationApi`, and `ReplayApi`). See [BEDWARS_API.md](./BEDWARS_API.md) for a full addon example.
 
 ## 2. Static vs. Dynamic `cdylib` Plugins
 
@@ -133,7 +133,7 @@ mkdir -p plugins
 cp target/release/libmy_a05777mc_plugin.so plugins/
 ```
 
-When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 12 built-in plugins (`a05777mc-auth`, `a05777mc-bedwars`, `a05777mc-bwaddons`, `a05777mc-duels`, `a05777mc-example-plugin`, `a05777mc-killtitle`, `a05777mc-lobby`, `a05777mc-moderation`, `a05777mc-owner-announcer`, `a05777mc-replay`, `a05777mc-skins`, `a05777mc-social`, with standardized short display names `Auth`, `BedWars`, `BedWarsAddons`, `Duels`, `ExamplePlugin`, `KillTitle`, `Lobby`, `Moderation`, `OwnerAnnouncer`, `Replay`, `Skins`, `Social`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
+When `[plugins] enabled = true` in `server.toml`, the server scans `plugins.directory` at startup for files matching `std::env::consts::DLL_EXTENSION`. All 13 built-in plugins (`a05777mc-auth`, `a05777mc-bedwars`, `a05777mc-bwaddons`, `a05777mc-duels`, `a05777mc-example-plugin`, `a05777mc-killtitle`, `a05777mc-lobby`, `a05777mc-moderation`, `a05777mc-owner-announcer`, `a05777mc-replay`, `a05777mc-skins`, `a05777mc-skywars`, `a05777mc-social`, with standardized short display names `Auth`, `BedWars`, `BedWarsAddons`, `Duels`, `ExamplePlugin`, `KillTitle`, `Lobby`, `Moderation`, `OwnerAnnouncer`, `Replay`, `Skins`, `SkyWars`, `Social`) use the same macro, so dropping a compiled override into `plugins/` replaces the built-in version (see [SPECIAL_PLUGINS.md](./SPECIAL_PLUGINS.md)).
 
 ### 2.2 Static Plugins
 
@@ -279,7 +279,7 @@ Rather than exposing internal server locks directly, `ServerHandle` ([server_api
 | :--- | :--- |
 | **Players & chat** | Online player snapshots (`PlayerSnapshot`, including protocol version, world, health, held slot, ping), chat/action bar/titles, broadcasts, kicks, teleports, game mode, plugin messages. |
 | **Worlds & blocks** | Listing and loading worlds (read-write or read-only), in-place `transfer_player_world`, single-block and batched `set_blocks_batch` edits, world time, and disk saves. |
-| **Inventories & GUIs** | Slot reads/writes, `give_item`, chest GUI windows (`open_chest_gui`/`update_chest_gui`), plus persistent 27-slot world chests and personal ender chests. |
+| **Inventories & GUIs** | Slot reads/writes, `give_item`, experience updates (`set_experience`/`add_experience`), chest GUI windows (`open_chest_gui`/`update_chest_gui`), plus persistent 27-slot world chests (`open_world_chest`, `set_world_chest_contents`, `take_world_chest_contents`, `deposit_to_chest`) and personal ender chests. |
 | **Combat, effects & audio** | Health/damage, velocity and grace-wrapped knockback, potion effects, invisibility/player hiding, sounds, particles, and explosions. |
 | **Scoreboards, Tablist & skins** | Per-player sidebars, Tablist sorting teams and headers/footers, and cross-version live skin refresh (`set_player_skin` / `clear_player_skin`) without world-change side effects. |
 | **Virtual entities & mounts** | Spawning/updating NPCs, multi-line holograms, dropped items, mobs, and entity mounting/ejection. |

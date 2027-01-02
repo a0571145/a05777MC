@@ -9,7 +9,7 @@ use crate::storage::{unix_now_secs, RegisterError};
 use a05777mc_bedwars_api::BedwarsApi;
 use a05777mc_plugin::{
     CommandContext, CommandHandler, CommandSender, CommandSpec, DuelsApi, LobbyApi, LobbyKind,
-    PluginContext, ReplayApi, ServerHandle, ServiceRegistry,
+    PluginContext, ReplayApi, ServerHandle, ServiceRegistry, SkywarsApi,
 };
 use a05777mc_types::{ChatComponent, EntityId, ServerLanguage};
 use std::collections::BTreeSet;
@@ -99,6 +99,12 @@ fn is_in_duels_or_queue(services: &ServiceRegistry, uuid: Uuid) -> bool {
         .is_some_and(|duels| duels.is_in_duel_or_queue(uuid))
 }
 
+fn is_in_skywars(services: &ServiceRegistry, uuid: Uuid) -> bool {
+    services
+        .get::<Arc<dyn SkywarsApi>>()
+        .is_some_and(|sw| sw.is_in_skywars(uuid))
+}
+
 fn is_watching_replay(services: &ServiceRegistry, uuid: Uuid) -> bool {
     services
         .get::<Arc<dyn ReplayApi>>()
@@ -119,7 +125,10 @@ fn evict_from_active_activities(
     uuid: Uuid,
 ) {
     leave_bedwars_arena_if_in_match(services, uuid);
-    if is_in_duels_or_queue(services, uuid) || is_watching_replay(services, uuid) {
+    if is_in_duels_or_queue(services, uuid)
+        || is_in_skywars(services, uuid)
+        || is_watching_replay(services, uuid)
+    {
         if let Some(lobby) = services.get::<Arc<dyn LobbyApi>>() {
             let _ = lobby.send_to_lobby(server, uuid, LobbyKind::Main);
         }
@@ -791,7 +800,10 @@ impl CommandHandler for LogoutCommand {
             return Ok(());
         }
 
-        if is_in_bedwars_arena(&ctx.services, uuid) || is_in_duels_or_queue(&ctx.services, uuid) {
+        if is_in_bedwars_arena(&ctx.services, uuid)
+            || is_in_duels_or_queue(&ctx.services, uuid)
+            || is_in_skywars(&ctx.services, uuid)
+        {
             ctx.reply(messages::cannot_logout_in_match(lang));
             return Ok(());
         }
@@ -860,7 +872,10 @@ impl CommandHandler for UnregisterCommand {
             return Ok(());
         }
 
-        if is_in_bedwars_arena(&ctx.services, uuid) || is_in_duels_or_queue(&ctx.services, uuid) {
+        if is_in_bedwars_arena(&ctx.services, uuid)
+            || is_in_duels_or_queue(&ctx.services, uuid)
+            || is_in_skywars(&ctx.services, uuid)
+        {
             ctx.reply(messages::cannot_unregister_in_match(lang));
             return Ok(());
         }
@@ -940,7 +955,7 @@ impl CommandHandler for UnregisterCommand {
                         };
                     }
 
-                    // Re-check arena/duel/replay membership after PBKDF2 in case the player
+                    // Re-check arena/duel/skywars/replay membership after PBKDF2 in case the player
                     // joined a match, queue, or replay while verification was in flight.
                     if is_watching_replay(&services, uuid) {
                         break 'work UnregisterOutcome::Reply(
@@ -949,6 +964,7 @@ impl CommandHandler for UnregisterCommand {
                     }
                     if is_in_bedwars_arena(&services, uuid)
                         || is_in_duels_or_queue(&services, uuid)
+                        || is_in_skywars(&services, uuid)
                     {
                         break 'work UnregisterOutcome::Reply(
                             messages::cannot_unregister_in_match(lang),
@@ -1200,9 +1216,9 @@ impl AuthAdminCommand {
 
             if updated && state.is_active(&*server) {
                 if let Some(online) = server.get_player_by_name(&account.username) {
-                    // Evict from any active BedWars arena, Duels match/queue, or Replay session
-                    // BEFORE locking so the player's Lobby state (not arena gear / Spectator /
-                    // replay hotbar) is snapshotted.
+                    // Evict from any active BedWars arena, Duels match/queue, SkyWars match, or
+                    // Replay session BEFORE locking so the player's Lobby state (not arena gear /
+                    // Spectator / replay hotbar) is snapshotted.
                     evict_from_active_activities(&*server, &services, online.uuid);
                     // Lock unconditionally under `lock_transition` (idempotent if already
                     // locked, removing any race window with concurrent `/auth forcelogin`).

@@ -12,7 +12,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use uuid::Uuid;
 
 /// Current on-disk replay archive format version.
@@ -320,46 +324,373 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T, seq: u64) -> anyhow::
     res
 }
 
-/// Thread-safe persistent storage manager for `<data_dir>/index.json` and `<data_dir>/<id>.rplay.gz`.
-pub struct ReplayStorage {
+/// In-flight replay recording retained in memory until its compressed `.rplay.gz`
+/// archive has been atomically renamed onto disk by the background writer worker.
+struct PendingReplay {
+    seq: u64,
+    replay: Arc<ReplayFile>,
+}
+
+struct StorageState {
+    index: ReplayIndex,
+    pending_replays: HashMap<String, PendingReplay>,
+}
+
+enum StorageJob {
+    SaveAndPrune {
+        job_seq: u64,
+        replay_id: String,
+        replay: Option<Arc<ReplayFile>>,
+        pruned_ids: Vec<String>,
+        data_dir: PathBuf,
+    },
+    SaveIndex {
+        data_dir: PathBuf,
+        ack: Option<mpsc::Sender<anyhow::Result<()>>>,
+    },
+    Flush(mpsc::Sender<()>),
+}
+
+struct WriterWorker {
+    tx: mpsc::Sender<StorageJob>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(test)]
+struct TestWriteGate {
+    entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+    proceed_rx: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+struct ReplayStorageInner {
     data_dir: RwLock<PathBuf>,
-    index: RwLock<ReplayIndex>,
+    state: RwLock<StorageState>,
     save_lock: Mutex<()>,
     save_seq: AtomicU64,
+    shutdown: AtomicBool,
+    #[cfg(test)]
+    worker_spawn_count: AtomicUsize,
+    #[cfg(test)]
+    test_write_gate: Mutex<Option<Arc<TestWriteGate>>>,
+}
+
+impl ReplayStorageInner {
+    fn persist_index_locked(&self, data_dir: &Path) -> anyhow::Result<()> {
+        let snapshot = self.state.read().index.clone();
+        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
+        atomic_write_json(&data_dir.join("index.json"), &snapshot, seq)
+    }
+
+    #[cfg(test)]
+    fn maybe_wait_on_test_gate(&self) {
+        let gate = self.test_write_gate.lock().take();
+        if let Some(gate) = gate {
+            if let Some(tx) = gate.entered_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = gate.proceed_rx.lock().take() {
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    fn execute_job(&self, job: StorageJob) {
+        match job {
+            StorageJob::SaveAndPrune {
+                job_seq,
+                replay_id,
+                replay,
+                pruned_ids,
+                data_dir,
+            } => {
+                #[cfg(test)]
+                self.maybe_wait_on_test_gate();
+
+                let _io_guard = self.save_lock.lock();
+
+                if let Some(replay_arc) = replay {
+                    let still_current = {
+                        let st = self.state.read();
+                        st.pending_replays
+                            .get(&replay_id)
+                            .is_some_and(|p| p.seq == job_seq)
+                    };
+                    if still_current {
+                        let file_path = data_dir.join(format!("{replay_id}.rplay.gz"));
+                        let seq_file = self.save_seq.fetch_add(1, Ordering::Relaxed);
+                        match save_replay_file(&file_path, &replay_arc, seq_file) {
+                            Ok(size_bytes) => {
+                                let mut st = self.state.write();
+                                let still_same_seq = st
+                                    .pending_replays
+                                    .get(&replay_id)
+                                    .is_some_and(|p| p.seq == job_seq);
+                                if still_same_seq {
+                                    st.pending_replays.remove(&replay_id);
+                                    if let Some(entry) = st
+                                        .index
+                                        .entries
+                                        .iter_mut()
+                                        .find(|e| e.replay_id == replay_id)
+                                    {
+                                        entry.file_size_bytes = size_bytes;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    replay_id = %replay_id,
+                                    path = %file_path.display(),
+                                    error = %err,
+                                    "failed to write replay archive in background storage worker"
+                                );
+                                let mut st = self.state.write();
+                                let still_same_seq = st
+                                    .pending_replays
+                                    .get(&replay_id)
+                                    .is_some_and(|p| p.seq == job_seq);
+                                if still_same_seq {
+                                    st.pending_replays.remove(&replay_id);
+                                    st.index.entries.retain(|e| e.replay_id != replay_id);
+                                    reconcile_latest_map(&mut st.index);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Remove pruned `.rplay.gz` files from disk (best-effort).
+                for id in &pruned_ids {
+                    let p = data_dir.join(format!("{id}.rplay.gz"));
+                    if p.is_file() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+
+                if let Err(err) = self.persist_index_locked(&data_dir) {
+                    tracing::warn!(
+                        path = %data_dir.join("index.json").display(),
+                        error = %err,
+                        "failed to persist replay index.json in background storage worker"
+                    );
+                }
+            }
+            StorageJob::SaveIndex { data_dir, ack } => {
+                let _io_guard = self.save_lock.lock();
+                let res = self.persist_index_locked(&data_dir);
+                if let Some(tx) = ack {
+                    let _ = tx.send(res);
+                } else if let Err(err) = res {
+                    tracing::warn!(
+                        path = %data_dir.join("index.json").display(),
+                        error = %err,
+                        "failed to persist replay index.json"
+                    );
+                }
+            }
+            StorageJob::Flush(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// Thread-safe persistent storage manager for `<data_dir>/index.json` and `<data_dir>/<id>.rplay.gz`
+/// backed by a dedicated single-threaded FIFO background writer worker (`a05777mc-replay-io`).
+///
+/// The background worker holds `Arc<ReplayStorageInner>` rather than `Arc<ReplayStorage>` so
+/// dropping the outer handle (or the last `Arc<ReplayStorage>`) reliably runs [`Drop`], drains
+/// all queued replay writes and prunes to disk, and joins the worker thread with no reference cycles.
+pub struct ReplayStorage {
+    inner: Arc<ReplayStorageInner>,
+    worker: Mutex<Option<WriterWorker>>,
+}
+
+impl Drop for ReplayStorage {
+    fn drop(&mut self) {
+        self.shutdown_and_flush();
+    }
 }
 
 impl ReplayStorage {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
-            data_dir: RwLock::new(data_dir),
-            index: RwLock::new(ReplayIndex {
-                version: REPLAY_INDEX_VERSION,
-                entries: Vec::new(),
-                latest_by_player: HashMap::new(),
+            inner: Arc::new(ReplayStorageInner {
+                data_dir: RwLock::new(data_dir),
+                state: RwLock::new(StorageState {
+                    index: ReplayIndex {
+                        version: REPLAY_INDEX_VERSION,
+                        entries: Vec::new(),
+                        latest_by_player: HashMap::new(),
+                    },
+                    pending_replays: HashMap::new(),
+                }),
+                save_lock: Mutex::new(()),
+                save_seq: AtomicU64::new(0),
+                shutdown: AtomicBool::new(false),
+                #[cfg(test)]
+                worker_spawn_count: AtomicUsize::new(0),
+                #[cfg(test)]
+                test_write_gate: Mutex::new(None),
             }),
-            save_lock: Mutex::new(()),
-            save_seq: AtomicU64::new(0),
+            worker: Mutex::new(None),
         }
     }
 
+    fn spawn_worker(inner: Arc<ReplayStorageInner>) -> Option<WriterWorker> {
+        if inner.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(test)]
+        let inner_for_count = Arc::clone(&inner);
+        let (tx, rx) = mpsc::channel::<StorageJob>();
+        match std::thread::Builder::new()
+            .name("a05777mc-replay-io".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    inner.execute_job(job);
+                }
+            }) {
+            Ok(handle) => {
+                #[cfg(test)]
+                inner_for_count
+                    .worker_spawn_count
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(WriterWorker {
+                    tx,
+                    handle: Some(handle),
+                })
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to spawn a05777mc-replay-io background writer thread; falling back to synchronous writes"
+                );
+                None
+            }
+        }
+    }
+
+    /// Pre-spawns the dedicated FIFO background writer thread (`a05777mc-replay-io`) so
+    /// match-ending saves on the 20 Hz tick thread incur zero thread-spawn overhead.
+    ///
+    /// Does nothing once [`Self::shutdown_and_flush`] has been invoked.
+    pub fn ensure_worker_started(&self) {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.worker.lock();
+        if self.inner.shutdown.load(Ordering::Acquire) || guard.is_some() {
+            return;
+        }
+        *guard = Self::spawn_worker(Arc::clone(&self.inner));
+    }
+
+    /// Enqueues a [`StorageJob`] onto the dedicated background writer worker, spawning it on
+    /// demand if needed. Once [`Self::shutdown_and_flush`] has been invoked, no worker thread is
+    /// spawned and `job` is executed synchronously instead.
+    fn enqueue_job(&self, job: StorageJob) {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            self.inner.execute_job(job);
+            return;
+        }
+
+        let unsent = {
+            let mut guard = self.worker.lock();
+            if self.inner.shutdown.load(Ordering::Acquire) {
+                Some(job)
+            } else {
+                if guard.is_none() {
+                    *guard = Self::spawn_worker(Arc::clone(&self.inner));
+                }
+                if let Some(w) = guard.as_ref() {
+                    match w.tx.send(job) {
+                        Ok(()) => None,
+                        Err(mpsc::SendError(failed_job)) => {
+                            if self.inner.shutdown.load(Ordering::Acquire) {
+                                *guard = None;
+                                Some(failed_job)
+                            } else {
+                                *guard = Self::spawn_worker(Arc::clone(&self.inner));
+                                if let Some(w2) = guard.as_ref() {
+                                    w2.tx.send(failed_job).err().map(|e| e.0)
+                                } else {
+                                    Some(failed_job)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Some(job)
+                }
+            }
+        };
+
+        if let Some(fallback_job) = unsent {
+            self.inner.execute_job(fallback_job);
+        }
+    }
+
+    /// Blocks until all previously queued `.rplay.gz` writes, pruned file deletions, and
+    /// `index.json` updates have completed on disk. Keeps the background worker alive.
+    pub fn flush_sync(&self) {
+        let ack_rx = {
+            let guard = self.worker.lock();
+            guard.as_ref().and_then(|w| {
+                let (ack_tx, ack_rx) = mpsc::channel();
+                w.tx.send(StorageJob::Flush(ack_tx)).ok().map(|()| ack_rx)
+            })
+        };
+        if let Some(rx) = ack_rx {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Drains all queued background writes to disk and joins the `a05777mc-replay-io` worker
+    /// thread cleanly. Idempotent and safe for `cdylib` plugin unload and [`Drop`].
+    ///
+    /// Once invoked, no subsequent call will respawn `a05777mc-replay-io`; any late saves
+    /// execute synchronously instead.
+    pub fn shutdown_and_flush(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        let worker = self.worker.lock().take();
+        if let Some(mut w) = worker {
+            drop(w.tx);
+            if let Some(handle) = w.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Returns the number of finished replays currently queued/in-flight awaiting disk persistence.
+    pub fn pending_write_count(&self) -> usize {
+        self.inner.state.read().pending_replays.len()
+    }
+
     pub fn data_dir(&self) -> PathBuf {
-        self.data_dir.read().clone()
+        self.inner.data_dir.read().clone()
     }
 
     pub fn set_data_dir(&self, dir: PathBuf) {
-        *self.data_dir.write() = dir;
+        self.flush_sync();
+        *self.inner.data_dir.write() = dir;
     }
 
     pub fn index_path(&self) -> PathBuf {
-        self.data_dir.read().join("index.json")
+        self.inner.data_dir.read().join("index.json")
     }
 
     pub fn replay_file_path(&self, replay_id: &str) -> PathBuf {
-        self.data_dir.read().join(format!("{replay_id}.rplay.gz"))
+        self.inner
+            .data_dir
+            .read()
+            .join(format!("{replay_id}.rplay.gz"))
     }
 
     /// Loads `index.json` from disk if present.
     pub fn load_index(&self) -> anyhow::Result<()> {
+        self.flush_sync();
+        let _io_guard = self.inner.save_lock.lock();
         let path = self.index_path();
         if !path.is_file() {
             return Ok(());
@@ -370,21 +701,46 @@ impl ReplayStorage {
             parsed.version = REPLAY_INDEX_VERSION;
         }
         reconcile_latest_map(&mut parsed);
-        *self.index.write() = parsed;
+        self.inner.state.write().index = parsed;
         Ok(())
     }
 
-    /// Atomically persists `index.json` to disk.
+    /// Atomically persists `index.json` to disk, ordered strictly behind any in-flight
+    /// background replay writes.
     pub fn save_index(&self) -> anyhow::Result<()> {
-        let _guard = self.save_lock.lock();
-        let path = self.index_path();
-        let snapshot = self.index.read().clone();
-        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
-        atomic_write_json(&path, &snapshot, seq)
+        let data_dir = self.data_dir();
+        let ack_rx = {
+            let mut guard = self.worker.lock();
+            if let Some(w) = guard.as_ref() {
+                let (ack_tx, ack_rx) = mpsc::channel();
+                match w.tx.send(StorageJob::SaveIndex {
+                    data_dir: data_dir.clone(),
+                    ack: Some(ack_tx),
+                }) {
+                    Ok(()) => Some(ack_rx),
+                    Err(_) => {
+                        *guard = None;
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(rx) = ack_rx {
+            if let Ok(res) = rx.recv() {
+                return res;
+            }
+        }
+        let _io_guard = self.inner.save_lock.lock();
+        self.inner.persist_index_locked(&data_dir)
     }
 
-    /// Persists a finished [`ReplayFile`] atomically as `.rplay.gz`, updates `index.json`,
-    /// runs retention pruning over unlocked entries only, and returns the list of pruned replay IDs.
+    /// Registers a finished [`ReplayFile`] immediately in the in-memory index and retention-prunes
+    /// unlocked entries, then offloads Gzip compression, `.rplay.gz` atomic persistence, pruned
+    /// file removal, and `index.json` rewrite onto the dedicated FIFO background writer worker.
+    ///
+    /// Returns the list of pruned replay IDs immediately without blocking the caller thread.
     pub fn save_replay_and_prune(
         &self,
         replay: &ReplayFile,
@@ -392,55 +748,97 @@ impl ReplayStorage {
         max_age_days: u64,
         now_unix: i64,
     ) -> anyhow::Result<Vec<String>> {
+        self.save_replay_and_prune_owned(
+            replay.clone(),
+            max_unlocked_replays,
+            max_age_days,
+            now_unix,
+        )
+    }
+
+    /// Owned-value variant of [`Self::save_replay_and_prune`] that avoids cloning `replay` on
+    /// the 20 Hz tick thread when finalizing an active match recording.
+    pub fn save_replay_and_prune_owned(
+        &self,
+        replay: ReplayFile,
+        max_unlocked_replays: usize,
+        max_age_days: u64,
+        now_unix: i64,
+    ) -> anyhow::Result<Vec<String>> {
         if !is_valid_replay_id(&replay.header.replay_id) {
             anyhow::bail!("invalid replay_id '{}'", replay.header.replay_id);
         }
-        let _guard = self.save_lock.lock();
-        let file_path = self.replay_file_path(&replay.header.replay_id);
-        let seq_file = self.save_seq.fetch_add(1, Ordering::Relaxed);
-        let size_bytes = save_replay_file(&file_path, replay, seq_file)?;
+        let data_dir = self.data_dir();
+        let replay_id = replay.header.replay_id.clone();
+        let job_seq = self.inner.save_seq.fetch_add(1, Ordering::Relaxed);
+        let entry = ReplayIndexEntry::from_header(&replay.header, 0);
+        let replay_arc = Arc::new(replay);
 
-        let entry = ReplayIndexEntry::from_header(&replay.header, size_bytes);
-        let pruned_ids: Vec<String>;
-        let snapshot = {
-            let mut idx = self.index.write();
+        let (pruned_ids, write_replay) = {
+            let mut st = self.inner.state.write();
             // Replace if same ID already exists, else prepend newest-first.
-            idx.entries.retain(|e| e.replay_id != entry.replay_id);
-            idx.entries.insert(0, entry.clone());
+            st.index.entries.retain(|e| e.replay_id != entry.replay_id);
+            st.index.entries.insert(0, entry.clone());
             // Keep sorted newest-first by recorded_at_unix (stable so later saves stay ahead on equal timestamp).
-            idx.entries
+            st.index
+                .entries
                 .sort_by_key(|a| std::cmp::Reverse(a.recorded_at_unix));
             for p in &entry.participants {
-                idx.latest_by_player
+                st.index
+                    .latest_by_player
                     .insert(p.uuid, entry.replay_id.clone());
             }
-            pruned_ids = prune_index_entries(&mut idx, max_unlocked_replays, max_age_days, now_unix);
-            reconcile_latest_map(&mut idx);
-            idx.clone()
+            let pruned = prune_index_entries(
+                &mut st.index,
+                max_unlocked_replays,
+                max_age_days,
+                now_unix,
+            );
+            reconcile_latest_map(&mut st.index);
+
+            for id in &pruned {
+                st.pending_replays.remove(id);
+            }
+
+            let immediately_pruned = pruned.iter().any(|id| id == &replay_id);
+            let write_replay = if immediately_pruned {
+                None
+            } else {
+                st.pending_replays.insert(
+                    replay_id.clone(),
+                    PendingReplay {
+                        seq: job_seq,
+                        replay: Arc::clone(&replay_arc),
+                    },
+                );
+                Some(replay_arc)
+            };
+            (pruned, write_replay)
         };
 
-        // Remove pruned `.rplay.gz` files from disk (best-effort).
-        for id in &pruned_ids {
-            let p = self.replay_file_path(id);
-            if p.is_file() {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
+        let job = StorageJob::SaveAndPrune {
+            job_seq,
+            replay_id,
+            replay: write_replay,
+            pruned_ids: pruned_ids.clone(),
+            data_dir,
+        };
 
-        let seq_idx = self.save_seq.fetch_add(1, Ordering::Relaxed);
-        atomic_write_json(&self.index_path(), &snapshot, seq_idx)?;
+        self.enqueue_job(job);
+
         Ok(pruned_ids)
     }
 
-    /// Locks an already-saved replay in `index.json` atomically so retention pruning will never delete it.
+    /// Locks a saved (or in-flight) replay immediately in memory so retention pruning will never
+    /// delete it, then drains pending background writes and persists `index.json` atomically.
     pub fn lock_saved_replay(&self, replay_id: &str, reason: &str) -> bool {
         if !is_valid_replay_id(replay_id) {
             return false;
         }
-        let _guard = self.save_lock.lock();
-        let updated_snapshot = {
-            let mut idx = self.index.write();
-            let Some(entry) = idx
+        {
+            let mut st = self.inner.state.write();
+            let Some(entry) = st
+                .index
                 .entries
                 .iter_mut()
                 .find(|e| e.replay_id.eq_ignore_ascii_case(replay_id))
@@ -454,12 +852,14 @@ impl ReplayStorage {
             } else if entry.lock_reason.is_none() {
                 entry.lock_reason = Some("Locked".to_string());
             }
-            idx.clone()
-        };
+        }
 
-        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = atomic_write_json(&self.index_path(), &updated_snapshot, seq) {
-            tracing::warn!(replay_id = %replay_id, error = %err, "failed to persist index.json after locking replay");
+        if let Err(err) = self.save_index() {
+            tracing::warn!(
+                replay_id = %replay_id,
+                error = %err,
+                "failed to persist index.json after locking replay"
+            );
         }
         true
     }
@@ -469,8 +869,10 @@ impl ReplayStorage {
         if !is_valid_replay_id(replay_id) {
             return None;
         }
-        self.index
+        self.inner
+            .state
             .read()
+            .index
             .entries
             .iter()
             .find(|e| e.replay_id.eq_ignore_ascii_case(replay_id))
@@ -479,27 +881,32 @@ impl ReplayStorage {
 
     /// Returns the most recently saved replay ID involving `uuid`, if any.
     pub fn latest_for_player(&self, uuid: Uuid) -> Option<String> {
-        self.index.read().latest_by_player.get(&uuid).cloned()
+        self.inner
+            .state
+            .read()
+            .index
+            .latest_by_player
+            .get(&uuid)
+            .cloned()
     }
 
     /// Lists replays visible to `uuid` (all replays if `include_all` is true, else only replays
     /// involving `uuid`), ordered newest-first.
     pub fn list_entries(&self, viewer: Option<Uuid>, include_all: bool) -> Vec<ReplayIndexEntry> {
-        let idx = self.index.read();
-        idx.entries
+        let st = self.inner.state.read();
+        st.index
+            .entries
             .iter()
-            .filter(|e| {
-                include_all
-                    || viewer.is_some_and(|u| e.involves_uuid(u))
-            })
+            .filter(|e| include_all || viewer.is_some_and(|u| e.involves_uuid(u)))
             .cloned()
             .collect()
     }
 
     /// Lists replays involving `username` (case-insensitive), ordered newest-first.
     pub fn list_for_username(&self, username: &str, limit: usize) -> Vec<ReplayIndexEntry> {
-        let idx = self.index.read();
-        idx.entries
+        let st = self.inner.state.read();
+        st.index
+            .entries
             .iter()
             .filter(|e| e.involves_username(username))
             .take(limit)
@@ -509,36 +916,74 @@ impl ReplayStorage {
 
     /// Returns total number of indexed replays.
     pub fn entry_count(&self) -> usize {
-        self.index.read().entries.len()
+        self.inner.state.read().index.entries.len()
     }
 
     /// Checks whether `replay_id` already exists in the index.
     pub fn contains_id(&self, replay_id: &str) -> bool {
-        self.index
+        self.inner
+            .state
             .read()
+            .index
             .entries
             .iter()
             .any(|e| e.replay_id.eq_ignore_ascii_case(replay_id))
     }
 
-    /// Loads a [`ReplayFile`] from disk by ID (case-insensitive lookup via index) and merges
+    /// Loads a [`ReplayFile`] by ID (case-insensitive lookup via index) and merges
     /// the authoritative `locked` / `lock_reason` state from `index.json`.
+    ///
+    /// Serves directly from the in-memory write buffer if the `.rplay.gz` archive is still
+    /// in-flight in the background writer queue, avoiding any stall or race.
     pub fn load_replay(&self, replay_id: &str) -> anyhow::Result<ReplayFile> {
         if !is_valid_replay_id(replay_id) {
             anyhow::bail!("invalid replay_id");
         }
-        let entry = self.get_entry(replay_id);
-        let canonical = entry
-            .as_ref()
-            .map(|e| e.replay_id.as_str())
-            .unwrap_or(replay_id);
-        let path = self.replay_file_path(canonical);
-        let mut replay = load_replay_file(&path)?;
+        let (entry, pending_arc) = {
+            let st = self.inner.state.read();
+            let entry = st
+                .index
+                .entries
+                .iter()
+                .find(|e| e.replay_id.eq_ignore_ascii_case(replay_id))
+                .cloned();
+            let canonical = entry
+                .as_ref()
+                .map(|e| e.replay_id.as_str())
+                .unwrap_or(replay_id);
+            let pending = st
+                .pending_replays
+                .get(canonical)
+                .map(|p| Arc::clone(&p.replay));
+            (entry, pending)
+        };
+
+        let mut replay = if let Some(arc) = pending_arc {
+            (*arc).clone()
+        } else {
+            let canonical = entry
+                .as_ref()
+                .map(|e| e.replay_id.as_str())
+                .unwrap_or(replay_id);
+            let path = self.replay_file_path(canonical);
+            load_replay_file(&path)?
+        };
         if let Some(meta) = entry {
             replay.header.locked = meta.locked;
             replay.header.lock_reason = meta.lock_reason;
         }
         Ok(replay)
+    }
+
+    #[cfg(test)]
+    fn install_write_gate(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        *self.inner.test_write_gate.lock() = Some(Arc::new(TestWriteGate {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            proceed_rx: Mutex::new(Some(proceed_rx)),
+        }));
+        (entered_rx, proceed_tx)
     }
 }
 
@@ -700,12 +1145,14 @@ mod tests {
             .save_replay_and_prune(&old_unlocked, 2, 7, now)
             .unwrap();
         assert_eq!(pruned_age, vec!["D-OLD-UNLOCKED".to_string()]);
+        storage.flush_sync();
         assert!(!storage.replay_file_path("D-OLD-UNLOCKED").exists());
 
         for i in 1..=3 {
             let r = sample_replay(&format!("D-NEW-{i}"), now - 100 + i * 10, false, alice);
             storage.save_replay_and_prune(&r, 2, 7, now).unwrap();
         }
+        storage.flush_sync();
 
         // Old locked replay MUST survive both age and count pruning!
         assert!(storage.get_entry("D-OLD-LOCKED").is_some());
@@ -716,5 +1163,177 @@ mod tests {
         assert!(storage.get_entry("D-NEW-2").is_some());
         assert!(storage.get_entry("D-NEW-3").is_some());
         assert_eq!(storage.latest_for_player(alice).as_deref(), Some("D-NEW-3"));
+    }
+
+    #[test]
+    fn async_background_save_is_nonblocking_visible_inflight_and_persists_on_flush_and_drop() {
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(ReplayStorage::new(dir.path().to_path_buf()));
+        let alice = Uuid::new_v4();
+        let now = 1_800_000_000;
+
+        // Install a deterministic gate so the background worker pauses before writing `.rplay.gz`.
+        let (entered_rx, proceed_tx) = storage.install_write_gate();
+        let r1 = sample_replay("D-ASYNC-1", now, false, alice);
+
+        // `save_replay_and_prune` MUST return immediately even while the worker is blocked!
+        let pruned = storage.save_replay_and_prune(&r1, 10, 7, now).unwrap();
+        assert!(pruned.is_empty());
+
+        // Confirm the worker has actually picked up the job and is paused before disk I/O.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background writer worker must start processing job");
+        assert!(
+            !storage.replay_file_path("D-ASYNC-1").exists(),
+            "replay file must not exist on disk while worker is paused"
+        );
+        assert_eq!(storage.pending_write_count(), 1);
+
+        // While the write is STILL in-flight, index metadata AND full ReplayFile are immediately readable!
+        assert!(storage.get_entry("D-ASYNC-1").is_some());
+        let listed = storage.list_entries(Some(alice), false);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].replay_id, "D-ASYNC-1");
+        assert_eq!(
+            storage.latest_for_player(alice).as_deref(),
+            Some("D-ASYNC-1")
+        );
+        let inflight_loaded = storage
+            .load_replay("d-async-1")
+            .expect("in-flight replay must be immediately readable via load_replay");
+        assert_eq!(inflight_loaded, r1);
+
+        // Spawn a concurrent `lock_saved_replay` (as `/report` does on a command thread),
+        // release the worker gate, and verify locking drains & persists atomically on disk!
+        let lock_storage = Arc::clone(&storage);
+        let lock_handle = std::thread::spawn(move || {
+            lock_storage.lock_saved_replay("D-ASYNC-1", "Report #42")
+        });
+        proceed_tx.send(()).unwrap();
+        assert!(lock_handle.join().unwrap());
+
+        assert_eq!(storage.pending_write_count(), 0);
+        let gz_path = storage.replay_file_path("D-ASYNC-1");
+        assert!(gz_path.is_file());
+        let entry = storage.get_entry("D-ASYNC-1").unwrap();
+        assert!(entry.locked);
+        assert_eq!(entry.lock_reason.as_deref(), Some("Report #42"));
+        assert!(entry.file_size_bytes > 0);
+
+        // Reload from disk into a fresh ReplayStorage to prove full durability.
+        let fresh = ReplayStorage::new(dir.path().to_path_buf());
+        fresh.load_index().unwrap();
+        let disk_entry = fresh.get_entry("D-ASYNC-1").unwrap();
+        assert!(disk_entry.locked);
+        assert_eq!(disk_entry.lock_reason.as_deref(), Some("Report #42"));
+        assert!(disk_entry.file_size_bytes > 0);
+        let disk_replay = fresh.load_replay("D-ASYNC-1").unwrap();
+        assert!(disk_replay.header.locked);
+        assert_eq!(disk_replay.frames, r1.frames);
+
+        // Verify Drop cleanly drains queued writes without explicit `flush_sync()`.
+        let drop_dir = TempDir::new().unwrap();
+        let r2 = sample_replay("D-DROP-1", now + 5, false, alice);
+        {
+            let scoped = ReplayStorage::new(drop_dir.path().to_path_buf());
+            scoped.save_replay_and_prune(&r2, 10, 7, now + 5).unwrap();
+        }
+        let dropped_gz = drop_dir.path().join("D-DROP-1.rplay.gz");
+        assert!(
+            dropped_gz.is_file(),
+            "Drop must flush queued replay writes to disk"
+        );
+        assert_eq!(load_replay_file(&dropped_gz).unwrap(), r2);
+        let reloaded = ReplayStorage::new(drop_dir.path().to_path_buf());
+        reloaded.load_index().unwrap();
+        assert!(reloaded.get_entry("D-DROP-1").is_some());
+    }
+
+    #[test]
+    fn save_after_shutdown_and_flush_runs_synchronously_without_respawning_worker() {
+        let dir = TempDir::new().unwrap();
+        let storage = ReplayStorage::new(dir.path().to_path_buf());
+        let alice = Uuid::new_v4();
+        let now = 1_800_000_000;
+
+        // 1. Start the background worker, enqueue a replay, and shut down cleanly.
+        storage.ensure_worker_started();
+        assert!(storage.worker.lock().is_some());
+        assert_eq!(storage.inner.worker_spawn_count.load(Ordering::Relaxed), 1);
+
+        let r1 = sample_replay("D-PRE-SHUTDOWN", now, false, alice);
+        storage.save_replay_and_prune(&r1, 10, 7, now).unwrap();
+        storage.shutdown_and_flush();
+
+        assert!(storage.inner.shutdown.load(Ordering::Acquire));
+        assert!(storage.worker.lock().is_none());
+        assert_eq!(storage.pending_write_count(), 0);
+        assert!(storage.replay_file_path("D-PRE-SHUTDOWN").is_file());
+
+        // 2. `ensure_worker_started()` after shutdown must NOT respawn `a05777mc-replay-io`.
+        storage.ensure_worker_started();
+        assert!(storage.worker.lock().is_none());
+        assert_eq!(storage.inner.worker_spawn_count.load(Ordering::Relaxed), 1);
+
+        // 3. `save_replay_and_prune` after shutdown executes synchronously with zero respawn.
+        let r2 = sample_replay("D-POST-SHUTDOWN-1", now + 10, false, alice);
+        let pruned_2 = storage.save_replay_and_prune(&r2, 10, 7, now + 10).unwrap();
+        assert!(pruned_2.is_empty());
+        assert!(
+            storage.worker.lock().is_none(),
+            "save after shutdown_and_flush must not respawn the background worker"
+        );
+        assert_eq!(
+            storage.inner.worker_spawn_count.load(Ordering::Relaxed),
+            1,
+            "worker thread spawn count must not increase after shutdown"
+        );
+        // Persisted synchronously on disk immediately (no `flush_sync()` required).
+        assert_eq!(storage.pending_write_count(), 0);
+        let gz2 = storage.replay_file_path("D-POST-SHUTDOWN-1");
+        assert!(gz2.is_file());
+        assert!(storage.get_entry("D-POST-SHUTDOWN-1").unwrap().file_size_bytes > 0);
+        assert_eq!(load_replay_file(&gz2).unwrap(), r2);
+
+        // 4. `save_replay_and_prune_owned` after shutdown also saves & prunes synchronously.
+        let r3 = sample_replay("D-POST-SHUTDOWN-2", now + 20, false, alice);
+        let pruned_3 = storage
+            .save_replay_and_prune_owned(r3.clone(), 2, 7, now + 20)
+            .unwrap();
+        assert_eq!(pruned_3, vec!["D-PRE-SHUTDOWN".to_string()]);
+        assert!(storage.worker.lock().is_none());
+        assert_eq!(storage.inner.worker_spawn_count.load(Ordering::Relaxed), 1);
+        assert_eq!(storage.pending_write_count(), 0);
+        assert!(!storage.replay_file_path("D-PRE-SHUTDOWN").exists());
+        let gz3 = storage.replay_file_path("D-POST-SHUTDOWN-2");
+        assert!(gz3.is_file());
+        assert_eq!(load_replay_file(&gz3).unwrap(), r3);
+
+        // Confirm `index.json` on disk reflects the synchronous post-shutdown mutations.
+        let reloaded = ReplayStorage::new(dir.path().to_path_buf());
+        reloaded.load_index().unwrap();
+        assert!(reloaded.get_entry("D-PRE-SHUTDOWN").is_none());
+        assert!(reloaded.get_entry("D-POST-SHUTDOWN-1").is_some());
+        assert!(reloaded.get_entry("D-POST-SHUTDOWN-2").is_some());
+
+        // 5. Shutting down before any worker was ever started still prevents spawning later.
+        let fresh_dir = TempDir::new().unwrap();
+        let never_started = ReplayStorage::new(fresh_dir.path().to_path_buf());
+        never_started.shutdown_and_flush();
+        never_started.ensure_worker_started();
+        let r4 = sample_replay("D-NEVER-SPAWNED", now + 30, false, alice);
+        never_started
+            .save_replay_and_prune(&r4, 10, 7, now + 30)
+            .unwrap();
+        assert!(never_started.worker.lock().is_none());
+        assert_eq!(
+            never_started.inner.worker_spawn_count.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(never_started.pending_write_count(), 0);
+        let gz4 = never_started.replay_file_path("D-NEVER-SPAWNED");
+        assert!(gz4.is_file());
+        assert_eq!(load_replay_file(&gz4).unwrap(), r4);
     }
 }

@@ -83,6 +83,7 @@ pub struct PartyInvite {
 pub enum PlayerActivityStatus {
     InBedwars(String),
     InDuels,
+    InSkyWars,
     WatchingReplay,
     Lobby(LobbyKind),
     OtherWorld(String),

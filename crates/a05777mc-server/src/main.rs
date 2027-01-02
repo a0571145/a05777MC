@@ -14,6 +14,7 @@ use a05777mc_plugin::{BungeeApi, CommandSender};
 use a05777mc_replay::ReplayPlugin;
 use a05777mc_server::{MojangSessionVerifier, ServerBuilder};
 use a05777mc_skins::SkinsPlugin;
+use a05777mc_skywars::SkywarsPlugin;
 use a05777mc_social::SocialPlugin;
 use a05777mc_types::{ServerConfig, ServerLanguage, DEFAULT_MOTD_EN, DEFAULT_MOTD_ZH};
 use std::io::{self, BufRead};
@@ -148,6 +149,18 @@ struct Cli {
     #[arg(long, default_value = "data/duels.json")]
     duels_data: PathBuf,
 
+    /// 不自动注册内置单人空岛战争 (SkyWars) 插件
+    #[arg(long)]
+    no_skywars: bool,
+
+    /// 单人空岛战争插件配置文件路径
+    #[arg(long, default_value = "config/skywars.toml")]
+    skywars_config: PathBuf,
+
+    /// 单人空岛战争战绩与配置 JSON 持久化路径
+    #[arg(long, default_value = "data/skywars.json")]
+    skywars_data: PathBuf,
+
     /// 不自动注册内置风纪管理 (Moderation) 插件
     #[arg(long)]
     no_moderation: bool,
@@ -229,31 +242,7 @@ fn main() -> anyhow::Result<()> {
         if config.network.motd == DEFAULT_MOTD_ZH {
             config.network.motd = DEFAULT_MOTD_EN.to_string();
         }
-        if cli.lobby_config == Path::new("config/lobby.toml")
-            && Path::new("config/lobby.en.toml").is_file()
-        {
-            cli.lobby_config = PathBuf::from("config/lobby.en.toml");
-        }
-        if cli.duels_config == Path::new("config/duels.toml")
-            && Path::new("config/duels.en.toml").is_file()
-        {
-            cli.duels_config = PathBuf::from("config/duels.en.toml");
-        }
-        if cli.moderation_config == Path::new("config/moderation.toml")
-            && Path::new("config/moderation.en.toml").is_file()
-        {
-            cli.moderation_config = PathBuf::from("config/moderation.en.toml");
-        }
-        if cli.social_config == Path::new("config/social.toml")
-            && Path::new("config/social.en.toml").is_file()
-        {
-            cli.social_config = PathBuf::from("config/social.en.toml");
-        }
-        if cli.replay_config == Path::new("config/replay.toml")
-            && Path::new("config/replay.en.toml").is_file()
-        {
-            cli.replay_config = PathBuf::from("config/replay.en.toml");
-        }
+        apply_en_config_defaults_with(&mut cli, |p| p.is_file());
     }
     if let Some(bind) = cli.bind.take() {
         config.network.bind_address = bind;
@@ -286,6 +275,26 @@ fn main() -> anyhow::Result<()> {
     runtime.block_on(async_main(cli, config))
 }
 
+fn apply_en_config_defaults_with(cli: &mut Cli, exists: impl Fn(&Path) -> bool) {
+    let pairs: [(&mut PathBuf, &str, &str); 6] = [
+        (&mut cli.lobby_config, "config/lobby.toml", "config/lobby.en.toml"),
+        (&mut cli.duels_config, "config/duels.toml", "config/duels.en.toml"),
+        (&mut cli.skywars_config, "config/skywars.toml", "config/skywars.en.toml"),
+        (
+            &mut cli.moderation_config,
+            "config/moderation.toml",
+            "config/moderation.en.toml",
+        ),
+        (&mut cli.social_config, "config/social.toml", "config/social.en.toml"),
+        (&mut cli.replay_config, "config/replay.toml", "config/replay.en.toml"),
+    ];
+    for (target, default_zh, default_en) in pairs {
+        if *target == Path::new(default_zh) && exists(Path::new(default_en)) {
+            *target = PathBuf::from(default_en);
+        }
+    }
+}
+
 const DEFAULT_PLUGIN_LOAD_ORDER: &[&str] = &[
     "a05777mc-auth",
     "a05777mc-moderation",
@@ -296,6 +305,7 @@ const DEFAULT_PLUGIN_LOAD_ORDER: &[&str] = &[
     "a05777mc-bedwars",
     "a05777mc-bwaddons",
     "a05777mc-duels",
+    "a05777mc-skywars",
     "a05777mc-social",
     "a05777mc-killtitle",
     "a05777mc-owner-announcer",
@@ -397,6 +407,12 @@ async fn async_main(cli: Cli, mut config: ServerConfig) -> anyhow::Result<()> {
         builder = builder.with_fallback_plugin(Box::new(DuelsPlugin::with_paths(
             cli.duels_config.clone(),
             cli.duels_data.clone(),
+        )));
+    }
+    if !cli.no_skywars && config.plugins.enabled {
+        builder = builder.with_fallback_plugin(Box::new(SkywarsPlugin::with_paths(
+            cli.skywars_config.clone(),
+            cli.skywars_data.clone(),
         )));
     }
     if !cli.no_moderation && config.plugins.enabled {
@@ -637,6 +653,76 @@ mod tests {
     }
 
     #[test]
+    fn cli_skywars_flags_defaults_and_overrides() {
+        let default_cli = Cli::try_parse_from(["a05777mc-server"]).expect("parse default cli");
+        assert!(!default_cli.no_skywars);
+        assert_eq!(
+            default_cli.skywars_config,
+            PathBuf::from("config/skywars.toml")
+        );
+        assert_eq!(default_cli.skywars_data, PathBuf::from("data/skywars.json"));
+
+        let custom_cli = Cli::try_parse_from([
+            "a05777mc-server",
+            "--no-skywars",
+            "--skywars-config",
+            "custom/skywars.toml",
+            "--skywars-data",
+            "custom/skywars.json",
+        ])
+        .expect("parse skywars flags");
+        assert!(custom_cli.no_skywars);
+        assert_eq!(
+            custom_cli.skywars_config,
+            PathBuf::from("custom/skywars.toml")
+        );
+        assert_eq!(
+            custom_cli.skywars_data,
+            PathBuf::from("custom/skywars.json")
+        );
+    }
+
+    #[test]
+    fn en_config_defaults_switch_skywars_and_other_plugins_unless_explicitly_overridden() {
+        let mut cli =
+            Cli::try_parse_from(["a05777mc-server", "--lang", "en"]).expect("parse --lang en");
+        apply_en_config_defaults_with(&mut cli, |_| true);
+        assert_eq!(cli.lobby_config, PathBuf::from("config/lobby.en.toml"));
+        assert_eq!(cli.duels_config, PathBuf::from("config/duels.en.toml"));
+        assert_eq!(cli.skywars_config, PathBuf::from("config/skywars.en.toml"));
+        assert_eq!(
+            cli.moderation_config,
+            PathBuf::from("config/moderation.en.toml")
+        );
+        assert_eq!(cli.social_config, PathBuf::from("config/social.en.toml"));
+        assert_eq!(cli.replay_config, PathBuf::from("config/replay.en.toml"));
+
+        // Explicit --skywars-config must NOT be clobbered by --lang en.
+        let mut explicit_cli = Cli::try_parse_from([
+            "a05777mc-server",
+            "--lang",
+            "en",
+            "--skywars-config",
+            "custom/skywars.toml",
+        ])
+        .expect("parse explicit skywars config");
+        apply_en_config_defaults_with(&mut explicit_cli, |_| true);
+        assert_eq!(
+            explicit_cli.skywars_config,
+            PathBuf::from("custom/skywars.toml")
+        );
+
+        // Missing EN config file falls back to default ZH path cleanly.
+        let mut missing_en_cli =
+            Cli::try_parse_from(["a05777mc-server", "--lang", "en"]).expect("parse --lang en");
+        apply_en_config_defaults_with(&mut missing_en_cli, |_| false);
+        assert_eq!(
+            missing_en_cli.skywars_config,
+            PathBuf::from("config/skywars.toml")
+        );
+    }
+
+    #[test]
     fn cli_moderation_social_replay_flags_defaults_and_overrides() {
         let default_cli = Cli::try_parse_from(["a05777mc-server"]).expect("parse default cli");
         assert!(!default_cli.no_moderation);
@@ -720,6 +806,7 @@ mod tests {
                 "a05777mc-bedwars",
                 "a05777mc-bwaddons",
                 "a05777mc-duels",
+                "a05777mc-skywars",
                 "a05777mc-social",
                 "a05777mc-killtitle",
                 "a05777mc-owner-announcer",
@@ -734,9 +821,13 @@ mod tests {
         };
         assert!(pos("a05777mc-example-plugin") < pos("a05777mc-lobby"));
         assert!(pos("a05777mc-replay") < pos("a05777mc-duels"));
+        assert!(pos("a05777mc-replay") < pos("a05777mc-skywars"));
         assert!(pos("a05777mc-lobby") < pos("a05777mc-duels"));
+        assert!(pos("a05777mc-lobby") < pos("a05777mc-skywars"));
+        assert!(pos("a05777mc-duels") < pos("a05777mc-skywars"));
         assert!(pos("a05777mc-bedwars") < pos("a05777mc-social"));
         assert!(pos("a05777mc-duels") < pos("a05777mc-social"));
+        assert!(pos("a05777mc-skywars") < pos("a05777mc-social"));
 
         // Non-empty explicit user load_order must be preserved verbatim.
         let mut custom = vec!["a05777mc-lobby".to_string()];

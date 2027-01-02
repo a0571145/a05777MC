@@ -1067,6 +1067,26 @@ impl MockMcClient {
             .await
     }
 
+    /// Sends `EnchantItem` (`window_id`, button index `0..=2`).
+    pub async fn send_enchant_item(
+        &mut self,
+        window_id: u8,
+        enchantment: i8,
+    ) -> anyhow::Result<()> {
+        self.send_play(&PlayServerbound::EnchantItem {
+            window_id,
+            enchantment,
+        })
+        .await
+    }
+
+    /// Sends `RenameItem` (Anvil text input: `"MC|ItemName"` PluginMessage on `< 393`,
+    /// dedicated `RenameItem` packet on `>= 393`).
+    pub async fn send_rename_item(&mut self, name: impl Into<String>) -> anyhow::Result<()> {
+        self.send_play(&PlayServerbound::RenameItem { name: name.into() })
+            .await
+    }
+
     /// Sends a right-click air `UseItem` (on `1.9+`) or `PlayerBlockPlacement(-1, -1, -1)` (on `1.8.9`).
     pub async fn send_use_item(&mut self, held_item: Slot) -> anyhow::Result<()> {
         self.send_use_item_with_look(held_item, 0.0, 0.0).await
@@ -1284,6 +1304,7 @@ fn packet_summary(pkt: &PlayClientbound) -> &'static str {
         PlayClientbound::CloseWindow { .. } => "CloseWindow",
         PlayClientbound::SetSlot { .. } => "SetSlot",
         PlayClientbound::WindowItems { .. } => "WindowItems",
+        PlayClientbound::WindowProperty { .. } => "WindowProperty",
         PlayClientbound::ConfirmTransaction { .. } => "ConfirmTransaction",
         PlayClientbound::TransactionPing { .. } => "TransactionPing",
         PlayClientbound::PlayerListItem(_) => "PlayerListItem",

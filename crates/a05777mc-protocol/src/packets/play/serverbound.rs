@@ -197,6 +197,8 @@ pub enum PlayServerbound {
     TransactionPong { id: i32, accepted: bool },
     /// `0x10` — Creative inventory slot assignment.
     CreativeInventoryAction { slot: i16, clicked_item: Slot },
+    /// `0x11` — Client clicked a container button (e.g. enchanting table slot `0..=2`).
+    EnchantItem { window_id: u8, enchantment: i8 },
     /// `0x13` — Client abilities update (e.g. toggling flight).
     PlayerAbilities(PlayerAbilities),
     /// `0x14` — Tab-completion request.
@@ -225,6 +227,9 @@ pub enum PlayServerbound {
     },
     /// `1.21.2+` (`>= 768`) — Client tick boundary signal (empty payload; modern-only, no 1.8.9 wire ID).
     ClientTickEnd,
+    /// Anvil item rename input (`1.8.9–1.12.2` via `0x17 PluginMessage` channel `"MC|ItemName"`;
+    /// `1.13+` via dedicated `RenameItem` packet).
+    RenameItem { name: String },
 }
 
 impl PlayServerbound {
@@ -258,6 +263,7 @@ impl PacketEncode for PlayServerbound {
             Self::ClickWindow { .. } => 0x0E,
             Self::TransactionPong { .. } => 0x0F,
             Self::CreativeInventoryAction { .. } => 0x10,
+            Self::EnchantItem { .. } => 0x11,
             Self::PlayerAbilities(_) => 0x13,
             Self::TabComplete { .. } => 0x14,
             Self::ClientSettings { .. } => 0x15,
@@ -267,6 +273,8 @@ impl PacketEncode for PlayServerbound {
             Self::ResourcePackStatus { .. } => 0x19,
             // Modern-only variant; translated via `ServerboundPacketIds` on `1.21.2+` (`>= 768`).
             Self::ClientTickEnd => 0x00,
+            // On 1.8.9 wire, anvil renames travel over `0x17 PluginMessage` channel `"MC|ItemName"`.
+            Self::RenameItem { .. } => 0x17,
         }
     }
 
@@ -399,6 +407,13 @@ impl PacketEncode for PlayServerbound {
                 writer.write_i16(*slot);
                 writer.write_slot(clicked_item);
             }
+            Self::EnchantItem {
+                window_id,
+                enchantment,
+            } => {
+                writer.write_i8(*window_id as i8);
+                writer.write_i8(*enchantment);
+            }
             Self::PlayerAbilities(abilities) => {
                 writer.write_u8(abilities.flags_byte());
                 writer.write_f32(abilities.flying_speed);
@@ -442,6 +457,12 @@ impl PacketEncode for PlayServerbound {
                 writer.write_varint(result.as_i32());
             }
             Self::ClientTickEnd => {}
+            Self::RenameItem { name } => {
+                // Vanilla 1.8.9 `GuiRepair.renameItem()` writes channel `"MC|ItemName"` followed
+                // by a VarInt-prefixed UTF-8 string (`PacketBuffer.writeString`).
+                writer.write_string("MC|ItemName");
+                writer.write_string(name);
+            }
         }
     }
 }
@@ -568,6 +589,10 @@ impl PacketDecode for PlayServerbound {
             0x10 => Ok(Self::CreativeInventoryAction {
                 slot: reader.read_i16()?,
                 clicked_item: reader.read_slot()?,
+            }),
+            0x11 => Ok(Self::EnchantItem {
+                window_id: reader.read_i8()? as u8,
+                enchantment: reader.read_i8()?,
             }),
             0x13 => {
                 let flags = reader.read_u8()?;
@@ -752,6 +777,10 @@ mod tests {
                 slot: 36,
                 clicked_item: item,
             },
+            PlayServerbound::EnchantItem {
+                window_id: 2,
+                enchantment: 1,
+            },
             PlayServerbound::PlayerAbilities(PlayerAbilities::from_gamemode(GameMode::Creative)),
             PlayServerbound::TabComplete {
                 text: "/gamemode ".to_string(),
@@ -865,6 +894,28 @@ mod tests {
             PlayServerbound::decode(0x00, &mut PacketReader::new(w.as_slice())).unwrap(),
             PlayServerbound::KeepAlive {
                 keep_alive_id: 12345
+            }
+        );
+    }
+
+    #[test]
+    fn rename_item_encodes_as_1_8_9_mc_item_name_plugin_message() {
+        let pkt = PlayServerbound::RenameItem {
+            name: "Excalibur".to_string(),
+        };
+        assert_eq!(pkt.packet_id(), 0x17);
+        let payload = pkt.encode_payload();
+
+        // Raw 1.8.9 PacketDecode preserves 0x17 as PluginMessage; VersionTranslator lifts it to RenameItem.
+        let decoded =
+            PlayServerbound::decode(0x17, &mut PacketReader::new(&payload)).unwrap();
+        let mut expected_data = PacketWriter::new();
+        expected_data.write_string("Excalibur");
+        assert_eq!(
+            decoded,
+            PlayServerbound::PluginMessage {
+                channel: "MC|ItemName".to_string(),
+                data: expected_data.into_inner(),
             }
         );
     }

@@ -1225,6 +1225,30 @@ fn prepare_bench_env(arena_files: &[(&str, &str)]) -> anyhow::Result<BenchEnv> {
     } else {
         lobby_cfg.world_dir = String::new();
     }
+    if let Some(ref mut bw) = lobby_cfg.bedwars_lobby {
+        let dir = repo.join("maps/bedwars_lobby");
+        bw.world_dir = if dir.join("region").is_dir() {
+            dir.display().to_string()
+        } else {
+            String::new()
+        };
+    }
+    if let Some(ref mut dl) = lobby_cfg.duels_lobby {
+        let dir = repo.join("maps/duels_lobby");
+        dl.world_dir = if dir.join("region").is_dir() {
+            dir.display().to_string()
+        } else {
+            String::new()
+        };
+    }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        let dir = repo.join("maps/skywars_lobby");
+        sw.world_dir = if dir.join("region").is_dir() {
+            dir.display().to_string()
+        } else {
+            String::new()
+        };
+    }
     let lobby_toml = root.join("lobby.toml");
     std::fs::write(&lobby_toml, toml::to_string_pretty(&lobby_cfg)?)?;
 

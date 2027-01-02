@@ -927,6 +927,27 @@ fn passengers_containers_and_tablist_removal_on_mock_server() {
     assert!(mock.world_chest_contents("arena_a", pos).iter().all(Option::is_none));
     assert!(mock.ender_chest_contents(carrier).iter().all(Option::is_none));
 
+    // Bulk replace & take persistent world chest contents (e.g. SkyWars refill & chest break)
+    let refill_pos = BlockPos::new(12, 66, -4);
+    let pearl = ItemStack::new(368, 2, 0);
+    let blocks = ItemStack::new(1, 32, 0);
+    srv.set_world_chest_contents(
+        "arena_a",
+        refill_pos,
+        vec![None, Some(pearl.clone()), None, Some(blocks.clone())],
+    );
+    let contents = mock.world_chest_contents("arena_a", refill_pos);
+    assert_eq!(contents.len(), 27);
+    assert_eq!(contents[1], Some(pearl.clone()));
+    assert_eq!(contents[3], Some(blocks.clone()));
+    let taken = srv.take_world_chest_contents("arena_a", refill_pos);
+    assert_eq!(taken, vec![Some(pearl), Some(blocks)]);
+    assert!(mock
+        .world_chest_contents("arena_a", refill_pos)
+        .iter()
+        .all(Option::is_none));
+    assert!(srv.take_world_chest_contents("arena_a", refill_pos).is_empty());
+
     // Tablist removal
     srv.remove_tablist_team_entry(carrier, "kt_04_newbie", "Alice");
     assert_eq!(

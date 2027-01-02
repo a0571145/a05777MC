@@ -139,6 +139,9 @@ fn rewrite_temp_lobby_toml(dir: &Path, repo: &Path) -> anyhow::Result<PathBuf> {
     if let Some(ref mut dl) = lobby_cfg.duels_lobby {
         dl.world_dir = repo.join("maps/duels_lobby").display().to_string();
     }
+    if let Some(ref mut sw) = lobby_cfg.skywars_lobby {
+        sw.world_dir = repo.join("maps/skywars_lobby").display().to_string();
+    }
     let path = dir.join("lobby.toml");
     std::fs::write(&path, toml::to_string_pretty(&lobby_cfg)?)?;
     Ok(path)
